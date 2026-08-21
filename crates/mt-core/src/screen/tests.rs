@@ -22,7 +22,10 @@ fn erasing_a_cell_clears_its_birth() {
 
     s.erase_cells(0, 0, 1, Blank::NONE);
     // An erased cell holds a space and reports nothing to draw, so read the array directly.
-    assert_eq!(s.birth[0], 0, "the erase left a stale birth on the cell it wiped");
+    assert_eq!(
+        s.birth[0], 0,
+        "the erase left a stale birth on the cell it wiped"
+    );
 
     // The whole-row fast path is a separate site, and the public `erase_cells` cannot
     // reach it — it passes `decay: true`, which the fast path excludes. Only a scroll's
@@ -85,7 +88,11 @@ fn a_shifted_cell_keeps_its_birth() {
     s.put(1, 0, 'b', FG, 0, 0, 1000);
 
     s.insert_cells(0, 0, 2, Blank::NONE);
-    assert_eq!(s.cell(2, 0).expect("shifted").ch, 'a', "the setup did not shift");
+    assert_eq!(
+        s.cell(2, 0).expect("shifted").ch,
+        'a',
+        "the setup did not shift"
+    );
     assert_eq!(
         s.cell(2, 0).expect("shifted").birth_ms,
         1000,
@@ -118,7 +125,10 @@ fn a_shifted_cell_keeps_its_birth() {
         "the delete re-birthed the cell it moved"
     );
     let tail = s.row_start(0) + usize::from(last);
-    assert_eq!(s.birth[tail], 0, "the tail the delete vacated kept a stale birth");
+    assert_eq!(
+        s.birth[tail], 0,
+        "the tail the delete vacated kept a stale birth"
+    );
 }
 
 /// The scrollback is 10 000 lines wide multiplied by this number — a 17th byte is 20
@@ -387,7 +397,11 @@ fn a_shrink_unwinds_the_row_ring_before_it_reads_the_grid() {
     s.resize(10, 3);
 
     let rows: Vec<String> = (0..3)
-        .map(|row| (0..3).map(|col| s.cell(col, row).map_or(' ', |c| c.ch)).collect())
+        .map(|row| {
+            (0..3)
+                .map(|col| s.cell(col, row).map_or(' ', |c| c.ch))
+                .collect()
+        })
         .collect();
     assert_eq!(
         rows,
@@ -395,4 +409,3 @@ fn a_shrink_unwinds_the_row_ring_before_it_reads_the_grid() {
         "the shrink read the grid in storage order with the ring still turned"
     );
 }
-

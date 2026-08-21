@@ -64,4 +64,3 @@ fn a_proportional_family_still_draws_every_printable_character() {
         blank.len()
     );
 }
-

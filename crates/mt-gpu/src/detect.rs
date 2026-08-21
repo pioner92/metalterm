@@ -265,7 +265,9 @@ const SCHEMES: [&str; 5] = ["https://", "http://", "file://", "ftp://", "mailto:
 ///
 /// `see https://example.com.` ends a sentence; the period belongs to the prose. The same
 /// goes for a closing bracket the link was written inside.
-const TRAILING: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'', '`'];
+const TRAILING: &[char] = &[
+    '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'', '`',
+];
 
 /// Characters that may appear inside a URL or a path once one has started.
 fn in_link(c: char) -> bool {
@@ -412,8 +414,8 @@ pub fn mark_hover_link(
         LinkKind::Url => 1u16,  // 4:1 single
         LinkKind::Path => 4u16, // 4:4 dotted
     };
-    let bits = crate::grid::flags::UNDERLINE
-        | (style << mt_core::screen::flags::UNDERLINE_STYLE_SHIFT);
+    let bits =
+        crate::grid::flags::UNDERLINE | (style << mt_core::screen::flags::UNDERLINE_STYLE_SHIFT);
     let base = usize::from(link.row) * stride;
     for col in link.first_col..=link.last_col.min(cols.saturating_sub(1)) {
         let Some(cell) = cells.get_mut(base + usize::from(col)) else {
@@ -430,8 +432,7 @@ pub fn mark_hover_link(
         cell.flags = if on {
             (cell.flags & !crate::grid::flags::UNDERLINE_STYLE_MASK) | bits
         } else {
-            cell.flags
-                & !(crate::grid::flags::UNDERLINE | crate::grid::flags::UNDERLINE_STYLE_MASK)
+            cell.flags & !(crate::grid::flags::UNDERLINE | crate::grid::flags::UNDERLINE_STYLE_MASK)
         };
     }
 }
@@ -713,7 +714,13 @@ mod tests {
     /// every table ever drawn.
     #[test]
     fn a_table_frame_survives_its_dividers() {
-        let f = found(&["┌───┬───┐", "│ a │ b │", "├───┼───┤", "│ c │ d │", "└───┴───┘"]);
+        let f = found(&[
+            "┌───┬───┐",
+            "│ a │ b │",
+            "├───┼───┤",
+            "│ c │ d │",
+            "└───┴───┘",
+        ]);
         assert_eq!(f.len(), 1, "expected the outer frame, got {f:?}");
         assert_eq!((f[0].right, f[0].bottom), (8, 4));
     }
@@ -721,8 +728,14 @@ mod tests {
     #[test]
     fn an_open_shape_is_not_a_frame() {
         assert!(found(&["┌───┐", "│ x │", "│ y │"]).is_empty(), "no bottom");
-        assert!(found(&["┌───┐", "│ x  ", "└───┘"]).is_empty(), "right side broken");
-        assert!(found(&["┌── ┐", "│ x │", "└───┘"]).is_empty(), "top rule broken");
+        assert!(
+            found(&["┌───┐", "│ x  ", "└───┘"]).is_empty(),
+            "right side broken"
+        );
+        assert!(
+            found(&["┌── ┐", "│ x │", "└───┘"]).is_empty(),
+            "top rule broken"
+        );
     }
 
     /// The commonest thing in a terminal that looks a little like a box: a horizontal
@@ -735,7 +748,10 @@ mod tests {
     #[test]
     fn a_frame_with_no_interior_is_ignored() {
         assert!(found(&["┌┐", "└┘"]).is_empty(), "2x2 has no interior");
-        assert!(found(&["┌─┐", "└─┘"]).is_empty(), "two rows is a rule, not a box");
+        assert!(
+            found(&["┌─┐", "└─┘"]).is_empty(),
+            "two rows is a rule, not a box"
+        );
     }
 
     /// Recognising a frame must not *do* anything to it (#62).
@@ -751,7 +767,13 @@ mod tests {
     /// entry point that mutates a cell for a frame.
     #[test]
     fn a_frame_is_recognised_without_touching_a_single_cell() {
-        let lines = ["┌───┬───┐", "│ a │ b │", "├───┼───┤", "│ c │ d │", "└───┴───┘"];
+        let lines = [
+            "┌───┬───┐",
+            "│ a │ b │",
+            "├───┼───┤",
+            "│ c │ d │",
+            "└───┴───┘",
+        ];
         let source = grid(&lines);
         let mut found = Vec::new();
         frames(&source, &mut found);
@@ -764,7 +786,10 @@ mod tests {
         }
         let before = cells.clone();
         assert!(
-            cells.iter().zip(&before).all(|(now, was)| now.glyph == was.glyph),
+            cells
+                .iter()
+                .zip(&before)
+                .all(|(now, was)| now.glyph == was.glyph),
             "recognising a frame must leave every glyph alone"
         );
     }
@@ -799,7 +824,10 @@ mod tests {
         #[test]
         fn braille_prose_is_never_touched() {
             assert!(found(&["⠋⠙⠹⠸⠼"]).is_empty(), "a run is text, not a spinner");
-            assert!(found(&["⠓⠑⠇⠇⠕ ⠺⠕⠗⠇⠙"]).is_empty(), "`hello world` in braille");
+            assert!(
+                found(&["⠓⠑⠇⠇⠕ ⠺⠕⠗⠇⠙"]).is_empty(),
+                "`hello world` in braille"
+            );
         }
 
         #[test]
@@ -910,8 +938,14 @@ mod tests {
         /// `see https://example.com.` ends a sentence. The period is prose, not URL.
         #[test]
         fn trailing_punctuation_is_left_to_the_prose() {
-            assert_eq!(spans("go to https://example.com.")[0].0, "https://example.com");
-            assert_eq!(spans("(see https://example.com)")[0].0, "https://example.com");
+            assert_eq!(
+                spans("go to https://example.com.")[0].0,
+                "https://example.com"
+            );
+            assert_eq!(
+                spans("(see https://example.com)")[0].0,
+                "https://example.com"
+            );
         }
 
         #[test]
@@ -929,7 +963,10 @@ mod tests {
         /// `:line:col` suffix has to come with them.
         #[test]
         fn a_compiler_location_keeps_its_line_and_column() {
-            assert_eq!(spans("  --> /src/render.rs:42:18")[0].0, "/src/render.rs:42:18");
+            assert_eq!(
+                spans("  --> /src/render.rs:42:18")[0].0,
+                "/src/render.rs:42:18"
+            );
         }
 
         /// A bare relative name would match far too much ordinary text.
@@ -938,7 +975,10 @@ mod tests {
             assert!(spans("just some words here").is_empty());
             assert!(spans("read the README and go").is_empty());
             assert!(spans("a / b").is_empty(), "a lone slash is not a path");
-            assert!(spans("50/50 odds").is_empty(), "mid-word slashes do not start one");
+            assert!(
+                spans("50/50 odds").is_empty(),
+                "mid-word slashes do not start one"
+            );
         }
 
         #[test]
@@ -981,7 +1021,11 @@ mod tests {
         }
 
         fn styled(line: &str, underlined: std::ops::Range<u16>, style: u16) -> Styled {
-            Styled { text: grid(&[line]), underlined, style }
+            Styled {
+                text: grid(&[line]),
+                underlined,
+                style,
+            }
         }
 
         fn underline(cells: &[CellInstance], col: usize) -> u16 {
@@ -1004,7 +1048,9 @@ mod tests {
 
             let cells = vec![CellInstance::blank(); usize::from(source.cols())];
             assert!(
-                cells.iter().all(|c| c.flags & crate::grid::flags::UNDERLINE == 0),
+                cells
+                    .iter()
+                    .all(|c| c.flags & crate::grid::flags::UNDERLINE == 0),
                 "detection alone underlined something"
             );
         }
@@ -1042,8 +1088,9 @@ mod tests {
             let mut cells = vec![CellInstance::blank(); usize::from(cols)];
             mark_hover_link(&mut cells, cols, &found[0], &source, true);
 
-            let marked: Vec<usize> =
-                (0..usize::from(cols)).filter(|&c| underline(&cells, c) != 0).collect();
+            let marked: Vec<usize> = (0..usize::from(cols))
+                .filter(|&c| underline(&cells, c) != 0)
+                .collect();
             assert_eq!(marked, (3..=9).collect::<Vec<_>>(), "not exactly `/a/b.rs`");
         }
 
@@ -1073,7 +1120,11 @@ mod tests {
             // And the clear must not take the program's underline off with it.
             mark_hover_link(&mut cells, cols, &found[0], &source, false);
             assert_eq!(style_of(&cells, 5), curly, "the clear overwrote SGR 4:3");
-            assert_ne!(underline(&cells, 5), 0, "the clear stripped the program's rule");
+            assert_ne!(
+                underline(&cells, 5),
+                0,
+                "the clear stripped the program's rule"
+            );
         }
 
         /// Off leaves the cell as the program sent it, so a pointer crossing a screen full
@@ -1090,11 +1141,15 @@ mod tests {
             assert!((3..cols).any(|c| underline(&cells, usize::from(c)) != 0));
             mark_hover_link(&mut cells, cols, &found[0], &source, false);
             assert!(
-                cells.iter().all(|c| c.flags & crate::grid::flags::UNDERLINE == 0),
+                cells
+                    .iter()
+                    .all(|c| c.flags & crate::grid::flags::UNDERLINE == 0),
                 "an underline outlived the hover"
             );
             assert!(
-                cells.iter().all(|c| c.flags & crate::grid::flags::UNDERLINE_STYLE_MASK == 0),
+                cells
+                    .iter()
+                    .all(|c| c.flags & crate::grid::flags::UNDERLINE_STYLE_MASK == 0),
                 "the style field outlived the hover"
             );
         }
@@ -1110,7 +1165,11 @@ mod tests {
             let mut cells = vec![CellInstance::blank(); usize::from(cols) * usize::from(rows)];
             let mut flag_rows = crate::grid::FlagRows::default();
             flag_rows.update_all(&cells, cols, rows);
-            assert_eq!(flag_rows.span(), None, "nothing is decorated before a hover");
+            assert_eq!(
+                flag_rows.span(),
+                None,
+                "nothing is decorated before a hover"
+            );
 
             mark_hover_link(&mut cells, cols, &found[0], &source, true);
             flag_rows.update(&cells, cols, found[0].row);

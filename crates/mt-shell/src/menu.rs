@@ -963,7 +963,10 @@ mod tests {
             let entry = item(VIEW, selector);
             assert_eq!(entry.key, key, "{selector}");
             assert_eq!(entry.shift, shift, "{selector}: shift");
-            assert!(!entry.option && !entry.control, "{selector}: ⌘ and shift only");
+            assert!(
+                !entry.option && !entry.control,
+                "{selector}: ⌘ and shift only"
+            );
         }
     }
 

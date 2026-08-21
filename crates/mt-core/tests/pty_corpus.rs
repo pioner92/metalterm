@@ -46,8 +46,12 @@ const SHOWS_LINES_TXT: &[&str] = &["vim-open", "nvim-open", "less-page", "screen
 
 /// The captures that contain `git diff` output, whose two 240-letter lines are far wider
 /// than any grid here and so must arrive wrapped.
-const SHOWS_GIT_DIFF: &[&str] =
-    &["git-diff", "git-log-resize", "vim-resize", "pager-over-history"];
+const SHOWS_GIT_DIFF: &[&str] = &[
+    "git-diff",
+    "git-log-resize",
+    "vim-resize",
+    "pager-over-history",
+];
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mt-shell/tests/fixtures")
@@ -76,12 +80,14 @@ impl Fixture {
             let rows: u16 = words.next().expect("rows").parse().expect("rows");
             let file = words.next().expect("part file name");
             let path = dir.join(file);
-            let bytes =
-                std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             parts.push((cols, rows, bytes));
         }
         assert!(!parts.is_empty(), "{} lists no parts", meta_path.display());
-        Self { name: name.to_string(), parts }
+        Self {
+            name: name.to_string(),
+            parts,
+        }
     }
 
     fn bytes(&self) -> usize {
@@ -249,7 +255,11 @@ fn dump_every_fixture() {
             term.screen().content_rows(),
         );
         for (row, text) in screen_text(&term).iter().enumerate() {
-            let wrapped = if term.screen().is_wrapped(row as u16) { 'W' } else { '.' };
+            let wrapped = if term.screen().is_wrapped(row as u16) {
+                'W'
+            } else {
+                '.'
+            };
             println!("  {row:>3} {wrapped} |{text}|");
             let mut attrs = String::new();
             let mut run: Option<((u16, u32, u32), usize)> = None;
@@ -396,17 +406,23 @@ fn a_replayed_pager_shows_the_lines_the_file_actually_holds() {
                 continue;
             };
             if text != expected_lines_txt(number) {
-                wrong.push(format!("{name}: row {row} is not the line the file holds: {text:?}"));
+                wrong.push(format!(
+                    "{name}: row {row} is not the line the file holds: {text:?}"
+                ));
             }
             seen.push(number);
         }
         if seen.len() < 25 {
-            wrong.push(format!("{name}: only {} of the file's lines reached the grid", seen.len()));
+            wrong.push(format!(
+                "{name}: only {} of the file's lines reached the grid",
+                seen.len()
+            ));
         }
         for pair in seen.windows(2) {
             if pair[1] != pair[0] + 1 {
                 wrong.push(format!(
-                    "{name}: the grid jumps from line {} to line {}", pair[0], pair[1]
+                    "{name}: the grid jumps from line {} to line {}",
+                    pair[0], pair[1]
                 ));
             }
         }
@@ -439,7 +455,8 @@ fn a_line_wider_than_the_grid_joins_back_into_one_line() {
             .collect();
         if joined.len() < 2 {
             broken.push(format!(
-                "{name}: the wide lines are not in the replay at all ({} found)", joined.len()
+                "{name}: the wide lines are not in the replay at all ({} found)",
+                joined.len()
             ));
         }
         for line in joined {
@@ -454,10 +471,19 @@ fn a_line_wider_than_the_grid_joins_back_into_one_line() {
             let first = tail[0];
             for (k, ch) in tail.iter().enumerate() {
                 let want = char::from(
-                    (first as u8 - if first.is_ascii_uppercase() { b'A' } else { b'a' }
+                    (first as u8
+                        - if first.is_ascii_uppercase() {
+                            b'A'
+                        } else {
+                            b'a'
+                        }
                         + (k % 26) as u8)
                         % 26
-                        + if first.is_ascii_uppercase() { b'A' } else { b'a' },
+                        + if first.is_ascii_uppercase() {
+                            b'A'
+                        } else {
+                            b'a'
+                        },
                 );
                 if *ch != want {
                     broken.push(format!(
@@ -547,7 +573,10 @@ fn the_claude_frame_leaves_a_cleared_band_under_it() {
     let rule = (bottom + 1..rows.len())
         .find(|&row| rows[row].len() > 40 && rows[row].chars().all(|c| c == '─'))
         .expect("no prompt rule under the welcome frame");
-    assert!(rule > bottom + 1, "the frame and the rule are adjacent — no band to check");
+    assert!(
+        rule > bottom + 1,
+        "the frame and the rule are adjacent — no band to check"
+    );
     for row in bottom + 1..rule {
         assert!(
             rows[row].is_empty(),
@@ -584,7 +613,11 @@ fn a_status_line_asked_for_in_reverse_video_arrives_inverted() {
         for row in 0..term.rows() {
             let mut run = 0;
             for cell in row_signature(&term, row) {
-                run = if cell.2 == bg && cell.3 == fg { run + 1 } else { 0 };
+                run = if cell.2 == bg && cell.3 == fg {
+                    run + 1
+                } else {
+                    0
+                };
                 best = best.max(run);
             }
         }
@@ -654,8 +687,13 @@ fn a_replayed_pager_hands_the_wheel_to_the_program() {
     const TRACKS_THE_MOUSE: &[&str] = &["nvim-open"];
     /// Never left the primary screen, or quit back to it — the terminal keeps its own
     /// scrollback and the wheel with it.
-    const KEEPS_ITS_HISTORY: &[&str] =
-        &["claude-welcome", "git-diff", "git-log-resize", "pager-over-history", "vim-resize"];
+    const KEEPS_ITS_HISTORY: &[&str] = &[
+        "claude-welcome",
+        "git-diff",
+        "git-log-resize",
+        "pager-over-history",
+        "vim-resize",
+    ];
 
     let mut wrong = Vec::new();
     for name in PAGES_ON_THE_WHEEL {
@@ -663,7 +701,9 @@ fn a_replayed_pager_hands_the_wheel_to_the_program() {
         for (up, want) in [(true, &b"\x1bOA"[..]), (false, &b"\x1bOB"[..])] {
             let got = term.state.alternate_scroll_keys(up);
             if got != Some(want) {
-                wrong.push(format!("{name}: wheel up={up} gave {got:?}, wanted {want:?}"));
+                wrong.push(format!(
+                    "{name}: wheel up={up} gave {got:?}, wanted {want:?}"
+                ));
             }
         }
     }
@@ -671,13 +711,19 @@ fn a_replayed_pager_hands_the_wheel_to_the_program() {
         let term = load(name).replay();
         let got = term.state.alternate_scroll_keys(true);
         if got.is_some() {
-            wrong.push(format!("{name}: wheel gave {got:?}, but this stream never claimed it"));
+            wrong.push(format!(
+                "{name}: wheel gave {got:?}, but this stream never claimed it"
+            ));
         }
     }
 
     // The lists together are the corpus, so a fixture added without a verdict here is a
     // gap rather than a silent pass.
     let claimed = PAGES_ON_THE_WHEEL.len() + TRACKS_THE_MOUSE.len() + KEEPS_ITS_HISTORY.len();
-    assert_eq!(claimed, CORPUS.len(), "a capture has no verdict on this axis");
+    assert_eq!(
+        claimed,
+        CORPUS.len(),
+        "a capture has no verdict on this axis"
+    );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

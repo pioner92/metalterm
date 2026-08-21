@@ -28,7 +28,11 @@ impl Screen {
     /// Sets or clears the row's continuation. `true` puts it back on the last column, which is
     /// where a wrap always puts it: the row filled, so the fact is about that column.
     pub fn set_wrapped(&mut self, row: u16, wrapped: bool) {
-        let col = if wrapped { self.cols.saturating_sub(1) } else { NO_WRAP };
+        let col = if wrapped {
+            self.cols.saturating_sub(1)
+        } else {
+            NO_WRAP
+        };
         if let Some(slot) = self.wrap_col.get_mut(usize::from(row)) {
             *slot = col;
         }
@@ -131,11 +135,18 @@ impl Screen {
                     next_links[dst] = if trail_cut { NO_LINK } else { self.links[src] };
                 }
                 if !next_ul_colours.is_empty() {
-                    next_ul_colours[dst] =
-                        if trail_cut { NO_UL_COLOUR } else { self.ul_colours[src] };
+                    next_ul_colours[dst] = if trail_cut {
+                        NO_UL_COLOUR
+                    } else {
+                        self.ul_colours[src]
+                    };
                 }
                 if !next_clusters.is_empty() {
-                    next_clusters[dst] = if trail_cut { NO_CLUSTER } else { self.clusters[src] };
+                    next_clusters[dst] = if trail_cut {
+                        NO_CLUSTER
+                    } else {
+                        self.clusters[src]
+                    };
                 }
                 // The timing travels with the cell it describes, exactly as the marks and
                 // the links above do. Before D3 this was free — it rode inside `Cell` — and
@@ -203,7 +214,11 @@ impl Screen {
             // holds nothing behind it — that is a caret on a fresh line after a wrapped
             // one, which is below the content and must keep being treated as such.
             let continues = cursor.0 > 0 && cursor.1 > 0 && self.is_wrapped(cursor.1 - 1);
-            if continues { used.max(cursor.1 + 1) } else { used }
+            if continues {
+                used.max(cursor.1 + 1)
+            } else {
+                used
+            }
         };
         let history_len = self.history.len();
 
@@ -261,8 +276,8 @@ impl Screen {
         // The cursor's own source row, so the rewrap knows which trailing blanks are not
         // trailing at all. History rows come first, so the live row `cursor.1` sits that
         // many entries in.
-        let cursor_source = (!cursor_below)
-            .then(|| (history_len - head + usize::from(cursor.1), cursor.0));
+        let cursor_source =
+            (!cursor_below).then(|| (history_len - head + usize::from(cursor.1), cursor.0));
         let (out, map) = rewrap(&sources, cols, base, base, cursor_source);
         drop(sources);
 
@@ -540,8 +555,7 @@ impl Screen {
             .count() as u16;
         self.row_content[usize::from(row)] = count;
         if count != 0 {
-            self.last_content_row =
-                Some(self.last_content_row.map_or(row, |last| last.max(row)));
+            self.last_content_row = Some(self.last_content_row.map_or(row, |last| last.max(row)));
         } else if self.last_content_row == Some(row) {
             self.last_content_row = self.row_content[..usize::from(row)]
                 .iter()
@@ -716,30 +730,41 @@ impl Screen {
         // A cell is worth keeping if it draws anything: a character, a background, or a
         // decoration. `written` is not enough — an erased cell is written but blank. A blank
         // carrying a combining mark is kept too, which is why the marks are read first.
-        let row_marks = (!self.marks.is_empty())
-            .then(|| &self.marks[base..base + usize::from(self.cols)]);
+        let row_marks =
+            (!self.marks.is_empty()).then(|| &self.marks[base..base + usize::from(self.cols)]);
         let keep = content_len(full, row_marks);
 
-        let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
-            .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
+        let marks = (!self.marks.is_empty()
+            && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
+        .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
         // Same test for the same reason: a line that scrolls off with no link in it must
         // not carry an array of zeroes down the whole scrollback.
         let links = (!self.links.is_empty()
-            && self.links[base..base + keep].iter().any(|id| *id != NO_LINK))
+            && self.links[base..base + keep]
+                .iter()
+                .any(|id| *id != NO_LINK))
         .then(|| self.links[base..base + keep].to_vec().into_boxed_slice());
         // And again for the cluster ids. A cluster's base character is a pictograph, never
         // a blank, so `content_len` above already counts the column it sits on and the
         // extent needs no third dimension — what would be lost without this is the *id*,
         // and a family emoji that scrolls into history would come back as its first scalar.
         let clusters = (!self.clusters.is_empty()
-            && self.clusters[base..base + keep].iter().any(|id| *id != NO_CLUSTER))
+            && self.clusters[base..base + keep]
+                .iter()
+                .any(|id| *id != NO_CLUSTER))
         .then(|| self.clusters[base..base + keep].to_vec().into_boxed_slice());
         // And a fourth time for the underline colours. Same shape, same reason, and the same
         // guard against the array of zeroes: a session that ran one `SGR 58` on one line must
         // not spend four bytes a cell on the ten thousand lines that follow it.
         let ul_colours = (!self.ul_colours.is_empty()
-            && self.ul_colours[base..base + keep].iter().any(|c| *c != NO_UL_COLOUR))
-        .then(|| self.ul_colours[base..base + keep].to_vec().into_boxed_slice());
+            && self.ul_colours[base..base + keep]
+                .iter()
+                .any(|c| *c != NO_UL_COLOUR))
+        .then(|| {
+            self.ul_colours[base..base + keep]
+                .to_vec()
+                .into_boxed_slice()
+        });
 
         // A line leaving the top for history makes the two contiguous again: the screen
         // now continues exactly what was just pushed.
@@ -785,7 +810,11 @@ impl Screen {
     ///
     /// A history line answers `0` — see [`Self::birth`]: settled by definition, and `0` is
     /// what stops a scrolled-off row re-animating.
-    pub(super) fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, ClusterId, u32, u32)> {
+    pub(super) fn view_cell_with_birth(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<(Cell, Marks, ClusterId, u32, u32)> {
         // One row past the bottom is addressable: a sub-line scroll offset slides the grid
         // up by part of a cell and needs the row that comes into view underneath. With the
         // view at the bottom it resolves to nothing, as it should.
@@ -824,5 +853,4 @@ impl Screen {
             ul,
         ))
     }
-
 }

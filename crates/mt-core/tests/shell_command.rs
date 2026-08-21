@@ -185,14 +185,19 @@ fn the_configured_shell_is_the_program_a_session_execs() {
         &format!("[shell]\ncommand = \"{}\"\n", bravo.display()),
     );
     let was = set_shell_settings(ShellSettings::Defaults);
-    assert_eq!(was, ShellSettings::UserConfig, "phase 1 never installed the file source");
+    assert_eq!(
+        was,
+        ShellSettings::UserConfig,
+        "phase 1 never installed the file source"
+    );
     // `Defaults` is a **declaration**, not an absence: a process that says it wants the
     // defaults has met `R3e-04`'s invariant and must not be reported as one that never chose.
     assert!(
         shell_settings_declared(),
         "asking for the defaults reported as never having asked"
     );
-    let pty = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the unasked shell");
+    let pty =
+        Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the unasked shell");
     let said = drain(&pty, Duration::from_secs(10));
     drop(pty);
     assert!(

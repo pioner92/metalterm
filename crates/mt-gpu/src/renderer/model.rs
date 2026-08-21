@@ -126,9 +126,12 @@ impl Renderer {
         // The pane may mark itself dirty as much as it likes inside a block: the gate is
         // read in `Pacer::cadence` ahead of every dirty test, and that dirt is exactly
         // what gets presented the instant the block lifts.
-        let sync = self
-            .sync_gate
-            .update(now, self.session.as_ref().is_some_and(Session::synchronized_output));
+        let sync = self.sync_gate.update(
+            now,
+            self.session
+                .as_ref()
+                .is_some_and(Session::synchronized_output),
+        );
         self.pacer.set_sync_block(sync.suppress);
         if let Some(timeout) = sync.arm {
             // A wake, not a check. The block may be the last thing this child ever does —
@@ -136,7 +139,9 @@ impl Renderer {
             // the pane look at the deadline again.
             self.pacer.note_animation(now, timeout);
         }
-        if sync.expired && let Some(session) = &mut self.session {
+        if sync.expired
+            && let Some(session) = &mut self.session
+        {
             // The pane is presenting again, so the mode bit must stop saying it is not.
             // Force-closing here, rather than leaving a spent block open, is what keeps
             // DECRQM honest and stops the gate re-suppressing on the next tick.
@@ -282,7 +287,11 @@ impl Renderer {
             .as_ref()
             .and_then(|session| live_prompt_rows(session, session.semantic_phase()))
             != live_rows_before;
-        if let Some(status) = self.git_watcher.as_ref().and_then(mt_core::GitStatusWatcher::poll) {
+        if let Some(status) = self
+            .git_watcher
+            .as_ref()
+            .and_then(mt_core::GitStatusWatcher::poll)
+        {
             if status != self.git_status {
                 self.git_status = status;
                 self.chrome_dirty = true;
@@ -441,9 +450,8 @@ impl Renderer {
                     }
                 }
                 self.mark_rows_dirty(&changed_rows);
-                let had_elements = !self.frames.is_empty()
-                    || !self.spinners.is_empty()
-                    || !self.meters.is_empty();
+                let had_elements =
+                    !self.frames.is_empty() || !self.spinners.is_empty() || !self.meters.is_empty();
                 // A frame is finished by the row that closes it, so output that adds or
                 // completes one only ever reaches this path — and rebuilding those rows
                 // has just written their box-drawing glyphs back over the blanks.
@@ -1240,7 +1248,8 @@ impl Renderer {
         // A match inside the fill is therefore unreachable by scrolling — the ceiling is
         // below it — and is left where it is rather than glided at.
         let fill = self.anchor_gap().1 as f64;
-        self.scroll.glide_to(offset as f64 - fill, self.max_scroll());
+        self.scroll
+            .glide_to(offset as f64 - fill, self.max_scroll());
         self.apply_scroll(now);
     }
 
@@ -1315,5 +1324,4 @@ impl Renderer {
         self.matches_in_view = runs;
         self.current_in_view = current_range;
     }
-
 }

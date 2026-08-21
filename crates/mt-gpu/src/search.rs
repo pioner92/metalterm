@@ -50,13 +50,20 @@ pub enum Node {
     Any,
     Char(char),
     /// `[abc]`, `[^abc]`, `[a-z]`.
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
     /// `\d`, `\w`, `\s` and their negations.
     Digit(bool),
     Word(bool),
     Space(bool),
     /// The preceding node, repeated. `min` is 0 or 1; `max` is `None` for unbounded.
-    Repeat { node: Box<Node>, min: u32, max: Option<u32> },
+    Repeat {
+        node: Box<Node>,
+        min: u32,
+        max: Option<u32>,
+    },
     /// `^` and `$`, anchored to the row rather than the buffer.
     Start,
     End,
@@ -129,15 +136,27 @@ fn parse(query: &str) -> Option<Vec<Node>> {
         let node = match chars.get(i) {
             Some('*') => {
                 i += 1;
-                Node::Repeat { node: Box::new(node), min: 0, max: None }
+                Node::Repeat {
+                    node: Box::new(node),
+                    min: 0,
+                    max: None,
+                }
             }
             Some('+') => {
                 i += 1;
-                Node::Repeat { node: Box::new(node), min: 1, max: None }
+                Node::Repeat {
+                    node: Box::new(node),
+                    min: 1,
+                    max: None,
+                }
             }
             Some('?') => {
                 i += 1;
-                Node::Repeat { node: Box::new(node), min: 0, max: Some(1) }
+                Node::Repeat {
+                    node: Box::new(node),
+                    min: 0,
+                    max: Some(1),
+                }
             }
             _ => node,
         };
@@ -178,7 +197,11 @@ fn parse_class(chars: &[char], start: usize) -> Option<(Node, usize)> {
 }
 
 fn same(a: char, b: char, case: bool) -> bool {
-    if case { a == b } else { a.eq_ignore_ascii_case(&b) }
+    if case {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(&b)
+    }
 }
 
 fn is_word(c: char) -> bool {
@@ -404,7 +427,9 @@ impl LineSource for mt_core::Session {
         let mut back = 0u64;
         while back < rows
             && start > range.start
-            && self.absolute_line(start - 1).is_some_and(|line| line.wrapped())
+            && self
+                .absolute_line(start - 1)
+                .is_some_and(|line| line.wrapped())
         {
             start -= 1;
             back += 1;
@@ -684,7 +709,11 @@ mod backtracking_budget {
     #[test]
     fn a_pathological_pattern_gives_up_instead_of_hanging() {
         let line: Vec<char> = std::iter::repeat_n('a', 80).collect();
-        let options = SearchOptions { case: false, regex: true, word: false };
+        let options = SearchOptions {
+            case: false,
+            regex: true,
+            word: false,
+        };
         let pattern = Pattern::compile("a*a*a*a*a*b", options);
 
         let start = std::time::Instant::now();
@@ -706,7 +735,11 @@ mod backtracking_budget {
     #[test]
     fn an_everyday_pattern_still_finishes_and_still_matches() {
         let line: Vec<char> = "error: cannot open /etc/hosts (code 13)".chars().collect();
-        let options = SearchOptions { case: false, regex: true, word: false };
+        let options = SearchOptions {
+            case: false,
+            regex: true,
+            word: false,
+        };
         for query in ["error", "c[ao]nnot", "code \\d+", "^error", "hosts.*13"] {
             let pattern = Pattern::compile(query, options);
             let mut hits = 0usize;
@@ -829,7 +862,10 @@ mod tests {
     fn a_literal_query_is_case_insensitive_until_the_switch_is_on() {
         let lines = ["Texel and texel", ""];
         assert_eq!(hits(&lines, "texel", SearchOptions::default()).len(), 2);
-        let cased = SearchOptions { case: true, ..SearchOptions::default() };
+        let cased = SearchOptions {
+            case: true,
+            ..SearchOptions::default()
+        };
         let found = hits(&lines, "texel", cased);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, 10, "the cased match was not the lower-case one");
@@ -840,9 +876,16 @@ mod tests {
     fn the_word_switch_rejects_a_match_inside_a_longer_word() {
         let lines = ["texel texelSize subtexel", ""];
         let plain = hits(&lines, "texel", SearchOptions::default());
-        assert_eq!(plain.len(), 3, "expected all three substrings without the switch");
+        assert_eq!(
+            plain.len(),
+            3,
+            "expected all three substrings without the switch"
+        );
 
-        let worded = SearchOptions { word: true, ..SearchOptions::default() };
+        let worded = SearchOptions {
+            word: true,
+            ..SearchOptions::default()
+        };
         let found = hits(&lines, "texel", worded);
         assert_eq!(found.len(), 1, "only the standalone word should survive");
         assert_eq!(found[0].1, 0);
@@ -851,7 +894,10 @@ mod tests {
     /// The regex subset, over the cases a find bar actually gets typed into it.
     #[test]
     fn the_regex_switch_supports_the_subset_it_claims() {
-        let rx = SearchOptions { regex: true, ..SearchOptions::default() };
+        let rx = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
         // `.` and `+`
         assert_eq!(hits(&["ab abc abcc", ""], "abc+", rx).len(), 2);
         // character class with a range
@@ -867,7 +913,11 @@ mod tests {
 
         // Case folding still applies to a pattern unless the switch is on.
         assert_eq!(hits(&["ABC", ""], "abc", rx).len(), 1);
-        let cased = SearchOptions { regex: true, case: true, ..SearchOptions::default() };
+        let cased = SearchOptions {
+            regex: true,
+            case: true,
+            ..SearchOptions::default()
+        };
         assert_eq!(hits(&["ABC", ""], "abc", cased).len(), 0);
     }
 
@@ -875,9 +925,18 @@ mod tests {
     /// literal rather than blanking the results on every keystroke through `[`.
     #[test]
     fn a_malformed_pattern_falls_back_to_a_literal() {
-        let rx = SearchOptions { regex: true, ..SearchOptions::default() };
-        assert_eq!(Pattern::compile("[a-", rx), Pattern::Literal("[a-".chars().collect()));
-        assert_eq!(Pattern::compile("*ab", rx), Pattern::Literal("*ab".chars().collect()));
+        let rx = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        assert_eq!(
+            Pattern::compile("[a-", rx),
+            Pattern::Literal("[a-".chars().collect())
+        );
+        assert_eq!(
+            Pattern::compile("*ab", rx),
+            Pattern::Literal("*ab".chars().collect())
+        );
         // And it still finds the literal text on screen.
         assert_eq!(hits(&["a [a- b", ""], "[a-", rx).len(), 1);
     }
@@ -886,7 +945,10 @@ mod tests {
     /// everywhere, and a matcher that did not advance would never finish the row.
     #[test]
     fn a_zero_width_match_cannot_loop() {
-        let rx = SearchOptions { regex: true, ..SearchOptions::default() };
+        let rx = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
         let found = hits(&["bbb", ""], "a*", rx);
         assert!(found.is_empty(), "a zero-width match was reported as a hit");
         // And one that can match something still does.
@@ -896,17 +958,28 @@ mod tests {
     /// An empty query matches nothing, not everything.
     #[test]
     fn an_empty_query_finds_nothing() {
-        assert_eq!(Pattern::compile("", SearchOptions::default()), Pattern::Empty);
+        assert_eq!(
+            Pattern::compile("", SearchOptions::default()),
+            Pattern::Empty
+        );
         assert!(hits(&["anything", ""], "", SearchOptions::default()).is_empty());
     }
 
     /// The switches compose: regex plus word plus case is one query, not three.
     #[test]
     fn the_three_switches_compose() {
-        let all = SearchOptions { case: true, regex: true, word: true };
+        let all = SearchOptions {
+            case: true,
+            regex: true,
+            word: true,
+        };
         let lines = ["Texel texel texelSize", ""];
         let found = hits(&lines, "[a-z]+el", all);
-        assert_eq!(found.len(), 1, "expected only the lower-case standalone word");
+        assert_eq!(
+            found.len(),
+            1,
+            "expected only the lower-case standalone word"
+        );
         assert_eq!(found[0].1, 6);
     }
 
@@ -956,7 +1029,10 @@ mod tests {
         assert_eq!(found.len(), 2, "the straddling match was lost or doubled");
 
         let across = found[0];
-        assert_eq!(across.line, src.first, "the run is anchored on the row it starts on");
+        assert_eq!(
+            across.line, src.first,
+            "the run is anchored on the row it starts on"
+        );
         assert_eq!(across.col, 38);
         assert_eq!(across.len, 5, "the run did not carry across the wrap");
 
@@ -983,7 +1059,10 @@ mod tests {
             passes += 1;
             assert!(passes < 1_000, "the sweep never finished");
         }
-        assert!(passes > 1, "the fixture finished in one pass and tested nothing");
+        assert!(
+            passes > 1,
+            "the fixture finished in one pass and tested nothing"
+        );
         assert_eq!(scan.iter().copied().collect::<Vec<_>>(), once);
     }
 
@@ -993,7 +1072,10 @@ mod tests {
         let src = deep(400, 7, "texel");
         let mut scan = Scan::new("texel", SearchOptions::default());
         scan.sweep(&src, 10);
-        assert!(!scan.is_complete(), "ten lines of four hundred claimed a total");
+        assert!(
+            !scan.is_complete(),
+            "ten lines of four hundred claimed a total"
+        );
         scan.sweep(&src, usize::MAX);
         scan.refresh_live(&src);
         assert!(scan.is_complete());
@@ -1045,7 +1127,9 @@ mod tests {
     /// ahead of it — a search that quietly stopped searching.
     #[test]
     fn a_trim_that_frees_room_under_the_cap_restarts_the_sweep() {
-        let lines: Vec<String> = (0..HISTORY_CAP + 400).map(|_| "texel".to_string()).collect();
+        let lines: Vec<String> = (0..HISTORY_CAP + 400)
+            .map(|_| "texel".to_string())
+            .collect();
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let mut src = Buffer::new(&refs, 1);
         let mut scan = Scan::new("texel", SearchOptions::default());
@@ -1054,7 +1138,10 @@ mod tests {
         assert!(!scan.is_complete(), "the fixture never reached the cap");
         // A line the sweep stopped short of. Absolute, so a trim does not renumber it.
         let unreached = src.first + HISTORY_CAP as u64 + 300;
-        assert!(scan.index_of((unreached, 0)).is_none(), "the cap did not stop the sweep");
+        assert!(
+            scan.index_of((unreached, 0)).is_none(),
+            "the cap did not stop the sweep"
+        );
 
         // Half the cached half falls off the far end, which is room for the lines the
         // sweep never reached.
@@ -1124,7 +1211,10 @@ mod tests {
         scan.sweep(&src, usize::MAX);
         scan.refresh_live(&src);
         assert_eq!(scan.total(), HISTORY_CAP + 1, "history overran its cap");
-        assert!(!scan.is_complete(), "a capped count was presented as a total");
+        assert!(
+            !scan.is_complete(),
+            "a capped count was presented as a total"
+        );
     }
 
     /// A fresh query picks the hit nearest what the user is looking at. Index 0 over a
@@ -1137,7 +1227,10 @@ mod tests {
         let mut scan = Scan::new("texel", SearchOptions::default());
         scan.sweep(&src, usize::MAX);
         scan.refresh_live(&src);
-        assert_eq!(cols(&scan.iter().copied().collect::<Vec<_>>()), vec![0, 0, 0]);
+        assert_eq!(
+            cols(&scan.iter().copied().collect::<Vec<_>>()),
+            vec![0, 0, 0]
+        );
 
         assert_eq!(scan.first_at_or_after(src.first), Some(0));
         assert_eq!(scan.first_at_or_after(src.first + 1), Some(1));
@@ -1182,7 +1275,11 @@ mod tests {
         scan.refresh_live(&session);
         assert!(scan.is_complete());
         let found: Vec<Match> = scan.iter().copied().collect();
-        assert_eq!(found.len(), 2, "history and the live screen were not both searched");
+        assert_eq!(
+            found.len(),
+            2,
+            "history and the live screen were not both searched"
+        );
 
         let first = session.line_range().start;
         assert_eq!(found[0].line, first + 4);
@@ -1193,4 +1290,3 @@ mod tests {
         assert!(session.viewport_row(found[0].line).is_none());
     }
 }
-

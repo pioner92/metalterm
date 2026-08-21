@@ -10,17 +10,40 @@ use super::*;
 /// the four light palettes, and `?996n` now has two answers to give.
 #[test]
 fn the_light_palettes_are_the_four_light_materials() {
-    let light: Vec<&str> = THEMES.iter().filter(|t| !t.is_dark()).map(|t| t.key).collect();
+    let light: Vec<&str> = THEMES
+        .iter()
+        .filter(|t| !t.is_dark())
+        .map(|t| t.key)
+        .collect();
     assert_eq!(
         light,
-        vec!["bone-china", "cold-pressed", "sunlit-alabaster", "brushed-aluminium"]
+        vec![
+            "bone-china",
+            "cold-pressed",
+            "sunlit-alabaster",
+            "brushed-aluminium"
+        ]
     );
     // The classifier is not stuck either way. An inverted palette flips.
-    let inverted = Theme { bg: THEMES[0].fg, fg: THEMES[0].bg, ..THEMES[0] };
-    assert!(!inverted.is_dark(), "`is_dark` answers `true` for everything");
+    let inverted = Theme {
+        bg: THEMES[0].fg,
+        fg: THEMES[0].bg,
+        ..THEMES[0]
+    };
+    assert!(
+        !inverted.is_dark(),
+        "`is_dark` answers `true` for everything"
+    );
     let bone = by_key("bone-china").expect("no such palette");
-    let inverted = Theme { bg: bone.fg, fg: bone.bg, ..bone };
-    assert!(inverted.is_dark(), "`is_dark` answers `false` for everything");
+    let inverted = Theme {
+        bg: bone.fg,
+        fg: bone.bg,
+        ..bone
+    };
+    assert!(
+        inverted.is_dark(),
+        "`is_dark` answers `false` for everything"
+    );
 }
 
 /// A light palette carries a light material and a dark one a dark material — the
@@ -74,7 +97,10 @@ fn there_are_twenty_two_themes_with_unique_keys() {
 #[test]
 fn the_material_palettes_lead_the_list() {
     let with_material = THEMES.iter().take_while(|t| t.material.is_some()).count();
-    assert_eq!(with_material, 8, "the material palettes are not the first eight");
+    assert_eq!(
+        with_material, 8,
+        "the material palettes are not the first eight"
+    );
     assert!(
         THEMES[..4].iter().all(|t| t.is_dark()),
         "the dark materials do not lead the material run"
@@ -135,7 +161,10 @@ fn only_the_eight_material_palettes_name_a_material() {
 #[test]
 fn a_dark_material_palette_is_metalterm_ink_on_a_surface() {
     let reference = by_key("metalterm").expect("no such palette");
-    for theme in THEMES.iter().filter(|t| t.material.is_some() && t.is_dark()) {
+    for theme in THEMES
+        .iter()
+        .filter(|t| t.material.is_some() && t.is_dark())
+    {
         for (role, got, want) in [
             ("bg", theme.bg, reference.bg),
             ("fg", theme.fg, reference.fg),
@@ -176,7 +205,11 @@ fn a_light_material_palette_is_one_ink_on_four_papers() {
             ("err", theme.err, first.err),
             ("ok", theme.ok, first.ok),
         ] {
-            assert_eq!(got, want, "{}'s `{role}` drifted from the light ink", theme.key);
+            assert_eq!(
+                got, want,
+                "{}'s `{role}` drifted from the light ink",
+                theme.key
+            );
         }
     }
     // And the papers are four different ones. Four cards with the same background
@@ -264,7 +297,11 @@ fn the_light_ladder_darkens_its_chrome_and_raises_only_the_modal() {
 
     let lum = |c: u32| (c >> 24) + ((c >> 16) & 0xff) + ((c >> 8) & 0xff);
     for t in THEMES.iter().filter(|t| !t.is_dark()) {
-        for (token, got) in [("--bg0", t.bg0()), ("--bgUp", t.bg_up()), ("--bg1", t.bg1())] {
+        for (token, got) in [
+            ("--bg0", t.bg0()),
+            ("--bgUp", t.bg_up()),
+            ("--bg1", t.bg1()),
+        ] {
             assert!(
                 lum(got) < lum(t.bg),
                 "{}'s {token} #{:06x} is lighter than its body — on paper that reads \
@@ -403,7 +440,11 @@ fn every_palettes_dim_clears_its_stated_floor() {
     const FLOOR: f64 = 4.0;
     for t in THEMES {
         let dim = Theme::contrast(t.dim, t.bg);
-        assert!(dim >= FLOOR, "{}: dim on bg is {dim:.2}:1, below {FLOOR}:1", t.key);
+        assert!(
+            dim >= FLOOR,
+            "{}: dim on bg is {dim:.2}:1, below {FLOOR}:1",
+            t.key
+        );
     }
 }
 
@@ -437,14 +478,12 @@ fn ansi_follows_the_resolved_handoff() {
     let t = by_key("metalterm").unwrap();
     let a = t.ansi().map(|rgba| rgba >> 8);
     let normal = [
-        0x1f1f21, 0xd4826f, 0x8fa896, 0xf0c674,
-        0x8fb5e8, 0xcf9ad4, 0x7fc4bd, 0xe2d8c9,
+        0x1f1f21, 0xd4826f, 0x8fa896, 0xf0c674, 0x8fb5e8, 0xcf9ad4, 0x7fc4bd, 0xe2d8c9,
     ];
     assert_eq!(&a[..8], &normal, "§5.1's normal row is exact");
 
     let bright = [
-        0x75726b, 0xe19988, 0xa4baaa, 0xffdb96,
-        0xa7c8f5, 0xdfb0e3, 0x9bd5cf, 0xf3eadd,
+        0x75726b, 0xe19988, 0xa4baaa, 0xffdb96, 0xa7c8f5, 0xdfb0e3, 0x9bd5cf, 0xf3eadd,
     ];
     assert_eq!(
         &a[8..],
@@ -468,10 +507,7 @@ fn ansi_follows_the_resolved_handoff() {
 #[test]
 fn the_bright_ladder_lands_within_five_on_every_palette() {
     // (key, index, resolved) for every entry this build does not reproduce exactly.
-    let known: [(&str, usize, u32); 2] = [
-        ("dune", 11, 0xfee7ad),
-        ("palenight", 11, 0xfede9d),
-    ];
+    let known: [(&str, usize, u32); 2] = [("dune", 11, 0xfee7ad), ("palenight", 11, 0xfede9d)];
     for (key, index, want) in known {
         let got = by_key(key).unwrap().ansi()[index] >> 8;
         let worst = [16u32, 8, 0]

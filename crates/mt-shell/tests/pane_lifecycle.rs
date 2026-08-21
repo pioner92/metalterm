@@ -26,7 +26,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, MainThreadOnly, Message};
+use objc2::{MainThreadOnly, Message, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
     NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPasteboardTypeFileURL, NSSplitView,
@@ -34,9 +34,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
-use mt_gpu::{GpuContext, Renderer, DRAWABLE_FORMAT};
-use mt_shell::view::guard_failures;
+use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 use mt_shell::TerminalView;
+use mt_shell::view::guard_failures;
 
 fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
@@ -68,7 +68,11 @@ fn panes_accepting_files(window: &NSWindow) -> usize {
     let file_url = unsafe { NSPasteboardTypeFileURL };
     panes(window)
         .iter()
-        .filter(|pane| pane.registeredDraggedTypes().iter().any(|ty| &*ty == file_url))
+        .filter(|pane| {
+            pane.registeredDraggedTypes()
+                .iter()
+                .any(|ty| &*ty == file_url)
+        })
         .count()
 }
 
@@ -89,9 +93,7 @@ fn menu_item_for_chord(
         {
             return Some(found);
         }
-        if item.keyEquivalent().to_string() == chars
-            && item.keyEquivalentModifierMask() == flags
-        {
+        if item.keyEquivalent().to_string() == chars && item.keyEquivalentModifierMask() == flags {
             return Some(item.retain());
         }
     }
@@ -251,10 +253,7 @@ fn main() {
     expect(
         "the nested split leaves the boundary clean",
         guard_failures() == before,
-        format!(
-            "{} new guard failures (want 0)",
-            guard_failures() - before
-        ),
+        format!("{} new guard failures (want 0)", guard_failures() - before),
     );
     expect(
         "the nested split produced three panes",
@@ -283,10 +282,7 @@ fn main() {
     expect(
         "closing a pane leaves the boundary clean",
         guard_failures() == before,
-        format!(
-            "{} new guard failures (want 0)",
-            guard_failures() - before
-        ),
+        format!("{} new guard failures (want 0)", guard_failures() - before),
     );
     expect(
         "closing a pane left two",

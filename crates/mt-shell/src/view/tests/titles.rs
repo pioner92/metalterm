@@ -206,9 +206,18 @@ fn the_settings_button_keeps_mouse_moves_enabled_for_hover_feedback() {
 /// of it, and a panel open with ⌘ up still wants its row highlight.
 #[test]
 fn either_the_panel_or_command_turns_the_stream_on() {
-    assert!(wants_mouse_moved(true, false, false, false), "an open panel wants them");
-    assert!(wants_mouse_moved(false, true, false, false), "a held ⌘ wants them");
-    assert!(wants_mouse_moved(false, false, true, false), "DECSET 1003 wants them");
+    assert!(
+        wants_mouse_moved(true, false, false, false),
+        "an open panel wants them"
+    );
+    assert!(
+        wants_mouse_moved(false, true, false, false),
+        "a held ⌘ wants them"
+    );
+    assert!(
+        wants_mouse_moved(false, false, true, false),
+        "DECSET 1003 wants them"
+    );
     assert!(wants_mouse_moved(true, true, true, false));
 }
 
@@ -228,7 +237,10 @@ fn only_a_live_child_refusing_input_is_worth_a_beep() {
         !input_loss_is_audible(false, true),
         "a session that has ended has nothing left to lose"
     );
-    assert!(!input_loss_is_audible(true, false), "accepted input is silent");
+    assert!(
+        !input_loss_is_audible(true, false),
+        "accepted input is silent"
+    );
     assert!(!input_loss_is_audible(true, true));
 }
 

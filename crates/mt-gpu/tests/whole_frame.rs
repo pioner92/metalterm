@@ -39,8 +39,7 @@ use std::time::{Duration, Instant};
 
 use objc2_foundation::NSSize;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLOrigin,
-    MTLSize,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLOrigin, MTLSize,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
@@ -187,7 +186,9 @@ fn the_composited_frame_layers_bg_wash_ink_and_cursor_in_order() {
         rig.now,
         false,
     );
-    if !rig.frames_until(10.0, |r| r.buffer_occurrences_for_test("MAGENTA GOLDEN ROW") > 0) {
+    if !rig.frames_until(10.0, |r| {
+        r.buffer_occurrences_for_test("MAGENTA GOLDEN ROW") > 0
+    }) {
         eprintln!("the shell never echoed the scene; skipping");
         return;
     }
@@ -283,7 +284,8 @@ fn the_composited_frame_layers_bg_wash_ink_and_cursor_in_order() {
     //    input dock, so the grid cursor quad needs a running program: under `cat` the
     //    model cursor sits on the grid, blink is off (settings above), and its cell must
     //    hold ink that is not the frame's background.
-    rig.renderer.send_input(b"cat > /dev/null\r", rig.now, false);
+    rig.renderer
+        .send_input(b"cat > /dev/null\r", rig.now, false);
     let settle = Instant::now() + Duration::from_millis(600);
     while Instant::now() < settle {
         std::thread::sleep(Duration::from_millis(10));
@@ -359,7 +361,11 @@ fn mode_pixel(pixels: &[u8]) -> (u8, u8, u8) {
             *counts.entry(rgba(pixels, x, y)).or_insert(0) += 1;
         }
     }
-    counts.into_iter().max_by_key(|&(_, n)| n).map(|(p, _)| p).unwrap()
+    counts
+        .into_iter()
+        .max_by_key(|&(_, n)| n)
+        .map(|(p, _)| p)
+        .unwrap()
 }
 
 fn self_read(rig: &FrameRig) -> Vec<u8> {

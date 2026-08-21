@@ -348,11 +348,7 @@ impl DecayPool {
 
     /// Spawns the selected DELETE PASS variant. `Auto` resolves to Iris for an isolated
     /// delete and Echo when key repeat produces another deletion within 170 ms.
-    pub fn spawn_mode(
-        &mut self,
-        request: DecaySpawn,
-        mode: Decay,
-    ) -> f32 {
+    pub fn spawn_mode(&mut self, request: DecaySpawn, mode: Decay) -> f32 {
         let DecaySpawn {
             mut origins,
             cell,
@@ -416,8 +412,8 @@ impl DecayPool {
             }
             let duration = mode.duration_seconds() * motion_scale;
             for piece in 0..pieces {
-                let untextured = mode == Decay::Iris && piece == 1
-                    || mode == Decay::Sublime && piece >= 7;
+                let untextured =
+                    mode == Decay::Iris && piece == 1 || mode == Decay::Sublime && piece >= 7;
                 let seed = self.rng.unit();
                 self.push(Particle {
                     origin: origins.glyph,
@@ -478,11 +474,7 @@ impl DecayPool {
                 // 0 is the blank glyph-table entry, which the shader reads as
                 // "untextured fragment".
                 glyph: pin,
-                effect: effect_with_size(
-                    Decay::Shatter,
-                    0,
-                    (1.0 + r5 * 1.6) * scale,
-                ),
+                effect: effect_with_size(Decay::Shatter, 0, (1.0 + r5 * 1.6) * scale),
                 colour,
             });
         }
@@ -581,8 +573,16 @@ mod tests {
             Decay::Shatter,
         );
         // Nothing was live when it landed, so the pool rebased onto this feed.
-        assert_eq!(p.feed_shift(1_000.0), 0.0, "the epoch is the birth's own feed");
-        assert_eq!(p.particles()[0].origin[1], born_at, "stored where it was drawn");
+        assert_eq!(
+            p.feed_shift(1_000.0),
+            0.0,
+            "the epoch is the birth's own feed"
+        );
+        assert_eq!(
+            p.particles()[0].origin[1],
+            born_at,
+            "stored where it was drawn"
+        );
 
         // §2's lift then slides the feed a row and a half.
         let moved = 1_000.0 + 78.0;
@@ -667,7 +667,10 @@ mod tests {
             .expect("a textured ghost");
         assert!(!ghost.rides_feed(), "the shader is never told to hold it");
         assert_eq!(ghost.glyph_index(), 7, "the glyph index survived the flag");
-        assert_eq!(ghost.origin[1], 200.0, "a pinned origin is left in window space");
+        assert_eq!(
+            ghost.origin[1], 200.0,
+            "a pinned origin is left in window space"
+        );
     }
 
     /// **A burst is one body.** The feed moving must displace every particle of it by the
@@ -751,7 +754,11 @@ mod tests {
             let mut p = pool();
             p.spawn_mode(request(origins([100.0, 224.0], [100.0, 200.0]), 1000), mode);
             assert_eq!(p.particles().len(), mode.pieces(), "{mode:?}");
-            assert!(p.particles().iter().all(|part| part.effect & 0xff == mode.code()));
+            assert!(
+                p.particles()
+                    .iter()
+                    .all(|part| part.effect & 0xff == mode.code())
+            );
         }
     }
 
@@ -761,11 +768,18 @@ mod tests {
         let args = origins([100.0, 224.0], [100.0, 200.0]);
         p.spawn_mode(request(args, 1000), Decay::Auto);
         assert_eq!(p.particles().len(), Decay::Iris.pieces());
-        assert!(p.particles().iter().all(|part| part.effect & 0xff == Decay::Iris.code()));
+        assert!(
+            p.particles()
+                .iter()
+                .all(|part| part.effect & 0xff == Decay::Iris.code())
+        );
 
         p.spawn_mode(request(args, 1120), Decay::Auto);
         assert_eq!(
-            p.particles().iter().filter(|part| part.effect & 0xff == Decay::Echo.code()).count(),
+            p.particles()
+                .iter()
+                .filter(|part| part.effect & 0xff == Decay::Echo.code())
+                .count(),
             Decay::Echo.pieces()
         );
     }

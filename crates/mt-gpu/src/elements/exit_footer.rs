@@ -59,7 +59,11 @@ pub fn label(shell: &str, exit: Option<ChildExit>) -> (String, String) {
 /// for a program.
 #[must_use]
 pub fn shell_leaf(shell: &str) -> &str {
-    shell.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(shell)
+    shell
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(shell)
 }
 
 /// Draws the footer into the band the dock has vacated.
@@ -128,7 +132,12 @@ mod tests {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
                 &mut kit,
-                Rect { x: 0.0, y: 0.0, w: 900.0, h: 48.0 * SCALE },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 900.0,
+                    h: 48.0 * SCALE,
+                },
                 model,
             );
         }
@@ -205,7 +214,10 @@ mod tests {
         let failed = Role::Err.color(&theme);
         let dim = theme.d2();
         let err_glyphs = list.glyphs.iter().filter(|g| g.color == failed).count();
-        assert_eq!(err_glyphs, 1, "exactly the one digit should be in the error colour");
+        assert_eq!(
+            err_glyphs, 1,
+            "exactly the one digit should be in the error colour"
+        );
         assert!(
             list.glyphs.iter().any(|g| g.color == dim),
             "the sentence around the code should still be dim"
@@ -220,7 +232,11 @@ mod tests {
             lead: "zsh exited",
             failure: "",
         });
-        assert_eq!(list.shapes.len(), 1, "the footer should draw exactly its top rule");
+        assert_eq!(
+            list.shapes.len(),
+            1,
+            "the footer should draw exactly its top rule"
+        );
         assert!(
             list.shapes[0].size[1] <= 2.0,
             "the footer's only shape should be a hairline, not a filled band"
@@ -240,12 +256,21 @@ mod tests {
         let mut probe = DrawList::default();
         let theme = default_theme();
         let m = Metrics::new(SCALE, 6.0 * SCALE, 16.0 * SCALE);
-        let rect = Rect { x: 0.0, y: 0.0, w: 900.0, h: 48.0 * SCALE };
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 900.0,
+            h: 48.0 * SCALE,
+        };
         let expected = {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut probe, &theme, m);
             crate::elements::dock::prompt_origin(&mut kit, rect)[0]
         };
-        let leftmost = list.glyphs.iter().map(|g| g.origin[0]).fold(f32::MAX, f32::min);
+        let leftmost = list
+            .glyphs
+            .iter()
+            .map(|g| g.origin[0])
+            .fold(f32::MAX, f32::min);
         assert!(
             (f64::from(leftmost) - expected).abs() < 1.0,
             "the footer starts at {leftmost}, the dock's chevron at {expected}"

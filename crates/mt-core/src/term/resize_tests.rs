@@ -169,7 +169,11 @@ fn a_prompt_that_ends_exactly_at_the_new_width_comes_back_when_it_widens() {
     ] {
         let mut t = Term::new(81, 13);
         t.advance(body.as_bytes(), 1000);
-        assert_eq!(t.cursor(), (72, 0), "{name}: the setup did not put the caret at 72");
+        assert_eq!(
+            t.cursor(),
+            (72, 0),
+            "{name}: the setup did not put the caret at 72"
+        );
 
         t.resize(71, 11);
         assert!(
@@ -244,7 +248,11 @@ fn narrowing_rewraps_instead_of_truncating() {
     t.advance(b"abcdefghij", 1000);
     t.resize(5, 4);
     assert_eq!(line(&t, 0), "abcde");
-    assert_eq!(line(&t, 1), "fghij", "the tail was cut off instead of wrapped");
+    assert_eq!(
+        line(&t, 1),
+        "fghij",
+        "the tail was cut off instead of wrapped"
+    );
 }
 
 /// A rewrap moves whole cells, so the spare byte travels with them exactly as `flags`
@@ -276,9 +284,13 @@ fn the_reflow_map_follows_an_anchor_through_a_rewrap() {
     let mut t = Term::new(10, 4);
     t.advance(b"abcdefghij", 1000);
     t.resize(5, 4);
-    let map = t.take_reflow_map().expect("a column resize produced no map");
+    let map = t
+        .take_reflow_map()
+        .expect("a column resize produced no map");
     let (line, col) = map.point(0, 7);
-    let row = t.viewport_row(line).expect("the mapped line left the screen");
+    let row = t
+        .viewport_row(line)
+        .expect("the mapped line left the screen");
     assert_eq!(
         t.cell(col, row).map(|c| c.ch),
         Some('h'),
@@ -292,7 +304,10 @@ fn the_reflow_map_follows_an_anchor_through_a_rewrap() {
 fn the_reflow_map_is_a_claim_rather_than_a_query() {
     let mut t = Term::new(10, 4);
     t.advance(b"abcdefghij", 1000);
-    assert!(t.take_reflow_map().is_none(), "nothing has been resized yet");
+    assert!(
+        t.take_reflow_map().is_none(),
+        "nothing has been resized yet"
+    );
     t.resize(5, 4);
     assert!(t.take_reflow_map().is_some());
     assert!(
@@ -357,8 +372,16 @@ fn the_alternate_screen_shrinks_from_the_top() {
         t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
     }
     t.resize(10, 2);
-    assert_eq!(line(&t, 0), "row2", "the bottom of the canvas is what survives");
-    assert_eq!(line(&t, 1), "row3", "including the last row, where a status line lives");
+    assert_eq!(
+        line(&t, 0),
+        "row2",
+        "the bottom of the canvas is what survives"
+    );
+    assert_eq!(
+        line(&t, 1),
+        "row3",
+        "including the last row, where a status line lives"
+    );
 }
 
 /// Narrow the window inside `nvim`, quit, and the shell's history used to come back
@@ -385,7 +408,10 @@ fn a_bounded_alternate_resize_leaves_old_parked_history_for_mouse_up() {
         t.advance(format!("line-{i:04}\r\n").as_bytes(), 1000);
     }
     let oldest_width = t.screen().line(0).expect("oldest history row").len();
-    assert!(oldest_width > 5, "the setup row already fits the narrow grid");
+    assert!(
+        oldest_width > 5,
+        "the setup row already fits the narrow grid"
+    );
     t.advance(b"\x1b[?1049h", 1000);
 
     t.resize_bounded(5, 4);
@@ -453,7 +479,10 @@ fn the_high_water_mark_follows_the_rewrap() {
     // And the next line printed is still detected as an arrival.
     let before = wide.high_line();
     wide.advance(b"after\r\n", 2000);
-    assert!(wide.high_line() > before, "the very next line was not an arrival");
+    assert!(
+        wide.high_line() > before,
+        "the very next line was not an arrival"
+    );
 }
 
 /// its absolute lines are what `objects` and `semantic` are keyed on. Rewrapping it

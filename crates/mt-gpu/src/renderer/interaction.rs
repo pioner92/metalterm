@@ -261,9 +261,7 @@ impl Renderer {
                     // 7 reports, not to whatever the app was launched from. Resolving it
                     // against the process cwd made `./src/main.rs` a link that never
                     // opened, or — worse — opened a same-named file somewhere else.
-                    None if !bare.starts_with('/') => {
-                        PathBuf::from(session.cwd()?).join(bare)
-                    }
+                    None if !bare.starts_with('/') => PathBuf::from(session.cwd()?).join(bare),
                     None => PathBuf::from(bare),
                 };
                 expanded
@@ -346,7 +344,9 @@ impl Renderer {
         // Two rows at most, and usually the same row twice — a duplicate would spend
         // `SlotDirty`'s budget towards collapsing the frame into a full upload.
         let previous_row = previous.map(|link| link.row);
-        let next_row = next.map(|link| link.row).filter(|row| Some(*row) != previous_row);
+        let next_row = next
+            .map(|link| link.row)
+            .filter(|row| Some(*row) != previous_row);
         let mut rows = [0u16; 2];
         let mut count = 0;
         for row in [previous_row, next_row].into_iter().flatten() {
@@ -1030,5 +1030,4 @@ impl Renderer {
     pub fn note_keystroke(&mut self, now: f64) {
         self.cursor.note_keystroke(now);
     }
-
 }

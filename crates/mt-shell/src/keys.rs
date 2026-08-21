@@ -24,8 +24,16 @@ pub fn is_editing_key(key_code: u16) -> bool {
             | KEYPAD_DIVIDE
             | KEYPAD_MINUS
             | KEYPAD_EQUALS
-            | KEYPAD_0 | KEYPAD_1 | KEYPAD_2 | KEYPAD_3 | KEYPAD_4
-            | KEYPAD_5 | KEYPAD_6 | KEYPAD_7 | KEYPAD_8 | KEYPAD_9
+            | KEYPAD_0
+            | KEYPAD_1
+            | KEYPAD_2
+            | KEYPAD_3
+            | KEYPAD_4
+            | KEYPAD_5
+            | KEYPAD_6
+            | KEYPAD_7
+            | KEYPAD_8
+            | KEYPAD_9
             | TAB
             | DELETE
             | ESCAPE
@@ -39,7 +47,26 @@ pub fn is_editing_key(key_code: u16) -> bool {
             | RIGHT
             | DOWN
             | UP
-            | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20
+            | F1
+            | F2
+            | F3
+            | F4
+            | F5
+            | F6
+            | F7
+            | F8
+            | F9
+            | F10
+            | F11
+            | F12
+            | F13
+            | F14
+            | F15
+            | F16
+            | F17
+            | F18
+            | F19
+            | F20
     )
 }
 
@@ -487,10 +514,9 @@ fn named_key_sequence(
         vk::FORWARD_DELETE if option_only(mods) => b"\x1bd".to_vec(),
         vk::FORWARD_DELETE => tilde_key(3, mods),
         vk::DELETE => backspace_key(mods),
-        vk::RETURN | vk::KEYPAD_ENTER => meta_prefix(
-            if newline_mode { b"\r\n" } else { b"\r" },
-            mods.option,
-        ),
+        vk::RETURN | vk::KEYPAD_ENTER => {
+            meta_prefix(if newline_mode { b"\r\n" } else { b"\r" }, mods.option)
+        }
         vk::TAB if mods.shift && (mods.option || mods.control) => {
             csi_key(1, b'Z', mods).expect("modified tab has a modifier")
         }

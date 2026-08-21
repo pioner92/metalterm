@@ -15,8 +15,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPipelineState, MTLResource, MTLSize, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage,
+    MTLRenderPipelineState, MTLResource, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLTextureUsage,
 };
 
 use mt_core::Theme;
@@ -137,9 +137,13 @@ impl MaterialTiles {
             };
             desc.setStorageMode(MTLStorageMode::Shared);
             desc.setUsage(MTLTextureUsage::ShaderRead);
-            let texture = gpu.device.newTextureWithDescriptor(&desc).ok_or(
-                GpuError::PipelineCreate("material tile", "texture allocation failed".into()),
-            )?;
+            let texture =
+                gpu.device
+                    .newTextureWithDescriptor(&desc)
+                    .ok_or(GpuError::PipelineCreate(
+                        "material tile",
+                        "texture allocation failed".into(),
+                    ))?;
             texture.setLabel(Some(&NSString::from_str(&format!("mt.tile.{index}"))));
 
             let bytes = tiles::slice(index);
@@ -399,8 +403,16 @@ mod chrome_tests {
         for (index, (material, titlebar, dock, status)) in substrate.into_iter().enumerate() {
             let (w_fill, w_rule, w_dock, w_status) = want[index];
             for (label, got, expected) in [
-                ("titlebar fill 2.5 %", over(titlebar, 0x00ff_ffff, 0.025), w_fill),
-                ("titlebar hairline 5.5 %", over(titlebar, 0x00ff_ffff, 0.055), w_rule),
+                (
+                    "titlebar fill 2.5 %",
+                    over(titlebar, 0x00ff_ffff, 0.025),
+                    w_fill,
+                ),
+                (
+                    "titlebar hairline 5.5 %",
+                    over(titlebar, 0x00ff_ffff, 0.055),
+                    w_rule,
+                ),
                 ("dock hairline 5 %", over(dock, 0x00ff_ffff, 0.05), w_dock),
                 ("status fill black 16 %", over(status, 0, 0.16), w_status),
             ] {
@@ -437,9 +449,15 @@ mod chrome_tests {
             .unwrap_or_else(|| panic!("`{name}` is no longer a `light ? … : …` alpha"));
         let tail = &line[want.len()..];
         let (light, rest) = tail.split_once(':').expect("no `:` in the ternary");
-        let dark = rest.split(';').next().expect("no `;` closing the declaration");
+        let dark = rest
+            .split(';')
+            .next()
+            .expect("no `;` closing the declaration");
         (
-            light.trim().parse().expect("the light alpha does not parse"),
+            light
+                .trim()
+                .parse()
+                .expect("the light alpha does not parse"),
             dark.trim().parse().expect("the dark alpha does not parse"),
         )
     }
@@ -495,10 +513,22 @@ mod chrome_tests {
             // Every band sits below the body, and in the order §4 stacks them: the
             // titlebar is the shallowest, the status bar next, and the hairlines that
             // close them are the darkest thing in the chrome.
-            assert!(lum(titlebar) < lum(body), "{material:?} titlebar is not below its body");
-            assert!(lum(status) < lum(titlebar), "{material:?} status is not below its titlebar");
-            assert!(lum(dock) < lum(status), "{material:?} dock rule is not below the status fill");
-            assert!(lum(rule) < lum(dock), "{material:?} titlebar rule is not the darkest band");
+            assert!(
+                lum(titlebar) < lum(body),
+                "{material:?} titlebar is not below its body"
+            );
+            assert!(
+                lum(status) < lum(titlebar),
+                "{material:?} status is not below its titlebar"
+            );
+            assert!(
+                lum(dock) < lum(status),
+                "{material:?} dock rule is not below the status fill"
+            );
+            assert!(
+                lum(rule) < lum(dock),
+                "{material:?} titlebar rule is not the darkest band"
+            );
 
             // And none of them falls off the page: at 9 % the deepest hairline is still a
             // seam, not a border. 12 % of the body's own luminance is the budget.

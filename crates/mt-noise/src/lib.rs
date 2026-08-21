@@ -420,14 +420,38 @@ mod tests {
     #[test]
     fn blotch_and_flake_are_pinned_to_the_measured_fingerprint() {
         let b = native_stats(TileId::Blotch);
-        assert!((b.luma_mean - 0.731).abs() <= 0.005, "blotch luma mean {:.4}", b.luma_mean);
-        assert!((b.luma_sd - 0.0606).abs() <= 0.002, "blotch luma σ {:.4}", b.luma_sd);
-        assert!((b.alpha_sd - 0.1391).abs() <= 0.002, "blotch alpha σ {:.4}", b.alpha_sd);
+        assert!(
+            (b.luma_mean - 0.731).abs() <= 0.005,
+            "blotch luma mean {:.4}",
+            b.luma_mean
+        );
+        assert!(
+            (b.luma_sd - 0.0606).abs() <= 0.002,
+            "blotch luma σ {:.4}",
+            b.luma_sd
+        );
+        assert!(
+            (b.alpha_sd - 0.1391).abs() <= 0.002,
+            "blotch alpha σ {:.4}",
+            b.alpha_sd
+        );
 
         let f = native_stats(TileId::Flake);
-        assert!((f.luma_mean - 0.5256).abs() <= 0.002, "flake luma mean {:.4}", f.luma_mean);
-        assert!((f.luma_sd - 0.1094).abs() <= 0.002, "flake luma σ {:.4}", f.luma_sd);
-        assert!((f.alpha_mean - 0.256).abs() <= 0.005, "flake alpha mean {:.4}", f.alpha_mean);
+        assert!(
+            (f.luma_mean - 0.5256).abs() <= 0.002,
+            "flake luma mean {:.4}",
+            f.luma_mean
+        );
+        assert!(
+            (f.luma_sd - 0.1094).abs() <= 0.002,
+            "flake luma σ {:.4}",
+            f.luma_sd
+        );
+        assert!(
+            (f.alpha_mean - 0.256).abs() <= 0.005,
+            "flake alpha mean {:.4}",
+            f.alpha_mean
+        );
     }
 
     /// The eight noise tiles together, in the sizes actually shipped. The blue-noise tile
@@ -443,7 +467,10 @@ mod tests {
             .iter()
             .map(|s| s.width as usize * s.height as usize * 2)
             .sum();
-        assert_eq!(bytes, 663_424, "tile residency moved; update the plan's number");
+        assert_eq!(
+            bytes, 663_424,
+            "tile residency moved; update the plan's number"
+        );
         assert!(
             bytes + 4096 < 656 * 1024,
             "tile residency is over the stated 652 KiB"
@@ -517,8 +544,10 @@ mod tests {
         let bytes = bake(spec);
         let (w, h) = (spec.width as usize, spec.height as usize);
         let luma = |x: usize, y: usize| f64::from(bytes[(y * w + x) * 2 + 1]) / 255.0;
-        let frame: f64 =
-            (0..h).map(|y| (0..w).map(|x| luma(x, y)).sum::<f64>()).sum::<f64>() / (w * h) as f64;
+        let frame: f64 = (0..h)
+            .map(|y| (0..w).map(|x| luma(x, y)).sum::<f64>())
+            .sum::<f64>()
+            / (w * h) as f64;
         let columns = (0..w)
             .map(|x| ((0..h).map(|y| luma(x, y)).sum::<f64>() / h as f64 - frame).abs())
             .fold(0.0f64, f64::max);
@@ -557,7 +586,10 @@ mod tests {
     #[test]
     fn halving_the_fibres_slow_axis_costs_nothing_visible() {
         let base = SPECS.iter().find(|s| s.id == TileId::FiberH).unwrap();
-        let full = TileSpec { width: 320, ..*base };
+        let full = TileSpec {
+            width: 320,
+            ..*base
+        };
         let full_bytes = bake_unblurred(&full);
         let half_bytes = bake_unblurred(base);
         let mut worst = 0u8;

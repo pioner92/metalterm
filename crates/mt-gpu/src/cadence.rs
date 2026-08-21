@@ -449,7 +449,10 @@ mod tests {
         p.set_key(false);
 
         p.note_content_activity(2.0);
-        assert!(p.should_render(2.0), "the first changed batch was not shown");
+        assert!(
+            p.should_render(2.0),
+            "the first changed batch was not shown"
+        );
 
         p.note_content_activity(2.01);
         assert_eq!(
@@ -516,12 +519,24 @@ mod tests {
         p.should_render(1.0);
         p.set_key(false);
         p.should_render(1.0);
-        assert_eq!(p.cadence(2.0), Cadence::Suspended, "asleep behind another app");
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Suspended,
+            "asleep behind another app"
+        );
 
         p.note_input_activity(2.0);
-        assert_eq!(p.cadence(2.0), Cadence::Active, "the pointer just touched it");
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Active,
+            "the pointer just touched it"
+        );
         assert!(p.should_render(2.0));
-        assert_eq!(p.cadence(2.1), Cadence::Active, "inside the input idle window");
+        assert_eq!(
+            p.cadence(2.1),
+            Cadence::Active,
+            "inside the input idle window"
+        );
         assert_eq!(p.cadence(2.5), Cadence::Suspended, "past it, asleep again");
     }
 
@@ -547,7 +562,10 @@ mod tests {
                 p.note_activity(now); // what drawing the frame itself does
             }
         }
-        assert!((47..=49).contains(&submitted), "unbounded wake: {submitted} frames");
+        assert!(
+            (47..=49).contains(&submitted),
+            "unbounded wake: {submitted} frames"
+        );
         assert!(last - 1.0 <= IDLE_AFTER + 1.0 / 120.0);
         assert_eq!(p.cadence(now), Cadence::Suspended);
     }
@@ -696,7 +714,11 @@ mod synchronized_output {
         let mut g = SyncGate::default();
         let open = g.update(10.0, true);
         assert!(open.suppress);
-        assert_eq!(open.arm, Some(SYNC_TIMEOUT), "the wake is armed on the edge");
+        assert_eq!(
+            open.arm,
+            Some(SYNC_TIMEOUT),
+            "the wake is armed on the edge"
+        );
 
         let holding = g.update(10.008, true);
         assert!(holding.suppress);
@@ -795,7 +817,13 @@ mod end_to_end {
 
     /// One display-link tick, in the order `poll_session` runs it: feed the parser, read
     /// the mode, gate, pace. Returns whether the pane presented.
-    fn tick(term: &mut Term, gate: &mut SyncGate, pacer: &mut Pacer, now: f64, bytes: &str) -> bool {
+    fn tick(
+        term: &mut Term,
+        gate: &mut SyncGate,
+        pacer: &mut Pacer,
+        now: f64,
+        bytes: &str,
+    ) -> bool {
         if !bytes.is_empty() {
             term.advance(bytes.as_bytes(), (now * 1000.0) as u32);
             pacer.note_activity(now);
@@ -817,7 +845,8 @@ mod end_to_end {
     /// the user sees one frame, not five half-drawn ones.
     #[test]
     fn a_bracketed_redraw_presents_once_at_the_close() {
-        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let (mut term, mut gate, mut pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
         let mut t = 1.0;
         assert!(tick(&mut term, &mut gate, &mut pacer, t, ""), "clean start");
 
@@ -845,7 +874,13 @@ mod end_to_end {
     /// the evidence a real run produces, where the counter is `submitted`.
     #[test]
     fn bracketing_a_redraw_turns_five_torn_frames_into_one_whole_one() {
-        let writes = ["row one", "\r\nrow two", "\r\nrow three", "\r\nrow four", "\r\nrow five"];
+        let writes = [
+            "row one",
+            "\r\nrow two",
+            "\r\nrow three",
+            "\r\nrow four",
+            "\r\nrow five",
+        ];
         let count = |bracket: bool| {
             let (mut term, mut gate, mut pacer) =
                 (Term::new(80, 24), SyncGate::default(), Pacer::new());
@@ -866,7 +901,11 @@ mod end_to_end {
             presented
         };
         assert_eq!(count(false), 5, "unbracketed, every write is its own frame");
-        assert_eq!(count(true), 1, "bracketed, the user sees the finished screen");
+        assert_eq!(
+            count(true),
+            1,
+            "bracketed, the user sees the finished screen"
+        );
     }
 
     /// The resize monster from the Codex and Neovim recordings: a TUI clears the old
@@ -908,7 +947,8 @@ mod end_to_end {
     /// would show up here as a diverging present pattern.
     #[test]
     fn a_pane_that_never_uses_the_mode_paces_exactly_as_it_did_before() {
-        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let (mut term, mut gate, mut pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
         let mut plain = Pacer::new();
         let mut t = 1.0;
         for step in 0..200 {
@@ -930,9 +970,16 @@ mod end_to_end {
     /// open arms a wake rather than trusting something else to arrive.
     #[test]
     fn a_child_that_dies_mid_block_gets_its_screen_back_at_the_deadline() {
-        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let (mut term, mut gate, mut pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
         let open = 1.0;
-        assert!(!tick(&mut term, &mut gate, &mut pacer, open, "\x1b[?2026h half a screen"));
+        assert!(!tick(
+            &mut term,
+            &mut gate,
+            &mut pacer,
+            open,
+            "\x1b[?2026h half a screen"
+        ));
 
         // Nothing more ever arrives: no bytes, no input, no animation of our own.
         let mut t = open;
@@ -962,15 +1009,25 @@ mod end_to_end {
     /// anything: the block it names is long gone.
     #[test]
     fn a_close_arriving_after_the_timeout_is_harmless() {
-        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let (mut term, mut gate, mut pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
         tick(&mut term, &mut gate, &mut pacer, 1.0, "\x1b[?2026h rows");
         let t = 1.0 + SYNC_TIMEOUT + TICK;
-        assert!(tick(&mut term, &mut gate, &mut pacer, t, ""), "timeout presents");
+        assert!(
+            tick(&mut term, &mut gate, &mut pacer, t, ""),
+            "timeout presents"
+        );
 
         // The `l` lands on an already-clear bit and the writes beside it draw normally:
         // the pane is back under ordinary pacing, with no second block invented for it.
         assert!(
-            tick(&mut term, &mut gate, &mut pacer, t + TICK, "\x1b[?2026l more"),
+            tick(
+                &mut term,
+                &mut gate,
+                &mut pacer,
+                t + TICK,
+                "\x1b[?2026l more"
+            ),
             "the late close left the pane stuck"
         );
         assert_ne!(pacer.cadence(t + TICK), Cadence::Held);
@@ -980,8 +1037,15 @@ mod end_to_end {
     /// wedge. It must release the pane on the spot rather than after the timeout.
     #[test]
     fn a_reset_releases_the_pane_without_waiting_for_the_deadline() {
-        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
-        assert!(!tick(&mut term, &mut gate, &mut pacer, 1.0, "\x1b[?2026h junk"));
+        let (mut term, mut gate, mut pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        assert!(!tick(
+            &mut term,
+            &mut gate,
+            &mut pacer,
+            1.0,
+            "\x1b[?2026h junk"
+        ));
         assert!(
             tick(&mut term, &mut gate, &mut pacer, 1.0 + TICK, "\x1bc"),
             "RIS must present immediately"
@@ -998,7 +1062,13 @@ mod end_to_end {
         let (mut free, mut free_gate, mut free_pacer) =
             (Term::new(80, 24), SyncGate::default(), Pacer::new());
 
-        assert!(!tick(&mut held, &mut held_gate, &mut held_pacer, 1.0, "\x1b[?2026h vim"));
+        assert!(!tick(
+            &mut held,
+            &mut held_gate,
+            &mut held_pacer,
+            1.0,
+            "\x1b[?2026h vim"
+        ));
         assert!(
             tick(&mut free, &mut free_gate, &mut free_pacer, 1.0, "tail -f"),
             "the neighbour pane is drawing its own output"

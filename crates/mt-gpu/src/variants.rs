@@ -263,7 +263,10 @@ mod decay_scale_tests {
             Decay::Sublime,
             Decay::Shatter,
         ] {
-            assert!(mode.is_character_scale(), "{mode:?} is a character-scale mode");
+            assert!(
+                mode.is_character_scale(),
+                "{mode:?} is a character-scale mode"
+            );
             assert_eq!(mode.for_one_glyph(), mode);
         }
     }
@@ -292,7 +295,10 @@ mod decay_scale_tests {
                 "the Erase row offers {chip}, which no Backspace can run"
             );
         }
-        assert_eq!(off_chips, 1, "the Erase row is the only place decay is switched off");
+        assert_eq!(
+            off_chips, 1,
+            "the Erase row is the only place decay is switched off"
+        );
     }
 }
 
@@ -344,7 +350,10 @@ impl BlockFold {
                 wipe: false,
             },
             Self::Height | Self::Seam => height,
-            Self::Wipe => FoldRow { wipe: true, ..height },
+            Self::Wipe => FoldRow {
+                wipe: true,
+                ..height
+            },
             // Reads as a deal of cards.
             Self::Stagger => FoldRow {
                 delay: index * 0.018,
@@ -516,7 +525,10 @@ mod tests {
         let middle = BlockFold::Converge.row(4, n);
         assert_eq!(middle.delay, 0.0, "the middle row did not start first");
         assert!(BlockFold::Converge.row(0, n).delay > middle.delay);
-        assert_eq!(BlockFold::Converge.row(8, n).delay, BlockFold::Converge.row(0, n).delay);
+        assert_eq!(
+            BlockFold::Converge.row(8, n).delay,
+            BlockFold::Converge.row(0, n).delay
+        );
         assert!(BlockFold::Converge.row(0, n).offset[0] > 0.0);
         assert!(BlockFold::Converge.row(1, n).offset[0] < 0.0);
 
@@ -528,7 +540,10 @@ mod tests {
 
         // §1: `Off` is a real state — no delay, no travel, no fade.
         let off = BlockFold::Off.row(3, n);
-        assert_eq!((off.delay, off.span, off.offset, off.from_alpha), (0.0, 0.0, [0.0, 0.0], 1.0));
+        assert_eq!(
+            (off.delay, off.span, off.offset, off.from_alpha),
+            (0.0, 0.0, [0.0, 0.0], 1.0)
+        );
 
         // Only `Wipe` clips.
         for variant in [

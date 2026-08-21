@@ -64,7 +64,9 @@ impl GpuTimer {
         desc.setLabel(&NSString::from_str("mt.frame.timestamps"));
         unsafe { desc.setSampleCount(SAMPLE_COUNT) };
 
-        device.newCounterSampleBufferWithDescriptor_error(&desc).ok()
+        device
+            .newCounterSampleBufferWithDescriptor_error(&desc)
+            .ok()
     }
 
     pub fn is_available(&self) -> bool {

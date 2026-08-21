@@ -10,20 +10,20 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
+use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
+use crate::mouse::{MouseEvent, Tracking};
 use crate::screen::{
     Blank, LinkId, NO_LINK, NO_UL_COLOUR, Screen, ScreenMode, UnderlineStyle, ext_flags, flags,
 };
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
-use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
-use crate::mouse::{MouseEvent, Tracking};
 use crate::width::{bulk_run_takes, char_width, cluster_continues, joins_as_emoji};
 
 #[path = "term/model.rs"]
 mod model;
-pub use model::{kitty, CursorShape, KeyboardProtocol, Notification};
 use model::*;
+pub use model::{CursorShape, KeyboardProtocol, Notification, kitty};
 
 pub struct TermState {
     pub screen: Screen,
@@ -756,7 +756,11 @@ impl Perform for Performer<'_> {
                 // A pending wrap parks the cursor on the last column, so erasing from it
                 // would eat the character just printed there. Every mainstream engine
                 // starts one column later — see `oracle-divergences.md`, B3.
-                let from = if t.wrap_pending { (col + 1).min(cols) } else { col };
+                let from = if t.wrap_pending {
+                    (col + 1).min(cols)
+                } else {
+                    col
+                };
                 match params
                     .iter()
                     .next()
@@ -863,8 +867,7 @@ impl Perform for Performer<'_> {
             // reading `keyboard_protocol()`.
             'u' if intermediates == b"?" => {
                 if KITTY_KEYBOARD_ADVERTISED {
-                    t.reply
-                        .extend_from_slice(t.kitty_flags_report().as_bytes());
+                    t.reply.extend_from_slice(t.kitty_flags_report().as_bytes());
                 }
             }
             'u' if intermediates == b">" => t.keyboard.push(kitty_flag_arg(arg(0, 0))),
@@ -1430,8 +1433,9 @@ impl Perform for Performer<'_> {
             b"4" => {
                 for pair in params[1..].chunks_exact(2) {
                     let [index_raw, spec] = pair else { continue };
-                    let Ok(index) =
-                        std::str::from_utf8(index_raw).unwrap_or_default().parse::<u16>()
+                    let Ok(index) = std::str::from_utf8(index_raw)
+                        .unwrap_or_default()
+                        .parse::<u16>()
                     else {
                         continue;
                     };
@@ -1472,7 +1476,9 @@ impl Perform for Performer<'_> {
             // Within the model the only thing `theme.bg` feeds is `Pen::resolved`'s substitute
             // background for an *inverse* cell, which is the honest answer there.
             b"10" | b"11" | b"12" => {
-                let Some(spec) = params.get(1).copied() else { return };
+                let Some(spec) = params.get(1).copied() else {
+                    return;
+                };
                 let current = if *kind == b"11" {
                     t.theme.bg
                 } else if *kind == b"12" {
@@ -1565,7 +1571,9 @@ impl Perform for Performer<'_> {
             // Progress itself is not implemented — there is nothing in this app that would
             // draw it — so the sequence is recognised and dropped rather than mistaken.
             b"9" => {
-                let Some(body) = params.get(1).copied() else { return };
+                let Some(body) = params.get(1).copied() else {
+                    return;
+                };
                 if body == b"4" {
                     return;
                 }
@@ -1581,9 +1589,10 @@ impl Perform for Performer<'_> {
                 if params.len() < 4 || params[1] != b"notify" {
                     return;
                 }
-                let (Ok(title), Ok(body)) =
-                    (std::str::from_utf8(params[2]), std::str::from_utf8(params[3]))
-                else {
+                let (Ok(title), Ok(body)) = (
+                    std::str::from_utf8(params[2]),
+                    std::str::from_utf8(params[3]),
+                ) else {
                     return;
                 };
                 t.notification = Some(Notification {
@@ -1639,8 +1648,7 @@ impl Perform for Performer<'_> {
                 let cursor = params.get(2).copied().unwrap_or(b"0");
                 let text = params.get(3).copied().unwrap_or(b"");
                 let suggestion = params.get(4).copied().unwrap_or(b"");
-                if t
-                    .edit_line
+                if t.edit_line
                     .get_or_insert_default()
                     .update_report(cursor, text, suggestion)
                 {
@@ -1657,7 +1665,6 @@ pub struct Term {
     parser: vte::Parser,
     pub state: TermState,
 }
-
 
 impl GridSource for Term {
     fn cols(&self) -> u16 {

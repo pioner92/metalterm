@@ -980,10 +980,21 @@ impl Screen {
         let rows = usize::from(self.rows);
 
         let mut cells = vec![Cell::blank(self.default_fg); self.cells.len()];
-        let mut marks = if self.marks.is_empty() { Vec::new() } else { vec![NO_MARKS; self.marks.len()] };
-        let mut links = if self.links.is_empty() { Vec::new() } else { vec![NO_LINK; self.links.len()] };
-        let mut clusters =
-            if self.clusters.is_empty() { Vec::new() } else { vec![NO_CLUSTER; self.clusters.len()] };
+        let mut marks = if self.marks.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_MARKS; self.marks.len()]
+        };
+        let mut links = if self.links.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_LINK; self.links.len()]
+        };
+        let mut clusters = if self.clusters.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_CLUSTER; self.clusters.len()]
+        };
         let mut ul_colours = if self.ul_colours.is_empty() {
             Vec::new()
         } else {
@@ -1062,15 +1073,14 @@ impl Screen {
                 usize::from(candidate.deletion.row) * cols + usize::from(candidate.deletion.col);
             true
         });
-        self.batch_rewrites.retain_mut(|rewrite| {
-            match moved_to.get(*rewrite as usize) {
+        self.batch_rewrites
+            .retain_mut(|rewrite| match moved_to.get(*rewrite as usize) {
                 Some(&moved) => {
                     *rewrite = moved as u32;
                     true
                 }
                 None => false,
-            }
-        });
+            });
     }
 
     /// Opens an update. Everything between here and [`Screen::finish_batch`] is one
@@ -1257,7 +1267,6 @@ impl Screen {
     pub fn batch_rewrite_count(&self) -> usize {
         self.batch_rewrites.len()
     }
-
 }
 
 #[path = "screen/reflow.rs"]

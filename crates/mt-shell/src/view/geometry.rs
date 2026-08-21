@@ -276,7 +276,10 @@ pub(super) fn open_target(target: &str) {
 /// Other identifiers — including custom layouts — use macOS text in `automatic` mode;
 /// choosing `Esc+` remains the explicit, layout-independent terminal-Alt override.
 pub(super) fn is_us_input_source_id(identifier: &str) -> bool {
-    matches!(identifier, "com.apple.keylayout.US" | "com.apple.keylayout.ABC")
+    matches!(
+        identifier,
+        "com.apple.keylayout.US" | "com.apple.keylayout.ABC"
+    )
 }
 
 pub(super) fn effective_option_mode(
@@ -360,7 +363,10 @@ pub(super) fn terminal_modifiers(
 }
 
 /// The origin a press leaves behind for a later drag to extend from.
-pub(super) fn selection_origin_at(point: [f64; 2], cell: Option<(u16, u16)>) -> Option<SelectionOrigin> {
+pub(super) fn selection_origin_at(
+    point: [f64; 2],
+    cell: Option<(u16, u16)>,
+) -> Option<SelectionOrigin> {
     cell.map(|cell| SelectionOrigin { point, cell })
 }
 
@@ -500,7 +506,11 @@ pub(super) fn new_pane_slot(side: SplitSide) -> usize {
 /// The pane being split and the newcomer, in the order they will sit in. `addSubview:`
 /// appends, so this *is* left to right — and it is driven by `new_pane_slot` rather than by
 /// a second match, so the tested decision is the one the window gets.
-pub(super) fn in_order<'a>(side: SplitSide, pane: &'a NSView, second: &'a NSView) -> [&'a NSView; 2] {
+pub(super) fn in_order<'a>(
+    side: SplitSide,
+    pane: &'a NSView,
+    second: &'a NSView,
+) -> [&'a NSView; 2] {
     if new_pane_slot(side) == 0 {
         [second, pane]
     } else {
@@ -513,7 +523,10 @@ pub(super) fn in_order<'a>(side: SplitSide, pane: &'a NSView, second: &'a NSView
 /// a parent-first order would send the very first `⌘⇧D` down the `Unknown` arm and refuse
 /// to split at all. A laxer test that only asked whether a superview exists would be worse
 /// still: it would reparent a view `NSWindow` believes it owns.
-pub(super) fn split_placement(is_content_view: bool, index_in_split_parent: Option<usize>) -> SplitPlacement {
+pub(super) fn split_placement(
+    is_content_view: bool,
+    index_in_split_parent: Option<usize>,
+) -> SplitPlacement {
     match (is_content_view, index_in_split_parent) {
         (true, _) => SplitPlacement::ContentView,
         (false, Some(index)) => SplitPlacement::InParentSplit { index },
@@ -685,7 +698,10 @@ pub(super) enum BellAction {
 /// is a quad the renderer pushes into its own chrome layer when it latches the ring
 /// (`R9h-01`). Returning `None` here is what keeps it silent — a `visual` bell that also
 /// beeped would be two bells.
-pub(super) fn bell_action(mode: mt_core::settings::BellMode, window_is_key: bool) -> Option<BellAction> {
+pub(super) fn bell_action(
+    mode: mt_core::settings::BellMode,
+    window_is_key: bool,
+) -> Option<BellAction> {
     use mt_core::settings::BellMode;
     match mode {
         BellMode::Off | BellMode::Visual => None,
@@ -773,10 +789,7 @@ pub(super) fn claims_pane_chord(
     if !plain_command {
         return false;
     }
-    if matches!(
-        key_code,
-        keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
-    ) {
+    if matches!(key_code, keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN) {
         return true;
     }
     // Unshifted only. `⌘⇧F` was claimed here too and then matched nothing in `on_key`, so
@@ -931,7 +944,11 @@ pub(super) const PANE_EDGE_TOLERANCE_POINTS: f64 = 0.5;
 
 /// How far `cand` sits past the focused pane's edge in `direction`, and how much of the
 /// perpendicular axis the two share. A negative gap means it is not on that side at all.
-pub(super) fn gap_and_overlap(from: &PaneRect, cand: &PaneRect, direction: FocusDirection) -> (f64, f64) {
+pub(super) fn gap_and_overlap(
+    from: &PaneRect,
+    cand: &PaneRect,
+    direction: FocusDirection,
+) -> (f64, f64) {
     let (fx0, fy0, fx1, fy1) = (from[0], from[1], from[0] + from[2], from[1] + from[3]);
     let (cx0, cy0, cx1, cy1) = (cand[0], cand[1], cand[0] + cand[2], cand[1] + cand[3]);
     let (gap, from_low, from_high, cand_low, cand_high) = match direction {
@@ -1245,7 +1262,12 @@ pub(super) fn maximized_divider_position(
 /// those two — allow: one call can collapse the one pane beside the divider and no more.
 /// So each side collapses from its far end inward, one pane per move, and a naive
 /// "every divider to the edge, left to right" leaves the far panes where they were.
-pub(super) fn maximize_moves(total: f64, panes: usize, thickness: f64, target: usize) -> Vec<(usize, f64)> {
+pub(super) fn maximize_moves(
+    total: f64,
+    panes: usize,
+    thickness: f64,
+    target: usize,
+) -> Vec<(usize, f64)> {
     let dividers = panes.saturating_sub(1);
     let position =
         |index: usize| maximized_divider_position(total, panes, thickness, index, target);
@@ -1278,7 +1300,12 @@ pub(super) const RESIZE_SPLIT_STEP_POINTS: f64 = 10.0;
 /// minimum is not applied here on purpose, because AppKit's own
 /// `constrainMinCoordinate:ofSubviewAt:` is what enforces it and duplicating it in two
 /// places is how the two get to disagree.
-pub(super) fn divider_move(positions: &[f64], pane: usize, step: f64, total: f64) -> Option<(usize, f64)> {
+pub(super) fn divider_move(
+    positions: &[f64],
+    pane: usize,
+    step: f64,
+    total: f64,
+) -> Option<(usize, f64)> {
     let last = positions.len().checked_sub(1)?;
     let divider = pane.min(last);
     let low = if divider == 0 {

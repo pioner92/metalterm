@@ -18,7 +18,10 @@ fn term_names_an_entry_that_actually_resolves() {
         .stderr(std::process::Stdio::null())
         .status();
     if let Ok(status) = found {
-        assert!(status.success(), "TERM={term} does not resolve in the database");
+        assert!(
+            status.success(),
+            "TERM={term} does not resolve in the database"
+        );
     }
 }
 
@@ -91,8 +94,14 @@ fn backdate(path: &Path) {
         .unwrap()
         .as_secs() as libc::time_t;
     let times = [
-        libc::timeval { tv_sec: secs, tv_usec: 0 },
-        libc::timeval { tv_sec: secs, tv_usec: 0 },
+        libc::timeval {
+            tv_sec: secs,
+            tv_usec: 0,
+        },
+        libc::timeval {
+            tv_sec: secs,
+            tv_usec: 0,
+        },
     ];
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: `c_path` is NUL-terminated and `times` is the two-element array utimes
@@ -143,9 +152,16 @@ fn a_damaged_entry_does_not_count_as_compiled() {
         .find(|path| path.exists())
         .expect("the planted entry went somewhere unexpected");
     // Enough of a header to be read, and the wrong entry inside it.
-    fs::write(&path, b"\x1a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00truncated-junk\0")
-        .unwrap();
-    fs::write(terminfo_source_path(&temp_dir), include_bytes!("../../metalterm.terminfo")).unwrap();
+    fs::write(
+        &path,
+        b"\x1a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00truncated-junk\0",
+    )
+    .unwrap();
+    fs::write(
+        terminfo_source_path(&temp_dir),
+        include_bytes!("../../metalterm.terminfo"),
+    )
+    .unwrap();
 
     install_terminfo_into(&db, &temp_dir).expect("a damaged entry must be recompiled");
 
@@ -174,8 +190,16 @@ fn a_stale_alias_is_replaced_even_when_nothing_needs_recompiling() {
     }
     // The older build's alias lands on top, and the content marker makes the install
     // take its short-circuit — the state this test exists for.
-    assert!(plant_entry(&db, &temp_dir, "metalterm|Metalterm,\n\tuse=xterm-256color,\n"));
-    fs::write(terminfo_source_path(&temp_dir), include_bytes!("../../metalterm.terminfo")).unwrap();
+    assert!(plant_entry(
+        &db,
+        &temp_dir,
+        "metalterm|Metalterm,\n\tuse=xterm-256color,\n"
+    ));
+    fs::write(
+        terminfo_source_path(&temp_dir),
+        include_bytes!("../../metalterm.terminfo"),
+    )
+    .unwrap();
     assert_eq!(
         compiled_entry_names(&db, "metalterm").as_deref(),
         Some("metalterm|Metalterm"),
@@ -385,7 +409,10 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     else {
         return; // no tic on this machine
     };
-    assert!(status.success(), "tic could not compile the metalterm entry");
+    assert!(
+        status.success(),
+        "tic could not compile the metalterm entry"
+    );
     let out = std::process::Command::new("infocmp")
         .env("TERMINFO", &dir)
         .args(["-x", TERM_NAME])
@@ -414,10 +441,13 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     // all of them were invisible to any program that reads the database first.
     for capability in [
         "E3", "Setulc", "Setulc1", "Smulx", "Su", "Sync", "Tc", //
-        "smxx", "rmxx", "rep", "hs", "tsl", "fsl", "dsl", "XM", "xm", "BE", "BD", "PS",
-        "PE", "fe", "fd", "kxIN", "kxOUT", "oc", "fullkbd",
+        "smxx", "rmxx", "rep", "hs", "tsl", "fsl", "dsl", "XM", "xm", "BE", "BD", "PS", "PE", "fe",
+        "fd", "kxIN", "kxOUT", "oc", "fullkbd",
     ] {
-        assert!(tokens.contains(capability), "{capability} missing from the entry");
+        assert!(
+            tokens.contains(capability),
+            "{capability} missing from the entry"
+        );
     }
     // The alias has to survive too, or a `TERM=metalterm` written down anywhere — an
     // older build's session, an entry installed by hand on a remote host — stops
@@ -450,8 +480,8 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     // query without a pattern that matches leaves a prober waiting out a timeout for
     // an answer it was handed and could not read.
     for capability in [
-        "Cr", "Cs", "RV", "XR", "ccc", "flash", "initc", "mc0", "mc4", "mc5",
-        "mc5i", "meml", "memu", "ol", "rmm", "smm",
+        "Cr", "Cs", "RV", "XR", "ccc", "flash", "initc", "mc0", "mc4", "mc5", "mc5i", "meml",
+        "memu", "ol", "rmm", "smm",
     ] {
         assert!(
             !tokens.contains(capability),
@@ -494,7 +524,10 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
             .args(["-T", TERM_NAME, capability, parameter])
             .output()
             .expect("tput");
-        assert!(expanded.status.success(), "tput could not expand {capability}");
+        assert!(
+            expanded.status.success(),
+            "tput could not expand {capability}"
+        );
         assert_eq!(
             expanded.stdout, expected,
             "{capability} {parameter} expanded to something the parser does not read"
@@ -526,7 +559,10 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
             .args(parameters)
             .output()
             .expect("tput");
-        assert!(expanded.status.success(), "tput could not expand {capability}");
+        assert!(
+            expanded.status.success(),
+            "tput could not expand {capability}"
+        );
         assert_eq!(
             expanded.stdout, expected,
             "{capability} {parameters:?} expanded to something this terminal does not \

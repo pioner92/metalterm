@@ -25,7 +25,11 @@ fn the_column_after_a_cjk_character_is_a_continuation() {
     feed(&mut t, "中x");
     let trail = t.cell(1, 0).expect("continuation");
     assert!(trail.is_wide_trail());
-    assert_eq!(t.cell(2, 0).unwrap().ch, 'x', "the next glyph clears the pair");
+    assert_eq!(
+        t.cell(2, 0).unwrap().ch,
+        'x',
+        "the next glyph clears the pair"
+    );
 }
 
 #[test]
@@ -44,7 +48,11 @@ fn mixed_width_text_keeps_ascii_on_its_own_columns() {
 fn a_cjk_character_that_does_not_fit_wraps_whole() {
     let mut t = Term::new(5, 3);
     feed(&mut t, "abcd中");
-    assert_eq!(t.cell(4, 0), None, "the odd column is blanked, not half-drawn");
+    assert_eq!(
+        t.cell(4, 0),
+        None,
+        "the odd column is blanked, not half-drawn"
+    );
     assert_eq!(t.cell(0, 1).unwrap().ch, '中');
     assert!(t.cell(1, 1).unwrap().is_wide_trail());
     assert_eq!(t.cursor(), (2, 1));

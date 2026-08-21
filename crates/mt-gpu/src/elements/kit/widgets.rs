@@ -126,7 +126,11 @@ impl<'a> Kit<'a> {
                 h: height,
             },
             self.m.row_radius,
-            if active { RowStyle::Active } else { RowStyle::Passive },
+            if active {
+                RowStyle::Active
+            } else {
+                RowStyle::Passive
+            },
         );
     }
 
@@ -148,19 +152,15 @@ impl<'a> Kit<'a> {
             ),
             // §3's `accent @ .15` is what the mock *looks like*, not a blend factor —
             // see `design_alpha`.
-            RowStyle::Band { .. } => {
-                (
-                    self.theme.selection_a(),
-                    self.theme.line2(),
-                    0.5 * self.m.device_scale,
-                )
-            }
+            RowStyle::Band { .. } => (
+                self.theme.selection_a(),
+                self.theme.line2(),
+                0.5 * self.m.device_scale,
+            ),
             // The design token `hover` surface. Neutral where the band is
             // accent-tinted, so the row the pointer is on and the row `⏎` would run are
             // different in *kind* and not merely in strength.
-            RowStyle::Hover => {
-                (self.theme.bg1(), 0, 0.0)
-            }
+            RowStyle::Hover => (self.theme.bg1(), 0, 0.0),
             RowStyle::Passive => (Role::Fg.at(self.theme, 0.06), 0, 0.0),
         };
         self.list.shapes.push(ShapeInstance {
@@ -278,7 +278,15 @@ impl<'a> Kit<'a> {
     /// Pushed *after* the glyph it copies and never in place of it — the design is explicit that
     /// the character arrives in the same frame as the key and never waits for an
     /// animation to reveal it.
-    pub fn echo(&mut self, ch: char, pen: [f64; 2], size: f64, weight: f64, color: u32, birth_ms: u32) {
+    pub fn echo(
+        &mut self,
+        ch: char,
+        pen: [f64; 2],
+        size: f64,
+        weight: f64,
+        color: u32,
+        birth_ms: u32,
+    ) {
         let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         let before = self.list.glyphs.len();
@@ -303,7 +311,8 @@ impl<'a> Kit<'a> {
     /// scattering the characters an edit removed — must ask the same face they were
     /// drawn from, or it scatters a different glyph at the same place.
     pub fn face_set(&mut self, size: f64, weight: f64) -> u8 {
-        self.faces.get_or_open(self.atlas, size * self.m.zoom, weight)
+        self.faces
+            .get_or_open(self.atlas, size * self.m.zoom, weight)
     }
 
     /// Width of `text` in the body face, device px.

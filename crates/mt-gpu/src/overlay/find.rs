@@ -110,7 +110,12 @@ impl FindUi {
             current: None,
             complete: true,
             hits: Vec::new(),
-            panel: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+            panel: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            },
         }
     }
 
@@ -159,7 +164,11 @@ impl FindUi {
             return String::new();
         }
         if self.total == 0 {
-            return String::from(if self.complete { "no results" } else { "searching\u{2026}" });
+            return String::from(if self.complete {
+                "no results"
+            } else {
+                "searching\u{2026}"
+            });
         }
         let at = self.current.map_or(1, |i| i + 1);
         let more = if self.complete { "" } else { "\u{2026}" };
@@ -197,10 +206,7 @@ impl FindUi {
                 Key::Backspace => {
                     let changed = !self.query.is_empty();
                     self.query.clear();
-                    return (
-                        KeyOutcome::Consumed,
-                        changed.then_some(FindAction::Requery),
-                    );
+                    return (KeyOutcome::Consumed, changed.then_some(FindAction::Requery));
                 }
                 _ => {}
             }
@@ -226,10 +232,7 @@ impl FindUi {
             Key::Up => (KeyOutcome::Consumed, Some(FindAction::Step(-1))),
             Key::Backspace => {
                 let changed = self.query.pop().is_some();
-                (
-                    KeyOutcome::Consumed,
-                    changed.then_some(FindAction::Requery),
-                )
+                (KeyOutcome::Consumed, changed.then_some(FindAction::Requery))
             }
             Key::Char(c) if !c.is_control() => {
                 self.query.push(c);
@@ -273,11 +276,7 @@ impl FindUi {
     pub(crate) fn replace_query(&mut self, text: &str) -> bool {
         let text = text.split(['\n', '\r']).next().unwrap_or_default();
         let mut query = String::new();
-        query.extend(
-            text.chars()
-                .filter(|c| !c.is_control())
-                .take(QUERY_CAP),
-        );
+        query.extend(text.chars().filter(|c| !c.is_control()).take(QUERY_CAP));
         if query.is_empty() {
             return false;
         }
@@ -313,13 +312,10 @@ impl FindUi {
     #[must_use]
     pub fn panel_rect(&self, kit: &mut Kit, viewport: [f64; 2], scale: f64) -> Rect {
         let (_, query_line) = kit.text_metrics(QUERY_PT, controls::WEIGHT_REGULAR);
-        let (_, switch_line) =
-            kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_REGULAR);
+        let (_, switch_line) = kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_REGULAR);
         let switch_h = switch_line + 2.0 * controls::CHIP_PAD_Y_DENSE_PT * scale;
-        let height =
-            PANEL_PAD_Y_PT * 2.0 * scale + query_line + ROW_GAP_PT * scale + switch_h;
-        let width = (PANEL_W_PT * scale)
-            .min(viewport[0] - 2.0 * PANEL_INSET_RIGHT_PT * scale);
+        let height = PANEL_PAD_Y_PT * 2.0 * scale + query_line + ROW_GAP_PT * scale + switch_h;
+        let width = (PANEL_W_PT * scale).min(viewport[0] - 2.0 * PANEL_INSET_RIGHT_PT * scale);
         Rect {
             x: viewport[0] - width - PANEL_INSET_RIGHT_PT * scale,
             y: crate::grid::TITLEBAR_POINTS * scale + PANEL_INSET_TOP_PT * scale,
@@ -328,14 +324,7 @@ impl FindUi {
         }
     }
 
-    pub fn draw(
-        &mut self,
-        kit: &mut Kit,
-        rect: Rect,
-        opacity: f64,
-        scale: f64,
-        time_ms: u32,
-    ) {
+    pub fn draw(&mut self, kit: &mut Kit, rect: Rect, opacity: f64, scale: f64, time_ms: u32) {
         self.hits.clear();
         // The rect the chips below are measured against, so a click lands on what was
         // drawn — the open curve's translate included.
@@ -410,8 +399,7 @@ impl FindUi {
 
         // ---- row 2: the three switches, and the key hint ----
         let switch_y = rect.y + pad_y + line + ROW_GAP_PT * scale;
-        let switch_centre =
-            switch_y + (line + 2.0 * controls::CHIP_PAD_Y_DENSE_PT * scale) / 2.0;
+        let switch_centre = switch_y + (line + 2.0 * controls::CHIP_PAD_Y_DENSE_PT * scale) / 2.0;
         let mut x = left;
         for (label, switch) in SWITCHES {
             let on = match switch {
@@ -444,10 +432,7 @@ impl FindUi {
                 return slice;
             }
             // Char boundaries: a multi-byte query must not be split mid-codepoint.
-            start += self.query[start..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
+            start += self.query[start..].chars().next().map_or(1, char::len_utf8);
         }
         ""
     }
@@ -525,7 +510,11 @@ mod tests {
     fn a_click_lands_on_the_switch_it_was_drawn_over() {
         let mut ui = ui();
         let rect = draw(&mut ui);
-        assert_eq!(ui.panel(), rect, "the card did not record where it was drawn");
+        assert_eq!(
+            ui.panel(),
+            rect,
+            "the card did not record where it was drawn"
+        );
         assert!(
             (rect.right() - (VIEWPORT[0] - PANEL_INSET_RIGHT_PT * SCALE)).abs() < 0.5,
             "the card is not against the right edge"
@@ -572,14 +561,21 @@ mod tests {
         assert_eq!(ui.query(), "a");
         ui.key(Key::Backspace, plain);
         assert_eq!(ui.query(), "");
-        assert_eq!(ui.key(Key::Backspace, plain).1, None, "an empty backspace re-ran the search");
+        assert_eq!(
+            ui.key(Key::Backspace, plain).1,
+            None,
+            "an empty backspace re-ran the search"
+        );
     }
 
     /// §7: `esc` dismisses. It must not be swallowed as query text.
     #[test]
     fn escape_dismisses() {
         let mut ui = ui();
-        assert_eq!(ui.key(Key::Escape, Mods::default()).1, Some(FindAction::Dismiss));
+        assert_eq!(
+            ui.key(Key::Escape, Mods::default()).1,
+            Some(FindAction::Dismiss)
+        );
     }
 
     /// A find bar that let stray chords through would close itself mid-query — §6.2's
@@ -620,10 +616,22 @@ mod tests {
     #[test]
     fn command_g_walks_without_closing_the_panel() {
         let mut ui = ui();
-        let command = Mods { command: true, ..Mods::default() };
-        assert_eq!(ui.key(Key::Char('g'), command), (KeyOutcome::Consumed, Some(FindAction::Step(1))));
-        let back = Mods { shift: true, ..command };
-        assert_eq!(ui.key(Key::Char('g'), back), (KeyOutcome::Consumed, Some(FindAction::Step(-1))));
+        let command = Mods {
+            command: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            ui.key(Key::Char('g'), command),
+            (KeyOutcome::Consumed, Some(FindAction::Step(1)))
+        );
+        let back = Mods {
+            shift: true,
+            ..command
+        };
+        assert_eq!(
+            ui.key(Key::Char('g'), back),
+            (KeyOutcome::Consumed, Some(FindAction::Step(-1)))
+        );
     }
 
     /// `⌘⌫` clears the query and `⌥⌫` takes the last word — both stay in the panel.
@@ -636,15 +644,30 @@ mod tests {
         for c in "find the texel".chars() {
             ui.key(Key::Char(c), Mods::default());
         }
-        let option = Mods { option: true, ..Mods::default() };
-        assert_eq!(ui.key(Key::Backspace, option), (KeyOutcome::Consumed, Some(FindAction::Requery)));
+        let option = Mods {
+            option: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            ui.key(Key::Backspace, option),
+            (KeyOutcome::Consumed, Some(FindAction::Requery))
+        );
         assert_eq!(ui.query(), "find the ");
 
-        let command = Mods { command: true, ..Mods::default() };
-        assert_eq!(ui.key(Key::Backspace, command), (KeyOutcome::Consumed, Some(FindAction::Requery)));
+        let command = Mods {
+            command: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            ui.key(Key::Backspace, command),
+            (KeyOutcome::Consumed, Some(FindAction::Requery))
+        );
         assert_eq!(ui.query(), "");
         // Nothing left to delete: still the panel's key, still no search to re-run.
-        assert_eq!(ui.key(Key::Backspace, command), (KeyOutcome::Consumed, None));
+        assert_eq!(
+            ui.key(Key::Backspace, command),
+            (KeyOutcome::Consumed, None)
+        );
         assert_eq!(ui.key(Key::Backspace, option), (KeyOutcome::Consumed, None));
     }
 
@@ -680,7 +703,11 @@ mod tests {
         assert_eq!(ui.counter(), "no results");
 
         ui.report(12, Some(0), true);
-        assert_eq!(ui.counter(), "1/12", "the counter is 1-based, as the card shows");
+        assert_eq!(
+            ui.counter(),
+            "1/12",
+            "the counter is 1-based, as the card shows"
+        );
         ui.report(12, Some(11), true);
         assert_eq!(ui.counter(), "12/12");
         // Before the first step there is no current match, and the card still shows 1/N.
@@ -697,10 +724,18 @@ mod tests {
         ui.key(Key::Char('x'), Mods::default());
 
         ui.report(0, None, false);
-        assert_eq!(ui.counter(), "searching\u{2026}", "a miss was claimed mid-scan");
+        assert_eq!(
+            ui.counter(),
+            "searching\u{2026}",
+            "a miss was claimed mid-scan"
+        );
 
         ui.report(3, Some(0), false);
-        assert_eq!(ui.counter(), "1/3\u{2026}", "a partial count was shown as a total");
+        assert_eq!(
+            ui.counter(),
+            "1/3\u{2026}",
+            "a partial count was shown as a total"
+        );
 
         // And once it lands, the ellipsis goes.
         ui.report(17, Some(0), true);

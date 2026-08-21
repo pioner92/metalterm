@@ -619,13 +619,11 @@ pub enum ShellSettings {
 const UNDECLARED: u8 = 0;
 const DEFAULTS: u8 = 1;
 const USER_CONFIG: u8 = 2;
-static SHELL_SETTINGS: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(UNDECLARED);
+static SHELL_SETTINGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNDECLARED);
 
 /// Raised the first time a spawn runs against `UNDECLARED`, so the diagnostic is one line per
 /// process rather than one per pane.
-static WARNED_UNDECLARED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static WARNED_UNDECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Installs `source` for every later spawn in this process, returning what it replaced.
 ///
@@ -641,7 +639,11 @@ pub fn set_shell_settings(source: ShellSettings) -> ShellSettings {
         },
         std::sync::atomic::Ordering::Relaxed,
     );
-    if was == USER_CONFIG { ShellSettings::UserConfig } else { ShellSettings::Defaults }
+    if was == USER_CONFIG {
+        ShellSettings::UserConfig
+    } else {
+        ShellSettings::Defaults
+    }
 }
 
 /// What [`set_shell_settings`] last installed — `Defaults` when nothing has.
@@ -717,7 +719,9 @@ impl ShellExec {
 
         // `R9h-04`: `Integration::leaf`, not a literal. The list that decides what
         // `shell.startup_command`'s row promises is the same one these three read.
-        let integration = std::str::from_utf8(name).ok().and_then(Integration::for_shell);
+        let integration = std::str::from_utf8(name)
+            .ok()
+            .and_then(Integration::for_shell);
         let zsh_integration = (integration == Some(Integration::Zsh))
             .then(prepare_zsh_integration)
             .transpose()?;
@@ -759,14 +763,14 @@ impl ShellExec {
                     )
                 || bash_rcfile.is_some() && key == b"ENV"
                 || zsh_integration.is_some()
-                && matches!(
-                    key,
-                    b"ZDOTDIR"
-                        | b"METALTERM_USER_ZDOTDIR"
-                        | b"METALTERM_ZDOTDIR"
-                        | b"METALTERM_ZDOTDIR_WAS_UNSET"
-                        | b"POWERLEVEL9K_INSTANT_PROMPT"
-                )
+                    && matches!(
+                        key,
+                        b"ZDOTDIR"
+                            | b"METALTERM_USER_ZDOTDIR"
+                            | b"METALTERM_ZDOTDIR"
+                            | b"METALTERM_ZDOTDIR_WAS_UNSET"
+                            | b"POWERLEVEL9K_INSTANT_PROMPT"
+                    )
                 || fish_data_dir.is_some() && key == b"XDG_DATA_DIRS"
         };
 
@@ -978,7 +982,10 @@ fn unique_theme_file(dir: &Path) -> PathBuf {
 
 fn write_theme_file(path: &Path, theme: Theme) -> io::Result<()> {
     let pairs = theme_env(theme);
-    let bytes = pairs.iter().map(|(key, value)| key.len() + value.len() + 11).sum();
+    let bytes = pairs
+        .iter()
+        .map(|(key, value)| key.len() + value.len() + 11)
+        .sum();
     let mut script = String::with_capacity(bytes);
     for (key, value) in pairs {
         script.push_str("export ");
@@ -1228,7 +1235,11 @@ fn compiled_entry_path(db: &Path, name: &str, prefer_hex: bool) -> PathBuf {
     let first = name.as_bytes().first().copied().unwrap_or(b'_');
     let letter = (first as char).to_string();
     let hex = format!("{first:02x}");
-    let (first_choice, second) = if prefer_hex { (&hex, &letter) } else { (&letter, &hex) };
+    let (first_choice, second) = if prefer_hex {
+        (&hex, &letter)
+    } else {
+        (&letter, &hex)
+    };
     let preferred = db.join(first_choice).join(name);
     let other = db.join(second).join(name);
     if !preferred.exists() && other.exists() {
@@ -1309,7 +1320,9 @@ fn install_terminfo_into(db: &Path, temp_dir: &Path) -> io::Result<()> {
         // cleared. Delete it so the next call retries instead of trusting a lie.
         let _ = fs::remove_file(&source);
         return match result {
-            Ok(_) => Err(io::Error::other("tic could not compile the metalterm entry")),
+            Ok(_) => Err(io::Error::other(
+                "tic could not compile the metalterm entry",
+            )),
             Err(err) => Err(err),
         };
     }
@@ -1359,7 +1372,9 @@ fn file_the_alias(db: &Path) {
         .and_then(Path::file_name)
         .is_some_and(|dir| dir.len() > 1);
     let path = compiled_entry_path(db, ALIAS, prefer_hex);
-    let Ok(bytes) = fs::read(&primary) else { return };
+    let Ok(bytes) = fs::read(&primary) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

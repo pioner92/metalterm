@@ -71,8 +71,7 @@ fn application_cursor_mode_sends_ss3_sequences() {
         b"\x1bOH"
     );
     assert_eq!(
-        encode_with_cursor_mode(vk::UP, "", modified(true, false, false, false), true,)
-            .unwrap(),
+        encode_with_cursor_mode(vk::UP, "", modified(true, false, false, false), true,).unwrap(),
         b"\x1b[1;2A",
         "modified cursor keys use CSI even in DECCKM mode"
     );
@@ -80,9 +79,7 @@ fn application_cursor_mode_sends_ss3_sequences() {
 
 #[test]
 fn application_keypad_mode_uses_physical_keypad_ss3_sequences() {
-    let modes = |key, chars| {
-        encode_with_modes(key, chars, plain(), false, true, false).unwrap()
-    };
+    let modes = |key, chars| encode_with_modes(key, chars, plain(), false, true, false).unwrap();
     assert_eq!(modes(vk::KEYPAD_0, "0"), b"\x1bOp");
     assert_eq!(modes(vk::KEYPAD_7, "7"), b"\x1bOw");
     assert_eq!(modes(vk::KEYPAD_PLUS, "+"), b"\x1bOk");
@@ -371,8 +368,14 @@ fn a_bracketed_paste_delivers_the_payload_s_own_line_endings() {
     // A program that turned `?2004` on has asked for the payload raw: both input
     // lineages deliver it literally and this is the branch the CR normalisation above
     // does not argue for (`R4d-05`).
-    assert_eq!(encode_paste("one\ntwo", true), b"\x1b[200~one\ntwo\x1b[201~");
-    assert_eq!(encode_paste("one\r\ntwo", true), b"\x1b[200~one\r\ntwo\x1b[201~");
+    assert_eq!(
+        encode_paste("one\ntwo", true),
+        b"\x1b[200~one\ntwo\x1b[201~"
+    );
+    assert_eq!(
+        encode_paste("one\r\ntwo", true),
+        b"\x1b[200~one\r\ntwo\x1b[201~"
+    );
 }
 
 fn f16_to_f20_keycodes() -> &'static [u16] {
@@ -387,7 +390,10 @@ fn a_paste_containing_the_end_marker_cannot_terminate_bracketed_paste_early() {
     // itself appends at the very end.
     let end = b"\x1b[201~";
     let occurrences = out.windows(end.len()).filter(|w| *w == end).count();
-    assert_eq!(occurrences, 1, "exactly one end marker: the real one this fn appends");
+    assert_eq!(
+        occurrences, 1,
+        "exactly one end marker: the real one this fn appends"
+    );
     assert!(out.ends_with(end));
 }
 
@@ -397,7 +403,10 @@ fn f16_through_f20_are_recognized_as_editing_keys() {
     // is_editing_key match arms and named_key_sequence's F13-F15 handling for the
     // numbering convention already in use in this file, and extend it.
     for code in f16_to_f20_keycodes() {
-        assert!(is_editing_key(*code), "keycode {code} (F16-F20) must route to keys::encode, not IME");
+        assert!(
+            is_editing_key(*code),
+            "keycode {code} (F16-F20) must route to keys::encode, not IME"
+        );
     }
 }
 
@@ -436,22 +445,46 @@ fn a_program_that_never_asks_for_a_keyboard_protocol_sees_the_same_bytes() {
         (vk::RETURN, "\r", plain(), b"\r"),
         (vk::RETURN, "\r", ctrl(), b"\r"),
         (vk::TAB, "\t", plain(), b"\t"),
-        (vk::TAB, "\t", modified(true, false, false, false), b"\x1b[Z"),
+        (
+            vk::TAB,
+            "\t",
+            modified(true, false, false, false),
+            b"\x1b[Z",
+        ),
         (vk::DELETE, "\u{8}", plain(), b"\x7f"),
-        (vk::DELETE, "\u{8}", modified(false, true, false, false), b"\x1b\x7f"),
+        (
+            vk::DELETE,
+            "\u{8}",
+            modified(false, true, false, false),
+            b"\x1b\x7f",
+        ),
         (vk::UP, "", plain(), b"\x1b[A"),
-        (vk::UP, "", modified(false, false, true, false), b"\x1b[1;5A"),
+        (
+            vk::UP,
+            "",
+            modified(false, false, true, false),
+            b"\x1b[1;5A",
+        ),
         (vk::LEFT, "", modified(false, true, false, false), b"\x1bb"),
         (vk::RIGHT, "", modified(false, true, false, false), b"\x1bf"),
-        (vk::FORWARD_DELETE, "", modified(false, true, false, false), b"\x1bd"),
+        (
+            vk::FORWARD_DELETE,
+            "",
+            modified(false, true, false, false),
+            b"\x1bd",
+        ),
         (vk::F1, "", plain(), b"\x1bOP"),
-        (vk::F5, "", modified(true, false, false, false), b"\x1b[15;2~"),
+        (
+            vk::F5,
+            "",
+            modified(true, false, false, false),
+            b"\x1b[15;2~",
+        ),
         (vk::PAGE_UP, "", plain(), b"\x1b[5~"),
     ];
     for &(key_code, chars, mods, expected) in cases {
         assert_eq!(
-            encode_with_keyboard(key_code, chars, mods, false, false, false, none)
-                .as_deref(),
+            encode_with_keyboard(key_code, chars, mods, false, false, false, none).as_deref(),
             Some(expected),
             "keycode {key_code:#x} with no keyboard protocol"
         );
@@ -479,7 +512,10 @@ fn kitty_disambiguation_moves_only_the_keys_that_were_ambiguous() {
     );
     // Everything with an unambiguous legacy encoding keeps it.
     assert_eq!(kitty_encode(0, "a", plain(), d), b"a");
-    assert_eq!(kitty_encode(0, "A", modified(true, false, false, false), d), b"A");
+    assert_eq!(
+        kitty_encode(0, "A", modified(true, false, false, false), d),
+        b"A"
+    );
     assert_eq!(kitty_encode(vk::UP, "", plain(), d), b"\x1b[A");
     assert_eq!(
         kitty_encode(vk::UP, "", modified(false, false, true, false), d),
@@ -507,7 +543,10 @@ fn kitty_reporting_replaces_the_option_word_motion_overrides() {
     let option = modified(false, true, false, false);
     assert_eq!(kitty_encode(vk::LEFT, "", option, d), b"\x1b[1;3D");
     assert_eq!(kitty_encode(vk::RIGHT, "", option, d), b"\x1b[1;3C");
-    assert_eq!(kitty_encode(vk::FORWARD_DELETE, "", option, d), b"\x1b[3;3~");
+    assert_eq!(
+        kitty_encode(vk::FORWARD_DELETE, "", option, d),
+        b"\x1b[3;3~"
+    );
     assert_eq!(kitty_encode(vk::DELETE, "\u{8}", option, d), b"\x1b[127;3u");
 }
 
@@ -537,7 +576,10 @@ fn kitty_report_all_keys_escapes_the_plain_text_keys_too() {
     assert_eq!(kitty_encode(0, "a", plain(), all), b"\x1b[97;1u");
     assert_eq!(kitty_encode(vk::RETURN, "\r", plain(), all), b"\x1b[13;1u");
     assert_eq!(kitty_encode(vk::TAB, "\t", plain(), all), b"\x1b[9;1u");
-    assert_eq!(kitty_encode(vk::ESCAPE, "\x1b", plain(), all), b"\x1b[27;1u");
+    assert_eq!(
+        kitty_encode(vk::ESCAPE, "\x1b", plain(), all),
+        b"\x1b[27;1u"
+    );
     // Named keys are already escape sequences and keep the ones they had.
     assert_eq!(kitty_encode(vk::UP, "", plain(), all), b"\x1b[A");
 }
@@ -550,9 +592,7 @@ fn kitty_associated_text_rides_after_the_modifiers() {
     assert_eq!(kitty_encode(0, "a", ctrl(), reachable), b"\x1b[97;5;97u");
     // The rest of this test is under `REPORT_ALL_AS_ESCAPE`, which the terminal masks
     // out — see the guard above for why it is still worth encoding correctly.
-    let flags = kitty::DISAMBIGUATE
-        | kitty::REPORT_ALL_AS_ESCAPE
-        | kitty::REPORT_ASSOCIATED_TEXT;
+    let flags = kitty::DISAMBIGUATE | kitty::REPORT_ALL_AS_ESCAPE | kitty::REPORT_ASSOCIATED_TEXT;
     assert_eq!(kitty_encode(0, "a", plain(), flags), b"\x1b[97;1;97u");
     assert_eq!(
         kitty_encode(0, "A", modified(true, false, false, false), flags),
@@ -560,7 +600,10 @@ fn kitty_associated_text_rides_after_the_modifiers() {
         "the key is unshifted, the text it produced is not"
     );
     // A key that produces no text reports none rather than an empty field.
-    assert_eq!(kitty_encode(vk::RETURN, "\r", plain(), flags), b"\x1b[13;1u");
+    assert_eq!(
+        kitty_encode(vk::RETURN, "\r", plain(), flags),
+        b"\x1b[13;1u"
+    );
 }
 
 /// An input method's composed output is not a key event and has no codepoint to
@@ -579,8 +622,16 @@ fn other_keys(level: u8) -> KeyboardProtocol {
 }
 
 fn other_keys_encode(key_code: u16, chars: &str, mods: Modifiers, level: u8) -> Vec<u8> {
-    encode_with_keyboard(key_code, chars, mods, false, false, false, other_keys(level))
-        .unwrap_or_default()
+    encode_with_keyboard(
+        key_code,
+        chars,
+        mods,
+        false,
+        false,
+        false,
+        other_keys(level),
+    )
+    .unwrap_or_default()
 }
 
 /// `modifyOtherKeys` is kitty's question with a different answer on the wire —
@@ -650,8 +701,7 @@ fn a_keyboard_protocol_does_not_take_the_command_key_from_the_window() {
             "⌘C is the window's"
         );
         assert_eq!(
-            encode_with_keyboard(vk::LEFT, "", cmd, false, false, false, keyboard)
-                .as_deref(),
+            encode_with_keyboard(vk::LEFT, "", cmd, false, false, false, keyboard).as_deref(),
             Some(&[0x01u8][..]),
             "⌘← is still beginning-of-line"
         );

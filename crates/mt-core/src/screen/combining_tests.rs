@@ -31,7 +31,10 @@ fn a_second_mark_stacks_on_the_first() {
     // has nothing to do with what this test is about — that a second mark stacks after
     // the first instead of replacing it.
     assert_eq!(cell.marks[..2], ['\u{0323}', '\u{0302}']);
-    assert!(cell.marks[2..].iter().all(|c| *c == '\0'), "only two were added");
+    assert!(
+        cell.marks[2..].iter().all(|c| *c == '\0'),
+        "only two were added"
+    );
 }
 
 #[test]
@@ -73,7 +76,11 @@ fn a_marked_trailing_space_does_not_extend_the_line() {
         s.row_content[0], 1,
         "the marked space was counted as this line's content; the predicate was widened"
     );
-    assert_eq!(s.content_rows(), 1, "the marked space moved the buffer's content extent");
+    assert_eq!(
+        s.content_rows(),
+        1,
+        "the marked space moved the buffer's content extent"
+    );
     let at = s.row_start(0);
     let cells = &s.cells[at..at + usize::from(s.cols)];
     let trimmed = trim_trailing(cells, Some(&s.marks[at..at + usize::from(s.cols)]));
@@ -117,7 +124,10 @@ fn a_rewrap_keeps_a_marked_trailing_space_r3f_04() {
     // through the reflow push, not through `push_history`.
     s.reflow(10, 1, (0, 2), None, 0);
 
-    let line = s.history.front().expect("the marked row never reached history");
+    let line = s
+        .history
+        .front()
+        .expect("the marked row never reached history");
     assert_eq!(
         line.cells.len(),
         2,

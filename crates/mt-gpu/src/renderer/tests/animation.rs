@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// §1.2: "Cap concurrency at 8 live cells."
 ///
 /// Not one: with a single slot every keystroke cut the previous glyph's entrance off
@@ -30,8 +29,7 @@ fn eight_typed_glyphs_animate_at_once() {
     renderer.session = Some(session);
 
     let type_out = |renderer: &mut Renderer, text: &str| {
-        let report =
-            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
+        let report = format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
         renderer
             .session
             .as_mut()
@@ -94,9 +92,8 @@ fn only_a_keystroke_echoes() {
         let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
             return None;
         };
-        let report = |text: &str| {
-            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
-        };
+        let report =
+            |text: &str| format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
         session.term_mut().advance(b"\x1b]133;A\x07", 0);
         session.term_mut().advance(&report(before), 0);
         renderer.motion.keypress = variant;
@@ -412,8 +409,7 @@ fn a_burst_takes_the_carets_row_and_then_rides_the_feed() {
     let baseline = renderer.layout.baseline;
     let row_y = |renderer: &Renderer, r: usize| f64::from(renderer.rows[r].y);
     let drawn = |renderer: &Renderer, ghost: &crate::Particle| {
-        f64::from(ghost.origin[1])
-            + f64::from(renderer.decay.feed_shift(renderer.feed_origin()))
+        f64::from(ghost.origin[1]) + f64::from(renderer.decay.feed_shift(renderer.feed_origin()))
     };
     // The caret's row, in the space the rows are indexed in.
     let expected = 2 + FILL;
@@ -522,9 +518,8 @@ fn only_an_edit_scatters_characters_not_a_line_being_replaced() {
         let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
             return None;
         };
-        let report = |text: &str| {
-            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
-        };
+        let report =
+            |text: &str| format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
         session.term_mut().advance(b"\x1b]133;A\x07", 0);
         session.term_mut().advance(&report(before), 0);
         renderer.session = Some(session);
@@ -544,7 +539,11 @@ fn only_an_edit_scatters_characters_not_a_line_being_replaced() {
         eprintln!("no Metal device or no shell; skipping");
         return;
     };
-    assert_eq!(one, vec![('i', 6.0)], "one Backspace scatters one character");
+    assert_eq!(
+        one,
+        vec![('i', 6.0)],
+        "one Backspace scatters one character"
+    );
 
     // `Ctrl+W` over a short word is still an edit.
     assert_eq!(
@@ -861,8 +860,10 @@ fn a_shallow_scrollback_keeps_its_anchor_and_spends_it_smoothly() {
     // is still nearly empty after the clear.
     let mut setup = String::from("]133;A$ ]133;B");
     for line in 0..usize::from(renderer.layout.rows) + 2 {
-        setup.push_str(&format!("
-line {line}"));
+        setup.push_str(&format!(
+            "
+line {line}"
+        ));
     }
     setup.push_str("[2J[H]133;A$ ]133;Bok");
     session.term_mut().advance(setup.as_bytes(), 0);
@@ -871,7 +872,10 @@ line {line}"));
 
     let cell = renderer.layout.cell_h;
     let history = renderer.scrollback_lines();
-    assert!((1.0..8.0).contains(&history), "history was {history}, not shallow");
+    assert!(
+        (1.0..8.0).contains(&history),
+        "history was {history}, not shallow"
+    );
     let gap = f64::from(renderer.feed_anchor_shift());
     assert!(
         gap > 2.0 * cell,
@@ -1046,4 +1050,3 @@ fn scrolling_through_the_anchors_filled_gap_moves_the_content_every_step() {
         renderer.content_origin() - before
     );
 }
-

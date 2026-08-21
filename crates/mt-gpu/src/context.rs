@@ -73,7 +73,13 @@ impl Pipelines {
                 format,
                 false,
             )?,
-            bg: gpu.pipeline("cell.bg", "cell_bg_vertex", "cell_bg_fragment", format, true)?,
+            bg: gpu.pipeline(
+                "cell.bg",
+                "cell_bg_vertex",
+                "cell_bg_fragment",
+                format,
+                true,
+            )?,
             rule: gpu.pipeline(
                 "cell.rule",
                 "cell_rule_vertex",
@@ -97,20 +103,8 @@ impl Pipelines {
                 format,
                 crate::gpu::Blend::KeepAlpha,
             )?,
-            decay: gpu.pipeline(
-                "decay",
-                "decay_vertex",
-                "decay_fragment",
-                format,
-                true,
-            )?,
-            ui_text: gpu.pipeline(
-                "uitext",
-                "ui_text_vertex",
-                "ui_text_fragment",
-                format,
-                true,
-            )?,
+            decay: gpu.pipeline("decay", "decay_vertex", "decay_fragment", format, true)?,
+            ui_text: gpu.pipeline("uitext", "ui_text_vertex", "ui_text_fragment", format, true)?,
             shape: gpu.pipeline("shape", "shape_vertex", "shape_fragment", format, true)?,
         })
     }
@@ -248,12 +242,7 @@ impl GpuContext {
     /// Opening a *new* combination first reclaims the atlases no terminal holds any
     /// more, so walking the font size up and down, or dragging a window across displays,
     /// cannot leave a 16 MB texture behind for each combination it passed through.
-    pub fn atlas(
-        &self,
-        family: &str,
-        size: f64,
-        scale: f64,
-    ) -> Result<AtlasHandle, RendererError> {
+    pub fn atlas(&self, family: &str, size: f64, scale: f64) -> Result<AtlasHandle, RendererError> {
         let key = AtlasKey::new(family, size, scale);
         {
             let atlases = self.atlases.borrow();

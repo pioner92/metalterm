@@ -8,11 +8,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::inline::{ElementId, InlineObject};
 use crate::pty::{Pty, WinSize};
 use crate::screen::{BatchAnimations, Deletion};
 use crate::semantic::{CommandBlock, SemanticPhase};
 use crate::source::{GridSource, RowSemantic, SourceCell};
-use crate::inline::{ElementId, InlineObject};
 use crate::term::Term;
 use crate::theme::{Theme, default_theme};
 

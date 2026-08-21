@@ -488,8 +488,10 @@ impl TermState {
             self.screen.set_link(lead + 1, self.row, self.link_id);
             // The promotion rewrites the lead cell, which clears its side arrays — so the
             // pen's underline colour is restamped here beside the link for the same reason.
-            self.screen.set_ul_colour(lead, self.row, self.pen.ul_colour);
-            self.screen.set_ul_colour(lead + 1, self.row, self.pen.ul_colour);
+            self.screen
+                .set_ul_colour(lead, self.row, self.pen.ul_colour);
+            self.screen
+                .set_ul_colour(lead + 1, self.row, self.pen.ul_colour);
             if self.col + 1 < self.cols() {
                 self.col += 1;
             } else {
@@ -595,7 +597,11 @@ impl TermState {
         if !self.focus_events {
             return None;
         }
-        Some(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] })
+        Some(if focused {
+            &b"\x1b[I"[..]
+        } else {
+            &b"\x1b[O"[..]
+        })
     }
 
     /// The renderer's cell metrics, in device pixels — the shell's half of the XTWINOPS
@@ -760,9 +766,7 @@ impl TermState {
     /// The bytes are one line's worth. Repeat them for as many whole lines as the notch
     /// is worth — the same loop the mouse-report path already runs.
     pub fn alternate_scroll_keys(&self, up: bool) -> Option<&'static [u8]> {
-        if !self.alternate_scroll
-            || !self.alternate_active()
-            || self.mouse.wants(MouseEvent::Wheel)
+        if !self.alternate_scroll || !self.alternate_active() || self.mouse.wants(MouseEvent::Wheel)
         {
             return None;
         }
@@ -1002,11 +1006,13 @@ impl TermState {
         // of its columns; whatever runs off the right edge is dropped, exactly as `ICH`
         // drops it, because insert mode shifts within a row and never wraps.
         if self.insert_mode {
-            self.screen.insert_cells(row, col, advance, self.pen.blank(&self.theme));
+            self.screen
+                .insert_cells(row, col, advance, self.pen.blank(&self.theme));
         }
 
         if wide {
-            self.screen.put_wide_ext(col, row, c, fg, bg, attrs, ext, now);
+            self.screen
+                .put_wide_ext(col, row, c, fg, bg, attrs, ext, now);
         } else {
             self.screen.put_ext(col, row, c, fg, bg, attrs, ext, now);
         }
@@ -1164,11 +1170,11 @@ impl TermState {
                 // back. That pair is the whole lifetime of `DEFAULT_FG`.
                 n @ 30..=37 => {
                     let i = (n - 30) as u8;
-                    self.pen.set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
+                    self.pen
+                        .set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
                 38 => {
-                    if let Some((c, index)) =
-                        extended_colour(p, &mut iter, &self.ansi, &self.theme)
+                    if let Some((c, index)) = extended_colour(p, &mut iter, &self.ansi, &self.theme)
                     {
                         self.pen.set_fg(c, index);
                     }
@@ -1176,11 +1182,11 @@ impl TermState {
                 39 => self.pen.set_default_fg(self.theme.fg),
                 n @ 40..=47 => {
                     let i = (n - 40) as u8;
-                    self.pen.set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
+                    self.pen
+                        .set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
                 48 => {
-                    if let Some((c, index)) =
-                        extended_colour(p, &mut iter, &self.ansi, &self.theme)
+                    if let Some((c, index)) = extended_colour(p, &mut iter, &self.ansi, &self.theme)
                     {
                         self.pen.set_bg(c, index);
                     }
@@ -1194,8 +1200,7 @@ impl TermState {
                 // it, and the pen's default is cleared, so `SGR 0` and DECRC need no arm
                 // of their own.
                 58 => {
-                    if let Some((c, index)) =
-                        extended_colour(p, &mut iter, &self.ansi, &self.theme)
+                    if let Some((c, index)) = extended_colour(p, &mut iter, &self.ansi, &self.theme)
                     {
                         self.pen.set_ul_colour(c, index);
                     }
@@ -1203,11 +1208,13 @@ impl TermState {
                 59 => self.pen.clear_ul_colour(),
                 n @ 90..=97 => {
                     let i = (n - 90 + 8) as u8;
-                    self.pen.set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
+                    self.pen
+                        .set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
                 n @ 100..=107 => {
                     let i = (n - 100 + 8) as u8;
-                    self.pen.set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
+                    self.pen
+                        .set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
                 _ => {}
             }
@@ -1286,7 +1293,11 @@ impl TermState {
     fn answer_decrqss(&mut self, payload: &[u8]) {
         let value = match payload {
             // DECSTBM. One-based on the wire, zero-based in the model.
-            b"r" => Some(format!("{};{}r", self.scroll_top + 1, self.scroll_bottom + 1)),
+            b"r" => Some(format!(
+                "{};{}r",
+                self.scroll_top + 1,
+                self.scroll_bottom + 1
+            )),
             b"m" => Some(self.sgr_report()),
             // DECSCUSR, whose intermediate is a space.
             b" q" => Some(format!("{} q", self.decscusr_param())),

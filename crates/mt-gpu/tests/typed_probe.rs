@@ -70,7 +70,11 @@ fn probe(command: &str, keystroke: &[u8], settle: f64) {
     println!(
         "the echo's batch touched rows {dirty:?}; the caret's row {} is {}",
         after.1,
-        if dirty.contains(&after.1) { "among them" } else { "NOT among them" }
+        if dirty.contains(&after.1) {
+            "among them"
+        } else {
+            "NOT among them"
+        }
     );
 
     println!(
@@ -90,7 +94,12 @@ fn probe(command: &str, keystroke: &[u8], settle: f64) {
 /// first one recorded, which for a TUI that erases its frame top-down is whatever the byte
 /// stream reached first. So the whole list matters, not just its head.
 fn delete_probe(command: &str, typed: &[u8], settle: f64, deletes: usize) {
-    let size = WinSize { cols: 80, rows: 24, width_px: 800, height_px: 480 };
+    let size = WinSize {
+        cols: 80,
+        rows: 24,
+        width_px: 800,
+        height_px: 480,
+    };
     let Ok(mut session) = Session::spawn(size) else {
         eprintln!("no shell; skipping");
         return;

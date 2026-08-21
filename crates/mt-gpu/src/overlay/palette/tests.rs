@@ -33,8 +33,7 @@ fn cells(title: &str, query: &str) -> Option<(i32, Vec<u16>)> {
 fn the_list_follows_the_selection_downwards() {
     let mut palette = Palette::in_memory();
     type_query(&mut palette, "use");
-    let window =
-        (PANEL_MAX_H_PT - QUERY_H_PT - LIST_PAD_TOP_PT - LIST_PAD_BOTTOM_PT).max(ROW_H_PT);
+    let window = (PANEL_MAX_H_PT - QUERY_H_PT - LIST_PAD_TOP_PT - LIST_PAD_BOTTOM_PT).max(ROW_H_PT);
     assert!(
         palette.content_pt() > PANEL_MAX_H_PT,
         "the list no longer overflows the panel; this test has nothing to check"
@@ -324,7 +323,10 @@ fn a_hovered_row_draws_its_own_band_under_the_selection() {
     let band = list.shapes.iter().find(|s| s.fill == band_fill);
     let hover = hover.expect("no hover band was drawn");
     let band = band.expect("no selection band was drawn");
-    assert_ne!(hover.origin[1], band.origin[1], "both bands landed on one row");
+    assert_ne!(
+        hover.origin[1], band.origin[1],
+        "both bands landed on one row"
+    );
 }
 
 /// The whole point of moving §7.2's ease into the vertex stage.
@@ -343,7 +345,10 @@ fn a_moving_band_neither_rebuilds_the_panel_nor_goes_unseen() {
     palette.select(target, false, 0.0);
 
     // Mid-flight: the journey is real…
-    assert!(palette.ease.is_animating(0.01), "the band is not moving at all");
+    assert!(
+        palette.ease.is_animating(0.01),
+        "the band is not moving at all"
+    );
     assert!(
         palette.wake_for(0.01) > 0.0,
         "the pacer was told nothing, so the slide would never be presented"
@@ -433,14 +438,19 @@ fn scrolling_re_resolves_the_hover_under_a_still_pointer() {
         .filter(|i| palette.line_box(*i, list_top, list_bottom, scale).is_some())
         .nth(3)
         .expect("a fourth visible line");
-    let box_ = palette.line_box(index, list_top, list_bottom, scale).unwrap();
+    let box_ = palette
+        .line_box(index, list_top, list_bottom, scale)
+        .unwrap();
     let point = [panel.x + 40.0, box_.y + box_.h / 2.0];
     palette.hover(Some(point), panel, scale);
     let before = palette.hovered;
     assert!(before.is_some());
 
     palette.scroll(-2.0, panel, scale);
-    assert_ne!(palette.hovered, before, "the hover stayed on the old line index");
+    assert_ne!(
+        palette.hovered, before,
+        "the hover stayed on the old line index"
+    );
     assert_eq!(
         palette.hovered,
         palette.line_at(point, panel, scale),
@@ -460,7 +470,10 @@ fn hovering_the_same_row_twice_changes_nothing() {
 
     assert!(palette.hover(Some([panel.x + 40.0, y]), panel, scale));
     assert!(!palette.hover(Some([panel.x + 200.0, y]), panel, scale));
-    assert!(palette.hover(None, panel, scale), "leaving the panel is a change");
+    assert!(
+        palette.hover(None, panel, scale),
+        "leaving the panel is a change"
+    );
     assert_eq!(palette.hovered, None);
 }
 
@@ -838,7 +851,10 @@ fn a_two_field_file_from_an_older_build_still_loads() {
     let text = format!("session.find 0.500\n{} 0.250\n", commands[spaced].title);
 
     let (recency, used_at) = parse_recency(&text, &commands);
-    assert!((recency[dotted] - 0.5).abs() < 0.001, "a dotted id was dropped");
+    assert!(
+        (recency[dotted] - 0.5).abs() < 0.001,
+        "a dotted id was dropped"
+    );
     assert!(
         (recency[spaced] - 0.25).abs() < 0.001,
         "a line keyed by a spaced title has to be recovered, not dropped"
@@ -855,6 +871,8 @@ fn running_a_command_stamps_the_clock() {
     let index = palette.selected_index().expect("a row");
     assert_eq!(palette.used_at[index], 0.0, "nothing has run yet");
 
-    palette.run(0.0, true).expect("a non-destructive command runs");
+    palette
+        .run(0.0, true)
+        .expect("a non-destructive command runs");
     assert!(palette.used_at[index] > 0.0, "`note_use` left no timestamp");
 }

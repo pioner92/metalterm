@@ -27,9 +27,9 @@ use super::palette::{Palette, fonts};
 use super::{
     CARET_W, CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, PICKER_GAP,
     PICKER_NOTE_H, PICKER_ROW_H, PICKER_VISIBLE_ROWS, SLIDER_KNOB, SLIDER_TRACK, SLIDER_VALUE_GAP,
-    SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W, TEXT_H, TEXT_PAD_X, TEXT_RADIUS, TEXT_W,
-    TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W, draw_text, read, sc, text_width,
-    write,
+    SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W, TEXT_H, TEXT_PAD_X, TEXT_RADIUS,
+    TEXT_W, TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W, draw_text, read, sc,
+    text_width, write,
 };
 use crate::view::guard;
 
@@ -1050,7 +1050,8 @@ impl RowView {
     }
 
     fn is_picker(&self) -> bool {
-        self.wired().is_some_and(|f| control_of(f) == Control::Picker)
+        self.wired()
+            .is_some_and(|f| control_of(f) == Control::Picker)
     }
 
     /// The value as the file holds it, which is empty until the user names one.
@@ -1141,11 +1142,7 @@ impl RowView {
     /// up the document refuses to scroll (`SettingsDocument::scrollWheel:`), which is
     /// what keeps the list attached to its row without re-anchoring it on every frame.
     fn show_picker_list(&self) {
-        let rows = self
-            .picker_matches()
-            .len()
-            .min(PICKER_VISIBLE_ROWS)
-            .max(1);
+        let rows = self.picker_matches().len().min(PICKER_VISIBLE_ROWS).max(1);
         let box_y = (sc(super::ROW_H) - sc(TEXT_H)) / 2.0;
         let (x, width) = self.control_box(self.bounds().size.width);
         let below_box = NSRect::new(
@@ -1256,7 +1253,11 @@ impl RowView {
                         .picker_selected
                         .get()
                         .and_then(|index| matches.get(index))
-                        .or(if matches.len() == 1 { matches.first() } else { None })
+                        .or(if matches.len() == 1 {
+                            matches.first()
+                        } else {
+                            None
+                        })
                         .cloned();
                     match chosen {
                         Some(name) => self.commit_picker_value(&name),
@@ -1677,7 +1678,10 @@ impl RowView {
         NSGraphicsContext::currentContext().inspect(|ctx| ctx.restoreGraphicsState());
         draw_text(
             "\u{25be}",
-            NSPoint::new(rect.origin.x + rect.size.width - sc(TEXT_PAD_X) - chevron_w, text_y),
+            NSPoint::new(
+                rect.origin.x + rect.size.width - sc(TEXT_PAD_X) - chevron_w,
+                text_y,
+            ),
             &font,
             &palette.tier(0.38),
         );

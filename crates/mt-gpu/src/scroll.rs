@@ -139,12 +139,7 @@ impl ScrollAnimator {
     /// with the same number of model rows. Walking through the interval one fraction at a
     /// time makes the gesture advance while the picture stands still. Skip that interval
     /// atomically and apply the user's delta in visible coordinates instead.
-    pub fn drag_visible(
-        &mut self,
-        delta_lines: f64,
-        dead_zone: f64,
-        encoded_max: f64,
-    ) -> bool {
+    pub fn drag_visible(&mut self, delta_lines: f64, dead_zone: f64, encoded_max: f64) -> bool {
         let dead_zone = dead_zone.max(0.0).min(encoded_max.max(0.0));
         let visible_max = (encoded_max - dead_zone).max(0.0);
         let before = Self::decode_visible(self.current, dead_zone);
@@ -167,12 +162,7 @@ impl ScrollAnimator {
     /// The invisible interval is jumped before an upward glide begins. On the way back,
     /// the animation lands on its far edge; [`Self::normalize_dead_zone`] then folds that
     /// visually equivalent rest state back to encoded zero without a frame of movement.
-    pub fn glide_visible(
-        &mut self,
-        delta_lines: f64,
-        dead_zone: f64,
-        encoded_max: f64,
-    ) -> bool {
+    pub fn glide_visible(&mut self, delta_lines: f64, dead_zone: f64, encoded_max: f64) -> bool {
         let dead_zone = dead_zone.max(0.0).min(encoded_max.max(0.0));
         let visible_max = (encoded_max - dead_zone).max(0.0);
         let before = Self::decode_visible(self.target, dead_zone);
@@ -283,7 +273,11 @@ impl ScrollAnimator {
         self.feed_from = (self.feed_offset() + lines).clamp(-FEED_MAX_LINES, FEED_MAX_LINES);
         self.feed_elapsed = 0.0;
         self.feed_overshoot = overshoot;
-        let base = if overshoot { FEED_SNAP_DURATION } else { FEED_DURATION };
+        let base = if overshoot {
+            FEED_SNAP_DURATION
+        } else {
+            FEED_DURATION
+        };
         // §2's 250 ms is the duration of **one row's** translate, and §7.1 spaces a burst
         // out instead of running it all inside that window: output rows land 170 ms after
         // their command row, and rows 2…n of one burst 130 ms apart. This renderer lifts a
@@ -411,7 +405,10 @@ mod tests {
         let mut s = ScrollAnimator::new();
         s.drag(2.5, 100.0);
         assert_eq!(s.position(), 2.5);
-        assert!(!s.is_animating(), "a drag must not leave an animation running");
+        assert!(
+            !s.is_animating(),
+            "a drag must not leave an animation running"
+        );
     }
 
     #[test]
@@ -517,7 +514,10 @@ mod tests {
         let below = pixels(2.0 - 1e-6);
         let at = pixels(2.0);
         let above = pixels(2.0 + 1e-6);
-        assert!((below - at).abs() < 1e-3, "{below} vs {at} approaching from below");
+        assert!(
+            (below - at).abs() < 1e-3,
+            "{below} vs {at} approaching from below"
+        );
         assert!((above - at).abs() < 1e-3, "{above} vs {at} leaving above");
     }
 
@@ -589,7 +589,10 @@ mod tests {
         let mut s = ScrollAnimator::new();
         s.glide(1.0, 100.0);
         while s.advance(1.0 / 60.0) {}
-        assert!(!s.advance(1.0 / 60.0), "a settled scroll must not wake the pacer");
+        assert!(
+            !s.advance(1.0 / 60.0),
+            "a settled scroll must not wake the pacer"
+        );
     }
 
     /// The New line variant: the feed slides up by the new line's height and lands on zero.
@@ -599,13 +602,19 @@ mod tests {
     fn the_feed_translate_slides_up_and_lands_exactly() {
         let mut s = ScrollAnimator::new();
         s.note_feed(1.0, 1.0, false);
-        assert!(s.feed_offset() > 0.9, "the feed did not start a full line down");
+        assert!(
+            s.feed_offset() > 0.9,
+            "the feed did not start a full line down"
+        );
 
         let mut previous = s.feed_offset();
         for _ in 0..60 {
             s.advance(1.0 / 60.0);
             let now = s.feed_offset();
-            assert!(now <= previous + 1e-9, "a non-overshooting feed went backwards");
+            assert!(
+                now <= previous + 1e-9,
+                "a non-overshooting feed went backwards"
+            );
             previous = now;
         }
         assert_eq!(s.feed_offset(), 0.0, "the feed did not land on zero");
@@ -614,7 +623,11 @@ mod tests {
         // And it moves the picture only — never which lines the model is asked for.
         let mut s = ScrollAnimator::new();
         s.note_feed(1.0, 1.0, false);
-        assert_eq!(s.placement(20.0).lines, 0, "the feed changed the model's view");
+        assert_eq!(
+            s.placement(20.0).lines,
+            0,
+            "the feed changed the model's view"
+        );
         assert!(s.placement(20.0).shift > 0.0);
     }
 
@@ -704,7 +717,6 @@ mod tests {
         }
         // And the constant is not simply conservative — the next row up does break it,
         // which is what makes it the limit rather than a guess.
-
     }
 
     /// The lift is signed, because the displacement it cancels is.

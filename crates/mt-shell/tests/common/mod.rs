@@ -8,9 +8,7 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, Message};
-use objc2_app_kit::{
-    NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask, NSWindowTabbingMode,
-};
+use objc2_app_kit::{NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask, NSWindowTabbingMode};
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
 use mt_gpu::{GpuContext, Renderer};

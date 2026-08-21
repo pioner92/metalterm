@@ -33,11 +33,19 @@ use mt_core::{Session, WinSize};
 use std::time::Instant;
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn session(cols: u16, rows: u16) -> Option<Session> {
-    let size = WinSize { cols, rows, width_px: cols * 8, height_px: rows * 16 };
+    let size = WinSize {
+        cols,
+        rows,
+        width_px: cols * 8,
+        height_px: rows * 16,
+    };
     match Session::spawn(size) {
         Ok(s) => Some(s),
         Err(_) => {
@@ -59,7 +67,9 @@ fn session(cols: u16, rows: u16) -> Option<Session> {
 /// every one of them rather than a lucky first.
 #[test]
 fn one_echoed_character_dirties_one_row() {
-    let Some(mut session) = session(200, 50) else { return };
+    let Some(mut session) = session(200, 50) else {
+        return;
+    };
     let keys = env_usize("MT_LATENCY_KEYS", 200);
     let mut now = 0u32;
 
@@ -99,7 +109,10 @@ fn one_echoed_character_dirties_one_row() {
         best_ns,
         total_ns / keys.max(1) as u128
     );
-    assert!(worst > 0, "no keystroke dirtied anything — the probe is reading nothing (METHOD §6)");
+    assert!(
+        worst > 0,
+        "no keystroke dirtied anything — the probe is reading nothing (METHOD §6)"
+    );
     session.close();
 }
 
@@ -119,7 +132,9 @@ fn one_echoed_character_dirties_one_row() {
 #[test]
 #[ignore = "measurement: a time, so it needs a quiet machine — see this file's header"]
 fn input_to_display_round_trip_through_the_shell() {
-    let Some(mut session) = session(80, 24) else { return };
+    let Some(mut session) = session(80, 24) else {
+        return;
+    };
     let samples = env_usize("MT_LATENCY_KEYS", 40);
     let mut now = 0u32;
 
@@ -170,6 +185,9 @@ fn input_to_display_round_trip_through_the_shell() {
         us(times[times.len() / 2]),
         us(times[times.len() - 1]),
     );
-    assert!(!times.is_empty(), "no round trip completed — nothing was measured (METHOD §6)");
+    assert!(
+        !times.is_empty(),
+        "no round trip completed — nothing was measured (METHOD §6)"
+    );
     session.close();
 }

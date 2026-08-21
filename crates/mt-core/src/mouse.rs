@@ -166,7 +166,11 @@ pub fn encode(
     };
     // Xterm uses button 3 for motion with no button held. Treating the placeholder
     // `Button::Left` as real would turn every DECSET 1003 hover into a button-1 drag.
-    let base = if kind == MouseEvent::Motion { 3 } else { button.code() };
+    let base = if kind == MouseEvent::Motion {
+        3
+    } else {
+        button.code()
+    };
     let mut code = base + modifiers.bits();
     if matches!(kind, MouseEvent::Drag | MouseEvent::Motion) {
         // Bit 5 marks a motion report.
@@ -177,7 +181,11 @@ pub fn encode(
         // `CSI < code ; col ; row M` for a press, `m` for a release. The final letter is
         // what makes the release's button knowable, which the original encoding cannot
         // express at all.
-        let final_byte = if kind == MouseEvent::Release { b'm' } else { b'M' };
+        let final_byte = if kind == MouseEvent::Release {
+            b'm'
+        } else {
+            b'M'
+        };
         out.extend_from_slice(b"\x1b[<");
         push_decimal(out, u32::from(code));
         out.push(b';');
@@ -233,7 +241,15 @@ mod tests {
 
     fn bytes(tracking: Tracking, kind: MouseEvent, button: Button, col: u16, row: u16) -> Vec<u8> {
         let mut out = Vec::new();
-        encode(tracking, kind, button, col, row, MouseModifiers::default(), &mut out);
+        encode(
+            tracking,
+            kind,
+            button,
+            col,
+            row,
+            MouseModifiers::default(),
+            &mut out,
+        );
         out
     }
 
@@ -254,7 +270,10 @@ mod tests {
     #[test]
     fn coordinates_go_out_one_based() {
         let t = sgr();
-        assert_eq!(report(t, MouseEvent::Press, Button::Left, 0, 0), "\x1b[<0;1;1M");
+        assert_eq!(
+            report(t, MouseEvent::Press, Button::Left, 0, 0),
+            "\x1b[<0;1;1M"
+        );
         assert_eq!(
             report(t, MouseEvent::Press, Button::Left, 41, 7),
             "\x1b[<0;42;8M"
@@ -300,7 +319,10 @@ mod tests {
     #[test]
     fn motion_with_no_button_needs_mode_1003() {
         let drag_only = sgr();
-        assert_eq!(report(drag_only, MouseEvent::Motion, Button::Left, 1, 1), "");
+        assert_eq!(
+            report(drag_only, MouseEvent::Motion, Button::Left, 1, 1),
+            ""
+        );
 
         let mut any = sgr();
         any.any_motion = true;

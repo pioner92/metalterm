@@ -398,7 +398,10 @@ impl PickerListView {
         let matches = owner.picker_matches();
         let scroll = owner.picker_scroll();
         let selected = owner.picker_selected();
-        let visible = matches.len().saturating_sub(scroll).min(PICKER_VISIBLE_ROWS);
+        let visible = matches
+            .len()
+            .saturating_sub(scroll)
+            .min(PICKER_VISIBLE_ROWS);
 
         let mut hits = Vec::with_capacity(visible);
         if matches.is_empty() {
@@ -1046,7 +1049,7 @@ mod tests {
         assert!(
             (layout.pill.origin.x + layout.pill.size.width
                 - (bounds.size.width - sc(FOOTER_PAD_X)))
-                .abs()
+            .abs()
                 < 0.01,
             "the pill is not flush to the footer's right padding"
         );

@@ -38,14 +38,12 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     NSMenu,
 };
-use objc2_foundation::{
-    MainThreadMarker, NSNotFound, NSPoint, NSRange, NSSize, NSString,
-};
+use objc2_foundation::{MainThreadMarker, NSNotFound, NSPoint, NSRange, NSSize, NSString};
 
-use common::{live_shells, pump, Fixture};
-use mt_gpu::{GpuContext, DRAWABLE_FORMAT};
+use common::{Fixture, live_shells, pump};
+use mt_gpu::{DRAWABLE_FORMAT, GpuContext};
 use mt_shell::menu;
-use mt_shell::view::{drain_guard_failures, guard_failures, GuardFailure};
+use mt_shell::view::{GuardFailure, drain_guard_failures, guard_failures};
 use mt_shell::{ResizeSnapshot, TerminalView};
 
 // ---------------------------------------------------------------- panic capture
@@ -334,35 +332,182 @@ struct Chord {
 /// **Hand-maintained together with `key_code_for`.** Add a chord here and its character
 /// there in the same change; an unknown character is a test failure, not a skip.
 const PANE_CHORDS: &[Chord] = &[
-    Chord { name: "⌘D split right", chars: "d", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘⌥← focus left", chars: "\u{f702}", shift: false, option: true, control: false, command: true },
-    Chord { name: "⌘⌥→ focus right", chars: "\u{f703}", shift: false, option: true, control: false, command: true },
-    Chord { name: "⌘⌥↑ focus up", chars: "\u{f700}", shift: false, option: true, control: false, command: true },
-    Chord { name: "⌘⌥↓ focus down", chars: "\u{f701}", shift: false, option: true, control: false, command: true },
-    Chord { name: "⌘← line start", chars: "\u{f702}", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘→ line end", chars: "\u{f703}", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘↑ scroll back", chars: "\u{f700}", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘↓ scroll forward", chars: "\u{f701}", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌃⇥ next tab", chars: "\t", shift: false, option: false, control: true, command: false },
-    Chord { name: "⌃⇧⇥ previous tab", chars: "\t", shift: true, option: false, control: true, command: false },
-    Chord { name: "⌘⇧] next tab", chars: "]", shift: true, option: false, control: false, command: true },
-    Chord { name: "⌘⇧[ previous tab", chars: "[", shift: true, option: false, control: false, command: true },
-    Chord { name: "⌘F find", chars: "f", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘⇧↩ maximize pane", chars: "\r", shift: true, option: false, control: false, command: true },
+    Chord {
+        name: "⌘D split right",
+        chars: "d",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⌥← focus left",
+        chars: "\u{f702}",
+        shift: false,
+        option: true,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⌥→ focus right",
+        chars: "\u{f703}",
+        shift: false,
+        option: true,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⌥↑ focus up",
+        chars: "\u{f700}",
+        shift: false,
+        option: true,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⌥↓ focus down",
+        chars: "\u{f701}",
+        shift: false,
+        option: true,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘← line start",
+        chars: "\u{f702}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘→ line end",
+        chars: "\u{f703}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘↑ scroll back",
+        chars: "\u{f700}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘↓ scroll forward",
+        chars: "\u{f701}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌃⇥ next tab",
+        chars: "\t",
+        shift: false,
+        option: false,
+        control: true,
+        command: false,
+    },
+    Chord {
+        name: "⌃⇧⇥ previous tab",
+        chars: "\t",
+        shift: true,
+        option: false,
+        control: true,
+        command: false,
+    },
+    Chord {
+        name: "⌘⇧] next tab",
+        chars: "]",
+        shift: true,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⇧[ previous tab",
+        chars: "[",
+        shift: true,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘F find",
+        chars: "f",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⇧↩ maximize pane",
+        chars: "\r",
+        shift: true,
+        option: false,
+        control: false,
+        command: true,
+    },
     // `R9f-01`. These four have no menu row — Ghostty gives them none either — so the
     // menu-derived sweep above cannot reach them and this table is the only thing that
     // delivers them to a real view in a real split.
-    Chord { name: "⌘1 first tab", chars: "1", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘9 last tab", chars: "9", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘⇞ page history up", chars: "\u{f72c}", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘⇟ page history down", chars: "\u{f72d}", shift: false, option: false, control: false, command: true },
+    Chord {
+        name: "⌘1 first tab",
+        chars: "1",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘9 last tab",
+        chars: "9",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⇞ page history up",
+        chars: "\u{f72c}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⇟ page history down",
+        chars: "\u{f72d}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
     // `⌘⇱`/`⌘⇲` are **older than `R9f-01`** and are here as its control. All four are
     // Command-plus-a-function-key, none is claimed in `performKeyEquivalent:`, and all four
     // therefore report *claimed by nobody — falls through to AppKit*: the sweep stops at the
     // key-equivalent phase, and `keyDown:` is where `scroll_history_key` answers. Without the
     // two controls the new pair's line reads like a chord that does nothing.
-    Chord { name: "⌘⇱ scroll to top", chars: "\u{f729}", shift: false, option: false, control: false, command: true },
-    Chord { name: "⌘⇲ scroll to bottom", chars: "\u{f72b}", shift: false, option: false, control: false, command: true },
+    Chord {
+        name: "⌘⇱ scroll to top",
+        chars: "\u{f729}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
+    Chord {
+        name: "⌘⇲ scroll to bottom",
+        chars: "\u{f72b}",
+        shift: false,
+        option: false,
+        control: false,
+        command: true,
+    },
 ];
 
 fn flags(shift: bool, option: bool, control: bool, command: bool) -> NSEventModifierFlags {
@@ -391,7 +536,9 @@ fn send_chord(
     mask: NSEventModifierFlags,
 ) -> Result<String, String> {
     let Some(code) = key_code_for(chars) else {
-        return Err(format!("no key code known for {chars:?} — extend key_code_for"));
+        return Err(format!(
+            "no key code known for {chars:?} — extend key_code_for"
+        ));
     };
     let text = NSString::from_str(chars);
     let event = unsafe {
@@ -508,7 +655,11 @@ fn menu_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) 
     for entry in entries {
         // Selectors are ASCII by construction; the fallback exists so a surprise cannot
         // silently drop an item out of the sweep.
-        let selector = entry.action.name().to_str().unwrap_or("<non-utf8 selector>");
+        let selector = entry
+            .action
+            .name()
+            .to_str()
+            .unwrap_or("<non-utf8 selector>");
         let scenario = format!("menu {}", entry.path);
         if let Some(why) = menu_skip_reason(selector) {
             report.skip(&scenario, why);
@@ -573,7 +724,11 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
     }
 
     for entry in entries.iter().filter(|entry| !entry.key.is_empty()) {
-        let selector = entry.action.name().to_str().unwrap_or("<non-utf8 selector>");
+        let selector = entry
+            .action
+            .name()
+            .to_str()
+            .unwrap_or("<non-utf8 selector>");
         let scenario = format!("chord {} ({:?})", entry.path, entry.key);
         if let Some(why) = menu_skip_reason(selector) {
             report.skip(&scenario, why);
@@ -604,7 +759,10 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
             };
             pump(0.3);
             let panes = fixture.panes();
-            let target = panes.last().cloned().unwrap_or_else(|| fixture.pane.clone());
+            let target = panes
+                .last()
+                .cloned()
+                .unwrap_or_else(|| fixture.pane.clone());
             fixture.window.makeFirstResponder(Some(&*target));
             let sent = send_chord(mtm, &fixture, chord.chars, mask);
             pump(0.3);
@@ -618,41 +776,47 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
 /// on the view tree in both directions.
 fn split_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
     for (name, selector) in [("right", "splitRight:"), ("left", "splitLeft:")] {
-        report.run(&format!("split {name} × 3, then close back to one"), || {
-            let fixture = Fixture::new(mtm, ctx, "splits");
-            let selector = menu::selector_of(selector).expect("selector");
-            let close = menu::selector_of("performClose:").expect("selector");
-            // Sent to the pane itself rather than through `NSApp`: a menu invocation
-            // reaches whichever pane holds the keyboard, and naming that pane directly is
-            // how this scenario controls *which* one gets split.
-            let mut counts = vec![fixture.panes().len()];
-            for _ in 0..3 {
-                let panes = fixture.panes();
-                let target = panes.last().cloned().unwrap_or_else(|| fixture.pane.clone());
-                let _: bool = unsafe { target.tryToPerform_with(selector, Some(&*target)) };
-                pump(0.3);
-                counts.push(fixture.panes().len());
-            }
-            if counts != vec![1, 2, 3, 4] {
-                let detail = format!("pane counts {counts:?}, want [1, 2, 3, 4]");
+        report.run(
+            &format!("split {name} × 3, then close back to one"),
+            || {
+                let fixture = Fixture::new(mtm, ctx, "splits");
+                let selector = menu::selector_of(selector).expect("selector");
+                let close = menu::selector_of("performClose:").expect("selector");
+                // Sent to the pane itself rather than through `NSApp`: a menu invocation
+                // reaches whichever pane holds the keyboard, and naming that pane directly is
+                // how this scenario controls *which* one gets split.
+                let mut counts = vec![fixture.panes().len()];
+                for _ in 0..3 {
+                    let panes = fixture.panes();
+                    let target = panes
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| fixture.pane.clone());
+                    let _: bool = unsafe { target.tryToPerform_with(selector, Some(&*target)) };
+                    pump(0.3);
+                    counts.push(fixture.panes().len());
+                }
+                if counts != vec![1, 2, 3, 4] {
+                    let detail = format!("pane counts {counts:?}, want [1, 2, 3, 4]");
+                    fixture.close();
+                    return Err(detail);
+                }
+                let mut unwind = Vec::new();
+                for _ in 0..3 {
+                    let panes = fixture.panes();
+                    let Some(target) = panes.last().cloned() else {
+                        break;
+                    };
+                    let _: bool = unsafe { target.tryToPerform_with(close, Some(&*target)) };
+                    pump(0.3);
+                    unwind.push(fixture.panes().len());
+                }
+                let ok = unwind == vec![3, 2, 1];
+                let detail = format!("opened {counts:?}, closed back {unwind:?}");
                 fixture.close();
-                return Err(detail);
-            }
-            let mut unwind = Vec::new();
-            for _ in 0..3 {
-                let panes = fixture.panes();
-                let Some(target) = panes.last().cloned() else {
-                    break;
-                };
-                let _: bool = unsafe { target.tryToPerform_with(close, Some(&*target)) };
-                pump(0.3);
-                unwind.push(fixture.panes().len());
-            }
-            let ok = unwind == vec![3, 2, 1];
-            let detail = format!("opened {counts:?}, closed back {unwind:?}");
-            fixture.close();
-            if ok { Ok(detail) } else { Err(detail) }
-        });
+                if ok { Ok(detail) } else { Err(detail) }
+            },
+        );
     }
 }
 
@@ -892,8 +1056,8 @@ fn start_codex_resize_fixture(pane: &TerminalView) -> Result<PathBuf, String> {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&report);
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/resize-codex-primary.sh");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resize-codex-primary.sh");
     insert_text(
         pane,
         &format!(
@@ -1023,147 +1187,156 @@ fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Re
 /// Geometry: a programmatic resize, a live-resize pair, and a backing-property change.
 /// This is the exact path `7be6630` aborted on, from all three of its callbacks.
 fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
-    report.run("resize shell buffer vertically: shrink, grow, restore", || {
-        let fixture = Fixture::new(mtm, ctx, "geometry");
-        let outcome = (|| {
-            let baseline = fill_shell_buffer(&fixture.pane)?;
-            let short = resize_window(&fixture, NSSize::new(900.0, 340.0))?[0];
-            let tall = resize_window(&fixture, NSSize::new(900.0, 840.0))?[0];
-            let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
-            if short.grid.0 != baseline.grid.0
-                || tall.grid.0 != baseline.grid.0
-                || restored.grid.0 != baseline.grid.0
-            {
-                return Err(format!(
-                    "a height-only resize changed columns: {:?} → {:?} → {:?} → {:?}",
-                    baseline.grid, short.grid, tall.grid, restored.grid
-                ));
-            }
-            if !(short.grid.1 < baseline.grid.1
-                && tall.grid.1 > baseline.grid.1
-                && restored.grid == baseline.grid)
-            {
-                return Err(format!(
-                    "rows did not shrink/grow/restore: {:?} → {:?} → {:?} → {:?}",
-                    baseline.grid, short.grid, tall.grid, restored.grid
-                ));
-            }
-            if [short, tall, restored]
-                .iter()
-                .any(|state| state.scrollback <= usize::from(state.grid.1))
-            {
-                return Err("the full shell buffer disappeared during a vertical resize".into());
-            }
-            Ok(format!(
-                "grid {:?} → {:?} → {:?} → {:?}; history stayed full",
-                baseline.grid, short.grid, tall.grid, restored.grid
-            ))
-        })();
-        fixture.close();
-        outcome
-    });
-
-    report.run("resize shell buffer horizontally: narrow, widen, restore", || {
-        let fixture = Fixture::new(mtm, ctx, "geometry");
-        let outcome = (|| {
-            let baseline = fill_shell_buffer(&fixture.pane)?;
-            let narrow = resize_window(&fixture, NSSize::new(520.0, 600.0))?[0];
-            let wide = resize_window(&fixture, NSSize::new(1260.0, 600.0))?[0];
-            let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
-            if !(narrow.grid.0 < baseline.grid.0
-                && wide.grid.0 > baseline.grid.0
-                && restored.grid == baseline.grid)
-            {
-                return Err(format!(
-                    "columns did not narrow/widen/restore: {:?} → {:?} → {:?} → {:?}",
-                    baseline.grid, narrow.grid, wide.grid, restored.grid
-                ));
-            }
-            if narrow.grid.1 != baseline.grid.1
-                || wide.grid.1 != baseline.grid.1
-                || restored.grid.1 != baseline.grid.1
-            {
-                return Err(format!(
-                    "a width-only resize changed rows: {:?} → {:?} → {:?} → {:?}",
-                    baseline.grid, narrow.grid, wide.grid, restored.grid
-                ));
-            }
-            if [narrow, wide, restored]
-                .iter()
-                .any(|state| state.scrollback <= usize::from(state.grid.1))
-            {
-                return Err("the full shell buffer disappeared during reflow".into());
-            }
-            Ok(format!(
-                "grid {:?} → {:?} → {:?} → {:?}; layer, renderer and PTY agreed",
-                baseline.grid, narrow.grid, wide.grid, restored.grid
-            ))
-        })();
-        fixture.close();
-        outcome
-    });
-
-    report.run("resize a full shell buffer with an active selection", || {
-        let fixture = Fixture::new(mtm, ctx, "geometry-selection");
-        let outcome = (|| {
-            let baseline = fill_shell_buffer(&fixture.pane)?;
-            let row = baseline.grid.1 / 2;
-            let selected = fixture
-                .pane
-                .select_line_for_test(row)
-                .ok_or_else(|| format!("row {row} had no text to select"))?;
-            let normalized = selected.replace('\n', "");
-            if !normalized.starts_with("resize-buffer-") {
-                return Err(format!("the selected fixture row was {selected:?}"));
-            }
-
-            let vertical = resize_window(&fixture, NSSize::new(900.0, 780.0))?[0];
-            let after_vertical = fixture
-                .pane
-                .selected_text_for_test()
-                .ok_or_else(|| "vertical resize cleared the selection".to_owned())?;
-            let narrow = resize_window(&fixture, NSSize::new(520.0, 780.0))?[0];
-            let after_narrow = fixture
-                .pane
-                .selected_text_for_test()
-                .ok_or_else(|| "horizontal reflow cleared the selection".to_owned())?;
-            let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
-            let after_restore = fixture
-                .pane
-                .selected_text_for_test()
-                .ok_or_else(|| "restoring the window cleared the selection".to_owned())?;
-            for (stage, text) in [
-                ("vertical", after_vertical),
-                ("narrow", after_narrow),
-                ("restore", after_restore),
-            ] {
-                if text.replace('\n', "") != normalized {
+    report.run(
+        "resize shell buffer vertically: shrink, grow, restore",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "geometry");
+            let outcome = (|| {
+                let baseline = fill_shell_buffer(&fixture.pane)?;
+                let short = resize_window(&fixture, NSSize::new(900.0, 340.0))?[0];
+                let tall = resize_window(&fixture, NSSize::new(900.0, 840.0))?[0];
+                let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
+                if short.grid.0 != baseline.grid.0
+                    || tall.grid.0 != baseline.grid.0
+                    || restored.grid.0 != baseline.grid.0
+                {
                     return Err(format!(
-                        "{stage} resize moved the selection onto different text: {text:?}"
+                        "a height-only resize changed columns: {:?} → {:?} → {:?} → {:?}",
+                        baseline.grid, short.grid, tall.grid, restored.grid
                     ));
                 }
-            }
-            if vertical.grid.0 != baseline.grid.0
-                || narrow.grid.0 >= vertical.grid.0
-                || restored.grid != baseline.grid
-            {
-                return Err(format!(
-                    "selection scenario did not exercise both axes: {:?} → {:?} → {:?} → {:?}",
-                    baseline.grid, vertical.grid, narrow.grid, restored.grid
-                ));
-            }
-            Ok(format!(
-                "{} selected characters survived grids {:?} → {:?} → {:?} → {:?}",
-                normalized.chars().count(),
-                baseline.grid,
-                vertical.grid,
-                narrow.grid,
-                restored.grid
-            ))
-        })();
-        fixture.close();
-        outcome
-    });
+                if !(short.grid.1 < baseline.grid.1
+                    && tall.grid.1 > baseline.grid.1
+                    && restored.grid == baseline.grid)
+                {
+                    return Err(format!(
+                        "rows did not shrink/grow/restore: {:?} → {:?} → {:?} → {:?}",
+                        baseline.grid, short.grid, tall.grid, restored.grid
+                    ));
+                }
+                if [short, tall, restored]
+                    .iter()
+                    .any(|state| state.scrollback <= usize::from(state.grid.1))
+                {
+                    return Err("the full shell buffer disappeared during a vertical resize".into());
+                }
+                Ok(format!(
+                    "grid {:?} → {:?} → {:?} → {:?}; history stayed full",
+                    baseline.grid, short.grid, tall.grid, restored.grid
+                ))
+            })();
+            fixture.close();
+            outcome
+        },
+    );
+
+    report.run(
+        "resize shell buffer horizontally: narrow, widen, restore",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "geometry");
+            let outcome = (|| {
+                let baseline = fill_shell_buffer(&fixture.pane)?;
+                let narrow = resize_window(&fixture, NSSize::new(520.0, 600.0))?[0];
+                let wide = resize_window(&fixture, NSSize::new(1260.0, 600.0))?[0];
+                let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
+                if !(narrow.grid.0 < baseline.grid.0
+                    && wide.grid.0 > baseline.grid.0
+                    && restored.grid == baseline.grid)
+                {
+                    return Err(format!(
+                        "columns did not narrow/widen/restore: {:?} → {:?} → {:?} → {:?}",
+                        baseline.grid, narrow.grid, wide.grid, restored.grid
+                    ));
+                }
+                if narrow.grid.1 != baseline.grid.1
+                    || wide.grid.1 != baseline.grid.1
+                    || restored.grid.1 != baseline.grid.1
+                {
+                    return Err(format!(
+                        "a width-only resize changed rows: {:?} → {:?} → {:?} → {:?}",
+                        baseline.grid, narrow.grid, wide.grid, restored.grid
+                    ));
+                }
+                if [narrow, wide, restored]
+                    .iter()
+                    .any(|state| state.scrollback <= usize::from(state.grid.1))
+                {
+                    return Err("the full shell buffer disappeared during reflow".into());
+                }
+                Ok(format!(
+                    "grid {:?} → {:?} → {:?} → {:?}; layer, renderer and PTY agreed",
+                    baseline.grid, narrow.grid, wide.grid, restored.grid
+                ))
+            })();
+            fixture.close();
+            outcome
+        },
+    );
+
+    report.run(
+        "resize a full shell buffer with an active selection",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "geometry-selection");
+            let outcome = (|| {
+                let baseline = fill_shell_buffer(&fixture.pane)?;
+                let row = baseline.grid.1 / 2;
+                let selected = fixture
+                    .pane
+                    .select_line_for_test(row)
+                    .ok_or_else(|| format!("row {row} had no text to select"))?;
+                let normalized = selected.replace('\n', "");
+                if !normalized.starts_with("resize-buffer-") {
+                    return Err(format!("the selected fixture row was {selected:?}"));
+                }
+
+                let vertical = resize_window(&fixture, NSSize::new(900.0, 780.0))?[0];
+                let after_vertical = fixture
+                    .pane
+                    .selected_text_for_test()
+                    .ok_or_else(|| "vertical resize cleared the selection".to_owned())?;
+                let narrow = resize_window(&fixture, NSSize::new(520.0, 780.0))?[0];
+                let after_narrow = fixture
+                    .pane
+                    .selected_text_for_test()
+                    .ok_or_else(|| "horizontal reflow cleared the selection".to_owned())?;
+                let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
+                let after_restore = fixture
+                    .pane
+                    .selected_text_for_test()
+                    .ok_or_else(|| "restoring the window cleared the selection".to_owned())?;
+                for (stage, text) in [
+                    ("vertical", after_vertical),
+                    ("narrow", after_narrow),
+                    ("restore", after_restore),
+                ] {
+                    if text.replace('\n', "") != normalized {
+                        return Err(format!(
+                            "{stage} resize moved the selection onto different text: {text:?}"
+                        ));
+                    }
+                }
+                if vertical.grid.0 != baseline.grid.0
+                    || narrow.grid.0 >= vertical.grid.0
+                    || restored.grid != baseline.grid
+                {
+                    return Err(format!(
+                        "selection scenario did not exercise both axes: {:?} → {:?} → {:?} → {:?}",
+                        baseline.grid, vertical.grid, narrow.grid, restored.grid
+                    ));
+                }
+                Ok(format!(
+                    "{} selected characters survived grids {:?} → {:?} → {:?} → {:?}",
+                    normalized.chars().count(),
+                    baseline.grid,
+                    vertical.grid,
+                    narrow.grid,
+                    restored.grid
+                ))
+            })();
+            fixture.close();
+            outcome
+        },
+    );
 
     report.run("resize shell while scrolled back", || {
         let fixture = Fixture::new(mtm, ctx, "geometry");
@@ -1206,90 +1379,94 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
         outcome
     });
 
-    report.run("scroll after axis resizes moves content, not the viewport edge", || {
-        let fixture = Fixture::new(mtm, ctx, "geometry-scroll-after-resize");
-        let outcome = (|| {
-            fill_shell_buffer(&fixture.pane)?;
-            // Exercise the sparse-screen geometry without ED 3. A real `clear` emits E3
-            // for metalterm and correctly deletes scrollback; this probe deliberately
-            // keeps the transcript while ED 2 disconnects the sparse live screen from it,
-            // leaving the bottom-anchor gap where the clip used to travel over text.
-            insert_text(
-                &fixture.pane,
-                "printf '\\033[2J\\033[HSPARSE-CODEX-VIEW\\r\\n'\r",
-            );
-            if !wait_until(3.0, || {
-                let state = fixture.pane.resize_snapshot();
-                state.scrollback > usize::from(state.grid.1) * 2
-                    && state.anchor_blank_pixels > state.cell_height_pixels * 2.0
-            }) {
-                return Err(format!(
-                    "ED 2 did not produce the sparse Codex viewport shape: {}",
-                    describe_resize(fixture.pane.resize_snapshot())
-                ));
-            }
-
-            let check_scroll = |stage: &str, pane: &TerminalView| -> Result<f64, String> {
-                let mut before = pane.resize_snapshot();
-                if before.anchor_blank_pixels <= before.cell_height_pixels * 2.0 {
+    report.run(
+        "scroll after axis resizes moves content, not the viewport edge",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "geometry-scroll-after-resize");
+            let outcome = (|| {
+                fill_shell_buffer(&fixture.pane)?;
+                // Exercise the sparse-screen geometry without ED 3. A real `clear` emits E3
+                // for metalterm and correctly deletes scrollback; this probe deliberately
+                // keeps the transcript while ED 2 disconnects the sparse live screen from it,
+                // leaving the bottom-anchor gap where the clip used to travel over text.
+                insert_text(
+                    &fixture.pane,
+                    "printf '\\033[2J\\033[HSPARSE-CODEX-VIEW\\r\\n'\r",
+                );
+                if !wait_until(3.0, || {
+                    let state = fixture.pane.resize_snapshot();
+                    state.scrollback > usize::from(state.grid.1) * 2
+                        && state.anchor_blank_pixels > state.cell_height_pixels * 2.0
+                }) {
                     return Err(format!(
-                        "{stage}: resize lost the sparse anchor gap: {}",
-                        describe_resize(before)
+                        "ED 2 did not produce the sparse Codex viewport shape: {}",
+                        describe_resize(fixture.pane.resize_snapshot())
                     ));
                 }
-                let clip = before.feed_clip_pixels;
-                let mut travelled = 0.0;
-                const STEP: f64 = 0.25;
-                for direction in [STEP, -STEP] {
-                    for index in 0..16 {
-                        if !pane.scroll_history_for_test(direction) {
-                            return Err(format!(
-                                "{stage}: scroll {direction:+.2} stopped at step {index}: {}",
-                                describe_resize(pane.resize_snapshot())
-                            ));
-                        }
-                        let after = pane.resize_snapshot();
-                        let gesture = after.scroll_position - before.scroll_position;
-                        let picture = after.content_origin_pixels - before.content_origin_pixels;
-                        let expected = direction * after.cell_height_pixels;
-                        if (gesture - direction).abs() > 0.01
-                            || (picture - expected).abs() > 1.0
-                        {
-                            return Err(format!(
-                                "{stage}: requested {direction:+.2} rows, gesture moved \
+
+                let check_scroll = |stage: &str, pane: &TerminalView| -> Result<f64, String> {
+                    let mut before = pane.resize_snapshot();
+                    if before.anchor_blank_pixels <= before.cell_height_pixels * 2.0 {
+                        return Err(format!(
+                            "{stage}: resize lost the sparse anchor gap: {}",
+                            describe_resize(before)
+                        ));
+                    }
+                    let clip = before.feed_clip_pixels;
+                    let mut travelled = 0.0;
+                    const STEP: f64 = 0.25;
+                    for direction in [STEP, -STEP] {
+                        for index in 0..16 {
+                            if !pane.scroll_history_for_test(direction) {
+                                return Err(format!(
+                                    "{stage}: scroll {direction:+.2} stopped at step {index}: {}",
+                                    describe_resize(pane.resize_snapshot())
+                                ));
+                            }
+                            let after = pane.resize_snapshot();
+                            let gesture = after.scroll_position - before.scroll_position;
+                            let picture =
+                                after.content_origin_pixels - before.content_origin_pixels;
+                            let expected = direction * after.cell_height_pixels;
+                            if (gesture - direction).abs() > 0.01
+                                || (picture - expected).abs() > 1.0
+                            {
+                                return Err(format!(
+                                    "{stage}: requested {direction:+.2} rows, gesture moved \
                                  {gesture:+.2}, content moved {picture:.1}px (expected \
                                  {expected:.1}); the clip is moving over stationary content"
-                            ));
+                                ));
+                            }
+                            if after.feed_clip_pixels != clip {
+                                return Err(format!(
+                                    "{stage}: feed clip moved {:?} → {:?} during scroll",
+                                    clip, after.feed_clip_pixels
+                                ));
+                            }
+                            if direction > 0.0 {
+                                travelled += picture;
+                            }
+                            before = after;
                         }
-                        if after.feed_clip_pixels != clip {
-                            return Err(format!(
-                                "{stage}: feed clip moved {:?} → {:?} during scroll",
-                                clip, after.feed_clip_pixels
-                            ));
-                        }
-                        if direction > 0.0 {
-                            travelled += picture;
-                        }
-                        before = after;
                     }
-                }
-                Ok(travelled)
-            };
+                    Ok(travelled)
+                };
 
-            resize_window(&fixture, NSSize::new(560.0, 760.0))?;
-            let narrow_tall = check_scroll("narrow+tall", &fixture.pane)?;
+                resize_window(&fixture, NSSize::new(560.0, 760.0))?;
+                let narrow_tall = check_scroll("narrow+tall", &fixture.pane)?;
 
-            resize_window(&fixture, NSSize::new(1040.0, 390.0))?;
-            let wide_short = check_scroll("wide+short", &fixture.pane)?;
-            Ok(format!(
-                "16 quarter-row steps each way moved content {:.0}px after narrow/tall \
+                resize_window(&fixture, NSSize::new(1040.0, 390.0))?;
+                let wide_short = check_scroll("wide+short", &fixture.pane)?;
+                Ok(format!(
+                    "16 quarter-row steps each way moved content {:.0}px after narrow/tall \
                  and {:.0}px after wide/short resize; clip stayed fixed",
-                narrow_tall, wide_short
-            ))
-        })();
-        fixture.close();
-        outcome
-    });
+                    narrow_tall, wide_short
+                ))
+            })();
+            fixture.close();
+            outcome
+        },
+    );
 
     report.run("rapid live resize over odd widths and heights", || {
         let fixture = Fixture::new(mtm, ctx, "geometry");
@@ -1331,7 +1508,10 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
             grids.dedup();
             let after = settled_resize(&fixture.pane)?;
             if grids.len() < 6 {
-                return Err(format!("the drag reached only {} distinct grids: {grids:?}", grids.len()));
+                return Err(format!(
+                    "the drag reached only {} distinct grids: {grids:?}",
+                    grids.len()
+                ));
             }
             if after.display_ticks <= baseline.display_ticks {
                 return Err(format!(
@@ -1342,7 +1522,9 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
             }
             Ok(format!(
                 "{} distinct grids; display link resumed at frames {}/{}",
-                grids.len(), after.submitted_frames, after.display_ticks
+                grids.len(),
+                after.submitted_frames,
+                after.display_ticks
             ))
         })();
         fixture.close();
@@ -1357,7 +1539,10 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
             };
             pump(0.4);
             if fixture.panes().len() != 2 {
-                return Err(format!("the split produced {} panes", fixture.panes().len()));
+                return Err(format!(
+                    "the split produced {} panes",
+                    fixture.panes().len()
+                ));
             }
             let baseline = resize_window(&fixture, NSSize::new(900.0, 600.0))?;
             fill_shell_buffer(&fixture.pane)?;
@@ -1365,8 +1550,13 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
             let short = resize_window(&fixture, NSSize::new(640.0, 390.0))?;
             let large = resize_window(&fixture, NSSize::new(1180.0, 790.0))?;
             let odd = resize_window(&fixture, NSSize::new(733.0, 517.0))?;
-            if [baseline.len(), narrow.len(), short.len(), large.len(), odd.len()]
-                != [2, 2, 2, 2, 2]
+            if [
+                baseline.len(),
+                narrow.len(),
+                short.len(),
+                large.len(),
+                odd.len(),
+            ] != [2, 2, 2, 2, 2]
             {
                 return Err("a pane disappeared during split resize".into());
             }

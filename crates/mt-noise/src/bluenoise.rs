@@ -149,6 +149,9 @@ mod tests {
                 worst = worst.max(n);
             }
         }
-        assert!(worst <= 2, "a 3x3 window holds {worst} of the darkest decile");
+        assert!(
+            worst <= 2,
+            "a 3x3 window holds {worst} of the darkest decile"
+        );
     }
 }

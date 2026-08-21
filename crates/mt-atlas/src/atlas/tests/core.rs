@@ -18,8 +18,12 @@ fn atlas() -> Atlas {
 fn a_third_combining_mark_reaches_the_atlas() {
     let mut atlas = atlas();
     let two = atlas.index_for_cluster('e', &['\u{0300}', '\u{0301}'], Style::Regular, 0);
-    let three =
-        atlas.index_for_cluster('e', &['\u{0300}', '\u{0301}', '\u{0302}'], Style::Regular, 0);
+    let three = atlas.index_for_cluster(
+        'e',
+        &['\u{0300}', '\u{0301}', '\u{0302}'],
+        Style::Regular,
+        0,
+    );
     assert_ne!(two, BLANK_INDEX, "base plus two marks drew nothing");
     assert_ne!(three, BLANK_INDEX, "base plus three marks drew nothing");
     assert_ne!(
@@ -91,7 +95,11 @@ fn box_characters_are_rasterized_once_and_kept_apart() {
     assert_ne!(vertical, horizontal);
     assert_eq!(atlas.rasterized(), before + 2);
     assert_eq!(atlas.index_for('│', Style::Regular, 0), vertical);
-    assert_eq!(atlas.rasterized(), before + 2, "the second ask re-rasterized");
+    assert_eq!(
+        atlas.rasterized(),
+        before + 2,
+        "the second ask re-rasterized"
+    );
 }
 
 /// A second size class draws its own bitmaps. Without `set` in the key the 10 pt UI
@@ -193,7 +201,11 @@ fn a_second_face_set_memoizes_like_the_first() {
     let second = atlas.index_for_in(ui, 'M', Style::Regular, 0);
 
     assert_eq!(first, second);
-    assert_eq!(before, atlas.rasterized(), "the second ask rasterized again");
+    assert_eq!(
+        before,
+        atlas.rasterized(),
+        "the second ask rasterized again"
+    );
 }
 
 /// The size class is free: `font` + `glyph` + `bucket` is 5 bytes in a struct that
@@ -216,22 +228,35 @@ fn a_glyph_is_rasterized_once_and_then_cached() {
     let first = a.index_for('M', Style::Regular, 0);
     assert_ne!(first, BLANK_INDEX);
     assert_eq!(a.rasterized(), 1);
-    assert_eq!(a.index_for('M', Style::Regular, 0), first, "second lookup must hit the cache");
+    assert_eq!(
+        a.index_for('M', Style::Regular, 0),
+        first,
+        "second lookup must hit the cache"
+    );
     assert_eq!(a.rasterized(), 1, "second lookup rasterized again");
 }
 
 #[test]
 fn each_subpixel_bucket_gets_its_own_entry() {
     let mut a = atlas();
-    let indices: Vec<u32> = (0..SUBPIXEL_BUCKETS).map(|b| a.index_for('M', Style::Regular, b)).collect();
+    let indices: Vec<u32> = (0..SUBPIXEL_BUCKETS)
+        .map(|b| a.index_for('M', Style::Regular, b))
+        .collect();
     let unique: std::collections::HashSet<_> = indices.iter().collect();
-    assert_eq!(unique.len(), SUBPIXEL_BUCKETS as usize, "buckets share an entry");
+    assert_eq!(
+        unique.len(),
+        SUBPIXEL_BUCKETS as usize,
+        "buckets share an entry"
+    );
 }
 
 #[test]
 fn buckets_wrap_rather_than_panicking() {
     let mut a = atlas();
-    assert_eq!(a.index_for('M', Style::Regular, 0), a.index_for('M', Style::Regular, SUBPIXEL_BUCKETS));
+    assert_eq!(
+        a.index_for('M', Style::Regular, 0),
+        a.index_for('M', Style::Regular, SUBPIXEL_BUCKETS)
+    );
 }
 
 /// A full atlas used to be permanent: the miss was cached as a blank, so every
@@ -392,7 +417,10 @@ fn uv_rectangles_stay_inside_the_atlas() {
     let mut a = atlas();
     a.warm(('!'..='~').collect::<Vec<_>>());
     for (i, e) in a.entries().iter().enumerate().skip(1) {
-        assert!(e.uv[0] >= 0.0 && e.uv[1] >= 0.0, "entry {i} has negative uv");
+        assert!(
+            e.uv[0] >= 0.0 && e.uv[1] >= 0.0,
+            "entry {i} has negative uv"
+        );
         assert!(
             e.uv[0] + e.uv_size[0] <= 1.0 && e.uv[1] + e.uv_size[1] <= 1.0,
             "entry {i} uv runs past the atlas edge"
@@ -404,7 +432,11 @@ fn uv_rectangles_stay_inside_the_atlas() {
 fn warming_printable_ascii_stays_well_inside_the_atlas() {
     let mut a = atlas();
     a.warm((' '..='~').collect::<Vec<_>>());
-    assert_eq!(a.pack_failures(), 0, "ASCII should never fill a 4096² atlas");
+    assert_eq!(
+        a.pack_failures(),
+        0,
+        "ASCII should never fill a 4096² atlas"
+    );
     assert!(
         a.occupancy() < 0.05,
         "ASCII at three buckets used {:.1}% of the atlas",

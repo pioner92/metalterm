@@ -146,7 +146,10 @@ impl Screen {
         if id == NO_LINK {
             return None;
         }
-        let first = ids[..at].iter().rposition(|&other| other != id).map_or(0, |i| i + 1);
+        let first = ids[..at]
+            .iter()
+            .rposition(|&other| other != id)
+            .map_or(0, |i| i + 1);
         let last = ids[at..]
             .iter()
             .position(|&other| other != id)
@@ -395,7 +398,11 @@ impl Screen {
             return;
         };
         let bg = self.cells[partner_index].bg;
-        self.replace_cell(partner_index, row, Cell::erased(self.default_fg, Blank::bg(bg)));
+        self.replace_cell(
+            partner_index,
+            row,
+            Cell::erased(self.default_fg, Blank::bg(bg)),
+        );
         self.birth[partner_index] = 0;
         self.clear_side(partner_index);
     }
@@ -434,14 +441,18 @@ impl Screen {
                 self.note_deletion(col, row, false);
             }
 
-            self.replace_cell(i, row, Cell {
-                ch,
-                fg,
-                bg,
-                flags: morph,
-                ext: 0,
-                written: true,
-            });
+            self.replace_cell(
+                i,
+                row,
+                Cell {
+                    ch,
+                    fg,
+                    bg,
+                    flags: morph,
+                    ext: 0,
+                    written: true,
+                },
+            );
             self.birth[i] = now_ms;
             self.note_rewrite(i, morph);
         }
@@ -508,14 +519,18 @@ impl Screen {
         if ch == ' ' && attrs & flags::WIDE_TRAIL == 0 {
             self.note_deletion(col, row, false);
         }
-        self.replace_cell(i, row, Cell {
-            ch,
-            fg,
-            bg,
-            flags: morph | attrs,
-            ext,
-            written: true,
-        });
+        self.replace_cell(
+            i,
+            row,
+            Cell {
+                ch,
+                fg,
+                bg,
+                flags: morph | attrs,
+                ext,
+                written: true,
+            },
+        );
         self.birth[i] = now_ms;
         self.clear_side(i);
         self.note_rewrite(i, morph);
@@ -582,14 +597,18 @@ impl Screen {
             if ch == ' ' {
                 self.note_deletion(column, row, false);
             }
-            self.replace_cell(i, row, Cell {
-                ch,
-                fg,
-                bg,
-                flags: morph | attrs,
-                ext,
-                written: true,
-            });
+            self.replace_cell(
+                i,
+                row,
+                Cell {
+                    ch,
+                    fg,
+                    bg,
+                    flags: morph | attrs,
+                    ext,
+                    written: true,
+                },
+            );
             self.birth[i] = now_ms;
             // `clear_side`, not the two stores open-coded: this function's whole contract
             // is that it is `put_ext` cell for cell, and a second copy of that logic is
@@ -646,7 +665,14 @@ impl Screen {
         self.erase_cells(row, from_col, to_col, blank);
     }
 
-    fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank, decay: bool) {
+    fn erase_cells_inner(
+        &mut self,
+        row: u16,
+        from_col: u16,
+        to_col: u16,
+        blank: Blank,
+        decay: bool,
+    ) {
         if row >= self.rows {
             return;
         }

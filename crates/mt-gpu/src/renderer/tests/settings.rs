@@ -137,7 +137,10 @@ fn a_theme_flip_reports_the_colour_scheme_only_to_a_program_that_asked() {
         .find(|t| !t.is_dark())
         .copied()
         .expect("a light palette");
-    assert!(dark.is_dark() && !light.is_dark(), "the two poles must actually differ");
+    assert!(
+        dark.is_dark() && !light.is_dark(),
+        "the two poles must actually differ"
+    );
 
     // The control: `reported_color_scheme` stays `None` while no program has asked,
     // however many times the palette moves.
@@ -150,11 +153,20 @@ fn a_theme_flip_reports_the_colour_scheme_only_to_a_program_that_asked() {
 
     // The program asks.
     let mut clock = 1.0;
-    renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?2031h");
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .feed_bytes(b"\x1b[?2031h");
     clock += 1.0;
     renderer.poll_session(clock);
     assert!(
-        renderer.session.as_ref().unwrap().color_scheme_report().is_some(),
+        renderer
+            .session
+            .as_ref()
+            .unwrap()
+            .color_scheme_report()
+            .is_some(),
         "the mode did not reach the model — the rest of this test would measure nothing"
     );
 
@@ -237,7 +249,10 @@ fn a_reshape_pushes_the_cell_metrics_and_reports_in_band_when_asked() {
     // **The push.** The metrics must be the layout's, and they must be non-zero — a
     // test that only asserted equality would pass against two zeros.
     let expected = (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16);
-    assert!(expected.0 > 0 && expected.1 > 0, "the layout has no cell size to push");
+    assert!(
+        expected.0 > 0 && expected.1 > 0,
+        "the layout has no cell size to push"
+    );
     assert_eq!(
         renderer.session.as_ref().unwrap().cell_size(),
         expected,
@@ -250,7 +265,10 @@ fn a_reshape_pushes_the_cell_metrics_and_reports_in_band_when_asked() {
     // passed a test written that way. A font size is the change that moves it.
     renderer.set_font_size(20.0);
     let after = (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16);
-    assert_ne!(after, expected, "the font change did not move the cell — no delta to measure");
+    assert_ne!(
+        after, expected,
+        "the font change did not move the cell — no delta to measure"
+    );
     assert_eq!(
         renderer.session.as_ref().unwrap().cell_size(),
         after,
@@ -270,22 +288,35 @@ fn a_reshape_pushes_the_cell_metrics_and_reports_in_band_when_asked() {
     );
 
     let mut clock = 1.0;
-    renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?2048h");
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .feed_bytes(b"\x1b[?2048h");
     clock += 1.0;
     renderer.poll_session(clock);
     assert!(
-        renderer.session.as_ref().unwrap().wants_in_band_size_reports(),
+        renderer
+            .session
+            .as_ref()
+            .unwrap()
+            .wants_in_band_size_reports(),
         "the mode did not reach the model — the rest of this test would measure nothing"
     );
 
     renderer.resize(760.0, 520.0, 2.0);
-    let reported = renderer.reported_in_band_size.expect("a reshape must report in band");
+    let reported = renderer
+        .reported_in_band_size
+        .expect("a reshape must report in band");
     assert_eq!(
         reported,
         renderer.session.as_ref().unwrap().in_band_size(),
         "the reported geometry is not the one the model would describe"
     );
-    assert!(reported.2 > 0 && reported.3 > 0, "the report carried no pixels");
+    assert!(
+        reported.2 > 0 && reported.3 > 0,
+        "the report carried no pixels"
+    );
 
     // The dedup: a reshape that lands on the same geometry is not a resize to narrate.
     renderer.resize(760.0, 520.0, 2.0);
@@ -477,10 +508,10 @@ fn a_bel_rings_once_and_only_while_the_row_is_on() {
         renderer.poll_session(clock);
     };
     let mut set = |renderer: &mut Renderer, chip: &str| {
-        renderer
-            .settings
-            .borrow_mut()
-            .set(mt_core::Field::Bell, &mt_core::Value::Text(String::from(chip)));
+        renderer.settings.borrow_mut().set(
+            mt_core::Field::Bell,
+            &mt_core::Value::Text(String::from(chip)),
+        );
         renderer.adopt_all_settings();
     };
 
@@ -548,10 +579,10 @@ fn a_visual_ring_puts_one_stroked_quad_on_the_window_and_takes_it_off_again() {
         return;
     };
     renderer.session = Some(session);
-    renderer
-        .settings
-        .borrow_mut()
-        .set(mt_core::Field::Bell, &mt_core::Value::Text(String::from("visual")));
+    renderer.settings.borrow_mut().set(
+        mt_core::Field::Bell,
+        &mt_core::Value::Text(String::from("visual")),
+    );
     renderer.adopt_all_settings();
     assert_eq!(renderer.bell_mode(), BellMode::Visual);
 
@@ -618,7 +649,10 @@ fn the_visual_bells_flash_ramps_down_and_then_stops_existing() {
         (half - 0.55 * 0.25).abs() < 1e-9,
         "the tail is not quadratic: {half}"
     );
-    assert!(half < 0.55 / 2.0, "a linear ramp would sit at or above half");
+    assert!(
+        half < 0.55 / 2.0,
+        "a linear ramp would sit at or above half"
+    );
     // Monotone down over the whole life, or it is a pulse and not a decay.
     let mut previous = f64::INFINITY;
     for step in 0..20 {
@@ -676,7 +710,10 @@ fn the_opacity_row_reaches_the_clear_the_window_is_painted_with() {
     set(&mut renderer, 0.7);
     assert_eq!(renderer.window_opacity(), 0.7);
     let clear = renderer.clear_color_rgba();
-    assert!((clear[3] - 0.7).abs() < 1e-12, "the alpha did not reach the clear");
+    assert!(
+        (clear[3] - 0.7).abs() < 1e-12,
+        "the alpha did not reach the clear"
+    );
     for (channel, raw) in clear[..3].iter().zip(untouched[..3].iter()) {
         assert!(
             (channel - raw * 0.7).abs() < 1e-12,
@@ -723,10 +760,10 @@ fn the_close_on_exit_row_reaches_the_value_a_dead_child_is_judged_by() {
         "the shipped default is what the build did before the row existed"
     );
     for wanted in [false, true, false] {
-        renderer
-            .settings
-            .borrow_mut()
-            .set(mt_core::Field::WindowCloseOnExit, &mt_core::Value::Bool(wanted));
+        renderer.settings.borrow_mut().set(
+            mt_core::Field::WindowCloseOnExit,
+            &mt_core::Value::Bool(wanted),
+        );
         // The path a broadcast from the settings window and a `$EDITOR` reload both
         // take. Nothing else is allowed to be what carries the value.
         renderer.adopt_all_settings();
@@ -1023,7 +1060,10 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
         renderer.scroll.placement(renderer.layout.cell_h).lines + fill
     );
     renderer.sync_scroll_to_view();
-    assert_eq!(renderer.session.as_ref().unwrap().view_offset(), model_offset);
+    assert_eq!(
+        renderer.session.as_ref().unwrap().view_offset(),
+        model_offset
+    );
     assert!(
         (renderer.scroll.position().fract() - fractional).abs() < 1e-9,
         "sync double-counted sparse fill or discarded the sub-line remainder"
@@ -1037,8 +1077,14 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
             .feed_bytes(b"\x1b[?1049h");
         renderer.poll_session(1.0 + f64::from(cycle) * 0.1);
         assert!(renderer.alt_screen());
-        assert!(renderer.scroll.is_at_bottom(), "primary scroll leaked into alt");
-        assert_eq!(renderer.layout.chrome_bottom, 0.0, "alt kept primary bottom chrome");
+        assert!(
+            renderer.scroll.is_at_bottom(),
+            "primary scroll leaked into alt"
+        );
+        assert_eq!(
+            renderer.layout.chrome_bottom, 0.0,
+            "alt kept primary bottom chrome"
+        );
 
         renderer
             .session
@@ -1051,8 +1097,8 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
             (renderer.scroll.position().fract() - fractional).abs() < 1e-9,
             "alternate-screen cycle {cycle} accumulated fractional drift"
         );
-        let expected = renderer.scroll.placement(renderer.layout.cell_h).lines
-            + renderer.anchor_gap().1;
+        let expected =
+            renderer.scroll.placement(renderer.layout.cell_h).lines + renderer.anchor_gap().1;
         assert_eq!(
             renderer.session.as_ref().unwrap().view_offset(),
             expected,
@@ -1211,17 +1257,26 @@ fn settle_row_rebuild_does_not_grow_the_scratch_buffer_across_calls() {
 /// separately guarantees a final authoritative redraw cannot leave stale copies.
 #[test]
 fn a_primary_live_drag_coalesces_child_notifications_until_mouse_up() {
-    assert!(should_resize_pty(true, false, true), "local grid is out of date");
+    assert!(
+        should_resize_pty(true, false, true),
+        "local grid is out of date"
+    );
     assert!(
         !should_resize_pty(true, true, false),
         "pending child notification must not repeat a same-grid live reflow"
     );
-    assert!(should_resize_pty(false, true, false), "mouse-up unbounded pass");
+    assert!(
+        should_resize_pty(false, true, false),
+        "mouse-up unbounded pass"
+    );
     assert!(should_resize_pty(false, true, true));
 
     // The one case that sends nothing: `setFrameSize:` arrives far more often than
     // the column count moves, and each of these is an ioctl and a prompt redraw.
-    assert!(!should_resize_pty(false, false, false), "nothing changed shape");
+    assert!(
+        !should_resize_pty(false, false, false),
+        "nothing changed shape"
+    );
 
     assert!(
         !should_notify_child(true, false, true, false),
@@ -1252,4 +1307,3 @@ fn an_alternate_screen_tui_tracks_each_distinct_live_grid() {
         "mouse-up must still settle the final unbounded primary reflow"
     );
 }
-

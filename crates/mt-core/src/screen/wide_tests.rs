@@ -94,7 +94,11 @@ fn erasing_a_single_column_that_is_a_whole_pairs_lead_is_not_a_double_break() {
     s.put_wide(4, 0, '中', FG, 0, 0, 100);
     s.put(6, 0, 'z', FG, 0, 0, 100);
     s.erase_cells(0, 4, 5, Blank::NONE);
-    assert_eq!(s.cell(6, 0).unwrap().ch, 'z', "an innocent neighbour was hit");
+    assert_eq!(
+        s.cell(6, 0).unwrap().ch,
+        'z',
+        "an innocent neighbour was hit"
+    );
 }
 
 /// One line per column: the glyph, plus `W` for a lead and `T` for a continuation.
@@ -138,7 +142,11 @@ fn inserting_on_the_continuation_of_a_pair_retires_the_whole_pair() {
         None,
         "the continuation must not ride the shift away from its lead"
     );
-    assert_eq!(s.cell(3, 0).unwrap().ch, 'a', "the tail still moved one column");
+    assert_eq!(
+        s.cell(3, 0).unwrap().ch,
+        'a',
+        "the tail still moved one column"
+    );
 }
 
 /// The other half of the split: the pair whose continuation is pushed off the right
@@ -157,7 +165,11 @@ fn inserting_retires_a_lead_whose_continuation_is_pushed_off_the_edge() {
     dump(&s, 0, "insert at edge   after ");
 
     assert_eq!(s.cell(0, 0), None, "the opened column is blank");
-    assert_eq!(s.cell(4, 0).unwrap().ch, 'd', "the narrow tail still shifted");
+    assert_eq!(
+        s.cell(4, 0).unwrap().ch,
+        'd',
+        "the narrow tail still shifted"
+    );
     assert_eq!(
         s.cell(5, 0),
         None,
@@ -189,11 +201,18 @@ fn retiring_the_edge_pair_ends_the_logical_line_as_both_witnesses_do() {
     }
     s.put_wide(4, 0, '中', FG, 0, 0, 100);
     s.set_wrapped(0, true);
-    assert!(s.is_wrapped(0), "the fixture must start wrapped, or the shift witnesses nothing");
+    assert!(
+        s.is_wrapped(0),
+        "the fixture must start wrapped, or the shift witnesses nothing"
+    );
 
     s.insert_cells(0, 0, 1, Blank::NONE);
 
-    assert_eq!(s.cell(5, 0), None, "the retired lead left the last column blank");
+    assert_eq!(
+        s.cell(5, 0),
+        None,
+        "the retired lead left the last column blank"
+    );
     assert!(
         !s.is_wrapped(0),
         "R2x-02: a shift that leaves the last column blank ends the line here too"
@@ -213,7 +232,11 @@ fn inserting_at_the_lead_of_a_pair_shifts_it_intact() {
 
         let lead = s.cell(2 + n, 0).expect("the pair moved as a unit");
         assert_eq!(lead.ch, '中', "n = {n}");
-        assert_ne!(lead.flags & flags::WIDE, 0, "the lead lost its flag, n = {n}");
+        assert_ne!(
+            lead.flags & flags::WIDE,
+            0,
+            "the lead lost its flag, n = {n}"
+        );
         assert_ne!(
             s.cell(3 + n, 0).expect("continuation").flags & flags::WIDE_TRAIL,
             0,

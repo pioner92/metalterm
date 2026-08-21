@@ -111,7 +111,11 @@ const SHADOW_ALPHA_SCRIMMED: f64 = 0.5;
 pub fn panel(kit: &mut Kit, rect: Rect, radius_pt: f64, opacity: f64, scale: f64, scrimmed: bool) {
     let theme = *kit.theme();
     let radius = radius_pt * scale;
-    let shadow_alpha = if scrimmed { SHADOW_ALPHA_SCRIMMED } else { SHADOW_ALPHA };
+    let shadow_alpha = if scrimmed {
+        SHADOW_ALPHA_SCRIMMED
+    } else {
+        SHADOW_ALPHA
+    };
 
     // CSS shadow semantics: shrink the box by `spread` on every side (negative spread
     // shrinks), then offset it. `spread` is negative here, so `rect.? - spread` grows
@@ -171,13 +175,21 @@ pub fn chip(
     opacity: f64,
 ) -> Rect {
     let (pad_x, pad_y, radius) = if dense {
-        (CHIP_PAD_X_DENSE_PT, CHIP_PAD_Y_DENSE_PT, CHIP_RADIUS_DENSE_PT)
+        (
+            CHIP_PAD_X_DENSE_PT,
+            CHIP_PAD_Y_DENSE_PT,
+            CHIP_RADIUS_DENSE_PT,
+        )
     } else {
         (CHIP_PAD_X_PT, CHIP_PAD_Y_PT, CHIP_RADIUS_PT)
     };
     // The active chip is set in Medium, so its box is measured in Medium too — a chip
     // that changed width when it was picked would shuffle the whole row.
-    let weight = if active { WEIGHT_MEDIUM } else { WEIGHT_REGULAR };
+    let weight = if active {
+        WEIGHT_MEDIUM
+    } else {
+        WEIGHT_REGULAR
+    };
     let label_w = kit.text_width(label, VALUE_PT, weight);
     let (baseline, line) = kit.text_metrics(VALUE_PT, weight);
     let rect = Rect {

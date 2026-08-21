@@ -365,7 +365,11 @@ fn tally_bespoke(line: &str, c: &mut Counts) {
     if f.len() != 3 || !f[0].ends_with(" passed") || !f[2].ends_with(" skipped") {
         return;
     }
-    let num = |s: &str| s.split_whitespace().next().and_then(|n| n.parse::<u32>().ok());
+    let num = |s: &str| {
+        s.split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+    };
     if let (Some(p), Some(fl), Some(s)) = (num(f[0]), num(f[1]), num(f[2])) {
         c.bespoke_passed += p;
         c.bespoke_failed += fl;
@@ -429,7 +433,13 @@ fn run(step: &Step) -> Result<Outcome, String> {
         }
     }
     skips.sort_by(|a, b| b.2.cmp(&a.2));
-    Ok(Outcome { name: step.name, code, counts, skips, log })
+    Ok(Outcome {
+        name: step.name,
+        code,
+        counts,
+        skips,
+        log,
+    })
 }
 
 /// `Ok(false)` — a clean run, exit 0. `Ok(true)` — PARTIAL, exit 2 (§ `main.rs`). `Err` —
@@ -500,7 +510,9 @@ pub fn gate(args: &[String]) -> Result<bool, String> {
             })
             .collect();
         println!("gate: waiving {}", list.join(", "));
-        println!("      a waived run cannot report PASSED; the verdict is PARTIAL and names what did not run.");
+        println!(
+            "      a waived run cannot report PASSED; the verdict is PARTIAL and names what did not run."
+        );
     }
 
     let mut outcomes = Vec::new();
@@ -547,7 +559,11 @@ fn report(
     // did not execute.
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let plain: String = strip_ansi(&summary);
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+        {
             let _ = writeln!(f, "```\n{plain}\n```");
         }
     }
@@ -620,7 +636,11 @@ fn compose(
         }
         let _ = writeln!(summary, "\n  {} — what did not run:", o.name);
         for (cap, reason, n) in &o.skips {
-            let mark = if is_waived(waived, o.name, *cap) { "waived " } else { "NOT RUN" };
+            let mark = if is_waived(waived, o.name, *cap) {
+                "waived "
+            } else {
+                "NOT RUN"
+            };
             let _ = writeln!(summary, "    {mark} {:>4}×  [{}] {reason}", n, cap.name());
         }
         if o.counts.bespoke_skipped > 0 {
@@ -663,7 +683,9 @@ fn compose(
             "\x1b[31mgate: INCOMPLETE — tests did not run, and nothing declared that they would not\x1b[0m ({scope})"
         )
     } else if any_waived {
-        format!("\x1b[33mgate: PARTIAL — everything that ran, passed; the lines above did not run\x1b[0m ({scope})")
+        format!(
+            "\x1b[33mgate: PARTIAL — everything that ran, passed; the lines above did not run\x1b[0m ({scope})"
+        )
     } else if unselected.is_empty() {
         "\x1b[32mgate: passed — nothing skipped, every step selected\x1b[0m".to_string()
     } else {
@@ -717,13 +739,22 @@ mod tests {
             &mut out,
         );
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].1, "no Metal device or no shell", "status text leaked into the reason");
+        assert_eq!(
+            out[0].1, "no Metal device or no shell",
+            "status text leaked into the reason"
+        );
 
         // The other shape, also measured: the skip lands before any verdict, so the status
         // has no `ok` on it. Both must group under one reason or the table double-counts.
         out.clear();
-        skips_in("test context::tests::a_different_backing_scale ... no Metal device; skipping", &mut out);
-        assert_eq!(out[0].1, "no Metal device", "status text leaked into the reason");
+        skips_in(
+            "test context::tests::a_different_backing_scale ... no Metal device; skipping",
+            &mut out,
+        );
+        assert_eq!(
+            out[0].1, "no Metal device",
+            "status text leaked into the reason"
+        );
 
         out.clear();
         skips_in("no shell; skippingno fish; skipping", &mut out);
@@ -758,12 +789,22 @@ mod tests {
     fn an_absent_zig_toolchain_is_charged_to_zig_and_not_swallowed() {
         let msg = "no zig 0.15.2 toolchain for libghostty (run crates/mt-oracle/tools/ghostty-toolchain.sh --provision)";
         assert_eq!(classify(msg), Cap::Zig);
-        assert_eq!(Cap::parse("zig"), Some(Cap::Zig), "`--waive oracle:zig` must be spellable");
+        assert_eq!(
+            Cap::parse("zig"),
+            Some(Cap::Zig),
+            "`--waive oracle:zig` must be spellable"
+        );
 
         // And it must not be absorbed by a waiver written for something else — `tool` was
         // the tempting home for it and would have let `--waive tool` (git) hide it too.
-        let tool = [Waiver { step: None, cap: Cap::Tool }];
-        assert!(!is_waived(&tool, "oracle", Cap::Zig), "a `tool` waiver swallowed the toolchain skip");
+        let tool = [Waiver {
+            step: None,
+            cap: Cap::Tool,
+        }];
+        assert!(
+            !is_waived(&tool, "oracle", Cap::Zig),
+            "a `tool` waiver swallowed the toolchain skip"
+        );
     }
 
     /// `--waive model:other-shell` must not cover `render`. `no fish` is one skip in
@@ -771,13 +812,28 @@ mod tests {
     /// A bare capability waiver would absorb all five the day one of them starts firing.
     #[test]
     fn a_waiver_named_for_one_step_does_not_cover_another() {
-        let scoped = [Waiver { step: Some("model".into()), cap: Cap::OtherShell }];
+        let scoped = [Waiver {
+            step: Some("model".into()),
+            cap: Cap::OtherShell,
+        }];
         assert!(is_waived(&scoped, "model", Cap::OtherShell));
-        assert!(!is_waived(&scoped, "render", Cap::OtherShell), "the waiver leaked into render");
-        assert!(!is_waived(&scoped, "model", Cap::Gpu), "the waiver leaked to another capability");
+        assert!(
+            !is_waived(&scoped, "render", Cap::OtherShell),
+            "the waiver leaked into render"
+        );
+        assert!(
+            !is_waived(&scoped, "model", Cap::Gpu),
+            "the waiver leaked to another capability"
+        );
 
-        let global = [Waiver { step: None, cap: Cap::OtherShell }];
-        assert!(is_waived(&global, "render", Cap::OtherShell), "a bare waiver must still cover every step");
+        let global = [Waiver {
+            step: None,
+            cap: Cap::OtherShell,
+        }];
+        assert!(
+            is_waived(&global, "render", Cap::OtherShell),
+            "a bare waiver must still cover every step"
+        );
     }
 
     #[test]
@@ -788,7 +844,10 @@ mod tests {
             &mut c,
         );
         assert_eq!((c.ran, c.failed, c.ignored), (726, 0, 8));
-        tally("test result: FAILED. 489 passed; 18 failed; 0 ignored; 0 measured; 0 filtered out;", &mut c);
+        tally(
+            "test result: FAILED. 489 passed; 18 failed; 0 ignored; 0 measured; 0 filtered out;",
+            &mut c,
+        );
         assert_eq!((c.ran, c.failed), (1215, 18));
     }
 
@@ -798,17 +857,35 @@ mod tests {
     fn the_tally_reads_a_bespoke_harnesss_own_summary() {
         let mut c = Counts::default();
         tally_bespoke("47 passed, 0 failed, 15 skipped", &mut c);
-        assert_eq!((c.bespoke_passed, c.bespoke_failed, c.bespoke_skipped), (47, 0, 15));
+        assert_eq!(
+            (c.bespoke_passed, c.bespoke_failed, c.bespoke_skipped),
+            (47, 0, 15)
+        );
         tally_bespoke("something, else, entirely", &mut c);
-        assert_eq!(c.bespoke_passed, 47, "a line that is not a summary must not tally");
+        assert_eq!(
+            c.bespoke_passed, 47,
+            "a line that is not a summary must not tally"
+        );
     }
 
-    fn outcome(name: &'static str, code: i32, failed: u32, skips: Vec<(Cap, &str, u32)>) -> Outcome {
+    fn outcome(
+        name: &'static str,
+        code: i32,
+        failed: u32,
+        skips: Vec<(Cap, &str, u32)>,
+    ) -> Outcome {
         Outcome {
             name,
             code,
-            counts: Counts { ran: 1, failed, ..Default::default() },
-            skips: skips.into_iter().map(|(c, r, n)| (c, r.to_string(), n)).collect(),
+            counts: Counts {
+                ran: 1,
+                failed,
+                ..Default::default()
+            },
+            skips: skips
+                .into_iter()
+                .map(|(c, r, n)| (c, r.to_string(), n))
+                .collect(),
             log: PathBuf::new(),
         }
     }
@@ -819,10 +896,17 @@ mod tests {
     #[test]
     fn a_waived_skip_reports_true_a_clean_run_reports_false() {
         let clean = outcome("seam", 0, 0, vec![]);
-        assert_eq!(report(&[clean], &[], &[]), Ok(false), "nothing skipped must report false (exit 0)");
+        assert_eq!(
+            report(&[clean], &[], &[]),
+            Ok(false),
+            "nothing skipped must report false (exit 0)"
+        );
 
         let skipped = outcome("model", 0, 0, vec![(Cap::OtherShell, "no fish", 1)]);
-        let waiver = [Waiver { step: None, cap: Cap::OtherShell }];
+        let waiver = [Waiver {
+            step: None,
+            cap: Cap::OtherShell,
+        }];
         assert_eq!(
             report(&[skipped], &waiver, &[]),
             Ok(true),
@@ -846,7 +930,14 @@ mod tests {
         // family — is the one that mattered.
         assert_eq!(
             unselected_steps(&["seam", "model", "app", "oracle"]),
-            vec!["render", "shell-unit", "crash-report", "appkit", "stress", "cmd-latency"],
+            vec![
+                "render",
+                "shell-unit",
+                "crash-report",
+                "appkit",
+                "stress",
+                "cmd-latency"
+            ],
             "the selection arithmetic no longer reports what a named subset leaves out"
         );
         assert!(
@@ -858,7 +949,10 @@ mod tests {
 
         let (text, _, _, _) = compose(&[clean], &[], &["render", "appkit"]);
         let plain = strip_ansi(&text);
-        assert!(plain.contains("NOT SELECTED"), "the report did not say a subset ran:\n{plain}");
+        assert!(
+            plain.contains("NOT SELECTED"),
+            "the report did not say a subset ran:\n{plain}"
+        );
         assert!(
             plain.contains("render, appkit"),
             "the unselected steps were not named — a `PARTIAL` over one step reads as \
@@ -876,10 +970,16 @@ mod tests {
         // The other direction. Without this the assertions above are satisfied by a report
         // that prints the block unconditionally, which would say `0 of 8 not selected` on a
         // full run and teach the reader to ignore the line.
-        let full: Vec<Outcome> = STEPS.iter().map(|s| outcome(s.name, 0, 0, vec![])).collect();
+        let full: Vec<Outcome> = STEPS
+            .iter()
+            .map(|s| outcome(s.name, 0, 0, vec![]))
+            .collect();
         let (text, _, _, _) = compose(&full, &[], &[]);
         let plain = strip_ansi(&text);
-        assert!(!plain.contains("NOT SELECTED"), "a full run claimed steps were missing:\n{plain}");
+        assert!(
+            !plain.contains("NOT SELECTED"),
+            "a full run claimed steps were missing:\n{plain}"
+        );
         assert!(
             plain.contains("gate: passed — nothing skipped, every step selected"),
             "a full clean run must still be able to say so:\n{plain}"
@@ -891,9 +991,15 @@ mod tests {
     #[test]
     fn an_unwaived_skip_or_a_failed_step_still_errs() {
         let unwaived = outcome("model", 0, 0, vec![(Cap::Gpu, "no Metal device", 1)]);
-        assert!(report(&[unwaived], &[], &[]).is_err(), "an undeclared skip must fail the gate");
+        assert!(
+            report(&[unwaived], &[], &[]).is_err(),
+            "an undeclared skip must fail the gate"
+        );
 
         let failed = outcome("model", 0, 1, vec![]);
-        assert!(report(&[failed], &[], &[]).is_err(), "a failing step must fail the gate");
+        assert!(
+            report(&[failed], &[], &[]).is_err(),
+            "a failing step must fail the gate"
+        );
     }
 }

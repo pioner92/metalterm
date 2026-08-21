@@ -100,10 +100,17 @@ fn how_many_subpixel_buckets_a_real_layout_reaches() {
             "{pt:>5} pt @ {SCALE}x · cell_w {cell_w:>8.4} px · buckets reached {:?} ({}){}",
             buckets,
             buckets.len(),
-            if pt == GRID_PT { "  <- shipped default" } else { "" }
+            if pt == GRID_PT {
+                "  <- shipped default"
+            } else {
+                ""
+            }
         );
     }
-    println!("{} of {steps} settable sizes reach one bucket: {cheap:?}", cheap.len());
+    println!(
+        "{} of {steps} settable sizes reach one bucket: {cheap:?}",
+        cheap.len()
+    );
     assert!(
         Atlas::reachable_buckets(
             24.0,

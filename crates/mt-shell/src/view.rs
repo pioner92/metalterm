@@ -58,14 +58,19 @@ fn post_desktop_notification(notification: &mt_core::Notification) {
     };
     // No bundle identifier, no notification centre — see the doc comment. This is the one
     // check that must come before touching the framework at all.
-    if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none() {
+    if objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_none()
+    {
         return;
     }
     let centre = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
     unsafe {
         centre.requestAuthorizationWithOptions_completionHandler(
             UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &block2::RcBlock::new(|_granted: objc2::runtime::Bool, _err: *mut objc2_foundation::NSError| {}),
+            &block2::RcBlock::new(
+                |_granted: objc2::runtime::Bool, _err: *mut objc2_foundation::NSError| {},
+            ),
         );
     }
     let content = unsafe { UNMutableNotificationContent::new() };
@@ -89,15 +94,10 @@ fn post_desktop_notification(notification: &mt_core::Notification) {
             .map_or(0, |d| d.as_nanos())
     ));
     let request = unsafe {
-        UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &identifier,
-            &content,
-            None,
-        )
+        UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None)
     };
     unsafe { centre.addNotificationRequest_withCompletionHandler(&request, None) };
 }
-
 
 use crate::split::PaneSplitView;
 

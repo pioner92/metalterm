@@ -1,4 +1,3 @@
-
 //!
 //! The shared drawing kit and the chrome drawn with it: the input dock, the status bar,
 //! the exit footer, and the braille ring `detect` puts over a program's own spinner.
@@ -8,8 +7,8 @@
 //! came from, `docs/superpowers/plans/2026-08-09-output-elements.md`, describes work that
 //! is no longer here.
 pub mod activity;
-pub mod place;
 pub mod dock;
 pub mod exit_footer;
 pub mod kit;
+pub mod place;
 pub mod statusbar;

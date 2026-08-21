@@ -140,10 +140,12 @@ fn energy_saving_is_a_live_renderer_toggle_that_defaults_off() {
     };
     settings.set(Field::EnergySaving, &Value::Bool(false));
     assert_eq!(settings.get(Field::EnergySaving), Value::Bool(false));
-    assert!(settings
-        .document
-        .to_string()
-        .contains("[renderer]\nenergy_saving = false"));
+    assert!(
+        settings
+            .document
+            .to_string()
+            .contains("[renderer]\nenergy_saving = false")
+    );
 }
 
 #[test]
@@ -153,11 +155,14 @@ fn option_modes_are_live_independent_and_layout_aware() {
         assert_eq!(field.section(), Section::Keys);
         assert_eq!(field.apply(), Apply::Live);
         assert_eq!(control_of(field), Control::Chips);
-        assert_eq!(choices(field), vec![
-            ("automatic", Value::Text(String::from("auto"))),
-            ("macOS", Value::Text(String::from("native"))),
-            ("Esc+", Value::Text(String::from("esc"))),
-        ]);
+        assert_eq!(
+            choices(field),
+            vec![
+                ("automatic", Value::Text(String::from("auto"))),
+                ("macOS", Value::Text(String::from("native"))),
+                ("Esc+", Value::Text(String::from("esc"))),
+            ]
+        );
     }
 
     assert!(MacosOptionMode::Auto.option_as_alt(true));
@@ -178,8 +183,14 @@ fn option_modes_are_live_independent_and_layout_aware() {
     };
     settings.set(Field::LeftOption, &Value::Text(String::from("native")));
     settings.set(Field::RightOption, &Value::Text(String::from("esc")));
-    assert_eq!(settings.get(Field::LeftOption), Value::Text(String::from("native")));
-    assert_eq!(settings.get(Field::RightOption), Value::Text(String::from("esc")));
+    assert_eq!(
+        settings.get(Field::LeftOption),
+        Value::Text(String::from("native"))
+    );
+    assert_eq!(
+        settings.get(Field::RightOption),
+        Value::Text(String::from("esc"))
+    );
 }
 
 /// §7: reset removes the section's keys rather than writing the defaults in.
@@ -289,7 +300,10 @@ fn a_text_field_holds_resets_and_reports_like_every_other_control() {
         Value::Text(String::from("/bin/bash"))
     );
     assert!(
-        settings.document.to_string().contains("command = \"/bin/bash\""),
+        settings
+            .document
+            .to_string()
+            .contains("command = \"/bin/bash\""),
         "the value did not reach the file: {}",
         settings.document
     );
@@ -684,7 +698,12 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
         settings.set(Field::ShellCommand, &Value::Text(String::from(shell)));
         row_note(Field::ShellStartupCommand, &settings)
     };
-    for integrated in ["/bin/zsh", "/bin/bash", "/usr/local/bin/fish", "/opt/homebrew/bin/bash"] {
+    for integrated in [
+        "/bin/zsh",
+        "/bin/bash",
+        "/usr/local/bin/fish",
+        "/opt/homebrew/bin/bash",
+    ] {
         assert_eq!(
             with(integrated),
             Field::ShellStartupCommand.sublabel(),
@@ -705,7 +724,10 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
     // Every note the row can draw is one this build actually offers to draw.
     assert_eq!(
         row_notes(Field::ShellStartupCommand),
-        vec![Field::ShellStartupCommand.sublabel(), "needs zsh, bash or fish"]
+        vec![
+            Field::ShellStartupCommand.sublabel(),
+            "needs zsh, bash or fish"
+        ]
     );
     // And only the rows that have something to hedge about do: `row_note` is the
     // sub-label everywhere else. `WindowOpacity` **was** the other one and is not any
@@ -722,7 +744,13 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
     // The same fact from the side the UI reads: whatever palette is configured, the
     // opacity row draws its own sub-label. A material theme is the case that used to
     // differ (`R9e-06`'s `flat palettes only`).
-    for key in ["anodised-obsidian", "smoked-glass", "bone-china", "metalterm", "graphite"] {
+    for key in [
+        "anodised-obsidian",
+        "smoked-glass",
+        "bone-china",
+        "metalterm",
+        "graphite",
+    ] {
         let mut settings = Settings::default();
         settings.set(Field::Theme, &Value::Text(String::from(key)));
         assert_eq!(
@@ -781,7 +809,8 @@ fn a_hand_edited_scrollback_value_beyond_the_slider_range_is_clamped() {
     };
     let value = settings.get(Field::Scrollback);
     assert_eq!(
-        value, Value::Int(50_000),
+        value,
+        Value::Int(50_000),
         "must clamp to the same range the UI slider uses (0–50,000)"
     );
 }

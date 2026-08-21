@@ -625,7 +625,8 @@ fn probe_per_frame_cost() {
     }
     println!(
         "  view offset changed {changes}x across one command ({} -> {} lines of history)",
-        before, probe.renderer.scrollback_lines()
+        before,
+        probe.renderer.scrollback_lines()
     );
 
     // What the dock's band used to cost twice per command. Measured on a scrollback
@@ -701,14 +702,22 @@ fn probe_real_shell_clear() {
         "after git    content {:2} history {:3.0} joins {}",
         content(&probe),
         probe.renderer.scrollback_lines(),
-        probe.renderer.session.as_ref().is_some_and(mt_core::Session::history_joins_screen),
+        probe
+            .renderer
+            .session
+            .as_ref()
+            .is_some_and(mt_core::Session::history_joins_screen),
     );
     probe.type_command("clear\r");
     println!(
         "after clear  content {:2} history {:3.0} joins {} anchor {:.1} rows, viewLines {}",
         content(&probe),
         probe.renderer.scrollback_lines(),
-        probe.renderer.session.as_ref().is_some_and(mt_core::Session::history_joins_screen),
+        probe
+            .renderer
+            .session
+            .as_ref()
+            .is_some_and(mt_core::Session::history_joins_screen),
         f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h,
         probe.renderer.applied_scroll_lines,
     );
@@ -879,7 +888,10 @@ fn commands_on_a_full_screen_with_history_never_jump() {
     };
     let rows = probe.rows();
     probe.burst(rows * 3);
-    assert!(probe.renderer.scrollback_lines() > 0.0, "no history was built");
+    assert!(
+        probe.renderer.scrollback_lines() > 0.0,
+        "no history was built"
+    );
 
     for (command, lines) in [("1", 1), ("2", 1), ("build", 6), ("test", 1)] {
         probe.command(command, lines);
@@ -986,7 +998,10 @@ fn a_tui_repaint_leaves_the_bottom_stop_showing_history_not_blank() {
 
     probe.burst(rows * 3);
     let history = probe.renderer.scrollback_lines();
-    assert!(history > 0.0, "nothing in history for the anchor to fill with");
+    assert!(
+        history > 0.0,
+        "nothing in history for the anchor to fill with"
+    );
 
     let mut repaint = b"\x1b[H".to_vec();
     for _ in 0..rows {
@@ -1012,7 +1027,11 @@ fn a_tui_repaint_leaves_the_bottom_stop_showing_history_not_blank() {
     );
 
     // The bottom stop: the view has not been scrolled, so this is `p = 0`.
-    assert_eq!(probe.renderer.scroll.position(), 0.0, "not at the bottom stop");
+    assert_eq!(
+        probe.renderer.scroll.position(),
+        0.0,
+        "not at the bottom stop"
+    );
     let (blank, fill) = probe.renderer.anchor_gap();
     assert_eq!(
         (blank, fill),
@@ -1110,7 +1129,12 @@ fn opening_and_closing_find_never_jumps() {
                 .rfind(|r| r.block == probe.tracked_block)
                 .map(|r| r.y),
             probe.renderer.overlay_has_focus(),
-            probe.renderer.rows.iter().filter(|r| r.packed & row_flags::FOLD_ALPHA_MASK == 0).count(),
+            probe
+                .renderer
+                .rows
+                .iter()
+                .filter(|r| r.packed & row_flags::FOLD_ALPHA_MASK == 0)
+                .count(),
         );
     };
     dump(&probe, "before find");
@@ -1180,7 +1204,12 @@ fn suggestions_long_and_short_never_jump() {
     probe.burst(6);
 
     probe.emit(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07");
-    for typed in ["g", "gi", "git c", "git commit --amend --no-edit --allow-empty"] {
+    for typed in [
+        "g",
+        "gi",
+        "git c",
+        "git commit --amend --no-edit --allow-empty",
+    ] {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(
             format!("\x1b]7784;buf;{};{typed}\x07", typed.chars().count()).as_bytes(),
@@ -1207,8 +1236,6 @@ impl Renderer {
     /// jump in this is content teleporting, whatever produced it.
     fn absolute_line_y(&self, line: f64) -> f64 {
         let visible_index = line - self.scrollback_lines() + self.applied_scroll_lines as f64;
-        visible_index * self.layout.cell_h
-            + self.scroll_shift
-            + f64::from(self.feed_anchor_shift())
+        visible_index * self.layout.cell_h + self.scroll_shift + f64::from(self.feed_anchor_shift())
     }
 }

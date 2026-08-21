@@ -27,7 +27,10 @@ fn erasing_through_the_last_column_clears_the_flag() {
     s.erase_cells(0, 0, 9, Blank::NONE);
     assert!(s.is_wrapped(0));
     s.erase_cells(0, 0, 10, Blank::NONE);
-    assert!(!s.is_wrapped(0), "the whole row was erased; nothing continues");
+    assert!(
+        !s.is_wrapped(0),
+        "the whole row was erased; nothing continues"
+    );
 }
 
 /// **`R3e-02`, the owner's direction: the asymmetry, and it is one cell wide.** Inverted
@@ -63,7 +66,10 @@ fn erasing_only_the_continuation_column_drops_the_flag_and_a_print_keeps_it() {
     s.write_row(0, "abcdefghij", 100);
     s.set_wrapped(0, true);
     s.erase_cells(0, 0, 9, Blank::NONE);
-    assert!(s.is_wrapped(0), "an erase short of the continuation column ended the line");
+    assert!(
+        s.is_wrapped(0),
+        "an erase short of the continuation column ended the line"
+    );
 
     // The same column, printed over. This never cleared the flag and still does not —
     // D-10's direction, and the half of `R4b-03` that stands.
@@ -71,11 +77,17 @@ fn erasing_only_the_continuation_column_drops_the_flag_and_a_print_keeps_it() {
     s.write_row(0, "abcdefghij", 100);
     s.set_wrapped(0, true);
     s.write_row(0, "abcdefghi ", 100);
-    assert!(s.is_wrapped(0), "a print over the continuation column ended the line");
+    assert!(
+        s.is_wrapped(0),
+        "a print over the continuation column ended the line"
+    );
 
     // The boundary: cover the row and it clears.
     s.erase_cells(0, 0, 10, Blank::NONE);
-    assert!(!s.is_wrapped(0), "a whole-row erase left the line claiming a continuation");
+    assert!(
+        !s.is_wrapped(0),
+        "a whole-row erase left the line claiming a continuation"
+    );
 }
 
 /// **The reflow consequence a partial-erase rule must not reach — `R4b-03`.** A stale
@@ -91,13 +103,19 @@ fn erasing_only_the_continuation_column_drops_the_flag_and_a_print_keeps_it() {
 fn a_full_screen_erase_ends_the_logical_line() {
     for (name, erase) in [
         ("ED 2", "\x1b[2J"),
-        ("EL 2 per row", "\x1b[1;1H\x1b[2K\x1b[2;1H\x1b[2K\x1b[3;1H\x1b[2K\x1b[4;1H\x1b[2K"),
+        (
+            "EL 2 per row",
+            "\x1b[1;1H\x1b[2K\x1b[2;1H\x1b[2K\x1b[3;1H\x1b[2K\x1b[4;1H\x1b[2K",
+        ),
     ] {
         let mut t = crate::Term::new(5, 4);
         t.advance(b"abcdefg", 1000);
         assert!(t.screen().is_wrapped(0), "{name}: the fixture must wrap");
         t.advance(erase.as_bytes(), 1000);
-        assert!(!t.screen().is_wrapped(0), "{name}: a cleared row still claims a continuation");
+        assert!(
+            !t.screen().is_wrapped(0),
+            "{name}: a cleared row still claims a continuation"
+        );
 
         t.advance(b"\x1b[1;1Hab\r\ncd", 1000);
         t.resize(3, 6);
@@ -178,5 +196,8 @@ fn a_resize_does_not_leave_stale_flags_behind() {
     let mut s = Screen::new(10, 3, FG);
     s.set_wrapped(2, true);
     s.resize(10, 6);
-    assert!(!s.is_wrapped(5), "rows that never existed cannot be wrapped");
+    assert!(
+        !s.is_wrapped(5),
+        "rows that never existed cannot be wrapped"
+    );
 }

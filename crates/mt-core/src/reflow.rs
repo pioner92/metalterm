@@ -5,7 +5,9 @@
 //! line — are properties of the rewrap itself, and testing them through a screen would
 //! only add ways to be wrong.
 
-use crate::screen::{Cell, ClusterId, LinkId, Marks, NO_CLUSTER, NO_LINK, NO_MARKS, ext_flags, flags};
+use crate::screen::{
+    Cell, ClusterId, LinkId, Marks, NO_CLUSTER, NO_LINK, NO_MARKS, ext_flags, flags,
+};
 
 /// One row going in.
 ///
@@ -382,8 +384,7 @@ pub(crate) fn rewrap(
                     if let (Some(dst), Some(src)) = (target.clusters.as_mut(), source.clusters) {
                         dst[col] = src.get(i).copied().unwrap_or(NO_CLUSTER);
                     }
-                    if let (Some(dst), Some(src)) =
-                        (target.ul_colours.as_mut(), source.ul_colours)
+                    if let (Some(dst), Some(src)) = (target.ul_colours.as_mut(), source.ul_colours)
                     {
                         dst[col] = src.get(i).copied().unwrap_or(crate::screen::NO_UL_COLOUR);
                     }
@@ -456,12 +457,20 @@ mod tests {
             cells[1].flags = attrs;
             cells[1].written = true;
             let (out, _) = rewrap(&[src(&cells, false)], 10, 0, 0, None);
-            out[0].from.iter().rposition(|&f| f != NO_SOURCE).map_or(0, |i| i + 1)
+            out[0]
+                .from
+                .iter()
+                .rposition(|&f| f != NO_SOURCE)
+                .map_or(0, |i| i + 1)
         };
 
         // The instrument's own control: with nothing on the blank the extent is one column,
         // so a `2` below is this predicate answering and not the reader stuck at yes.
-        assert_eq!(emitted(0), 1, "a bare trailing blank was counted as content");
+        assert_eq!(
+            emitted(0),
+            1,
+            "a bare trailing blank was counted as content"
+        );
 
         for (name, flag) in [
             ("UNDERLINE", flags::UNDERLINE),
@@ -478,7 +487,10 @@ mod tests {
             );
         }
 
-        for (name, flag) in [("CURSOR_CELL", flags::CURSOR_CELL), ("ITALIC", flags::ITALIC)] {
+        for (name, flag) in [
+            ("CURSOR_CELL", flags::CURSOR_CELL),
+            ("ITALIC", flags::ITALIC),
+        ] {
             assert_eq!(
                 emitted(flag),
                 1,
@@ -569,10 +581,7 @@ mod tests {
         assert_eq!(out[0].cells[2].ch, ' ', "column vacated for the pair");
         assert_eq!(out[0].cells[2].flags & flags::WIDE, 0);
         assert_eq!(out[1].cells[0].ch, '漢');
-        assert_eq!(
-            out[1].cells[1].flags & flags::WIDE_TRAIL,
-            flags::WIDE_TRAIL
-        );
+        assert_eq!(out[1].cells[1].flags & flags::WIDE_TRAIL, flags::WIDE_TRAIL);
     }
 
     #[test]
@@ -780,7 +789,11 @@ mod tests {
         // Before the waste: identical to the old linear answer, to the column.
         assert_eq!(map.point(0, 0), (0, 0));
         assert_eq!(map.point(0, 1), (0, 1));
-        assert_eq!(map.point(0, 2), landed_at(&out, 0, 2), "the pair's own lead");
+        assert_eq!(
+            map.point(0, 2),
+            landed_at(&out, 0, 2),
+            "the pair's own lead"
+        );
         // After it: the old formula answered (1, 1), the cosmetic ±1. The anchor taken
         // at the waste makes it exact — the bound tightened rather than moving.
         assert_eq!(map.point(0, 4), landed_at(&out, 0, 4));
@@ -812,7 +825,11 @@ mod tests {
         tail[1].flags |= flags::WIDE_TRAIL;
         let (out, map) = rewrap(&[src(&head, true), src(&tail, false)], 4, 0, 0, None);
         assert_eq!(out.len(), 2);
-        assert_eq!(text_of(&out[0]), "abc", "the pair could not fit beside 'abc'");
+        assert_eq!(
+            text_of(&out[0]),
+            "abc",
+            "the pair could not fit beside 'abc'"
+        );
 
         // Row 1's own anchor is (row 0, column 3) — where its walk resumed — so the old
         // formula put its column 0 at (0, 3): the very column the pair vacated.

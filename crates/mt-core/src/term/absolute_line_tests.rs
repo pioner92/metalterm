@@ -59,7 +59,10 @@ fn scrolling_the_view_does_not_move_the_numbering() {
     let before: Vec<Option<String>> = (0..8).map(|n| text(&t, n)).collect();
     t.state.screen.scroll_view(10);
     let after: Vec<Option<String>> = (0..8).map(|n| text(&t, n)).collect();
-    assert_eq!(before, after, "the same numbers answered with different lines");
+    assert_eq!(
+        before, after,
+        "the same numbers answered with different lines"
+    );
     // And the row mapping moved with the view, so the two still agree.
     assert_eq!(
         text(&t, t.line_at_row(0)).as_deref(),
@@ -79,7 +82,11 @@ fn a_history_line_stores_no_blank_tail() {
     assert_eq!(oldest.len(), 6, "the blank tail was stored");
     let mut chars = Vec::new();
     oldest.write_chars(0, 20, &mut chars);
-    assert_eq!(chars.len(), 20, "a short line still answers for every column");
+    assert_eq!(
+        chars.len(),
+        20,
+        "a short line still answers for every column"
+    );
     assert_eq!(chars[6], ' ');
 }
 
@@ -150,7 +157,11 @@ fn a_top_anchored_region_scroll_keeps_absolute_lines_and_rows_in_step() {
         depth_before + 1,
         "R2x-03: the top-anchored region must have fed one line"
     );
-    assert_eq!(row_text(&t, 0), "three", "and the region must have scrolled");
+    assert_eq!(
+        row_text(&t, 0),
+        "three",
+        "and the region must have scrolled"
+    );
     for row in 0..4 {
         assert_eq!(
             text(&t, t.line_at_row(row)).as_deref().map(str::trim_end),
@@ -164,8 +175,16 @@ fn a_top_anchored_region_scroll_keeps_absolute_lines_and_rows_in_step() {
     // same agreement still has to hold.
     let range = t.line_range();
     t.advance(b"\x1b[2;3r\r\n\r\n\r\n", 1000);
-    assert_eq!(t.state.screen.scrollback_len(), depth_before + 1, "an inset region feeds nothing");
-    assert_eq!(t.line_range(), range, "and moves neither end of the numbering");
+    assert_eq!(
+        t.state.screen.scrollback_len(),
+        depth_before + 1,
+        "an inset region feeds nothing"
+    );
+    assert_eq!(
+        t.line_range(),
+        range,
+        "and moves neither end of the numbering"
+    );
     for row in 0..4 {
         assert_eq!(
             text(&t, t.line_at_row(row)).as_deref().map(str::trim_end),

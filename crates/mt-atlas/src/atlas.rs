@@ -337,7 +337,8 @@ impl Atlas {
         let chars: Vec<char> = SCRAMBLE_ALPHABET.chars().collect();
         let cw = cell_w_px.ceil().max(1.0) as u32;
         let ch = cell_h_px.ceil().max(1.0) as u32;
-        let baseline = (self.grid_set().primary().baseline() * self.grid_set().primary().scale()).round();
+        let baseline =
+            (self.grid_set().primary().baseline() * self.grid_set().primary().scale()).round();
 
         // A wide glyph like '%' fills its whole advance, so cells cannot simply abut:
         // linear sampling at the shared edge would pull in the neighbour. The gutter is
@@ -355,7 +356,10 @@ impl Atlas {
             let Some(glyph) = self.grid_set().primary().glyph(c) else {
                 continue;
             };
-            let Some(raster) = self.rasterizer.rasterize(self.grid_set().primary(), glyph, 0) else {
+            let Some(raster) = self
+                .rasterizer
+                .rasterize(self.grid_set().primary(), glyph, 0)
+            else {
                 continue;
             };
             // Place the glyph where it would sit in a real cell: pen at x = 0, baseline
@@ -753,10 +757,11 @@ impl Atlas {
             return index;
         }
 
-        let Some(raster) = self
-            .rasterizer
-            .rasterize(self.face_sets[usize::from(set)].font(font), glyph, key.bucket)
-        else {
+        let Some(raster) = self.rasterizer.rasterize(
+            self.face_sets[usize::from(set)].font(font),
+            glyph,
+            key.bucket,
+        ) else {
             self.map.insert(key, BLANK_INDEX);
             return BLANK_INDEX;
         };
@@ -1079,4 +1084,3 @@ mod colour_glyphs;
 #[cfg(test)]
 #[path = "atlas/tests/colour_capacity_question.rs"]
 mod colour_capacity_question;
-

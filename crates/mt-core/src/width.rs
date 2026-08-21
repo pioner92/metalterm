@@ -294,7 +294,9 @@ mod cluster_tests {
         for (i, &c) in run.iter().enumerate() {
             let w = char_width(c);
             if cluster_continues(&run, i) {
-                let last = out.last_mut().expect("a continuation with nothing to continue");
+                let last = out
+                    .last_mut()
+                    .expect("a continuation with nothing to continue");
                 last.0.push(c);
                 last.1 = (last.1 + w).min(2);
             } else {
@@ -319,7 +321,11 @@ mod cluster_tests {
     fn a_skin_tone_modifier_joins_with_no_zwj_in_sight() {
         let thumb = "👍\u{1F3FD}";
         assert_eq!(thumb.chars().count(), 2);
-        assert_eq!(thumb.chars().map(char_width).sum::<u8>(), 4, "the gap, in columns");
+        assert_eq!(
+            thumb.chars().map(char_width).sum::<u8>(),
+            4,
+            "the gap, in columns"
+        );
         assert_eq!(segment(thumb), vec![(thumb.to_string(), 2)]);
 
         // A modifier and a joiner in one cluster: man + tone + ZWJ + laptop.
@@ -332,7 +338,11 @@ mod cluster_tests {
     #[test]
     fn flags_pair_up_and_do_not_chain() {
         assert_eq!(segment("🇺🇸"), vec![("🇺🇸".to_string(), 2)]);
-        assert_eq!(segment("🇺🇸🇬🇧").len(), 2, "the third indicator starts a new flag");
+        assert_eq!(
+            segment("🇺🇸🇬🇧").len(),
+            2,
+            "the third indicator starts a new flag"
+        );
         assert_eq!(segment("🇺🇸🇬🇧🇫🇷").len(), 3);
         // An unpaired indicator is its own cluster, not half of the flag before it.
         assert_eq!(segment("🇺🇸🇬").len(), 2);
@@ -353,7 +363,10 @@ mod cluster_tests {
     fn a_zwj_after_a_letter_does_not_drag_an_emoji_into_it() {
         let got = segment("a\u{200D}👩");
         assert_eq!(got.len(), 2, "{got:?}");
-        assert_eq!(got[0].0, "a\u{200D}", "the joiner still attaches to the letter");
+        assert_eq!(
+            got[0].0, "a\u{200D}",
+            "the joiner still attaches to the letter"
+        );
         assert_eq!(got[1].0, "👩");
     }
 
@@ -374,7 +387,10 @@ mod cluster_tests {
         let line = "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸";
         let clustered: u32 = segment(line).iter().map(|&(_, w)| u32::from(w)).sum();
         let per_codepoint: u32 = line.chars().map(|c| u32::from(char_width(c))).sum();
-        assert_eq!(clustered, 15, "\"feat: \" 6 + family 2 + \" and \" 5 + flag 2");
+        assert_eq!(
+            clustered, 15,
+            "\"feat: \" 6 + family 2 + \" and \" 5 + flag 2"
+        );
         assert_eq!(per_codepoint, 21);
     }
 
@@ -389,9 +405,17 @@ mod cluster_tests {
         assert!(is_extended_pictographic('👩') && is_extended_pictographic('\u{2764}'));
         assert!(!is_extended_pictographic('a') && !is_extended_pictographic('ж'));
         // The width table already answers for these two, and the predicate leans on it.
-        assert_eq!(char_width(ZWJ), 0, "ZWJ must stay zero-width or GB9 stops firing");
+        assert_eq!(
+            char_width(ZWJ),
+            0,
+            "ZWJ must stay zero-width or GB9 stops firing"
+        );
         assert_eq!(char_width('\u{E0067}'), 0, "a tag reads as zero-width");
-        assert_eq!(char_width('\u{1F3FB}'), 2, "a modifier does not — this is the gap");
+        assert_eq!(
+            char_width('\u{1F3FB}'),
+            2,
+            "a modifier does not — this is the gap"
+        );
     }
 }
 
@@ -477,7 +501,11 @@ mod b5_gap_tests {
     fn a_flag_is_one_cell_of_two_columns() {
         let mut t = Term::new(80, 4);
         t.advance("🇺🇸".as_bytes(), 1000);
-        assert_eq!(t.cursor().0, 2, "the column count was never the flag's problem");
+        assert_eq!(
+            t.cursor().0,
+            2,
+            "the column count was never the flag's problem"
+        );
         assert_eq!(
             (
                 t.state.screen.cell(0, 0).map(|c| c.ch),
@@ -487,10 +515,7 @@ mod b5_gap_tests {
             "both indicators in the first cell; the second is the pair's blank trail"
         );
         assert!(
-            t.state
-                .screen
-                .cell(1, 0)
-                .is_some_and(|c| c.is_wide_trail()),
+            t.state.screen.cell(1, 0).is_some_and(|c| c.is_wide_trail()),
             "the promoted cell must claim its second column as a trail, not leave it loose"
         );
         // The whole sequence is in the cluster, not just the lead scalar — this is what a

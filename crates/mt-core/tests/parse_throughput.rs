@@ -126,8 +126,8 @@
 
 use mt_core::Term;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The recorded stand: viewport 200×50, 10 000 lines of history.
@@ -265,8 +265,7 @@ fn the_stand_keeps_the_conditions_the_recorded_numbers_were_taken_under() {
     );
     let lines = stream.iter().filter(|&&b| b == b'\n').count();
     assert_eq!(
-        lines,
-        25_000,
+        lines, 25_000,
         "20 000 LINES (records) is 25 000 line feeds, not 20 000 lines: `build_output` \
          emits one \\r\\n for seven of its eight per-record shapes and THREE for case 3 \
          (the ' | ' / source line / caret triplet) — 20000 * (7*1 + 1*3) / 8 = 25000"
@@ -284,7 +283,10 @@ fn parser_throughput() {
     // one shape in eight — 20 000 records is 25 000 lines, and the banner said 20 000 for
     // long enough that THR-01 found no assertion anywhere catching the gap (25% under).
     let lines = stream.iter().filter(|&&b| b == b'\n').count();
-    println!("corpus {} bytes over {lines} lines, grid {COLS}x{ROWS}", stream.len());
+    println!(
+        "corpus {} bytes over {lines} lines, grid {COLS}x{ROWS}",
+        stream.len()
+    );
 
     let whole = best_of(|| {
         let mut term = Term::new(COLS, ROWS);
@@ -390,7 +392,11 @@ fn where_the_time_goes() {
 
     let bare = bare_scroll_cost(feed_count);
 
-    println!("corpus {} bytes, {} printable, {feed_count} line feeds", stream.len(), printable.len());
+    println!(
+        "corpus {} bytes, {} printable, {feed_count} line feeds",
+        stream.len(),
+        printable.len()
+    );
     println!("whole corpus          : {:7.1} ms", whole * 1e3);
     println!(
         "  {feed_count} line feeds   : {:7.1} ms  {:5.1}%  = {:6.0} ns each   ({feed_allocations} allocations)",
@@ -488,7 +494,10 @@ fn what_a_real_stream_is_made_of() {
         streams.push((name.to_string(), joined));
     }
 
-    println!("{:<20} {:>8} {:>10} {:>10}", "stream", "bytes", "in escapes", "printable");
+    println!(
+        "{:<20} {:>8} {:>10} {:>10}",
+        "stream", "bytes", "in escapes", "printable"
+    );
     let (mut all_bytes, mut all_escaped) = (0usize, 0usize);
     for (name, bytes) in &streams {
         let escaped = bytes_inside_escapes(bytes);
@@ -506,7 +515,8 @@ fn what_a_real_stream_is_made_of() {
     let synthetic_escaped = bytes_inside_escapes(&synthetic);
     println!(
         "\n{:<20} {:>8} {:>9.1}%",
-        "recorded streams", all_bytes,
+        "recorded streams",
+        all_bytes,
         all_escaped as f64 / all_bytes as f64 * 100.0
     );
     println!(
@@ -556,7 +566,10 @@ fn bytes_inside_escapes(stream: &[u8]) -> usize {
         }
         let start = i;
         i += 1;
-        let osc = matches!(stream.get(i), Some(b']') | Some(b'P') | Some(b'^') | Some(b'_'));
+        let osc = matches!(
+            stream.get(i),
+            Some(b']') | Some(b'P') | Some(b'^') | Some(b'_')
+        );
         if osc {
             while i < stream.len() && stream[i] != 0x07 && stream[i] != 0x1b {
                 i += 1;
@@ -634,8 +647,22 @@ fn bare_scroll_cost(feed_count: usize) -> f64 {
 
     let cols = usize::from(COLS);
     let rows = usize::from(ROWS);
-    let filled = CellShape { ch: 'x', fg: 1, bg: 2, flags: 3, ext: 5, written: true };
-    let blanked = CellShape { ch: ' ', fg: 1, bg: 0, flags: 0, ext: 0, written: true };
+    let filled = CellShape {
+        ch: 'x',
+        fg: 1,
+        bg: 2,
+        flags: 3,
+        ext: 5,
+        written: true,
+    };
+    let blanked = CellShape {
+        ch: ' ',
+        fg: 1,
+        bg: 0,
+        flags: 0,
+        ext: 0,
+        written: true,
+    };
     let mut grid = vec![filled; cols * rows];
     let moved = (rows - 1) * cols;
 

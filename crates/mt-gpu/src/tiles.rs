@@ -33,15 +33,60 @@ pub const BLUE_NOISE: usize = 8;
 /// Offsets are cumulative over the order `build.rs` writes them in. Keep the two in
 /// step; the layout test below is what notices when they drift.
 pub static LAYOUT: [TileEntry; 9] = [
-    TileEntry { offset: 0, width: 256, height: 256, channels: 2 },
-    TileEntry { offset: 131_072, width: 256, height: 256, channels: 2 },
-    TileEntry { offset: 262_144, width: 128, height: 128, channels: 2 },
-    TileEntry { offset: 294_912, width: 160, height: 320, channels: 2 },
-    TileEntry { offset: 397_312, width: 320, height: 160, channels: 2 },
-    TileEntry { offset: 499_712, width: 256, height: 256, channels: 2 },
-    TileEntry { offset: 630_784, width: 120, height: 120, channels: 2 },
-    TileEntry { offset: 659_584, width: 6, height: 320, channels: 2 },
-    TileEntry { offset: 663_424, width: 64, height: 64, channels: 1 },
+    TileEntry {
+        offset: 0,
+        width: 256,
+        height: 256,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 131_072,
+        width: 256,
+        height: 256,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 262_144,
+        width: 128,
+        height: 128,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 294_912,
+        width: 160,
+        height: 320,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 397_312,
+        width: 320,
+        height: 160,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 499_712,
+        width: 256,
+        height: 256,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 630_784,
+        width: 120,
+        height: 120,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 659_584,
+        width: 6,
+        height: 320,
+        channels: 2,
+    },
+    TileEntry {
+        offset: 663_424,
+        width: 64,
+        height: 64,
+        channels: 1,
+    },
 ];
 
 #[must_use]
@@ -85,8 +130,14 @@ mod tests {
         ] {
             assert_eq!(LAYOUT[index].offset, offset, "tile {index} moved");
         }
-        assert_eq!(LAYOUT[TOOTH].width, 120, "the tooth is not its authored 120²");
-        assert_eq!(LAYOUT[BRUSH_H].width, 6, "brush-h was built as a square tile");
+        assert_eq!(
+            LAYOUT[TOOTH].width, 120,
+            "the tooth is not its authored 120²"
+        );
+        assert_eq!(
+            LAYOUT[BRUSH_H].width, 6,
+            "brush-h was built as a square tile"
+        );
         assert_eq!(LAYOUT[BLUE_NOISE].channels, 1, "the dither tile is R8");
     }
 
@@ -95,7 +146,10 @@ mod tests {
     fn every_slice_is_in_bounds_and_the_right_length() {
         let mut cursor = 0usize;
         for (i, e) in LAYOUT.iter().enumerate() {
-            assert_eq!(e.offset, cursor, "tile {i} is not contiguous with its predecessor");
+            assert_eq!(
+                e.offset, cursor,
+                "tile {i} is not contiguous with its predecessor"
+            );
             let s = slice(i);
             assert_eq!(
                 s.len(),
@@ -113,7 +167,10 @@ mod tests {
         for i in 0..LAYOUT.len() {
             let s = slice(i);
             let first = s[0];
-            assert!(s.iter().any(|b| *b != first), "tile {i} is a constant field");
+            assert!(
+                s.iter().any(|b| *b != first),
+                "tile {i} is a constant field"
+            );
         }
     }
 }

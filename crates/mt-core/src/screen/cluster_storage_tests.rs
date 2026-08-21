@@ -13,7 +13,11 @@ fn a_screen_with_no_cluster_pays_nothing() {
     for (col, ch) in "hello world".chars().enumerate() {
         s.put(col as u16, 0, ch, FG, 0, 0, 100);
     }
-    assert_eq!(s.cluster_storage_bytes(), 0, "no cluster, no per-cell array");
+    assert_eq!(
+        s.cluster_storage_bytes(),
+        0,
+        "no cluster, no per-cell array"
+    );
     assert_eq!(s.cluster_count(), 0, "no cluster, no interned text");
 }
 
@@ -27,7 +31,11 @@ fn the_same_cluster_twenty_times_interns_once() {
         let id = s.intern_cluster(&family).expect("well under the cap");
         s.set_cluster(col, 0, id);
     }
-    assert_eq!(s.cluster_count(), 1, "interned by content, not by occurrence");
+    assert_eq!(
+        s.cluster_count(),
+        1,
+        "interned by content, not by occurrence"
+    );
     // The array is whole-grid and lazy: nothing until the first cluster, everything
     // after it — the same trade `marks` makes.
     assert_eq!(s.cluster_storage_bytes(), 20 * 4 * size_of::<ClusterId>());
@@ -54,11 +62,18 @@ fn a_history_line_without_a_cluster_packs_none() {
 fn the_cluster_pool_declines_rather_than_recycles_when_full() {
     let mut s = screen();
     for n in 0..crate::inline::MAX_CLUSTERS {
-        let text = [char::from_u32(0x1_0000 + n as u32).expect("a scalar"), '\u{200D}'];
+        let text = [
+            char::from_u32(0x1_0000 + n as u32).expect("a scalar"),
+            '\u{200D}',
+        ];
         assert!(s.intern_cluster(&text).is_some(), "under the cap at {n}");
     }
     assert_eq!(s.cluster_count(), crate::inline::MAX_CLUSTERS);
-    assert_eq!(s.intern_cluster(&['\u{1F600}', '\u{200D}']), None, "declines");
+    assert_eq!(
+        s.intern_cluster(&['\u{1F600}', '\u{200D}']),
+        None,
+        "declines"
+    );
     // And still answers for everything it did intern.
     assert!(s.cluster_text(1).is_some());
 }

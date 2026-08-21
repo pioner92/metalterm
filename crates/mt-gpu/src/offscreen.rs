@@ -9,12 +9,12 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_metal::MTLDevice;
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction, MTLOrigin,
     MTLPixelFormat, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLSize,
     MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
-use objc2_metal::MTLDevice;
 
 use crate::gpu::Gpu;
 
@@ -57,7 +57,12 @@ impl Offscreen {
 
     /// Runs `encode` in a render pass that clears to `clear` and stores the result,
     /// then blocks until the GPU is done. Tests only — never call this on a frame path.
-    pub fn render(&self, gpu: &Gpu, clear: MTLClearColor, encode: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>)) {
+    pub fn render(
+        &self,
+        gpu: &Gpu,
+        clear: MTLClearColor,
+        encode: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>),
+    ) {
         self.render_timed(gpu, clear, None, encode);
     }
 
@@ -129,12 +134,7 @@ impl Offscreen {
 /// Compares two BGRA8 buffers with a per-channel tolerance, returning the first
 /// mismatch. Rasterization differs by a least significant bit across GPU families, so
 /// golden comparisons are never exact.
-pub fn compare(
-    actual: &[u8],
-    expected: &[u8],
-    width: usize,
-    tolerance: u8,
-) -> Result<(), String> {
+pub fn compare(actual: &[u8], expected: &[u8], width: usize, tolerance: u8) -> Result<(), String> {
     if actual.len() != expected.len() {
         return Err(format!(
             "size mismatch: {} vs {} bytes",

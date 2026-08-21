@@ -125,7 +125,9 @@ fn split_at_char(run: &str, at: usize) -> Option<(&str, char, &str)> {
 
 /// The byte offset of the `nth` character, or the run's end when it is past it.
 fn byte_of(run: &str, nth: usize) -> usize {
-    run.char_indices().nth(nth).map_or(run.len(), |(byte, _)| byte)
+    run.char_indices()
+        .nth(nth)
+        .map_or(run.len(), |(byte, _)| byte)
 }
 
 /// Where the command text starts, relative to `rect` — the pen the caret and the
@@ -244,7 +246,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     }
 
     let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);
-    kit.text(PROMPT, [prompt_pen, prompt_baseline], text_pt, PROMPT_WEIGHT, accent);
+    kit.text(
+        PROMPT,
+        [prompt_pen, prompt_baseline],
+        text_pt,
+        PROMPT_WEIGHT,
+        accent,
+    );
 
     // A buffer is one string however many lines the editor shows it on — an unclosed
     // quote, a `for` loop. The dock is one line, so the breaks read as the spaces that
@@ -310,7 +318,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
             x += kit.text_typed(glyph, [x, text_y], text_pt, TEXT_WEIGHT, fg, birth);
             drawn = at + 1;
         }
-        kit.text(&run[byte_of(run, drawn)..], [x, text_y], text_pt, TEXT_WEIGHT, fg);
+        kit.text(
+            &run[byte_of(run, drawn)..],
+            [x, text_y],
+            text_pt,
+            TEXT_WEIGHT,
+            fg,
+        );
     }
 
     // History completion is shell state, not terminal output. Draw only a suffix at the
@@ -412,11 +426,7 @@ mod tests {
     /// The dock no longer draws the caret — `Renderer::cursor_quad` does, from the one
     /// `Cursor` the app has. What the dock says about it is `caret_cells`, so that is
     /// what these tests read.
-    fn draw_at_size(
-        command: &str,
-        cursor: usize,
-        cell_h_pt: f64,
-    ) -> (DrawList, DockGeometry) {
+    fn draw_at_size(command: &str, cursor: usize, cell_h_pt: f64) -> (DrawList, DockGeometry) {
         let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
         let mut faces = UiFaces::default();
         let mut list = DrawList::default();
@@ -426,8 +436,17 @@ mod tests {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
                 &mut kit,
-                Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
-                &Dock { command, cursor, ..Dock::default() },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1200.0,
+                    h: 56.0 * SCALE,
+                },
+                &Dock {
+                    command,
+                    cursor,
+                    ..Dock::default()
+                },
             )
         };
         (list, geometry)
@@ -459,8 +478,19 @@ mod tests {
                 let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
                 draw(
                     &mut kit,
-                    Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
-                    &Dock { command: "ls", cursor: 2, echo, now_ms: 4242, ..Dock::default() },
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1200.0,
+                        h: 48.0 * SCALE,
+                    },
+                    &Dock {
+                        command: "ls",
+                        cursor: 2,
+                        echo,
+                        now_ms: 4242,
+                        ..Dock::default()
+                    },
                 );
             }
             (list, theme)
@@ -480,19 +510,31 @@ mod tests {
             .find(|g| g.anim == crate::uitext::ui_anim::ECHO)
             .expect("no echo instance was pushed");
         assert_eq!(ghost.birth_ms, 4242, "the echo rides its own birth clock");
-        assert_eq!(ghost.color, Role::Accent.color(&theme), "§6: the duplicate is warm");
+        assert_eq!(
+            ghost.color,
+            Role::Accent.color(&theme),
+            "§6: the duplicate is warm"
+        );
 
         // Over the `s`, which is the character left of the caret — not at the caret.
         let (_, geometry) = draw_with(|_| {}, "ls", 2);
         let caret = geometry.text_x + geometry.caret_cells * geometry.cell;
-        assert!(f64::from(ghost.origin[0]) < caret, "the echo sits on the glyph, not past it");
+        assert!(
+            f64::from(ghost.origin[0]) < caret,
+            "the echo sits on the glyph, not past it"
+        );
     }
 
     /// The handoff gives the composer 16 pt of horizontal padding, independent
     /// from the grid inset.
     #[test]
     fn the_prompt_is_inset_by_the_composers_own_padding() {
-        let rect = Rect { x: 40.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE };
+        let rect = Rect {
+            x: 40.0,
+            y: 0.0,
+            w: 1200.0,
+            h: 48.0 * SCALE,
+        };
         assert_eq!(prompt_x(rect, SCALE), 40.0 + 16.0 * SCALE);
     }
 
@@ -509,7 +551,12 @@ mod tests {
         let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
 
-        let rect = Rect { x: 0.0, y: 300.0, w: 1200.0, h: 56.0 * SCALE };
+        let rect = Rect {
+            x: 0.0,
+            y: 300.0,
+            w: 1200.0,
+            h: 56.0 * SCALE,
+        };
         let top_pad = crate::grid::CARD_TOP_PAD_POINTS * SCALE;
         let baseline = prompt_origin(&mut kit, rect)[1];
         assert!(
@@ -544,7 +591,10 @@ mod tests {
         // By colour, not by count: the hint an empty dock also draws would satisfy a
         // non-empty list on its own.
         assert!(
-            empty.glyphs.iter().any(|g| g.color == Role::Accent.color(&theme)),
+            empty
+                .glyphs
+                .iter()
+                .any(|g| g.color == Role::Accent.color(&theme)),
             "an empty command must still draw the prompt glyph"
         );
     }
@@ -573,7 +623,10 @@ mod tests {
         // sits. The caret itself is the renderer's, so its width comes from the row.
         let (_, geometry) = draw_at_size("", 0, 24.0);
         let caret_right = geometry.text_x + geometry.caret_cells * geometry.cell + geometry.cell;
-        assert!(f64::from(first) > caret_right, "the hint starts inside the caret");
+        assert!(
+            f64::from(first) > caret_right,
+            "the hint starts inside the caret"
+        );
     }
 
     /// Draws one model at the design's own metrics. The `Dock`-taking sibling of
@@ -586,7 +639,16 @@ mod tests {
         let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
         {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-            draw(&mut kit, Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE }, model);
+            draw(
+                &mut kit,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1200.0,
+                    h: 56.0 * SCALE,
+                },
+                model,
+            );
         }
         (list, theme)
     }
@@ -604,7 +666,11 @@ mod tests {
             suggestion: "atus --short",
             ..Dock::default()
         });
-        let (bare, _) = draw_dock(&Dock { command: "", cursor: 0, ..Dock::default() });
+        let (bare, _) = draw_dock(&Dock {
+            command: "",
+            cursor: 0,
+            ..Dock::default()
+        });
         let dim = theme.d3();
         let dim_runs = |list: &DrawList| {
             list.glyphs
@@ -631,7 +697,12 @@ mod tests {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
                 &mut kit,
-                Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1200.0,
+                    h: 56.0 * SCALE,
+                },
                 &Dock {
                     command: "git st",
                     cursor: 6,
@@ -667,12 +738,24 @@ mod tests {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
                 &mut kit,
-                Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
-                &Dock { command: "", committing: true, ..Dock::default() },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1200.0,
+                    h: 56.0 * SCALE,
+                },
+                &Dock {
+                    command: "",
+                    committing: true,
+                    ..Dock::default()
+                },
             );
         }
         assert!(
-            !list.glyphs.iter().any(|g| g.color == Role::Dim.color(&theme)),
+            !list
+                .glyphs
+                .iter()
+                .any(|g| g.color == Role::Dim.color(&theme)),
             "the hint appeared during the commit flight"
         );
     }
@@ -694,7 +777,10 @@ mod tests {
     #[test]
     fn a_multi_line_buffer_is_drawn_as_one_line() {
         let (list, _) = draw_model("for i in 1 2\ndo echo $i\ndone");
-        assert_eq!(list.glyphs.len(), draw_model("for i in 1 2 do echo $i done").0.glyphs.len());
+        assert_eq!(
+            list.glyphs.len(),
+            draw_model("for i in 1 2 do echo $i done").0.glyphs.len()
+        );
     }
 
     /// The window keeps the caret on screen. A buffer far wider than the dock scrolls
@@ -731,7 +817,12 @@ mod tests {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
                 &mut kit,
-                Rect { x: 0.0, y: 0.0, w: 600.0, h: 48.0 * SCALE },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 600.0,
+                    h: 48.0 * SCALE,
+                },
                 &Dock {
                     command: &command,
                     cursor: command.chars().count(),
@@ -778,10 +869,18 @@ mod tests {
         let (list, theme) = draw_model("ls");
         let accent = Role::Accent.color(&theme);
         let fg = Role::Fg.color(&theme);
-        assert!(list.glyphs.iter().any(|g| g.color == accent), "no accent prompt");
-        assert!(list.glyphs.iter().any(|g| g.color == fg), "no foreground command");
         assert!(
-            list.glyphs.iter().all(|g| g.color == accent || g.color == fg),
+            list.glyphs.iter().any(|g| g.color == accent),
+            "no accent prompt"
+        );
+        assert!(
+            list.glyphs.iter().any(|g| g.color == fg),
+            "no foreground command"
+        );
+        assert!(
+            list.glyphs
+                .iter()
+                .all(|g| g.color == accent || g.color == fg),
             "the dock drew a colour that is neither the prompt's nor the command's"
         );
     }

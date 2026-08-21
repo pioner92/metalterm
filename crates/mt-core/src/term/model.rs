@@ -416,7 +416,6 @@ pub(super) fn default_tab_stops(cols: u16) -> Vec<bool> {
     stops
 }
 
-
 /// Reads a 256-colour or 24-bit colour from an SGR 38/48 sequence.
 ///
 /// Both the colon form (`38:2::r:g:b`, all in one parameter) and the legacy semicolon
@@ -444,7 +443,10 @@ pub(super) fn extended_colour(
                 g = b;
                 b = extra;
             }
-            Some((pack(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8), None))
+            Some((
+                pack(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8),
+                None,
+            ))
         }
         5 => {
             let n = next()?.min(255) as u8;
@@ -556,7 +558,11 @@ pub(super) fn parse_colour_spec(spec: &[u8]) -> Option<u32> {
         if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let two = if s.len() >= 2 { s[..2].to_string() } else { s.repeat(2) };
+        let two = if s.len() >= 2 {
+            s[..2].to_string()
+        } else {
+            s.repeat(2)
+        };
         u8::from_str_radix(&two, 16).ok()
     };
     let r = channel(parts.next()?)?;
@@ -748,8 +754,8 @@ pub(super) const fn fixed_arity(action: char) -> Option<usize> {
     Some(match action {
         // `Pn`. `CUU`/`CUD`/`CUF`/`CUB`, `CHA`/`HPA`/`VPA`, `ED`/`EL`, `IL`/`DL`, `DCH`/`ICH`,
         // `ECH`, `SU`/`SD`, `REP`, `TBC`, `CHT`/`CBT`, `DA`, `DSR`.
-        'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'I' | 'J' | 'K' | 'L' | 'M' | 'P' | 'S'
-        | 'T' | 'X' | 'Z' | '@' | '`' | 'a' | 'b' | 'c' | 'd' | 'e' | 'g' | 'n' => 1,
+        'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'I' | 'J' | 'K' | 'L' | 'M' | 'P' | 'S' | 'T'
+        | 'X' | 'Z' | '@' | '`' | 'a' | 'b' | 'c' | 'd' | 'e' | 'g' | 'n' => 1,
         // `Pn ; Pn`. `CUP`/`HVP`, and `DECSTBM`.
         'H' | 'f' | 'r' => 2,
         _ => return None,

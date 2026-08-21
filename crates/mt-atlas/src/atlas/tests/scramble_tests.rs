@@ -20,7 +20,10 @@ fn the_strip_is_contiguous_and_uniformly_spaced() {
     let mut a = atlas();
     let strip = a.build_scramble_strip(18.0, 48.0);
     assert_eq!(strip.count, 39);
-    assert!(strip.stride > strip.cell_uv[0], "stride must leave a gutter");
+    assert!(
+        strip.stride > strip.cell_uv[0],
+        "stride must leave a gutter"
+    );
 
     // The whole strip must stay inside the atlas.
     let right = strip.origin[0] + strip.stride * strip.count as f32;

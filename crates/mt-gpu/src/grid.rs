@@ -534,10 +534,16 @@ pub struct Chrome {
 
 impl Chrome {
     /// A live session: the dock is up and no program owns the screen.
-    pub const SESSION: Self = Self { dock: true, alt: false };
+    pub const SESSION: Self = Self {
+        dock: true,
+        alt: false,
+    };
     /// No dock band, and the window's usual padding. What the offscreen constructors
     /// record, and the honest value for a dockless primary screen.
-    pub const PLAIN: Self = Self { dock: false, alt: false };
+    pub const PLAIN: Self = Self {
+        dock: false,
+        alt: false,
+    };
 }
 
 /// Geometry of the grid for one drawable size and font.
@@ -1038,9 +1044,7 @@ pub fn build_instances_with_underline_colours(
 /// A renderer's buckets change only on resize, not on each dirty-row rebuild.
 pub(crate) fn write_column_buckets(layout: &GridLayout, out: &mut Vec<u8>) {
     out.clear();
-    out.extend(
-        (0..layout.cols).map(|col| Atlas::split_pen(layout.column_x(col)).1),
-    );
+    out.extend((0..layout.cols).map(|col| Atlas::split_pen(layout.column_x(col)).1));
 }
 
 /// `prev_cols` is the settle's pre-rewrap column per cell, and is empty — the usual

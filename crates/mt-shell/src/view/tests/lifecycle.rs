@@ -227,7 +227,10 @@ fn the_bell_asks_about_the_window_only_where_that_is_the_whole_mode() {
 #[test]
 fn only_a_full_hundred_per_cent_leaves_the_window_opaque() {
     assert!(window_is_opaque(1.0));
-    assert!(window_is_opaque(1.5), "a value past the top is still opaque");
+    assert!(
+        window_is_opaque(1.5),
+        "a value past the top is still opaque"
+    );
     let (min, max, step) = mt_core::settings::range(mt_core::Field::WindowOpacity);
     assert!(window_is_opaque(max), "the row's own top stop is opaque");
     let mut stop = min;
@@ -250,12 +253,7 @@ fn only_a_full_hundred_per_cent_leaves_the_window_opaque() {
 #[test]
 fn close_on_exit_turns_a_close_into_a_stay_and_leaves_the_diagnosis_alone() {
     let ended = |close_on_exit| {
-        exit_disposition(
-            Some(ChildExit::Exited(0)),
-            true,
-            Some(600.0),
-            close_on_exit,
-        )
+        exit_disposition(Some(ChildExit::Exited(0)), true, Some(600.0), close_on_exit)
     };
     assert_eq!(ended(true), ExitDisposition::Close, "the shipped behaviour");
     assert_eq!(ended(false), ExitDisposition::Stay);
@@ -403,7 +401,8 @@ fn a_shell_that_reports_no_prompt_still_closes_once_it_is_past_the_grace() {
         exit_disposition(
             Some(ChildExit::Exited(0)),
             false,
-            Some(STARTUP_GRACE_SECONDS + 0.01), true
+            Some(STARTUP_GRACE_SECONDS + 0.01),
+            true
         ),
         ExitDisposition::Close
     );
@@ -426,7 +425,8 @@ fn the_startup_grace_covers_a_real_shells_start_by_a_wide_margin() {
         exit_disposition(
             Some(ChildExit::Exited(1)),
             false,
-            Some(STARTUP_GRACE_SECONDS - 0.01), true
+            Some(STARTUP_GRACE_SECONDS - 0.01),
+            true
         ),
         ExitDisposition::Keep
     );
@@ -434,7 +434,8 @@ fn the_startup_grace_covers_a_real_shells_start_by_a_wide_margin() {
         exit_disposition(
             Some(ChildExit::Exited(1)),
             false,
-            Some(STARTUP_GRACE_SECONDS), true
+            Some(STARTUP_GRACE_SECONDS),
+            true
         ),
         ExitDisposition::Close,
         "the boundary itself is past the guard"

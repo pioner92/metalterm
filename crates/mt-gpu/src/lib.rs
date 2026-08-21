@@ -9,8 +9,8 @@ pub mod context;
 pub mod counters;
 pub mod decay;
 pub mod detect;
-pub mod elements;
 pub mod dirty;
+pub mod elements;
 pub mod gpu;
 pub mod grid;
 pub mod hud;
@@ -31,19 +31,19 @@ pub mod variants;
 
 pub use cadence::{Cadence, Pacer, SYNC_TIMEOUT, SyncDecision, SyncGate};
 pub use context::{AtlasHandle, GpuContext, Pipelines, SharedAtlas};
-pub use gpu::{DRAWABLE_FORMAT, Gpu, GpuError, device_report, metallib_path};
-pub use dirty::{SlotDirty, SlotWork};
 pub use decay::{DecayPool, DecayUniforms, Particle};
+pub use dirty::{SlotDirty, SlotWork};
+pub use gpu::{DRAWABLE_FORMAT, Gpu, GpuError, device_report, metallib_path};
 pub use grid::{CellInstance, GridLayout, RowInfo, Uniforms, fx};
-pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use hud::{FrameStats, Hud};
+pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use mt_core::{Button, MouseEvent, MouseModifiers};
-pub use overlay::{Key, Kind as OverlayKind, KeyOutcome, Mods, Overlay, ShellAction};
+pub use overlay::{Key, KeyOutcome, Kind as OverlayKind, Mods, Overlay, ShellAction};
+pub use renderer::{
+    Present, Renderer, RendererError, ResizeState, rgb_bytes, srgb_to_linear, theme_bg_srgb,
+};
 pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use search::{Pattern, SearchOptions};
 pub use shape::{ShapeInstance, ShapeUniforms};
 pub use uitext::{UiGlyphInstance, UiTextUniforms};
 pub use variants::{BlockFold, Commit, CursorMotion, Keypress, NewLine};
-pub use renderer::{
-    Present, Renderer, RendererError, ResizeState, rgb_bytes, srgb_to_linear, theme_bg_srgb,
-};

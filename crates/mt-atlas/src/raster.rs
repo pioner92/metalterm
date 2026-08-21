@@ -281,7 +281,10 @@ impl Rasterizer {
 
         // Each glyph at the pen the shaper chose, offset by the box origin — the one
         // difference from the stacking path, which puts every part at the same point.
-        let origin = ((f64::from(-left) + subpixel) / scale, f64::from(-bottom) / scale);
+        let origin = (
+            (f64::from(-left) + subpixel) / scale,
+            f64::from(-bottom) / scale,
+        );
         for (glyph, at) in &shaped {
             let position = CGPoint::new(origin.0 + at.x, origin.1 + at.y);
             ct.draw_glyphs(&[*glyph], &[position], ctx.clone());
@@ -315,10 +318,8 @@ impl Rasterizer {
         } = Self::shaped_box(font, &shaped, &ct)?;
 
         let srgb = self.srgb.get_or_init(|| {
-            CGColorSpace::create_with_name(unsafe {
-                core_graphics::color_space::kCGColorSpaceSRGB
-            })
-            .unwrap_or_else(CGColorSpace::create_device_rgb)
+            CGColorSpace::create_with_name(unsafe { core_graphics::color_space::kCGColorSpaceSRGB })
+                .unwrap_or_else(CGColorSpace::create_device_rgb)
         });
         let stride = width as usize * 4;
         let mut ctx = CGContext::create_bitmap_context(
@@ -466,10 +467,8 @@ impl Rasterizer {
         // undoes exactly this transfer function on the way in and the emoji lands in the
         // same linear space the text colours are converted to per vertex.
         let srgb = self.srgb.get_or_init(|| {
-            CGColorSpace::create_with_name(unsafe {
-                core_graphics::color_space::kCGColorSpaceSRGB
-            })
-            .unwrap_or_else(CGColorSpace::create_device_rgb)
+            CGColorSpace::create_with_name(unsafe { core_graphics::color_space::kCGColorSpaceSRGB })
+                .unwrap_or_else(CGColorSpace::create_device_rgb)
         });
 
         // Premultiplied, byte order R,G,B,A — what `RGBA8Unorm_sRGB` expects. The
@@ -552,26 +551,34 @@ mod tests {
     #[test]
     fn a_family_emoji_shapes_to_the_fonts_own_single_glyph() {
         let ran = with_emoji_font(|f| {
-        let family: Vec<char> = "👨\u{200D}👩\u{200D}👧\u{200D}👦".chars().collect();
-        assert_eq!(family.len(), 7, "the corpus is the seven-scalar spelling");
-        let (shaped, _) = Rasterizer::shape(f, &family).expect("the family must shape");
-        assert_eq!(
-            shaped.len(),
-            1,
-            "seven scalars came back as {} glyphs — the ligature did not run, which is the \
+            let family: Vec<char> = "👨\u{200D}👩\u{200D}👧\u{200D}👦".chars().collect();
+            assert_eq!(family.len(), 7, "the corpus is the seven-scalar spelling");
+            let (shaped, _) = Rasterizer::shape(f, &family).expect("the family must shape");
+            assert_eq!(
+                shaped.len(),
+                1,
+                "seven scalars came back as {} glyphs — the ligature did not run, which is the \
              stacking path's picture with a shaping call in front of it",
-            shaped.len()
-        );
+                shaped.len()
+            );
 
-        // The other two families in the row, on the same reading.
-        let flag: Vec<char> = "🇺🇸".chars().collect();
-        assert_eq!(flag.len(), 2);
-        let (shaped, _) = Rasterizer::shape(f, &flag).expect("the flag must shape");
-        assert_eq!(shaped.len(), 1, "two regional indicators are one flag glyph");
+            // The other two families in the row, on the same reading.
+            let flag: Vec<char> = "🇺🇸".chars().collect();
+            assert_eq!(flag.len(), 2);
+            let (shaped, _) = Rasterizer::shape(f, &flag).expect("the flag must shape");
+            assert_eq!(
+                shaped.len(),
+                1,
+                "two regional indicators are one flag glyph"
+            );
 
-        let tone: Vec<char> = "👍\u{1F3FD}".chars().collect();
-        let (shaped, _) = Rasterizer::shape(f, &tone).expect("the modifier must shape");
-        assert_eq!(shaped.len(), 1, "base plus skin tone is one glyph, not a swatch on top");
+            let tone: Vec<char> = "👍\u{1F3FD}".chars().collect();
+            let (shaped, _) = Rasterizer::shape(f, &tone).expect("the modifier must shape");
+            assert_eq!(
+                shaped.len(),
+                1,
+                "base plus skin tone is one glyph, not a swatch on top"
+            );
         });
         if !ran {
             eprintln!("no colour emoji face on this machine; skipping");
@@ -583,26 +590,29 @@ mod tests {
     #[test]
     fn a_shaped_family_rasterises_to_a_colour_picture() {
         let ran = with_emoji_font(|f| {
-        let family: Vec<char> = "👨\u{200D}👩\u{200D}👧\u{200D}👦".chars().collect();
-        let g = Rasterizer::new()
-            .rasterize_colour_shaped(f, &family)
-            .expect("the family must rasterise");
-        assert!(!g.is_blank(), "the shaped family drew nothing");
-        assert!(g.width > 0 && g.height > 0 && g.width < 4096);
-        // Chromatic, on the same measure `R9k`'s golden uses: a monochrome silhouette has
-        // r == g == b at every pixel.
-        let spread = g
-            .pixels
-            .chunks_exact(4)
-            .filter(|px| px[3] > 0)
-            .map(|px| {
-                let hi = i32::from(*px[..3].iter().max().unwrap());
-                let lo = i32::from(*px[..3].iter().min().unwrap());
-                hi - lo
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(spread > 40, "the shaped family came back monochrome, spread {spread}");
+            let family: Vec<char> = "👨\u{200D}👩\u{200D}👧\u{200D}👦".chars().collect();
+            let g = Rasterizer::new()
+                .rasterize_colour_shaped(f, &family)
+                .expect("the family must rasterise");
+            assert!(!g.is_blank(), "the shaped family drew nothing");
+            assert!(g.width > 0 && g.height > 0 && g.width < 4096);
+            // Chromatic, on the same measure `R9k`'s golden uses: a monochrome silhouette has
+            // r == g == b at every pixel.
+            let spread = g
+                .pixels
+                .chunks_exact(4)
+                .filter(|px| px[3] > 0)
+                .map(|px| {
+                    let hi = i32::from(*px[..3].iter().max().unwrap());
+                    let lo = i32::from(*px[..3].iter().min().unwrap());
+                    hi - lo
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(
+                spread > 40,
+                "the shaped family came back monochrome, spread {spread}"
+            );
         });
         if !ran {
             eprintln!("no colour emoji face on this machine; skipping");
@@ -613,7 +623,9 @@ mod tests {
     fn a_letter_rasterizes_with_ink() {
         let f = font();
         let g = f.glyph('M').unwrap();
-        let r = Rasterizer::new().rasterize(&f, g, 0).expect("M must raster");
+        let r = Rasterizer::new()
+            .rasterize(&f, g, 0)
+            .expect("M must raster");
         assert!(r.width > 0 && r.height > 0);
         assert!(!r.is_blank(), "M produced no coverage");
         assert!(
@@ -643,8 +655,11 @@ mod tests {
 
         let bias = |c: char| {
             let g = r.rasterize(&f, f.glyph(c).unwrap(), 0).unwrap();
-            let row_ink =
-                |y: u32| (0..g.width).map(|x| u32::from(g.coverage_at(x, y))).sum::<u32>();
+            let row_ink = |y: u32| {
+                (0..g.width)
+                    .map(|x| u32::from(g.coverage_at(x, y)))
+                    .sum::<u32>()
+            };
             let top: u32 = (0..g.height / 2).map(row_ink).sum();
             let bottom: u32 = (g.height / 2..g.height).map(row_ink).sum();
             (top, bottom)
@@ -670,7 +685,11 @@ mod tests {
             .rasterize(&f, f.glyph('M').unwrap(), 0)
             .unwrap();
         // `top` is y-down from the baseline, so ink above the baseline is negative.
-        assert!(r.top < 0, "M's quad top is at {}, expected above the baseline", r.top);
+        assert!(
+            r.top < 0,
+            "M's quad top is at {}, expected above the baseline",
+            r.top
+        );
         assert!(
             r.top + r.height as i32 <= PAD + 1,
             "M extends {} px below the baseline",
@@ -697,7 +716,11 @@ mod tests {
         let g = f.glyph('l').unwrap();
         let a = r.rasterize(&f, g, 0).unwrap();
         let c = r.rasterize(&f, g, 2).unwrap();
-        assert_eq!((a.width, a.height), (c.width, c.height), "same box expected");
+        assert_eq!(
+            (a.width, a.height),
+            (c.width, c.height),
+            "same box expected"
+        );
         assert_ne!(
             a.coverage, c.coverage,
             "bucket 0 and bucket 2 are identical — subpixel positioning is being quantized away"
@@ -739,7 +762,10 @@ mod tests {
         let g = f.glyph('M').unwrap();
         let single = r.rasterize(&f, g, 1).unwrap();
         let cluster = r.rasterize_cluster(&[(&f, g)], 1).unwrap();
-        assert_eq!((single.width, single.height), (cluster.width, cluster.height));
+        assert_eq!(
+            (single.width, single.height),
+            (cluster.width, cluster.height)
+        );
         assert_eq!(single.coverage, cluster.coverage);
     }
 
@@ -770,7 +796,10 @@ mod tests {
         let c0 = centroid(&r.rasterize(&f, g, 0).unwrap());
         let c1 = centroid(&r.rasterize(&f, g, 1).unwrap());
         let c2 = centroid(&r.rasterize(&f, g, 2).unwrap());
-        assert!(c0 < c1 && c1 < c2, "centroids not increasing: {c0} {c1} {c2}");
+        assert!(
+            c0 < c1 && c1 < c2,
+            "centroids not increasing: {c0} {c1} {c2}"
+        );
         assert!(
             (c2 - c0) < 1.0,
             "bucket 2 shifted by {} px, expected under one pixel",

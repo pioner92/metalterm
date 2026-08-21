@@ -188,7 +188,11 @@ fn a_shift_carries_the_dedup_marks_with_the_cells() {
     // Ten of the twenty recorded rewrites follow their cells to columns 10..20; the ten
     // that named those columns are dropped, because the shift overwrote the cells they
     // described. That is `shift_batch_rewrites` (B6) and it leaves the count at ten.
-    assert_eq!(s.batch_rewrite_count(), 10, "the shift carried ten and retired ten");
+    assert_eq!(
+        s.batch_rewrite_count(),
+        10,
+        "the shift carried ten and retired ten"
+    );
 
     for col in 0..20 {
         s.put(col, 0, 'c', FG, 0, 0, 5000);

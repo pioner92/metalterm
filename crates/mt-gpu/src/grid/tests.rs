@@ -57,7 +57,11 @@ fn the_session_chrome_is_the_geometry_new_used_to_build() {
     assert_eq!((new.cols, new.rows), (old.cols, old.rows));
     assert_eq!(new.pad_x, old.pad_x);
     assert_eq!(new.pad_y, old.pad_y);
-    assert_eq!(new.chrome, Chrome::SESSION, "the layout must carry its own mode");
+    assert_eq!(
+        new.chrome,
+        Chrome::SESSION,
+        "the layout must carry its own mode"
+    );
     assert_eq!(
         GridLayout::bare(&a, 400.0, 400.0).chrome,
         Chrome::PLAIN,
@@ -76,7 +80,10 @@ fn the_alternate_screen_gets_the_padding_back_as_columns() {
             &a,
             1600.0,
             1000.0,
-            Chrome { dock: false, alt: true },
+            Chrome {
+                dock: false,
+                alt: true,
+            },
             1.0,
         );
         assert!(
@@ -102,7 +109,16 @@ fn the_alternate_screen_gets_the_padding_back_as_columns() {
 #[test]
 fn the_alternate_screens_canvas_starts_at_the_edge() {
     let a = atlas();
-    let alt = GridLayout::session(&a, 1601.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
+    let alt = GridLayout::session(
+        &a,
+        1601.0,
+        1000.0,
+        Chrome {
+            dock: false,
+            alt: true,
+        },
+        1.0,
+    );
     assert_eq!(alt.pad_x, 0.0);
     let right = 1601.0 - f64::from(alt.cols) * alt.cell_w;
     assert!(right < alt.cell_w, "a whole column went unused: {right}");
@@ -132,7 +148,11 @@ fn the_window_padding_is_the_same_on_both_sides() {
                 l.pad_x >= PAD_X_POINTS * l.ui_scale * l.scale - 1.0,
                 "T={size} w={width}: the inset fell below the designed 16 pt"
             );
-            assert_eq!(l.pad_x, l.pad_x.floor(), "column zero must start on a pixel");
+            assert_eq!(
+                l.pad_x,
+                l.pad_x.floor(),
+                "column zero must start on a pixel"
+            );
         }
     }
 }
@@ -168,7 +188,10 @@ fn dragging_the_window_never_moves_column_zero() {
 fn the_alternate_screen_origin_is_also_fixed() {
     let a = Atlas::new(FontSet::new(11.5, 2.0).expect("no usable monospace font"));
     for w in 900..1200 {
-        let alt = Chrome { dock: false, alt: true };
+        let alt = Chrome {
+            dock: false,
+            alt: true,
+        };
         let l = GridLayout::session(&a, f64::from(w), 1000.0, alt, 1.0);
         assert_eq!(l.pad_x, 0.0, "w={w}: a canvas starts at the window's edge");
     }
@@ -192,7 +215,10 @@ fn the_alternate_screen_starts_its_canvas_at_the_header() {
             &a,
             1600.0,
             f64::from(height),
-            Chrome { dock: false, alt: true },
+            Chrome {
+                dock: false,
+                alt: true,
+            },
             1.0,
         );
         assert_eq!(
@@ -244,8 +270,7 @@ fn the_primary_screen_still_anchors_its_lattice_to_the_dock() {
 fn the_bottom_inset_is_the_docks_business_and_not_the_screens() {
     let a = atlas();
     let inset = PAD_BOTTOM_POINTS * effective_ui_scale(1.0) * a.font().scale();
-    let layout =
-        |chrome| GridLayout::session(&a, 1600.0, 1000.0, chrome, 1.0);
+    let layout = |chrome| GridLayout::session(&a, 1600.0, 1000.0, chrome, 1.0);
 
     // Docked: every bit of slack is the division remainder, and it is above row zero.
     let docked = layout(Chrome::SESSION);
@@ -257,7 +282,10 @@ fn the_bottom_inset_is_the_docks_business_and_not_the_screens() {
 
     // Dockless primary: still anchored to the status bar, so the reservation is what
     // widens the gap above row zero past a bare remainder.
-    let bare = layout(Chrome { dock: false, alt: false });
+    let bare = layout(Chrome {
+        dock: false,
+        alt: false,
+    });
     let above = bare.pad_y - bare.chrome_top.round();
     assert!(
         (inset..inset + bare.cell_h).contains(&above),
@@ -265,7 +293,10 @@ fn the_bottom_inset_is_the_docks_business_and_not_the_screens() {
     );
 
     // The alternate screen: the reservation is where it was asked for.
-    let alt = layout(Chrome { dock: false, alt: true });
+    let alt = layout(Chrome {
+        dock: false,
+        alt: true,
+    });
     let below = alt.viewport[1] - (alt.pad_y + f64::from(alt.rows) * alt.cell_h);
     assert!(
         (inset..inset + alt.cell_h).contains(&below),
@@ -279,12 +310,35 @@ fn the_bottom_inset_is_the_docks_business_and_not_the_screens() {
 #[test]
 fn the_alternate_screen_keeps_titlebar_clear_but_reclaims_the_status_bar() {
     let a = atlas();
-    let dockless =
-        GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: false }, 1.0);
-    let alt = GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
-    assert_eq!(alt.chrome_top, dockless.chrome_top, "the titlebar band is not padding");
+    let dockless = GridLayout::session(
+        &a,
+        1600.0,
+        1000.0,
+        Chrome {
+            dock: false,
+            alt: false,
+        },
+        1.0,
+    );
+    let alt = GridLayout::session(
+        &a,
+        1600.0,
+        1000.0,
+        Chrome {
+            dock: false,
+            alt: true,
+        },
+        1.0,
+    );
+    assert_eq!(
+        alt.chrome_top, dockless.chrome_top,
+        "the titlebar band is not padding"
+    );
     assert_eq!(alt.chrome_bottom, 0.0, "the TUI owns the full bottom edge");
-    assert!(dockless.chrome_bottom > 0.0, "the primary screen retains its status bar");
+    assert!(
+        dockless.chrome_bottom > 0.0,
+        "the primary screen retains its status bar"
+    );
 }
 
 #[test]
@@ -293,8 +347,14 @@ fn a_short_buffer_anchors_to_the_card_not_the_titlebar() {
     let used_rows = 3;
     let shift = layout.feed_anchor_shift(used_rows, true);
     let expected = f32::from(layout.rows - used_rows) * layout.cell_h as f32;
-    assert_eq!(shift, expected, "unused rows below the buffer must become the offset");
-    assert!(shift > 0.0, "a 3-line buffer in a full window has rows to spare");
+    assert_eq!(
+        shift, expected,
+        "unused rows below the buffer must become the offset"
+    );
+    assert!(
+        shift > 0.0,
+        "a 3-line buffer in a full window has rows to spare"
+    );
 }
 
 #[test]
@@ -338,7 +398,10 @@ fn the_card_band_is_one_grid_row_plus_ui_padding() {
     let design = card_band_points(DESIGN_CELL_H_POINTS);
     assert_eq!(design, 44.0, "the base dock is 20 + 12 + 12");
     let half = card_band_points(DESIGN_CELL_H_POINTS / 2.0);
-    assert_eq!(half, 34.0, "only T's row changes; U's 24 pt padding does not");
+    assert_eq!(
+        half, 34.0,
+        "only T's row changes; U's 24 pt padding does not"
+    );
 }
 
 /// `tokens.json`'s `sizes.resolved` — the dock's height at every type size the
@@ -382,8 +445,14 @@ fn ui_scale_moves_chrome_without_resizing_the_terminal_grid() {
         );
     };
 
-    assert_eq!(base.cell_w, large.cell_w, "U must not change the column width");
-    assert_eq!(base.cell_h, large.cell_h, "U must not change the row height");
+    assert_eq!(
+        base.cell_w, large.cell_w,
+        "U must not change the column width"
+    );
+    assert_eq!(
+        base.cell_h, large.cell_h,
+        "U must not change the row height"
+    );
     assert_eq!(base.cell_w, 11.5 * 0.60 * 2.0);
     assert_eq!(base.cell_h, (11.5_f64 * 1.74).round() * 2.0);
     close(base.ui_scale, 1.2);
@@ -449,11 +518,12 @@ fn an_object_placed_in_a_term_reaches_the_row_buffer() {
     );
 
     let tag = (rows[1].packed >> row_flags::OBJECT_SHIFT) as u16;
-    assert_eq!(row_object::sub_line(tag), 1, "the second row is the object's line 1");
     assert_eq!(
-        term.objects().get(row_object::index(tag)).unwrap().kind,
-        3
+        row_object::sub_line(tag),
+        1,
+        "the second row is the object's line 1"
     );
+    assert_eq!(term.objects().get(row_object::index(tag)).unwrap().kind, 3);
 }
 
 #[test]
@@ -467,7 +537,11 @@ fn the_object_tag_rides_in_the_free_bits_of_packed() {
     };
     let packed = pack_row(&semantic);
 
-    assert_eq!(packed & 0xff, u32::from(row_flags_core::OUTPUT), "flags survive");
+    assert_eq!(
+        packed & 0xff,
+        u32::from(row_flags_core::OUTPUT),
+        "flags survive"
+    );
     assert_eq!(
         (packed >> row_flags::FOLD_ALPHA_SHIFT) & 0xff,
         0xff,
@@ -521,7 +595,9 @@ fn sgr_5_reaches_the_flag_word_and_the_theme_bit_does_not() {
     let mut term = Term::new(20, 6);
     term.advance(b"ab\x1b[5mcd\x1b[25mef", 0);
     assert_ne!(
-        mt_core::GridSource::cell(&term, 0, 0).expect("no cell").flags
+        mt_core::GridSource::cell(&term, 0, 0)
+            .expect("no cell")
+            .flags
             & mt_core::screen::flags::DEFAULT_FG,
         0,
         "the fixture's plain cell does not carry the bit this guards against"
@@ -623,7 +699,10 @@ fn uniform_offsets_match_metal_alignment_rules() {
     // alignment was already spending. 224 once the alternate screen's right-hand
     // bleed became a number the layout hands over rather than one the shader infers.
     assert_eq!(size_of::<Uniforms>(), 224);
-    assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
+    assert!(
+        size_of::<Uniforms>() <= 256,
+        "the per-frame upload outgrew its budget"
+    );
     assert_eq!(align_of::<Uniforms>(), 8);
     assert_eq!(size_of::<Uniforms>() % 8, 0);
 
@@ -675,7 +754,10 @@ fn uniform_offsets_match_metal_alignment_rules() {
     // SGR 58's gate, appended after the bleed for the same reason everything above it
     // was appended: nothing the shader already reads moves.
     assert_eq!(offset_of!(Uniforms, ul_colours), 220);
-    assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
+    assert!(
+        size_of::<Uniforms>() <= 256,
+        "§4's budget for the per-frame upload"
+    );
 }
 
 #[test]
@@ -707,7 +789,10 @@ fn grid_dimensions_account_for_padding() {
 #[test]
 fn only_the_alternate_screen_hands_its_leftover_strip_to_the_program() {
     let a = atlas();
-    let alt = Chrome { dock: false, alt: true };
+    let alt = Chrome {
+        dock: false,
+        alt: true,
+    };
     // A width the columns cannot divide. One that they can would make every
     // assertion below true of a layout with nothing to give away.
     let width = (2480..2560)
@@ -843,14 +928,21 @@ fn the_input_card_sits_below_every_grid_row() {
         top >= last_row_bottom - 1.0,
         "the card at {top} overlaps the last row ending at {last_row_bottom}"
     );
-    assert!(top + height <= 1544.0 + 1.0, "the card hangs off the window");
+    assert!(
+        top + height <= 1544.0 + 1.0,
+        "the card hangs off the window"
+    );
     // Its text sits inside its own band, not on the edge of it.
     assert!(l.card_row_y() > top && l.card_row_y() + l.cell_h <= top + height + 1.0);
 
     // And the band scales with the font: a 32 pt grid needs a taller card than a 9 pt
     // one, or the input would not fit inside the reservation made for it.
     let small = GridLayout::new(&Atlas::new(FontSet::new(9.0, 2.0).unwrap()), 2480.0, 1544.0);
-    let large = GridLayout::new(&Atlas::new(FontSet::new(32.0, 2.0).unwrap()), 2480.0, 1544.0);
+    let large = GridLayout::new(
+        &Atlas::new(FontSet::new(32.0, 2.0).unwrap()),
+        2480.0,
+        1544.0,
+    );
     assert!(
         large.card_band().1 > small.card_band().1,
         "the card did not grow with the font"

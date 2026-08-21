@@ -9,9 +9,16 @@ fn bare_47_enters_and_restores_the_primary_buffer() {
     let mut t = term(20, 5);
     feed(&mut t, "hello");
     feed(&mut t, "\x1b[?47h");
-    assert!(t.state.alternate_active(), "?47 alone must enter the alt screen");
+    assert!(
+        t.state.alternate_active(),
+        "?47 alone must enter the alt screen"
+    );
     feed(&mut t, "\x1b[?47l");
-    assert_eq!(t.cell(0, 0).unwrap().ch, 'h', "leaving ?47 must restore the primary screen");
+    assert_eq!(
+        t.cell(0, 0).unwrap().ch,
+        'h',
+        "leaving ?47 must restore the primary screen"
+    );
 }
 
 #[test]
@@ -32,23 +39,39 @@ fn bare_47_preserves_its_alternate_buffer_but_1047_clears_it_on_exit() {
     assert_eq!(line(&t, 0), "legacy", "47 discarded its persistent buffer");
 
     feed(&mut t, "\x1b[?1047l\x1b[?47h");
-    assert_eq!(line(&t, 0), "", "1047 reset did not clear the alternate buffer");
+    assert_eq!(
+        line(&t, 0),
+        "",
+        "1047 reset did not clear the alternate buffer"
+    );
 }
 
 #[test]
 fn mode_1049_clears_a_legacy_alternate_buffer_on_entry() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[?47hlegacy\x1b[?47l\x1b[?1049h");
-    assert_eq!(line(&t, 0), "", "1049 reused uncleared legacy alternate content");
+    assert_eq!(
+        line(&t, 0),
+        "",
+        "1049 reused uncleared legacy alternate content"
+    );
 }
 
 #[test]
 fn mode_1049_restores_cursor_and_rendition() {
     let mut t = term(20, 5);
-    feed(&mut t, "\x1b[31m\x1b[3;4H\x1b[?1049h\x1b[32m\x1b[2;7H\x1b[?1049lX");
-    let cell = t.cell(3, 2).expect("1049 did not restore the primary cursor");
+    feed(
+        &mut t,
+        "\x1b[31m\x1b[3;4H\x1b[?1049h\x1b[32m\x1b[2;7H\x1b[?1049lX",
+    );
+    let cell = t
+        .cell(3, 2)
+        .expect("1049 did not restore the primary cursor");
     assert_eq!(cell.ch, 'X');
-    assert_eq!(cell.fg, t.state.ansi[1], "1049 did not restore the saved SGR pen");
+    assert_eq!(
+        cell.fg, t.state.ansi[1],
+        "1049 did not restore the saved SGR pen"
+    );
 }
 
 // --- DECRQM ---
@@ -298,7 +321,11 @@ fn decrqss_reports_an_indexed_colour_as_its_index() {
         feed(&mut t, set);
         feed(&mut t, "\x1bP$qm\x1b\\");
         let reply = String::from_utf8(t.state.reply.clone()).unwrap();
-        assert_eq!(reply, format!("\x1bP1$r{expect}m\x1b\\"), "readback of {set:?}");
+        assert_eq!(
+            reply,
+            format!("\x1bP1$r{expect}m\x1b\\"),
+            "readback of {set:?}"
+        );
     }
 }
 
@@ -367,7 +394,11 @@ fn a_tmux_passthrough_is_consumed_without_reply_or_leaking_onto_the_screen() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1bPtmux;set -g status off\x1b\\ok");
     assert!(t.state.reply.is_empty(), "got {:?}", t.state.reply);
-    assert_eq!(t.cell(0, 0).unwrap().ch, 'o', "payload leaked onto the screen");
+    assert_eq!(
+        t.cell(0, 0).unwrap().ch,
+        'o',
+        "payload leaked onto the screen"
+    );
     assert_eq!(t.cell(1, 0).unwrap().ch, 'k');
 }
 
@@ -432,4 +463,3 @@ fn a_bare_bel_byte_rings_the_bell_and_claims_no_column() {
     assert!(t.state.bell);
     assert_eq!(line(&t, 0), "ab");
 }
-

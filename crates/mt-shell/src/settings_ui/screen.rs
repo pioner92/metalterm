@@ -198,7 +198,10 @@ pub static TABS: &[Tab] = &[
             group(
                 "CURSOR",
                 "",
-                &[Row::Wired(Field::CursorShape), Row::Wired(Field::CursorBlink)],
+                &[
+                    Row::Wired(Field::CursorShape),
+                    Row::Wired(Field::CursorBlink),
+                ],
             ),
         ],
     },
@@ -232,35 +235,33 @@ pub static TABS: &[Tab] = &[
     },
     Tab {
         title: "Shell",
-        groups: &[
-            group(
-                "SESSION",
-                "",
-                &[
-                    // Was `Stub::Dropdown("/bin/zsh")`. Wired 2026-08-18 (`R9b-07`): a
-                    // typed path rather than a pop-up, because the list a pop-up would
-                    // offer is `/etc/shells` and the field has to accept a shell that is
-                    // not in it. The empty value still reads `/bin/zsh` — dimmed, as the
-                    // placeholder it is.
-                    Row::Wired(Field::ShellCommand),
-                    Row::stub(
-                        "Login shell",
-                        "sources your profile on start",
-                        Stub::Toggle(true),
-                    ),
-                    // Was `Stub::Chips(&["Home", "Same as active", "Repo root"], 1)`.
-                    // Wired 2026-08-18 (`R9b-03`) as `home|same|repo`, the same three in
-                    // the same order — `same` is the design's "Same as active" and stays
-                    // the default, because it is what the build already did.
-                    Row::Wired(Field::ShellWorkingDirectory),
-                    // Not in the design at all, and it belongs here rather than on
-                    // `Other`: it is a property of starting a session, which is what this
-                    // group is. Wired 2026-08-18 (`R9b-03`).
-                    Row::Wired(Field::ShellStartupCommand),
-                    Row::Wired(Field::Scrollback),
-                ],
-            ),
-        ],
+        groups: &[group(
+            "SESSION",
+            "",
+            &[
+                // Was `Stub::Dropdown("/bin/zsh")`. Wired 2026-08-18 (`R9b-07`): a
+                // typed path rather than a pop-up, because the list a pop-up would
+                // offer is `/etc/shells` and the field has to accept a shell that is
+                // not in it. The empty value still reads `/bin/zsh` — dimmed, as the
+                // placeholder it is.
+                Row::Wired(Field::ShellCommand),
+                Row::stub(
+                    "Login shell",
+                    "sources your profile on start",
+                    Stub::Toggle(true),
+                ),
+                // Was `Stub::Chips(&["Home", "Same as active", "Repo root"], 1)`.
+                // Wired 2026-08-18 (`R9b-03`) as `home|same|repo`, the same three in
+                // the same order — `same` is the design's "Same as active" and stays
+                // the default, because it is what the build already did.
+                Row::Wired(Field::ShellWorkingDirectory),
+                // Not in the design at all, and it belongs here rather than on
+                // `Other`: it is a property of starting a session, which is what this
+                // group is. Wired 2026-08-18 (`R9b-03`).
+                Row::Wired(Field::ShellStartupCommand),
+                Row::Wired(Field::Scrollback),
+            ],
+        )],
     },
     Tab {
         title: "Keys",
@@ -328,7 +329,11 @@ pub static TABS: &[Tab] = &[
                     Row::stub("Page up", "", Stub::Keycap("\u{21e7}\u{21de}")),
                     Row::stub("Page down", "", Stub::Keycap("\u{21e7}\u{21df}")),
                     Row::stub("Page up (Ghostty's)", "", Stub::Keycap("\u{2318}\u{21de}")),
-                    Row::stub("Page down (Ghostty's)", "", Stub::Keycap("\u{2318}\u{21df}")),
+                    Row::stub(
+                        "Page down (Ghostty's)",
+                        "",
+                        Stub::Keycap("\u{2318}\u{21df}"),
+                    ),
                     Row::stub("Jump to the top", "", Stub::Keycap("\u{2318}\u{21f1}")),
                     Row::stub("Jump to the bottom", "", Stub::Keycap("\u{2318}\u{21f2}")),
                     Row::stub("Previous prompt", "", Stub::Keycap("\u{2318}\u{2191}")),
@@ -346,8 +351,16 @@ pub static TABS: &[Tab] = &[
                     Row::stub("Next tab", "", Stub::Keycap("\u{21e7}\u{2318}]")),
                     Row::stub("Previous tab", "", Stub::Keycap("\u{21e7}\u{2318}[")),
                     Row::stub("Next tab (Warp's)", "", Stub::Keycap("\u{2303}\u{21e5}")),
-                    Row::stub("Previous tab (Warp's)", "", Stub::Keycap("\u{2303}\u{21e7}\u{21e5}")),
-                    Row::stub("Go to tab 1\u{2026}8", "", Stub::Keycap("\u{2318}1\u{2026}8")),
+                    Row::stub(
+                        "Previous tab (Warp's)",
+                        "",
+                        Stub::Keycap("\u{2303}\u{21e7}\u{21e5}"),
+                    ),
+                    Row::stub(
+                        "Go to tab 1\u{2026}8",
+                        "",
+                        Stub::Keycap("\u{2318}1\u{2026}8"),
+                    ),
                     Row::stub("Last tab", "", Stub::Keycap("\u{2318}9")),
                     Row::stub("Close tab", "", Stub::Keycap("\u{2325}\u{2318}W")),
                 ],
@@ -362,12 +375,32 @@ pub static TABS: &[Tab] = &[
                     Row::stub("Split right", "", Stub::Keycap("\u{2318}D")),
                     Row::stub("Select previous split", "", Stub::Keycap("\u{2318}[")),
                     Row::stub("Select next split", "", Stub::Keycap("\u{2318}]")),
-                    Row::stub("Select the split to the left", "", Stub::Keycap("\u{2325}\u{2318}\u{2190}")),
-                    Row::stub("Select the split to the right", "", Stub::Keycap("\u{2325}\u{2318}\u{2192}")),
-                    Row::stub("Move the divider left", "", Stub::Keycap("\u{2303}\u{2318}\u{2190}")),
-                    Row::stub("Move the divider right", "", Stub::Keycap("\u{2303}\u{2318}\u{2192}")),
+                    Row::stub(
+                        "Select the split to the left",
+                        "",
+                        Stub::Keycap("\u{2325}\u{2318}\u{2190}"),
+                    ),
+                    Row::stub(
+                        "Select the split to the right",
+                        "",
+                        Stub::Keycap("\u{2325}\u{2318}\u{2192}"),
+                    ),
+                    Row::stub(
+                        "Move the divider left",
+                        "",
+                        Stub::Keycap("\u{2303}\u{2318}\u{2190}"),
+                    ),
+                    Row::stub(
+                        "Move the divider right",
+                        "",
+                        Stub::Keycap("\u{2303}\u{2318}\u{2192}"),
+                    ),
                     Row::stub("Equalize splits", "", Stub::Keycap("\u{2303}\u{2318}=")),
-                    Row::stub("Zoom the active pane", "", Stub::Keycap("\u{21e7}\u{2318}\u{23ce}")),
+                    Row::stub(
+                        "Zoom the active pane",
+                        "",
+                        Stub::Keycap("\u{21e7}\u{2318}\u{23ce}"),
+                    ),
                 ],
             },
             Group {
@@ -380,7 +413,11 @@ pub static TABS: &[Tab] = &[
                     Row::stub("New window", "", Stub::Keycap("\u{2318}N")),
                     Row::stub("Close pane", "", Stub::Keycap("\u{2318}W")),
                     Row::stub("Close window", "", Stub::Keycap("\u{21e7}\u{2318}W")),
-                    Row::stub("Close all windows", "", Stub::Keycap("\u{2325}\u{21e7}\u{2318}W")),
+                    Row::stub(
+                        "Close all windows",
+                        "",
+                        Stub::Keycap("\u{2325}\u{21e7}\u{2318}W"),
+                    ),
                     Row::stub("Minimize", "", Stub::Keycap("\u{2318}M")),
                     Row::stub("Settings", "", Stub::Keycap("\u{2318},")),
                     Row::stub("Hide Metalterm", "", Stub::Keycap("\u{2318}H")),
@@ -397,8 +434,16 @@ pub static TABS: &[Tab] = &[
                 rows: &[
                     Row::stub("Beginning of line", "", Stub::Keycap("\u{2318}\u{2190}")),
                     Row::stub("End of line", "", Stub::Keycap("\u{2318}\u{2192}")),
-                    Row::stub("Delete to the beginning of line", "", Stub::Keycap("\u{2318}\u{232b}")),
-                    Row::stub("Delete to the end of line", "", Stub::Keycap("\u{2318}\u{2326}")),
+                    Row::stub(
+                        "Delete to the beginning of line",
+                        "",
+                        Stub::Keycap("\u{2318}\u{232b}"),
+                    ),
+                    Row::stub(
+                        "Delete to the end of line",
+                        "",
+                        Stub::Keycap("\u{2318}\u{2326}"),
+                    ),
                     Row::stub("One word left", "", Stub::Keycap("\u{2325}\u{2190}")),
                     Row::stub("One word right", "", Stub::Keycap("\u{2325}\u{2192}")),
                 ],

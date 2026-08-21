@@ -41,8 +41,10 @@ fn scanned_content_rows(s: &Screen) -> u16 {
 fn assert_content_index(s: &Screen) {
     assert_eq!(s.content_rows(), scanned_content_rows(s));
     for row in 0..s.rows {
-        let expected =
-            row_cells(s, row).iter().filter(|cell| cell.occupies_row()).count() as u16;
+        let expected = row_cells(s, row)
+            .iter()
+            .filter(|cell| cell.occupies_row())
+            .count() as u16;
         assert_eq!(
             s.row_content[usize::from(row)],
             expected,
@@ -220,7 +222,11 @@ fn the_row_ring_survives_more_scrolls_than_the_screen_is_tall() {
     // at row 0, so `line8` left the buffer and the buffer is where it went; only an *inset*
     // region moves content the screen still holds. The row-ring assertions either side are
     // what this test is for and are unchanged.
-    assert_eq!(s.scrollback_len(), 11, "a region anchored at row 0 feeds history (R2x-03)");
+    assert_eq!(
+        s.scrollback_len(),
+        11,
+        "a region anchored at row 0 feeds history (R2x-03)"
+    );
     assert_content_index(&s);
 
     // And so does a resize, from a base this test has already turned.
@@ -252,7 +258,11 @@ fn scrolling_the_view_back_shows_the_kept_line() {
     s.scroll_up(0, 2, 1, Blank::NONE);
 
     assert_eq!(s.scroll_view(1), 1, "one line of history to show");
-    assert_eq!(line(&s, 0), "one", "the scrolled-off line is back on screen");
+    assert_eq!(
+        line(&s, 0),
+        "one",
+        "the scrolled-off line is back on screen"
+    );
     assert_eq!(line(&s, 1), "two");
     assert_eq!(line(&s, 2), "three");
 }
@@ -314,9 +324,17 @@ fn new_output_holds_a_scrolled_view_after_the_history_ring_is_full() {
     s.write_row(2, "new-output", 200);
     s.scroll_up(0, 2, 1, Blank::NONE);
 
-    assert_eq!(s.scrollback_len(), 4, "the ring length should stay constant");
+    assert_eq!(
+        s.scrollback_len(),
+        4,
+        "the ring length should stay constant"
+    );
     assert_eq!(line(&s, 0), anchored, "a full ring made the viewport drift");
-    assert_eq!(s.view_offset(), 2, "the offset did not follow the anchored line");
+    assert_eq!(
+        s.view_offset(),
+        2,
+        "the offset did not follow the anchored line"
+    );
 }
 
 #[test]
@@ -414,10 +432,7 @@ fn damage_while_scrolled_back_is_reported_against_what_is_on_screen() {
     let dirty = s.take_dirty_rows();
 
     for row in &dirty {
-        assert!(
-            *row < s.rows(),
-            "row {row} is not a viewport row at all"
-        );
+        assert!(*row < s.rows(), "row {row} is not a viewport row at all");
     }
     assert!(
         !dirty.is_empty(),
@@ -439,7 +454,11 @@ fn damage_at_the_bottom_is_still_precise_when_not_scrolled() {
     s.take_dirty_rows();
 
     s.write_row(1, "changed", 200);
-    assert_eq!(s.take_dirty_rows(), vec![1], "the live path must stay precise");
+    assert_eq!(
+        s.take_dirty_rows(),
+        vec![1],
+        "the live path must stay precise"
+    );
 }
 
 #[test]

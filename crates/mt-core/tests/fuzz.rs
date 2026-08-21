@@ -265,8 +265,26 @@ fn gen_utf8(rng: &mut Rng, out: &mut Vec<u8>) {
 }
 
 const OSC_NUMBERS: &[&str] = &[
-    "0", "1", "2", "4", "7", "8", "9", "10", "11", "52", "104", "110", "133", "633", "777", "1337",
-    "", "-1", "99999999999999999999", "abc",
+    "0",
+    "1",
+    "2",
+    "4",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "52",
+    "104",
+    "110",
+    "133",
+    "633",
+    "777",
+    "1337",
+    "",
+    "-1",
+    "99999999999999999999",
+    "abc",
 ];
 
 fn gen_osc(rng: &mut Rng, out: &mut Vec<u8>) {
@@ -482,7 +500,9 @@ fn check(term: &Term, limit: usize, max_cols: u16) -> Result<(), Failure> {
     // A wide character's trailing cell is immediately after its lead, and never orphaned.
     for r in 0..rows {
         for c in 0..cols {
-            let Some(cell) = term.cell(c, r) else { continue };
+            let Some(cell) = term.cell(c, r) else {
+                continue;
+            };
             if cell.flags & flags::WIDE != 0 {
                 let trail = c
                     .checked_add(1)
@@ -685,7 +705,9 @@ fn shrink(steps: &[Step], signature: &str) -> Vec<Step> {
     }
 
     for i in 0..best.len() {
-        let Step::Feed(bytes) = &best[i] else { continue };
+        let Step::Feed(bytes) = &best[i] else {
+            continue;
+        };
         let mut current = bytes.clone();
         let mut chunk = current.len().div_ceil(2).max(1);
         while chunk > 0 && budget > 0 {
@@ -747,7 +769,9 @@ fn fuzz(seeds: impl Iterator<Item = u64>, groups: usize) {
 
     for seed in seeds {
         let steps = script(seed, groups);
-        let Err(failure) = replay(&steps) else { continue };
+        let Err(failure) = replay(&steps) else {
+            continue;
+        };
         if !survey {
             panic!("{}", report(seed, &steps, &failure));
         }
@@ -797,7 +821,11 @@ fn max_rss_bytes() -> u64 {
         return 0;
     }
     let raw = usage.ru_maxrss as u64;
-    if cfg!(target_os = "macos") { raw } else { raw * 1024 }
+    if cfg!(target_os = "macos") {
+        raw
+    } else {
+        raw * 1024
+    }
 }
 
 /// A ceiling, not the exact figure: `Cell` is crate-private, so this cannot be

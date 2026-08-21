@@ -28,7 +28,9 @@ struct Harness {
 ///
 /// Returns `None` where there is no Metal device, like every other test in this crate.
 fn harness(name: &str) -> Option<Harness> {
-    let guard = CONFIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = CONFIG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("mt-font-size-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).ok()?;
@@ -145,10 +147,7 @@ fn a_chord_writes_the_redirected_file_and_not_the_developers() {
         eprintln!("no Metal device; skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "mt-font-size-{}-redirect",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("mt-font-size-{}-redirect", std::process::id()));
 
     renderer.shrink_font_size();
 
