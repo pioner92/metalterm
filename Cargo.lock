@@ -141,14 +141,14 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mt-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mt-shell",
 ]
 
 [[package]]
 name = "mt-atlas"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "core-foundation",
  "core-graphics",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "mt-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "unicode-width",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "mt-gpu"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mt-atlas",
  "mt-core",
@@ -179,11 +179,11 @@ dependencies = [
 
 [[package]]
 name = "mt-noise"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "mt-shell"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "block2",
  "mt-atlas",
@@ -463,4 +463,4 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.4"
+version = "0.1.5"
