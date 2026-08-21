@@ -68,10 +68,17 @@ fn the_written_corpus_reaches_every_arm_it_claims() {
          resets {resets}, wide {wide}, byte ops {bytes}",
         sweep_seeds()
     );
-    for (name, n) in
-        [("resize", resizes), ("alt-screen", alt), ("tabs", tabs), ("reset", resets), ("wide", wide)]
-    {
-        assert!(n > 0, "the corpus never emitted a {name} op, so its invariant is untested");
+    for (name, n) in [
+        ("resize", resizes),
+        ("alt-screen", alt),
+        ("tabs", tabs),
+        ("reset", resets),
+        ("wide", wide),
+    ] {
+        assert!(
+            n > 0,
+            "the corpus never emitted a {name} op, so its invariant is untested"
+        );
     }
 }
 
@@ -122,7 +129,10 @@ fn the_cursor_never_leaves_the_grid() {
          wezterm parked one past the last column",
         sweep_seeds()
     );
-    assert!(past_the_edge > 0, "wezterm never used its one-past column, so the clause is dead");
+    assert!(
+        past_the_edge > 0,
+        "wezterm never used its one-past column, so the clause is dead"
+    );
 }
 
 // ----------------------------------------------------------------------- 2. viewport ---
@@ -172,7 +182,10 @@ fn the_viewport_is_exactly_the_last_rows_lines_of_the_range() {
             }
         }
     }
-    println!("viewport: {checks} line↔row readings agreed over {} сидов", sweep_seeds());
+    println!(
+        "viewport: {checks} line↔row readings agreed over {} сидов",
+        sweep_seeds()
+    );
 }
 
 // --------------------------------------------------------------------- 3. scrollback ---
@@ -218,7 +231,10 @@ fn scrollback_only_grows_except_where_an_operation_is_defined_to_shrink_it() {
         sweep_seeds()
     );
     // The knob: a sweep in which history never moved would pass this vacuously.
-    assert!(grew > 0 && shrank_legally > 0, "history never moved, so nothing above was read");
+    assert!(
+        grew > 0 && shrank_legally > 0,
+        "history never moved, so nothing above was read"
+    );
 }
 
 // ------------------------------------------------------------------ 4. row ownership ---
@@ -279,7 +295,10 @@ fn every_row_inside_the_grid_is_owned_and_nothing_outside_it_is() {
             );
         }
     }
-    println!("row ownership: {checks} cells owned over {} сидов", sweep_seeds());
+    println!(
+        "row ownership: {checks} cells owned over {} сидов",
+        sweep_seeds()
+    );
 }
 
 // --------------------------------------------------------------------- 5. the parser ---
@@ -313,7 +332,11 @@ fn the_parser_gives_the_same_grid_byte_by_byte_as_it_does_whole() {
             }
             let read = |t: &Term| {
                 (0..rows)
-                    .map(|y| (0..cols).map(|x| engines::mt_cell(t, x, y)).collect::<String>())
+                    .map(|y| {
+                        (0..cols)
+                            .map(|x| engines::mt_cell(t, x, y))
+                            .collect::<String>()
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(
@@ -324,7 +347,10 @@ fn the_parser_gives_the_same_grid_byte_by_byte_as_it_does_whole() {
             compared += 1;
         }
     }
-    println!("parser: {compared} split-feed comparisons agreed over {} сидов", sweep_seeds());
+    println!(
+        "parser: {compared} split-feed comparisons agreed over {} сидов",
+        sweep_seeds()
+    );
 }
 
 /// Locates the first `(seed, op)` at which an engine panics, for reduction by hand.
@@ -386,8 +412,14 @@ fn hts_one_column_past_the_edge_crashes_wezterm_and_neither_of_the_others() {
     // sequence is simply illegal and this test characterises nothing.
     let mut mine = Term::new(16, 6);
     mine.advance(b"\x1b[1;99H\x1bH", 0);
-    assert!(mine.cursor().0 < 16, "mt-core parked the cursor outside the grid too");
-    println!("wezterm crashes on `CSI 1;99H ESC H`; mt-core cursor {:?}", mine.cursor());
+    assert!(
+        mine.cursor().0 < 16,
+        "mt-core parked the cursor outside the grid too"
+    );
+    println!(
+        "wezterm crashes on `CSI 1;99H ESC H`; mt-core cursor {:?}",
+        mine.cursor()
+    );
 }
 
 // -------------------------------------------------------------------------- 6. wrap ---
@@ -451,7 +483,10 @@ fn no_line_continues_past_the_end_of_the_buffer_and_a_continuing_line_is_full() 
         sweep_seeds()
     );
     // The knob: a corpus that never wrapped a line would pass this having read nothing.
-    assert!(wrapped > 0, "no line in the whole sweep was wrapped, so the invariant is untested");
+    assert!(
+        wrapped > 0,
+        "no line in the whole sweep was wrapped, so the invariant is untested"
+    );
 }
 
 // ------------------------------------------------------------------------ 7. resize ---
@@ -485,7 +520,11 @@ fn a_resize_changes_the_shape_and_never_invents_a_character() {
             // The shape, read from each engine rather than from the harness's own bookkeeping.
             let (mt, rio, wez) = t.text();
             for (name, rows) in [("mt", &mt), ("rio", &rio), ("wez", &wez)] {
-                assert_eq!(rows.len(), usize::from(*r), "seed {seed} op {i}: {name} row count");
+                assert_eq!(
+                    rows.len(),
+                    usize::from(*r),
+                    "seed {seed} op {i}: {name} row count"
+                );
                 for (n, row) in rows.iter().enumerate() {
                     assert_eq!(
                         row.chars().count(),
@@ -511,7 +550,10 @@ fn a_resize_changes_the_shape_and_never_invents_a_character() {
         sweep_seeds()
     );
     // The knob: a sweep whose resizes never moved anything would pass this vacuously.
-    assert!(resizes > 0 && shrinks > 0, "no resize changed the content, so nothing was read");
+    assert!(
+        resizes > 0 && shrinks > 0,
+        "no resize changed the content, so nothing was read"
+    );
 }
 
 /// Every character `mt-core` holds, viewport and scrollback together.

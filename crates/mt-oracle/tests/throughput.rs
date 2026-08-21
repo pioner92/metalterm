@@ -331,7 +331,9 @@ fn the_corpus_matches_mt_cores_generator_byte_for_byte_not_just_in_length() {
 /// has to agree.
 fn extract_fn_body<'a>(src: &'a str, name: &str) -> &'a str {
     let needle = format!("fn {name}(");
-    let start = src.find(&needle).unwrap_or_else(|| panic!("no `{needle}` in source"));
+    let start = src
+        .find(&needle)
+        .unwrap_or_else(|| panic!("no `{needle}` in source"));
     let body_start = src[start..]
         .find('{')
         .map(|i| start + i)
@@ -369,11 +371,19 @@ fn every_engine_on_one_corpus() {
 
     for (name, whole, chunked) in [
         ("mt-core", ours(&stream, false), ours(&stream, true)),
-        ("alacritty", alacritty(&stream, false), alacritty(&stream, true)),
+        (
+            "alacritty",
+            alacritty(&stream, false),
+            alacritty(&stream, true),
+        ),
         ("qwertty", qwertty(&stream, false), qwertty(&stream, true)),
         ("rio-vt", rio(&stream, false), rio(&stream, true)),
         #[cfg(feature = "ghostty")]
-        ("libghostty", ghostty(&stream, false), ghostty(&stream, true)),
+        (
+            "libghostty",
+            ghostty(&stream, false),
+            ghostty(&stream, true),
+        ),
     ] {
         println!(
             "{name:<12} {:>9.1} MB/s {:>11.1} MB/s",

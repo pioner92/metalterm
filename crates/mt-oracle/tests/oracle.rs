@@ -113,7 +113,10 @@ struct Mismatch {
 
 impl Mismatch {
     fn describe(&self) -> String {
-        format!("row {} col {}: наш {:?}, rio {:?}", self.row, self.col, self.ours, self.theirs)
+        format!(
+            "row {} col {}: наш {:?}, rio {:?}",
+            self.row, self.col, self.ours, self.theirs
+        )
     }
 }
 
@@ -126,7 +129,10 @@ fn all_mismatches(bytes: &[u8], cols: u16, rows: u16) -> Vec<Mismatch> {
     let mut ours_term = Term::new(cols, rows);
     ours_term.advance(bytes, 0);
 
-    let size = Size { cols: cols as usize, rows: rows as usize };
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
     let mut theirs_term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -144,7 +150,12 @@ fn all_mismatches(bytes: &[u8], cols: u16, rows: u16) -> Vec<Mismatch> {
             let a = ours(&ours_term, col, row);
             let b = theirs(&theirs_term, col as usize, i32::from(row));
             if a != b {
-                mismatches.push(Mismatch { row, col, ours: a, theirs: b });
+                mismatches.push(Mismatch {
+                    row,
+                    col,
+                    ours: a,
+                    theirs: b,
+                });
             }
         }
     }
@@ -172,7 +183,8 @@ fn plain_text_and_sgr_agree() {
         b"abc\x1b[2Dx",
     ];
     for case in cases {
-        grids_match(case, 20, 6).unwrap_or_else(|e| panic!("{:?}: {e}", String::from_utf8_lossy(case)));
+        grids_match(case, 20, 6)
+            .unwrap_or_else(|e| panic!("{:?}: {e}", String::from_utf8_lossy(case)));
     }
 }
 
@@ -186,7 +198,11 @@ fn a_combining_mark_agrees_and_is_actually_seen() {
     let bytes = "e\u{0301}".as_bytes(); // e + combining acute
     let mut term = Term::new(20, 6);
     term.advance(bytes, 0);
-    assert_eq!(ours(&term, 0, 0), "e\u{0301}", "the comparison must read the mark, not just the base char");
+    assert_eq!(
+        ours(&term, 0, 0),
+        "e\u{0301}",
+        "the comparison must read the mark, not just the base char"
+    );
     grids_match(bytes, 20, 6).expect("base + one combining accent, both sides");
 }
 
@@ -213,8 +229,7 @@ fn marks_past_our_cap_are_a_known_divergence() {
         .expect_err("the cap should drop the fourth accent on our side, not rio's");
     let expected = format!(
         "row 0 col 0: наш {:?}, rio {:?}",
-        "e\u{0300}\u{0301}\u{0302}",
-        "e\u{0300}\u{0301}\u{0302}\u{0303}"
+        "e\u{0300}\u{0301}\u{0302}", "e\u{0300}\u{0301}\u{0302}\u{0303}"
     );
     assert_eq!(err, expected);
 }
@@ -282,14 +297,20 @@ fn the_emoji_families_agree_with_rio_cell_for_cell() {
         ("profession + tone", "\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}"),
         ("flag", "🇺🇸"),
         ("two flags", "🇺🇸🇬🇧"),
-        ("subdivision flag", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}"),
+        (
+            "subdivision flag",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+        ),
         // The negative half, and it is the half that makes the rest mean something: an
         // ordinary base with a combining mark must **not** become a cluster, and a ZWJ
         // after a letter is a shaping control that must not drag the emoji after it in.
         ("letter + acute", "e\u{0301}"),
         ("CJK + acute", "中\u{0301}"),
         ("ZWJ after a letter", "a\u{200D}👩"),
-        ("mixed line", "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸"),
+        (
+            "mixed line",
+            "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸",
+        ),
     ] {
         if let Err(diff) = grids_match(text.as_bytes(), 20, 6) {
             panic!("{name}: {diff}");
@@ -461,7 +482,10 @@ fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
 /// 170 897 at 2000, 1 078 wrap-flag rows against 33 785), and `random_streams_agree`'s own
 /// `rio_alone` reads 5 at 64 against 59 at 2000. That is the day this sentence was written for.
 fn seed_count() -> u64 {
-    std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+    std::env::var("MT_ORACLE_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64)
 }
 
 // ------------------------------------------------ the minimiser (D-04, R1e-01) ---
@@ -543,13 +567,18 @@ fn locate_divergence(seed: u64, len: usize) -> Option<(Vec<Vec<u8>>, Mismatch)> 
     if reduced.is_empty() {
         return None;
     }
-    let cell = all_mismatches(&reduced.concat(), SWEEP_COLS, SWEEP_ROWS).into_iter().next()?;
+    let cell = all_mismatches(&reduced.concat(), SWEEP_COLS, SWEEP_ROWS)
+        .into_iter()
+        .next()?;
     Some((reduced, cell))
 }
 
 /// Renders a reduced op list the way a row or a bug report wants to read it.
 fn describe_ops(ops: &[Vec<u8>]) -> String {
-    ops.iter().map(|op| String::from_utf8_lossy(op).escape_debug().to_string()).collect::<Vec<_>>().join(" ")
+    ops.iter()
+        .map(|op| String::from_utf8_lossy(op).escape_debug().to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// **Positive control 1 of 2 — the reduction must find a needle that is genuinely buried.**
@@ -578,8 +607,7 @@ fn the_minimiser_reduces_a_buried_divergence_to_the_op_that_causes_it() {
     }
     let (seed, ops) = carrier.expect("no green seed in 0..64 to carry the needle");
 
-    let needle: Vec<Vec<u8>> =
-        vec![b"\x1b[1;19H".to_vec(), b"c".to_vec(), b"\x1b[2P".to_vec()];
+    let needle: Vec<Vec<u8>> = vec![b"\x1b[1;19H".to_vec(), b"c".to_vec(), b"\x1b[2P".to_vec()];
 
     // **Where the needle goes is measured, not assumed.** Planting it at a fixed offset and
     // trusting it to survive is how this control would quietly stop testing anything: the
@@ -598,7 +626,10 @@ fn the_minimiser_reduces_a_buried_divergence_to_the_op_that_causes_it() {
         })
         .find(|(planted, _)| grid_diverges(planted))
         .expect("the needle survives at no position — R2x-01 has moved, or the carrier overwrites row 0 everywhere");
-    println!("minimiser control: needle planted at op {at}, {} ops written over it", planted.len() - at - needle.len());
+    println!(
+        "minimiser control: needle planted at op {at}, {} ops written over it",
+        planted.len() - at - needle.len()
+    );
 
     let reduced = minimise_ops(&planted, &grid_diverges);
     println!(
@@ -621,7 +652,10 @@ fn the_minimiser_reduces_a_buried_divergence_to_the_op_that_causes_it() {
          not the cause: {}",
         describe_ops(&reduced)
     );
-    assert!(grid_diverges(&reduced), "the reduced stream no longer reproduces the divergence");
+    assert!(
+        grid_diverges(&reduced),
+        "the reduced stream no longer reproduces the divergence"
+    );
 }
 
 /// **Positive control 2 of 2 — a failure that does not reproduce must reduce to nothing.**
@@ -636,10 +670,16 @@ fn the_minimiser_returns_nothing_when_the_failure_does_not_reproduce() {
     let ops = random_ops(7, 400);
 
     let never = minimise_ops(&ops, &|_: &[Vec<u8>]| false);
-    assert!(never.is_empty(), "a never-failing predicate left a {}-op residue", never.len());
+    assert!(
+        never.is_empty(),
+        "a never-failing predicate left a {}-op residue",
+        never.len()
+    );
 
     // The honest version of the same check: a real green stream under the real predicate.
-    let green = (0..64u64).map(|s| random_ops(s, 400)).find(|o| !grid_diverges(o));
+    let green = (0..64u64)
+        .map(|s| random_ops(s, 400))
+        .find(|o| !grid_diverges(o));
     let green = green.expect("no green seed in 0..64");
     let reduced = minimise_ops(&green, &grid_diverges);
     assert!(
@@ -664,10 +704,21 @@ fn the_locator_names_the_seed_the_ops_and_the_cell() {
     for seed in 0..seed_count() {
         if let Some((ops, cell)) = locate_divergence(seed, 400) {
             found += 1;
-            println!("seed {seed}: {} ops -> {}\n    {}", ops.len(), cell.describe(), describe_ops(&ops));
+            println!(
+                "seed {seed}: {} ops -> {}\n    {}",
+                ops.len(),
+                cell.describe(),
+                describe_ops(&ops)
+            );
             let wez = wez_cells(&ops.concat(), SWEEP_COLS, SWEEP_ROWS);
-            if !is_known_pending_wrap_el_divergence(&cell) && !is_rio_dch_right_edge_overerase(&cell, &wez) {
-                unexplained.push(format!("seed {seed}: {} — {}", cell.describe(), describe_ops(&ops)));
+            if !is_known_pending_wrap_el_divergence(&cell)
+                && !is_rio_dch_right_edge_overerase(&cell, &wez)
+            {
+                unexplained.push(format!(
+                    "seed {seed}: {} — {}",
+                    cell.describe(),
+                    describe_ops(&ops)
+                ));
             }
         }
     }
@@ -797,7 +848,11 @@ enum Aligned {
 
 /// Whether a witness's buffer lines up with ours for this stream.
 fn aligned(mine: usize, witness: usize) -> Aligned {
-    if mine == witness { Aligned::Is } else { Aligned::Blind }
+    if mine == witness {
+        Aligned::Is
+    } else {
+        Aligned::Blind
+    }
 }
 
 /// **`R5-04`: alignment has two axes and `aligned` measures one of them.**
@@ -823,7 +878,11 @@ fn aligned(mine: usize, witness: usize) -> Aligned {
 /// return `Blind` for a divergence at the cell itself, which is the reading we are trying to
 /// take; the prefix is what establishes the frame the cell is named in.
 fn row_aligned(ours: &[String], witness: &[String], col: u16) -> Aligned {
-    if (0..usize::from(col)).all(|x| ours[x] == witness[x]) { Aligned::Is } else { Aligned::Blind }
+    if (0..usize::from(col)).all(|x| ours[x] == witness[x]) {
+        Aligned::Is
+    } else {
+        Aligned::Blind
+    }
 }
 
 /// The coordinates and cell values of `R2x-01` — rio's `delete_chars` over-erase — with the
@@ -897,7 +956,10 @@ fn random_streams_agree() {
                 // overerase`'s own coordinates and cell values, with only its wezterm clause
                 // dropped, excuses exactly the cells whose evidence went missing.
                 wez_blind += 1;
-            } else if wez.as_ref().is_some_and(|w| is_rio_dch_right_edge_overerase(m, w)) {
+            } else if wez
+                .as_ref()
+                .is_some_and(|w| is_rio_dch_right_edge_overerase(m, w))
+            {
                 rio_alone += 1;
             } else if wez.as_ref().is_some_and(|w| {
                 // **`R5-04`, the content axis of the branch three lines up.** Same bucket,
@@ -923,9 +985,8 @@ fn random_streams_agree() {
                         .filter(|x| x.row == m.row)
                         .all(is_rio_over_erase_shape)
                     && row_aligned(
-                        &our_grid.get_or_insert_with(|| {
-                            our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS)
-                        })[m.row as usize],
+                        &our_grid.get_or_insert_with(|| our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS))
+                            [m.row as usize],
                         &w[m.row as usize],
                         m.col,
                     ) == Aligned::Blind
@@ -960,7 +1021,12 @@ fn random_streams_agree() {
         seeds_diverged,
         seed_count(),
         known,
-        unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        unexplained
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -987,9 +1053,18 @@ fn rios_dch_blanks_columns_left_of_the_cursor_and_the_third_lineage_says_it_is_w
     let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
     let col = SWEEP_COLS as usize - 2;
 
-    assert_eq!(mine[0][col], "c", "the character is to the LEFT of the cursor; DCH cannot reach it");
-    assert_eq!(wez[0][col], "c", "wezterm, the unrelated lineage, keeps it too");
-    assert_eq!(rio[0][col], " ", "rio blanks the last `count` cells of the row whatever the cursor");
+    assert_eq!(
+        mine[0][col], "c",
+        "the character is to the LEFT of the cursor; DCH cannot reach it"
+    );
+    assert_eq!(
+        wez[0][col], "c",
+        "wezterm, the unrelated lineage, keeps it too"
+    );
+    assert_eq!(
+        rio[0][col], " ",
+        "rio blanks the last `count` cells of the row whatever the cursor"
+    );
 }
 
 /// **R2x-02 — closed.** `ICH`/`IL`/`DL` vacated a wrapped row's last column without clearing
@@ -1015,9 +1090,20 @@ fn ich_vacating_the_last_column_clears_our_wrap_flag() {
     let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
     let text = our_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
 
-    assert_eq!(text[0].concat().trim_end(), "", "the fixture must leave row 0 blank");
-    assert_eq!(text[1].concat().trim_end(), "вгд", "and its continuation must still be there");
-    assert!(!mine[0], "R2x-02: a shift that empties the last column ends the line for us too");
+    assert_eq!(
+        text[0].concat().trim_end(),
+        "",
+        "the fixture must leave row 0 blank"
+    );
+    assert_eq!(
+        text[1].concat().trim_end(),
+        "вгд",
+        "and its continuation must still be there"
+    );
+    assert!(
+        !mine[0],
+        "R2x-02: a shift that empties the last column ends the line for us too"
+    );
     assert!(!rio[0], "rio's flag rode on the cell ICH pushed off");
     assert!(!wez[0], "wezterm's flag rode on the cell ICH pushed off");
 }
@@ -1040,8 +1126,16 @@ fn ich_vacating_the_last_column_clears_our_wrap_flag() {
 #[test]
 fn a_scroll_region_at_the_top_of_the_screen_feeds_history_as_both_witnesses_do() {
     let top_anchored = b"\x1b[1;2r\r\n\r\n";
-    assert_eq!(rio_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(), 1, "rio saves the line");
-    assert_eq!(wez_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(), 1, "wezterm saves it too");
+    assert_eq!(
+        rio_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(),
+        1,
+        "rio saves the line"
+    );
+    assert_eq!(
+        wez_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(),
+        1,
+        "wezterm saves it too"
+    );
     assert_eq!(
         our_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(),
         1,
@@ -1056,7 +1150,10 @@ fn a_scroll_region_at_the_top_of_the_screen_feeds_history_as_both_witnesses_do()
         ("rio", rio_history(inset, SWEEP_COLS, SWEEP_ROWS).len()),
         ("wez", wez_history(inset, SWEEP_COLS, SWEEP_ROWS).len()),
     ] {
-        assert_eq!(depth, 0, "{name}: an inset region must feed nothing in any engine");
+        assert_eq!(
+            depth, 0,
+            "{name}: an inset region must feed nothing in any engine"
+        );
     }
 }
 
@@ -1088,11 +1185,22 @@ fn dch_then_ich_keeps_our_wrap_flag() {
 
     // The premise `delete_cells` relied on is gone: the last column holds a character again
     // and the continuation is still on the row below.
-    assert_eq!(text[2].concat(), "               абвгд", "the row must be full again");
-    assert_eq!(text[3].concat().trim_end(), "абвгд", "and its continuation still present");
+    assert_eq!(
+        text[2].concat(),
+        "               абвгд",
+        "the row must be full again"
+    );
+    assert_eq!(
+        text[3].concat().trim_end(),
+        "абвгд",
+        "and its continuation still present"
+    );
     assert!(rio[2], "rio keeps the flag");
     assert!(wez[2], "wezterm keeps it too");
-    assert!(mine[2], "R2x-06: the last column holds a character again, so the line continues again");
+    assert!(
+        mine[2],
+        "R2x-06: the last column holds a character again, so the line continues again"
+    );
 }
 
 /// **R2x-09 — the witness, and deliberately nothing beyond it.** The row's own instruction:
@@ -1124,7 +1232,10 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
 
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(bytes, 0);
-    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let size = Size {
+        cols: SWEEP_COLS as usize,
+        rows: SWEEP_ROWS as usize,
+    };
     let mut rio_term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -1142,10 +1253,20 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
         let mine = our_attrs(&mine_term, col, 2);
         let rio = rio_attrs(&rio_term, col as usize, 2);
         let wez = wez[2][col as usize];
-        assert_eq!(ours(&mine_term, col, 2), " ", "col {col}: the convicted cell is blank");
-        assert!(mine.bold, "col {col}: ours holds bold — the measured state R2x-09 filed");
+        assert_eq!(
+            ours(&mine_term, col, 2),
+            " ",
+            "col {col}: the convicted cell is blank"
+        );
+        assert!(
+            mine.bold,
+            "col {col}: ours holds bold — the measured state R2x-09 filed"
+        );
         assert!(!rio.bold, "col {col}: rio says plain");
-        assert!(!wez.bold, "col {col}: wezterm says plain, so the two witnesses agree");
+        assert!(
+            !wez.bold,
+            "col {col}: wezterm says plain, so the two witnesses agree"
+        );
         for (name, other) in [("rio", rio), ("wez", wez)] {
             assert_eq!(
                 (mine.strike, mine.hidden),
@@ -1160,10 +1281,17 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
     for col in [0u16, 6, 7] {
         let mine = our_attrs(&mine_term, col, 2);
         let wez = wez[2][col as usize];
-        assert!(mine.bold && wez.bold, "col {col}: wezterm holds bold with us — one-sided, not a conviction");
+        assert!(
+            mine.bold && wez.bold,
+            "col {col}: wezterm holds bold with us — one-sided, not a conviction"
+        );
     }
     // The wide character the row names as part of the interacting set, still where it landed.
-    assert_eq!(ours(&mine_term, 0, 2), "日", "the mechanism involves a wide character on this row");
+    assert_eq!(
+        ours(&mine_term, 0, 2),
+        "日",
+        "the mechanism involves a wide character on this row"
+    );
 
     // METHOD §6: a reader stuck at "bold" would pass every assertion above. Row 0 column 0 of
     // the same stream, through the same reader, answers the other way on all three engines.
@@ -1172,9 +1300,15 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
         rio_attrs(&rio_term, 0, 0).bold,
         wez[0][0].bold,
     );
-    assert_eq!(control.0, false, "control: our reader can say `not bold` on this very stream");
+    assert_eq!(
+        control.0, false,
+        "control: our reader can say `not bold` on this very stream"
+    );
     assert_eq!(control.1, false, "control: so can rio's");
-    assert_eq!(control.2, true, "control: wezterm's answers differently again — none of the three is stuck");
+    assert_eq!(
+        control.2, true,
+        "control: wezterm's answers differently again — none of the three is stuck"
+    );
 }
 
 /// **R2x-09's mechanism, and it is not a bug of ours.** The row above pins the *reading*;
@@ -1209,7 +1343,10 @@ fn the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer() {
         let bytes = stream.as_bytes();
         let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine.advance(bytes, 0);
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio = Crosswords::new(
             size,
             CursorShape::Block,
@@ -1229,7 +1366,10 @@ fn the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer() {
         let bytes = stream.as_bytes();
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(bytes, 0);
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -1260,20 +1400,40 @@ fn the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer() {
     // 1. Before `SGR 21` all three pens are identical — the positive control that makes the
     //    line below a reading about that byte and not about the two before it.
     let (mine, rio, wez) = pens("\x1b[8m\x1b[9m\x1b[1mX");
-    let bsh = Attrs { bold: true, strike: true, hidden: true, ..Attrs::default() };
-    assert_eq!((mine, rio, wez), (bsh, bsh, bsh), "control: without SGR 21 the three pens agree");
+    let bsh = Attrs {
+        bold: true,
+        strike: true,
+        hidden: true,
+        ..Attrs::default()
+    };
+    assert_eq!(
+        (mine, rio, wez),
+        (bsh, bsh, bsh),
+        "control: without SGR 21 the three pens agree"
+    );
 
     // 2. And after it, no two agree.
     let (mine, rio, wez) = pens("\x1b[8m\x1b[9m\x1b[1m\x1b[21mX");
     assert_eq!(mine, bsh, "we ignore SGR 21 — the pen is unchanged");
     assert_eq!(
         rio,
-        Attrs { bold: false, strike: true, hidden: true, ..Attrs::default() },
+        Attrs {
+            bold: false,
+            strike: true,
+            hidden: true,
+            ..Attrs::default()
+        },
         "rio reads SGR 21 as cancel-bold, which is the whole of its side of this"
     );
     assert_eq!(
         wez,
-        Attrs { bold: true, underline: true, strike: true, hidden: true, ..Attrs::default() },
+        Attrs {
+            bold: true,
+            underline: true,
+            strike: true,
+            hidden: true,
+            ..Attrs::default()
+        },
         "wezterm reads it as a double underline and keeps bold — so its pen sides with us"
     );
     assert!(
@@ -1283,7 +1443,11 @@ fn the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer() {
 
     // 3. The reduced stream, and the single cell it convicts us on.
     let reduced = "\x1b[8m\x1b[9m\x1b[5;15Hд\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日";
-    assert_eq!(convicted(reduced), vec![(7, 14)], "the reduction reproduces the conviction");
+    assert_eq!(
+        convicted(reduced),
+        vec![(7, 14)],
+        "the reduction reproduces the conviction"
+    );
 
     // 4. The convicted column follows the character that stood there — which is what shows
     //    wezterm's reading is the old cell's, not its pen's.
@@ -1301,12 +1465,18 @@ fn the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer() {
 
     // 5. Remove any one of the three ingredients and there is nothing to convict.
     for (why, stream) in [
-        ("no earlier character", "\x1b[8m\x1b[9m\x1b[5;15H\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日"),
+        (
+            "no earlier character",
+            "\x1b[8m\x1b[9m\x1b[5;15H\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日",
+        ),
         (
             "the character written under the *later* pen, so wezterm retains bold too",
             "\x1b[8m\x1b[9m\x1b[1m\x1b[21m\x1b[5;15Hд\x1b[3L\x1b[8;20H日",
         ),
-        ("no SGR 21, so rio keeps bold as well", "\x1b[8m\x1b[9m\x1b[5;15Hд\x1b[1m\x1b[3L\x1b[8;20H日"),
+        (
+            "no SGR 21, so rio keeps bold as well",
+            "\x1b[8m\x1b[9m\x1b[5;15Hд\x1b[1m\x1b[3L\x1b[8;20H日",
+        ),
     ] {
         assert!(convicted(stream).is_empty(), "{why}: no conviction");
     }
@@ -1330,17 +1500,35 @@ fn a_wide_character_at_the_last_column_splits_all_three_engines() {
     // mt-core and rio both refuse to split the pair: the last column is blanked and the
     // character goes to the next row.
     assert_eq!(mine[0].concat().trim_end(), "", "ours: last column blanked");
-    assert_eq!(mine[1].concat().trim_end(), "本", "ours: the pair moved to the next row");
+    assert_eq!(
+        mine[1].concat().trim_end(),
+        "本",
+        "ours: the pair moved to the next row"
+    );
     assert_eq!(rio[1].concat().trim_end(), "本", "rio: the same");
     // wezterm keeps it on the row it was printed on, in the last column itself.
-    assert_eq!(wez[0][SWEEP_COLS as usize - 1], "本", "wezterm: kept at the last column");
-    assert_eq!(wez[1].concat().trim_end(), "", "wezterm: nothing moved to the next row");
+    assert_eq!(
+        wez[0][SWEEP_COLS as usize - 1],
+        "本",
+        "wezterm: kept at the last column"
+    );
+    assert_eq!(
+        wez[1].concat().trim_end(),
+        "",
+        "wezterm: nothing moved to the next row"
+    );
 
     // The flag follows the placement, so the split is 2-1 the same way: we and rio call the
     // vacated row wrapped, wezterm has nothing to continue and does not.
-    assert!(our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0], "ours: the vacated row is wrapped");
+    assert!(
+        our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0],
+        "ours: the vacated row is wrapped"
+    );
     assert!(rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0], "rio: the same");
-    assert!(!wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0], "wezterm: nothing wrapped");
+    assert!(
+        !wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0],
+        "wezterm: nothing wrapped"
+    );
 }
 
 // ---------------------------------------------------------- reply oracle ---
@@ -1576,7 +1764,11 @@ fn rewrap_payload_row(grid: &Rewrapped) -> Option<&(String, Vec<RewrapInk>)> {
 
 /// The width the reader walks: the narrow stage is genuinely a narrower grid.
 fn rewrap_width(stage: RewrapStage) -> u16 {
-    if stage == RewrapStage::Narrow { REWRAP_NARROW } else { REWRAP_WIDE }
+    if stage == RewrapStage::Narrow {
+        REWRAP_NARROW
+    } else {
+        REWRAP_WIDE
+    }
 }
 
 fn rewrap_ours(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
@@ -1598,7 +1790,8 @@ fn rewrap_ours(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
                     .map(|col| RewrapInk {
                         attrs: our_attrs(&t, col, row),
                         overline: Some(
-                            t.cell(col, row).is_some_and(|c| c.flags & flags::OVERLINE != 0),
+                            t.cell(col, row)
+                                .is_some_and(|c| c.flags & flags::OVERLINE != 0),
                         ),
                     })
                     .collect(),
@@ -1609,7 +1802,10 @@ fn rewrap_ours(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
 
 fn rewrap_rio(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
     let mut t = Crosswords::new(
-        Size { cols: REWRAP_WIDE as usize, rows: REWRAP_ROWS as usize },
+        Size {
+            cols: REWRAP_WIDE as usize,
+            rows: REWRAP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -1618,16 +1814,24 @@ fn rewrap_rio(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
     );
     Processor::default().advance(&mut t, bytes);
     if stage != RewrapStage::Wide {
-        t.resize::<Size>(Size { cols: REWRAP_NARROW as usize, rows: REWRAP_ROWS as usize });
+        t.resize::<Size>(Size {
+            cols: REWRAP_NARROW as usize,
+            rows: REWRAP_ROWS as usize,
+        });
     }
     if stage == RewrapStage::RoundTrip {
-        t.resize::<Size>(Size { cols: REWRAP_WIDE as usize, rows: REWRAP_ROWS as usize });
+        t.resize::<Size>(Size {
+            cols: REWRAP_WIDE as usize,
+            rows: REWRAP_ROWS as usize,
+        });
     }
     let w = rewrap_width(stage);
     (0..REWRAP_ROWS)
         .map(|row| {
             (
-                (0..w).map(|col| theirs(&t, col as usize, i32::from(row))).collect::<String>(),
+                (0..w)
+                    .map(|col| theirs(&t, col as usize, i32::from(row)))
+                    .collect::<String>(),
                 (0..w)
                     .map(|col| RewrapInk {
                         attrs: rio_attrs(&t, col as usize, row as usize),
@@ -1696,10 +1900,12 @@ fn rewrap_ghostty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
     .expect("ghostty terminal");
     t.vt_write(bytes);
     if stage != RewrapStage::Wide {
-        t.resize(REWRAP_NARROW, REWRAP_ROWS, 8, 16).expect("ghostty narrow");
+        t.resize(REWRAP_NARROW, REWRAP_ROWS, 8, 16)
+            .expect("ghostty narrow");
     }
     if stage == RewrapStage::RoundTrip {
-        t.resize(REWRAP_WIDE, REWRAP_ROWS, 8, 16).expect("ghostty wide");
+        t.resize(REWRAP_WIDE, REWRAP_ROWS, 8, 16)
+            .expect("ghostty wide");
     }
     let w = rewrap_width(stage);
     // `ghostty_ink_row` is a **colour** reader (`fg/bg/inverse` tokens), not a text one — the
@@ -1710,7 +1916,10 @@ fn rewrap_ghostty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
                 (0..w)
                     .map(|col| {
                         let cell = t
-                            .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                            .grid_ref(Point::Active(PointCoordinate {
+                                x: col,
+                                y: u32::from(row),
+                            }))
                             .and_then(|r| r.cell());
                         match cell.and_then(|c| c.codepoint()) {
                             Ok(0) | Err(_) => ' ',
@@ -1771,15 +1980,14 @@ fn ala_term_of(
 /// `style_id()` → `styles()` walk, performed once per grid; every per-cell read after it is
 /// field access on the resolved `CellStyle`, no set lookups and no allocation.
 fn qw_snapshot_of(bytes: &[u8], cols: u16, rows: u16) -> qwertty_term_vt::snapshot::Snapshot {
-    let mut qw = qwertty_term_vt::stream::Stream::new(
-        qwertty_term_vt::stream::TerminalHandler::new(qwertty_term_vt::terminal::Terminal::new(
-            qwertty_term_vt::terminal::Options {
+    let mut qw =
+        qwertty_term_vt::stream::Stream::new(qwertty_term_vt::stream::TerminalHandler::new(
+            qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
                 cols: cols as _,
                 rows: rows as _,
                 ..Default::default()
-            },
-        )),
-    );
+            }),
+        ));
     qw.feed(bytes);
     qw.handler.terminal.snapshot()
 }
@@ -1817,7 +2025,9 @@ fn rewrap_alacritty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
                     .collect::<String>(),
                 (0..w)
                     .map(|col| RewrapInk {
-                        attrs: ala_attrs(&grid[AlaLine(i32::from(row))][AlaColumn(usize::from(col))]),
+                        attrs: ala_attrs(
+                            &grid[AlaLine(i32::from(row))][AlaColumn(usize::from(col))],
+                        ),
                         overline: None,
                     })
                     .collect(),
@@ -1831,22 +2041,25 @@ fn rewrap_alacritty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
 /// `style_id()` → `styles()` walk the row cites is done by the engine's own `snapshot()`
 /// (`qw_attrs`'s doc names the exact path), taken **once per grid** and indexed per cell.
 fn rewrap_qwertty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
-    let mut qw = qwertty_term_vt::stream::Stream::new(
-        qwertty_term_vt::stream::TerminalHandler::new(qwertty_term_vt::terminal::Terminal::new(
-            qwertty_term_vt::terminal::Options {
+    let mut qw =
+        qwertty_term_vt::stream::Stream::new(qwertty_term_vt::stream::TerminalHandler::new(
+            qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
                 cols: REWRAP_WIDE as _,
                 rows: REWRAP_ROWS as _,
                 ..Default::default()
-            },
-        )),
-    );
+            }),
+        ));
     // Not `qw_snapshot_of`: the resize happens between the feed and the read.
     qw.feed(bytes);
     if stage != RewrapStage::Wide {
-        qw.handler.terminal.resize(REWRAP_NARROW as _, REWRAP_ROWS as _);
+        qw.handler
+            .terminal
+            .resize(REWRAP_NARROW as _, REWRAP_ROWS as _);
     }
     if stage == RewrapStage::RoundTrip {
-        qw.handler.terminal.resize(REWRAP_WIDE as _, REWRAP_ROWS as _);
+        qw.handler
+            .terminal
+            .resize(REWRAP_WIDE as _, REWRAP_ROWS as _);
     }
     let w = rewrap_width(stage);
     let snap = qw.handler.terminal.snapshot();
@@ -1870,7 +2083,9 @@ fn rewrap_qwertty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
                     .collect::<String>(),
                 (0..usize::from(w))
                     .map(|col| RewrapInk {
-                        attrs: cells.get(col).map_or_else(Attrs::default, |c| qw_attrs(&c.style)),
+                        attrs: cells
+                            .get(col)
+                            .map_or_else(Attrs::default, |c| qw_attrs(&c.style)),
                         // qwertty *can* express overline — its resolved style carries the bit.
                         overline: Some(cells.get(col).is_some_and(|c| c.style.overline)),
                     })
@@ -1884,11 +2099,26 @@ fn rewrap_qwertty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
 /// found after the round trip however many lines an engine restores.
 fn rewrap_payloads() -> &'static [(&'static str, &'static str)] {
     &[
-        ("control: no ink at all", "Y ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
-        ("bold mid-line", "\x1b[1mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
-        ("underline mid-line", "\x1b[4mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
-        ("italic mid-line", "\x1b[3mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
-        ("strike mid-line", "\x1b[9mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
+        (
+            "control: no ink at all",
+            "Y ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd",
+        ),
+        (
+            "bold mid-line",
+            "\x1b[1mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd",
+        ),
+        (
+            "underline mid-line",
+            "\x1b[4mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd",
+        ),
+        (
+            "italic mid-line",
+            "\x1b[3mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd",
+        ),
+        (
+            "strike mid-line",
+            "\x1b[9mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd",
+        ),
         // The ink is **past the narrow width**, so it is on the half of the line the shrink
         // moves onto a continuation row and the grow-back pulls out of history. That is the
         // half O4 is about and the half no test in this file has ever read.
@@ -1930,9 +2160,15 @@ fn rewrap_payloads() -> &'static [(&'static str, &'static str)] {
 /// is about. alacritty and qwertty are R5-03's addition: `MATRIX:398`/`:400` grade six
 /// engines, and with these two the sweep reads every engine the grade names.
 #[allow(clippy::type_complexity)]
-fn rewrap_witnesses() -> Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> {
+fn rewrap_witnesses() -> Vec<(
+    &'static str,
+    &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped,
+)> {
     #[cfg_attr(not(feature = "ghostty"), allow(unused_mut))]
-    let mut w: Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> = vec![
+    let mut w: Vec<(
+        &'static str,
+        &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped,
+    )> = vec![
         ("mt ", &rewrap_ours),
         ("rio", &rewrap_rio),
         ("wez", &rewrap_wez),
@@ -2075,7 +2311,10 @@ fn o2_and_o4_the_rewrap_carries_ink_and_history_across_the_witnesses() {
             if comparable_overline {
                 let a: Vec<Option<bool>> = first_ink.iter().map(|i| i.overline).collect();
                 let b: Vec<Option<bool>> = ink.iter().map(|i| i.overline).collect();
-                assert_eq!(a, b, "{name}: {first_name} and {engine} disagree about overline");
+                assert_eq!(
+                    a, b,
+                    "{name}: {first_name} and {engine} disagree about overline"
+                );
             }
             if !(name.contains("combining mark") && *engine == "gh ") {
                 assert_eq!(
@@ -2159,14 +2398,21 @@ fn the_qwertty_and_alacritty_attribute_readers_see_each_axis_on_and_off() {
     // qwertty's overline, both directions — the axis its rewrap reading answers `Some` on.
     let snap = qw_snapshot_of(b"\x1b[53mO\x1b[0mP", 20, 3);
     let row = &snap.all_rows[snap.active_start].cells;
-    assert!(row[0].style.overline, "qwertty reader saw no overline where one was planted");
-    assert!(!row[1].style.overline, "qwertty reader reports overline on a plain cell");
+    assert!(
+        row[0].style.overline,
+        "qwertty reader saw no overline where one was planted"
+    );
+    assert!(
+        !row[1].style.overline,
+        "qwertty reader reports overline on a plain cell"
+    );
 
     // alacritty, straight off the cell flags the rewrap witness reads.
     let t = ala_term_of(bytes, 20, 3);
     let grid = t.grid();
     for col in 0..7 {
-        let cell = &grid[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(col)];
+        let cell =
+            &grid[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(col)];
         assert_eq!(
             ala_attrs(cell),
             expected(col),
@@ -2204,7 +2450,10 @@ fn our_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
 }
 
 fn rio_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
-    let size = Size { cols: cols as usize, rows: rows as usize };
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
     let mut term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -2216,7 +2465,11 @@ fn rio_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
     let mut parser = Processor::default();
     parser.advance(&mut term, bytes);
     (0..rows)
-        .map(|row| (0..cols).map(|col| theirs(&term, col as usize, i32::from(row))).collect())
+        .map(|row| {
+            (0..cols)
+                .map(|col| theirs(&term, col as usize, i32::from(row)))
+                .collect()
+        })
         .collect()
 }
 
@@ -2365,7 +2618,12 @@ fn the_consensus_rule_finds_no_bug_of_ours() {
         ours_against_both.len(),
         known,
         one_sided,
-        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -2536,7 +2794,10 @@ fn attributes_agree_under_the_consensus_rule() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
 
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -2589,7 +2850,12 @@ fn attributes_agree_under_the_consensus_rule() {
                 );
                 for (reading, with_witnesses, with_us, neither) in [
                     (qw, &mut qw_with_witnesses, &mut qw_with_us, &mut qw_neither),
-                    (ala, &mut ala_with_witnesses, &mut ala_with_us, &mut ala_neither),
+                    (
+                        ala,
+                        &mut ala_with_witnesses,
+                        &mut ala_with_us,
+                        &mut ala_neither,
+                    ),
                 ] {
                     if reading == rio {
                         *with_witnesses += 1;
@@ -2632,7 +2898,12 @@ fn attributes_agree_under_the_consensus_rule() {
          правилу консенсуса это наш баг. Односторонних: {}.\n{}",
         ours_against_both.len(),
         one_sided,
-        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -2646,7 +2917,10 @@ fn the_attribute_readers_actually_see_an_attribute() {
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(bytes, 0);
 
-    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let size = Size {
+        cols: SWEEP_COLS as usize,
+        rows: SWEEP_ROWS as usize,
+    };
     let mut rio_term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -2661,13 +2935,31 @@ fn the_attribute_readers_actually_see_an_attribute() {
     let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
 
     // Column 0 bold, 1 italic, 2 underline, 3 strike, 4 dim — read back from all three.
-    for (col, name) in [(0u16, "bold"), (1, "italic"), (2, "underline"), (3, "strike"), (4, "dim")] {
+    for (col, name) in [
+        (0u16, "bold"),
+        (1, "italic"),
+        (2, "underline"),
+        (3, "strike"),
+        (4, "dim"),
+    ] {
         let mine = our_attrs(&mine_term, col, 0);
         let rio = rio_attrs(&rio_term, col as usize, 0);
         let w = wez[0][col as usize];
-        assert_ne!(mine, Attrs::default(), "our reader saw no {name} at col {col}");
-        assert_ne!(rio, Attrs::default(), "rio's reader saw no {name} at col {col}");
-        assert_ne!(w, Attrs::default(), "wezterm's reader saw no {name} at col {col}");
+        assert_ne!(
+            mine,
+            Attrs::default(),
+            "our reader saw no {name} at col {col}"
+        );
+        assert_ne!(
+            rio,
+            Attrs::default(),
+            "rio's reader saw no {name} at col {col}"
+        );
+        assert_ne!(
+            w,
+            Attrs::default(),
+            "wezterm's reader saw no {name} at col {col}"
+        );
         assert_eq!(mine, rio, "{name}: ours vs rio");
         assert_eq!(mine, w, "{name}: ours vs wezterm");
     }
@@ -2682,7 +2974,10 @@ fn probe_attribute_readings() {
     let cases: &[(&str, &[u8])] = &[
         ("written italic then plain", b"\x1b[3mAB\x1b[0mCD"),
         ("underline then erase to end of line", b"\x1b[4m\x1b[K"),
-        ("fill, then underline + EL from col 4", b"XXXXXXXXXX\x1b[1;5H\x1b[4m\x1b[K"),
+        (
+            "fill, then underline + EL from col 4",
+            b"XXXXXXXXXX\x1b[1;5H\x1b[4m\x1b[K",
+        ),
         ("italic, then newline onto a fresh row", b"\x1b[3mA\r\nB"),
         ("italic, then scroll a new row in", b"\x1b[3mA\x1b[8;1H\r\n"),
     ];
@@ -2691,7 +2986,10 @@ fn probe_attribute_readings() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(bytes, 0);
 
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -2750,7 +3048,10 @@ fn probe_failing_seed_row() {
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(&bytes, 0);
 
-    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let size = Size {
+        cols: SWEEP_COLS as usize,
+        rows: SWEEP_ROWS as usize,
+    };
     let mut rio_term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -2829,7 +3130,10 @@ fn cursor_position_agrees_under_the_consensus_rule() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
 
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -2869,7 +3173,12 @@ fn cursor_position_agrees_under_the_consensus_rule() {
          консенсуса это наш баг. Односторонних: {}.\n{}",
         ours_against_both.len(),
         one_sided,
-        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -2890,7 +3199,10 @@ fn the_cursor_readers_actually_follow_the_cursor() {
         mine_term.advance(bytes, 0);
         assert_eq!(our_cursor(&mine_term), *want, "{name}: our reader");
 
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -2903,7 +3215,11 @@ fn the_cursor_readers_actually_follow_the_cursor() {
         parser.advance(&mut rio_term, bytes);
         assert_eq!(rio_cursor(&rio_term), *want, "{name}: rio's reader");
 
-        assert_eq!(wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS), *want, "{name}: wezterm's reader");
+        assert_eq!(
+            wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+            *want,
+            "{name}: wezterm's reader"
+        );
     }
 }
 
@@ -2952,7 +3268,13 @@ fn our_history_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
         out.push(
             chars
                 .iter()
-                .map(|&c| if c == '\0' { " ".to_string() } else { c.to_string() })
+                .map(|&c| {
+                    if c == '\0' {
+                        " ".to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
                 .collect(),
         );
     }
@@ -2960,7 +3282,10 @@ fn our_history_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
 }
 
 fn rio_history(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
-    let size = Size { cols: cols as usize, rows: rows as usize };
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
     let mut term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -2984,7 +3309,9 @@ fn rio_history_of(term: &Crosswords<VoidListener>, cols: u16) -> Vec<Vec<String>
         .rev()
         .map(|back| {
             let row = -(back as i32);
-            (0..cols).map(|col| theirs(term, col as usize, row)).collect()
+            (0..cols)
+                .map(|col| theirs(term, col as usize, row))
+                .collect()
         })
         .collect()
 }
@@ -3002,7 +3329,9 @@ fn wez_history_of(term: &mut Terminal, cols: u16) -> Vec<Vec<String>> {
     // viewport at all: `phys_row` clamps a negative row to zero, so asking for "one line
     // above the top" silently answers with the top line itself. History is read by physical
     // index instead, `0` being the oldest line still held.
-    let count = screen.scrollback_rows().saturating_sub(screen.physical_rows);
+    let count = screen
+        .scrollback_rows()
+        .saturating_sub(screen.physical_rows);
     let mut out = Vec::with_capacity(count);
     for phys in 0..count {
         let line = screen.line_mut(phys);
@@ -3023,7 +3352,9 @@ fn wez_history_of(term: &mut Terminal, cols: u16) -> Vec<Vec<String>> {
 /// Rows of per-column strings as one trimmed line each — for eyeballing a failure and for
 /// the control below, never for the comparison itself, which stays per column.
 fn rows_as_text(rows: &[Vec<String>]) -> Vec<String> {
-    rows.iter().map(|row| row.concat().trim_end().to_string()).collect()
+    rows.iter()
+        .map(|row| row.concat().trim_end().to_string())
+        .collect()
 }
 
 /// A3 under the consensus rule, over the same corpus and the same grid as every axis before
@@ -3145,7 +3476,12 @@ fn scrollback_agrees_under_the_consensus_rule() {
          — по правилу консенсуса это наш баг. Односторонних по глубине: {}.\n{}",
         depth_ours_against_both.len(),
         depth_one_sided,
-        depth_ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        depth_ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(
         ours_against_both.is_empty(),
@@ -3156,7 +3492,12 @@ fn scrollback_agrees_under_the_consensus_rule() {
         known,
         one_sided,
         lines_compared,
-        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -3219,7 +3560,11 @@ fn the_scrollback_readers_actually_reach_past_the_viewport() {
 #[test]
 fn a_full_width_line_keeps_its_last_column_in_history() {
     let filled = "абвгд".repeat(4);
-    assert_eq!(filled.chars().count(), SWEEP_COLS as usize, "the case must fill the line exactly");
+    assert_eq!(
+        filled.chars().count(),
+        SWEEP_COLS as usize,
+        "the case must fill the line exactly"
+    );
     let mut bytes = filled.clone().into_bytes();
     bytes.extend(std::iter::repeat_n(b"\r\n", SWEEP_ROWS as usize).flatten());
 
@@ -3229,7 +3574,11 @@ fn a_full_width_line_keeps_its_last_column_in_history() {
         ("rio", rio_history(&bytes, SWEEP_COLS, SWEEP_ROWS)),
         ("wezterm", wez_history(&bytes, SWEEP_COLS, SWEEP_ROWS)),
     ] {
-        assert_eq!(rows_as_text(&history), want, "{name}: полноширинная строка в истории");
+        assert_eq!(
+            rows_as_text(&history),
+            want,
+            "{name}: полноширинная строка в истории"
+        );
     }
 }
 
@@ -3295,7 +3644,10 @@ fn our_wraps(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
 }
 
 fn rio_wraps(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
-    let size = Size { cols: cols as usize, rows: rows as usize };
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
     let mut term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -3318,7 +3670,9 @@ fn wez_wraps(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
     let screen = term.screen_mut();
     // The deque is history followed by the visible rows, so its physical order is already
     // the order the other two are read in.
-    (0..screen.scrollback_rows()).map(|phys| screen.line_mut(phys).last_cell_was_wrapped()).collect()
+    (0..screen.scrollback_rows())
+        .map(|phys| screen.line_mut(phys).last_cell_was_wrapped())
+        .collect()
 }
 
 /// The characterised A4 signature, hand-built rather than quoted from a seed: a wrapped row
@@ -3345,10 +3699,22 @@ fn overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence() {
     let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
 
     // The continuation is still there — without it this would be a different case.
-    assert_eq!(rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS))[1], "a");
-    assert!(mine[0], "our flag should survive an overwrite of the row's last column");
-    assert!(!rio[0], "rio's flag rides on that cell and should have gone with it");
-    assert!(!wez[0], "wezterm's flag rides on that cell and should have gone with it");
+    assert_eq!(
+        rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS))[1],
+        "a"
+    );
+    assert!(
+        mine[0],
+        "our flag should survive an overwrite of the row's last column"
+    );
+    assert!(
+        !rio[0],
+        "rio's flag rides on that cell and should have gone with it"
+    );
+    assert!(
+        !wez[0],
+        "wezterm's flag rides on that cell and should have gone with it"
+    );
 }
 
 /// A4 under the consensus rule. Bottom-aligned like A3, and for the same reason: the last
@@ -3419,7 +3785,11 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
         // exclusion below can ask what a line's last column actually holds.
         let mut text = our_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
         text.extend(our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
-        assert_eq!(mine.len(), text.len(), "seed {seed}: флаги и текст разошлись по длине");
+        assert_eq!(
+            mine.len(),
+            text.len(),
+            "seed {seed}: флаги и текст разошлись по длине"
+        );
 
         // **`R2x-05`, the same reading as the scrollback axis above.** This comparison is
         // bottom-aligned over history *and* the live rows, so a witness whose buffer is a
@@ -3444,7 +3814,10 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
             let line = &text[text.len() - back];
             let last = SWEEP_COLS as usize - 1;
             let last_column_written = line[last] != " "
-                || line[last - 1].chars().next().is_some_and(|c| mt_core::char_width(c) == 2);
+                || line[last - 1]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| mt_core::char_width(c) == 2);
             let mine = mine[mine.len() - back];
             let rio = rio[rio.len() - back];
             let wez = wez[wez.len() - back];
@@ -3506,7 +3879,12 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
         we_hold_it_alone,
         one_sided,
         lines_compared,
-        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -3537,7 +3915,10 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
 fn an_erase_through_the_last_column_still_clears_our_wrap_flag() {
     let wrapped = "a".repeat(SWEEP_COLS as usize + 1);
     let before = our_wraps(wrapped.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
-    assert!(before[0], "the fixture must wrap, or the erases below witness nothing");
+    assert!(
+        before[0],
+        "the fixture must wrap, or the erases below witness nothing"
+    );
 
     for (name, tail) in [("EL", "\x1b[1;1H\x1b[K"), ("ED", "\x1b[1;1H\x1b[J")] {
         let erased = format!("{wrapped}{tail}");
@@ -3559,7 +3940,11 @@ fn the_wrap_readers_actually_see_a_wrap() {
     let long = "a".repeat(SWEEP_COLS as usize + 5);
     let cases: &[(&str, &[u8], &[bool])] = &[
         ("перенос и его продолжение", long.as_bytes(), &[true, false]),
-        ("две строки, законченные программой", b"abc\r\ndef", &[false, false]),
+        (
+            "две строки, законченные программой",
+            b"abc\r\ndef",
+            &[false, false],
+        ),
     ];
 
     for (name, bytes, want) in cases {
@@ -3587,25 +3972,63 @@ fn probe_wrap_flag_readings() {
         ("перенос 25 символов", a25.clone().into_bytes()),
         ("ровно 20, отложенный перенос", a20.clone().into_bytes()),
         ("ровно 20 и CRLF", format!("{a20}\r\n").into_bytes()),
-        ("перенос, затем EL в начале строки 0", format!("{a25}\x1b[1;1H\x1b[K").into_bytes()),
-        ("перенос, затем EL в середине строки 0", format!("{a25}\x1b[1;5H\x1b[K").into_bytes()),
-        ("перенос, затем EL на строке 1", format!("{a25}\x1b[2;1H\x1b[K").into_bytes()),
+        (
+            "перенос, затем EL в начале строки 0",
+            format!("{a25}\x1b[1;1H\x1b[K").into_bytes(),
+        ),
+        (
+            "перенос, затем EL в середине строки 0",
+            format!("{a25}\x1b[1;5H\x1b[K").into_bytes(),
+        ),
+        (
+            "перенос, затем EL на строке 1",
+            format!("{a25}\x1b[2;1H\x1b[K").into_bytes(),
+        ),
         ("20 символов, затем EL", format!("{a20}\x1b[K").into_bytes()),
-        ("перенос, затем ED снизу", format!("{a25}\x1b[2;1H\x1b[J").into_bytes()),
-        ("перенос, затем перезапись начала", format!("{a25}\x1b[1;1Hbbb").into_bytes()),
-        ("перенос, затем прокрутка вниз", format!("{a25}\x1b[8;1H\r\n\r\n").into_bytes()),
-        ("перенос, CUP на неё и CRLF", format!("{a25}\x1b[1;1H\r\n").into_bytes()),
-        ("перенос, CUP на неё и CR", format!("{a25}\x1b[1;1H\r").into_bytes()),
-        ("перенос, CUP на неё и LF", format!("{a25}\x1b[1;1H\n").into_bytes()),
-        ("перенос, CUP в её середину и LF", format!("{a25}\x1b[1;7H\n").into_bytes()),
-        ("перенос, LF со второй строки", format!("{a25}\n").into_bytes()),
+        (
+            "перенос, затем ED снизу",
+            format!("{a25}\x1b[2;1H\x1b[J").into_bytes(),
+        ),
+        (
+            "перенос, затем перезапись начала",
+            format!("{a25}\x1b[1;1Hbbb").into_bytes(),
+        ),
+        (
+            "перенос, затем прокрутка вниз",
+            format!("{a25}\x1b[8;1H\r\n\r\n").into_bytes(),
+        ),
+        (
+            "перенос, CUP на неё и CRLF",
+            format!("{a25}\x1b[1;1H\r\n").into_bytes(),
+        ),
+        (
+            "перенос, CUP на неё и CR",
+            format!("{a25}\x1b[1;1H\r").into_bytes(),
+        ),
+        (
+            "перенос, CUP на неё и LF",
+            format!("{a25}\x1b[1;1H\n").into_bytes(),
+        ),
+        (
+            "перенос, CUP в её середину и LF",
+            format!("{a25}\x1b[1;7H\n").into_bytes(),
+        ),
+        (
+            "перенос, LF со второй строки",
+            format!("{a25}\n").into_bytes(),
+        ),
     ];
 
     for (name, bytes) in cases {
         let mine = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
         let rio = rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
         let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
-        let take = |v: &[bool]| v.iter().take(3).map(|b| if *b { 'W' } else { '.' }).collect::<String>();
+        let take = |v: &[bool]| {
+            v.iter()
+                .take(3)
+                .map(|b| if *b { 'W' } else { '.' })
+                .collect::<String>()
+        };
         println!(
             "{name:38} наш {} | rio {} | wez {}   (первые 3 строки буфера, W = перенос)",
             take(&mine),
@@ -3624,7 +4047,11 @@ fn wrap_divergence(bytes: &[u8]) -> Option<usize> {
     let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
     let depth = mine.len().min(rio.len()).min(wez.len());
     (1..=depth).find(|back| {
-        let (m, r, w) = (mine[mine.len() - back], rio[rio.len() - back], wez[wez.len() - back]);
+        let (m, r, w) = (
+            mine[mine.len() - back],
+            rio[rio.len() - back],
+            wez[wez.len() - back],
+        );
         m != r && r == w
     })
 }
@@ -3679,8 +4106,10 @@ fn probe_minimal_wrap_divergence() {
     let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
     let text = our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
     let history = our_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
-    let all_text: Vec<String> =
-        rows_as_text(&history).into_iter().chain(rows_as_text(&text)).collect();
+    let all_text: Vec<String> = rows_as_text(&history)
+        .into_iter()
+        .chain(rows_as_text(&text))
+        .collect();
 
     println!("буфер целиком (перенос: наш / rio / wez):");
     for i in 0..mine.len() {
@@ -3719,13 +4148,25 @@ fn a_recycled_row_does_not_inherit_a_wrap_flag() {
         let mine = our_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
         let rio = rio_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
         let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
-        assert!(!mine[0], "{name}: свежая пустая строка унаследовала флаг переноса");
+        assert!(
+            !mine[0],
+            "{name}: свежая пустая строка унаследовала флаг переноса"
+        );
         assert_eq!(mine[0], rio[0], "{name}: наш флаг против rio");
         assert_eq!(mine[0], wez[0], "{name}: наш флаг против wezterm");
         // And the row that really did wrap kept its flag through the shift.
-        assert!(mine[1], "{name}: перенесённая строка потеряла флаг при сдвиге вниз");
-        assert_eq!(mine[1], rio[1], "{name}: сдвинутая строка, наш флаг против rio");
-        assert_eq!(mine[1], wez[1], "{name}: сдвинутая строка, наш флаг против wezterm");
+        assert!(
+            mine[1],
+            "{name}: перенесённая строка потеряла флаг при сдвиге вниз"
+        );
+        assert_eq!(
+            mine[1], rio[1],
+            "{name}: сдвинутая строка, наш флаг против rio"
+        );
+        assert_eq!(
+            mine[1], wez[1],
+            "{name}: сдвинутая строка, наш флаг против wezterm"
+        );
     }
 }
 
@@ -3748,8 +4189,8 @@ fn a_recycled_row_does_not_inherit_a_wrap_flag() {
 /// our own rewrap outright and was checked by putting the defect back.
 #[test]
 fn the_rewrap_of_the_wrap_flag_case_agrees() {
-    let bytes = "\x1b[2;20H\r\n\r\n\r\nабвгдабвгдабвгдабвгдjygабвгдvwbабвгдабвгд\x1b[6;1H\r\n"
-        .as_bytes();
+    let bytes =
+        "\x1b[2;20H\r\n\r\n\r\nабвгдабвгдабвгдабвгдjygабвгдvwbабвгдабвгд\x1b[6;1H\r\n".as_bytes();
     const NARROW: u16 = 12;
 
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
@@ -3757,7 +4198,10 @@ fn the_rewrap_of_the_wrap_flag_case_agrees() {
     mine_term.resize(NARROW, SWEEP_ROWS);
 
     let mut rio_term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -3766,7 +4210,10 @@ fn the_rewrap_of_the_wrap_flag_case_agrees() {
     );
     let mut parser = Processor::default();
     parser.advance(&mut rio_term, bytes);
-    rio_term.resize::<Size>(Size { cols: NARROW as usize, rows: SWEEP_ROWS as usize });
+    rio_term.resize::<Size>(Size {
+        cols: NARROW as usize,
+        rows: SWEEP_ROWS as usize,
+    });
 
     let mut wez_term = wez_term(bytes, SWEEP_COLS, SWEEP_ROWS);
     wez_term.resize(TerminalSize {
@@ -3783,11 +4230,15 @@ fn the_rewrap_of_the_wrap_flag_case_agrees() {
     // where a rewrap puts the lines it joined.
     let mut mine = our_history_of(&mine_term, NARROW);
     mine.extend((0..SWEEP_ROWS).map(|row| {
-        (0..NARROW).map(|col| ours(&mine_term, col, row)).collect::<Vec<_>>()
+        (0..NARROW)
+            .map(|col| ours(&mine_term, col, row))
+            .collect::<Vec<_>>()
     }));
     let mut rio = rio_history_of(&rio_term, NARROW);
     rio.extend((0..SWEEP_ROWS).map(|row| {
-        (0..NARROW).map(|col| theirs(&rio_term, col as usize, i32::from(row))).collect::<Vec<_>>()
+        (0..NARROW)
+            .map(|col| theirs(&rio_term, col as usize, i32::from(row)))
+            .collect::<Vec<_>>()
     }));
     let mut wez = wez_history_of(&mut wez_term, NARROW);
     wez.extend(wez_cells_of(&mut wez_term, NARROW, SWEEP_ROWS));
@@ -3798,7 +4249,10 @@ fn the_rewrap_of_the_wrap_flag_case_agrees() {
 
     // A rewrap that produced an empty buffer would agree with anything.
     let non_blank = mine.iter().filter(|line| !line.is_empty()).count();
-    assert!(non_blank >= 4, "перевёртка дала почти пустой буфер: {non_blank} непустых строк");
+    assert!(
+        non_blank >= 4,
+        "перевёртка дала почти пустой буфер: {non_blank} непустых строк"
+    );
 
     // Depth first, and it is the sharper of the two questions: joining two rows into one
     // logical line and rewrapping it produces a different number of rows than rewrapping
@@ -3817,7 +4271,11 @@ fn the_rewrap_of_the_wrap_flag_case_agrees() {
     let depth = mine.len().min(rio.len()).min(wez.len());
     let mut divergences = Vec::new();
     for back in 1..=depth {
-        let (m, r, w) = (&mine[mine.len() - back], &rio[rio.len() - back], &wez[wez.len() - back]);
+        let (m, r, w) = (
+            &mine[mine.len() - back],
+            &rio[rio.len() - back],
+            &wez[wez.len() - back],
+        );
         if m == r && m == w {
             continue;
         }
@@ -3889,22 +4347,26 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
 
     let mut one_sided = Vec::new();
     let mut ours_against_the_rest = Vec::new();
-    for (name, straddling, owed) in
-        [("одна строка не влезает", true, 1i64), ("переворачивать нечего", false, 0i64)]
-    {
+    for (name, straddling, owed) in [
+        ("одна строка не влезает", true, 1i64),
+        ("переворачивать нечего", false, 0i64),
+    ] {
         let bytes = feed(straddling);
 
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
-        let mine_before =
-            our_history_of(&mine_term, SWEEP_COLS).len() as i64 + i64::from(our_cursor(&mine_term).1);
+        let mine_before = our_history_of(&mine_term, SWEEP_COLS).len() as i64
+            + i64::from(our_cursor(&mine_term).1);
         mine_term.resize(NARROW, SWEEP_ROWS);
-        let mine =
-            our_history_of(&mine_term, NARROW).len() as i64 + i64::from(our_cursor(&mine_term).1)
-                - mine_before;
+        let mine = our_history_of(&mine_term, NARROW).len() as i64
+            + i64::from(our_cursor(&mine_term).1)
+            - mine_before;
 
         let mut rio_term = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -3915,14 +4377,17 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
         parser.advance(&mut rio_term, &bytes);
         let rio_before =
             rio_history_of(&rio_term, SWEEP_COLS).len() as i64 + i64::from(rio_cursor(&rio_term).1);
-        rio_term.resize::<Size>(Size { cols: NARROW as usize, rows: SWEEP_ROWS as usize });
+        rio_term.resize::<Size>(Size {
+            cols: NARROW as usize,
+            rows: SWEEP_ROWS as usize,
+        });
         let rio = rio_history_of(&rio_term, NARROW).len() as i64
             + i64::from(rio_cursor(&rio_term).1)
             - rio_before;
 
         let mut wez_term = wez_term(&bytes, SWEEP_COLS, SWEEP_ROWS);
-        let wez_before = wez_history_of(&mut wez_term, SWEEP_COLS).len() as i64
-            + wez_term.cursor_pos().y as i64;
+        let wez_before =
+            wez_history_of(&mut wez_term, SWEEP_COLS).len() as i64 + wez_term.cursor_pos().y as i64;
         wez_term.resize(TerminalSize {
             rows: SWEEP_ROWS as usize,
             cols: NARROW as usize,
@@ -3951,25 +4416,23 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
             alacritty_terminal::vte::ansi::StdSyncHandler,
         > = alacritty_terminal::vte::ansi::Processor::new();
         ala_parser.advance(&mut ala_term, &bytes);
-        let ala_above = |term: &alacritty_terminal::term::Term<
-            alacritty_terminal::event::VoidListener,
-        >| {
-            use alacritty_terminal::grid::Dimensions as _;
-            term.grid().history_size() as i64 + i64::from(term.grid().cursor.point.line.0)
-        };
+        let ala_above =
+            |term: &alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>| {
+                use alacritty_terminal::grid::Dimensions as _;
+                term.grid().history_size() as i64 + i64::from(term.grid().cursor.point.line.0)
+            };
         let ala_before = ala_above(&ala_term);
         ala_term.resize(AlacrittyShape(NARROW, SWEEP_ROWS));
         let ala = ala_above(&ala_term) - ala_before;
 
-        let mut qw = qwertty_term_vt::stream::Stream::new(
-            qwertty_term_vt::stream::TerminalHandler::new(qwertty_term_vt::terminal::Terminal::new(
-                qwertty_term_vt::terminal::Options {
+        let mut qw =
+            qwertty_term_vt::stream::Stream::new(qwertty_term_vt::stream::TerminalHandler::new(
+                qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
                     cols: SWEEP_COLS as _,
                     rows: SWEEP_ROWS as _,
                     ..Default::default()
-                },
-            )),
-        );
+                }),
+            ));
         qw.feed(&bytes);
         let qw_above = |term: &qwertty_term_vt::terminal::Terminal| {
             // `scrollback_len` is the engine's own count of the rows above the active
@@ -3985,7 +4448,12 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
             "{name}: наш {mine:+}, rio {rio:+}, wezterm {wez:+}, alacritty {ala:+}, \
              qwertty {qwertty:+} (перенос стоит {owed:+})"
         );
-        let witnesses = [("rio", rio), ("wezterm", wez), ("alacritty", ala), ("qwertty", qwertty)];
+        let witnesses = [
+            ("rio", rio),
+            ("wezterm", wez),
+            ("alacritty", ala),
+            ("qwertty", qwertty),
+        ];
         if witnesses.iter().all(|&(_, theirs)| theirs == mine) {
             continue;
         }
@@ -4023,8 +4491,8 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
 #[test]
 #[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
 fn probe_rewrap_dump() {
-    let bytes = "\x1b[2;20H\r\n\r\n\r\nабвгдабвгдабвгдабвгдjygабвгдvwbабвгдабвгд\x1b[6;1H\r\n"
-        .as_bytes();
+    let bytes =
+        "\x1b[2;20H\r\n\r\n\r\nабвгдабвгдабвгдабвгдjygабвгдvwbабвгдабвгд\x1b[6;1H\r\n".as_bytes();
     let mut term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     term.advance(bytes, 0);
     let flags: String = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)
@@ -4035,12 +4503,17 @@ fn probe_rewrap_dump() {
     term.resize(12, SWEEP_ROWS);
     let mut after = our_history_of(&term, 12);
     after.extend((0..SWEEP_ROWS).map(|row| {
-        (0..12u16).map(|col| ours(&term, col, row)).collect::<Vec<_>>()
+        (0..12u16)
+            .map(|col| ours(&term, col, row))
+            .collect::<Vec<_>>()
     }));
     println!("после ресайза на 12 колонок, {} строк:", after.len());
     {
         let mut rio_term = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -4049,18 +4522,40 @@ fn probe_rewrap_dump() {
         );
         let mut parser = Processor::default();
         parser.advance(&mut rio_term, bytes);
-        rio_term.resize::<Size>(Size { cols: 12, rows: SWEEP_ROWS as usize });
+        rio_term.resize::<Size>(Size {
+            cols: 12,
+            rows: SWEEP_ROWS as usize,
+        });
         let mut rio = rio_history_of(&rio_term, 12);
         rio.extend((0..SWEEP_ROWS).map(|row| {
-            (0..12u16).map(|col| theirs(&rio_term, col as usize, i32::from(row))).collect::<Vec<_>>()
+            (0..12u16)
+                .map(|col| theirs(&rio_term, col as usize, i32::from(row)))
+                .collect::<Vec<_>>()
         }));
         let mut w = wez_term(bytes, SWEEP_COLS, SWEEP_ROWS);
-        w.resize(TerminalSize { rows: SWEEP_ROWS as usize, cols: 12, pixel_width: 0, pixel_height: 0, dpi: 0 });
+        w.resize(TerminalSize {
+            rows: SWEEP_ROWS as usize,
+            cols: 12,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        });
         let mut wez = wez_history_of(&mut w, 12);
         wez.extend(wez_cells_of(&mut w, 12, SWEEP_ROWS));
-        println!("глубины после ресайза: наш {} | rio {} | wez {}", after.len(), rio.len(), wez.len());
-        println!("rio хвост: {:?}", rows_as_text(&rio).last().cloned().unwrap_or_default());
-        println!("wez хвост: {:?}", rows_as_text(&wez).last().cloned().unwrap_or_default());
+        println!(
+            "глубины после ресайза: наш {} | rio {} | wez {}",
+            after.len(),
+            rio.len(),
+            wez.len()
+        );
+        println!(
+            "rio хвост: {:?}",
+            rows_as_text(&rio).last().cloned().unwrap_or_default()
+        );
+        println!(
+            "wez хвост: {:?}",
+            rows_as_text(&wez).last().cloned().unwrap_or_default()
+        );
     }
     for (i, line) in rows_as_text(&after).iter().enumerate() {
         println!("  {i:>2} {line:?}");
@@ -4077,7 +4572,10 @@ struct WezReplies(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for WezReplies {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("the writer thread is the only other holder").extend_from_slice(buf);
+        self.0
+            .lock()
+            .expect("the writer thread is the only other holder")
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -4106,8 +4604,15 @@ fn parse_mode_answer(reply: &[u8], mode: u16, private: bool) -> ModeAnswer {
         return ModeAnswer::Silent;
     }
     let text = String::from_utf8_lossy(reply).into_owned();
-    let prefix = if private { format!("\x1b[?{mode};") } else { format!("\x1b[{mode};") };
-    match text.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix("$y")) {
+    let prefix = if private {
+        format!("\x1b[?{mode};")
+    } else {
+        format!("\x1b[{mode};")
+    };
+    match text
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix("$y"))
+    {
         Some("0") => ModeAnswer::Unrecognized,
         Some("1" | "3") => ModeAnswer::Set,
         Some("2" | "4") => ModeAnswer::Reset,
@@ -4124,7 +4629,10 @@ fn our_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
 fn rio_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
     let collector = Collector::default();
     let mut term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         collector.clone(),
         WindowId::from(0u64),
@@ -4169,7 +4677,10 @@ fn wez_reply(bytes: &[u8]) -> Vec<u8> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         {
-            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            let buf = replies
+                .0
+                .lock()
+                .expect("the writer thread is the only other holder");
             if buf.ends_with(b"c") {
                 // Cut at the last escape: what is left is what the real request produced.
                 let cut = buf.iter().rposition(|&b| b == 0x1b).unwrap_or(buf.len());
@@ -4308,9 +4819,11 @@ fn mode_state_agrees_under_the_consensus_rule() {
                 continue;
             }
 
-            for (case, (mine, rio, wez)) in
-                [("по умолчанию", default), ("после h", after_h), ("после l", after_l)]
-            {
+            for (case, (mine, rio, wez)) in [
+                ("по умолчанию", default),
+                ("после h", after_h),
+                ("после l", after_l),
+            ] {
                 asked += 1;
                 let at = format!("{named}, {case}");
                 if mine == rio && mine == wez {
@@ -4445,7 +4958,8 @@ fn alternate_scroll_defaults_on_in_every_engine_that_models_it() {
         ..Default::default()
     });
     assert!(
-        qw.modes.get(qwertty_term_vt::modes::Mode::MouseAlternateScroll),
+        qw.modes
+            .get(qwertty_term_vt::modes::Mode::MouseAlternateScroll),
         "qwertty (родословная ghostty): mouse_alternate_scroll по умолчанию"
     );
 }
@@ -4463,7 +4977,11 @@ fn the_mode_readers_actually_see_a_mode_flip() {
             ("rio", rio_mode_answer(&bytes, 25, true)),
             ("wezterm", wez_mode_answer(&bytes, 25, true)),
         ] {
-            assert_ne!(got, ModeAnswer::Silent, "{engine}: молчит на DECRQM ?25{setter}");
+            assert_ne!(
+                got,
+                ModeAnswer::Silent,
+                "{engine}: молчит на DECRQM ?25{setter}"
+            );
             assert_eq!(got, want, "{engine}: ?25{setter}");
         }
     }
@@ -4493,10 +5011,17 @@ fn probe_wez_autowrap_default() {
     term.advance_bytes(&"a".repeat(SWEEP_COLS as usize + 5).into_bytes());
     let screen = term.screen_mut();
     let row1: String = (0..SWEEP_COLS)
-        .map(|c| screen.get_cell(c as usize, 1).map_or(' ', |x| x.str().chars().next().unwrap_or(' ')))
+        .map(|c| {
+            screen
+                .get_cell(c as usize, 1)
+                .map_or(' ', |x| x.str().chars().next().unwrap_or(' '))
+        })
         .collect();
     eprintln!("без ?7h: строка 1 = {:?}", row1.trim_end());
-    eprintln!("DECRQM ?7 по умолчанию = {:?}", wez_mode_answer(b"\x1b[?7$p", 7, true));
+    eprintln!(
+        "DECRQM ?7 по умолчанию = {:?}",
+        wez_mode_answer(b"\x1b[?7$p", 7, true)
+    );
 }
 
 #[test]
@@ -4508,14 +5033,21 @@ fn probe_wez_alt_screen() {
     let read = |term: &mut Terminal| {
         let screen = term.screen_mut();
         (0..8u16)
-            .map(|c| screen.get_cell(c as usize, 0).map_or(' ', |x| x.str().chars().next().unwrap_or(' ')))
+            .map(|c| {
+                screen
+                    .get_cell(c as usize, 0)
+                    .map_or(' ', |x| x.str().chars().next().unwrap_or(' '))
+            })
             .collect::<String>()
     };
     let on_alt = read(&mut term);
     term.advance_bytes(b"\x1b[?1049l");
     let after = read(&mut term);
     eprintln!("на альтернативном экране {on_alt:?}, после выхода {after:?}");
-    eprintln!("DECRQM ?1049 после h = {:?}", wez_mode_answer(b"\x1b[?1049h\x1b[?1049$p", 1049, true));
+    eprintln!(
+        "DECRQM ?1049 после h = {:?}",
+        wez_mode_answer(b"\x1b[?1049h\x1b[?1049$p", 1049, true)
+    );
 }
 
 // ------------------------------------------ A6: semantic zones (OSC 133) ---
@@ -4549,7 +5081,10 @@ fn our_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
 
 fn rio_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
     use rio_vt::crosswords::grid::row::SemanticPrompt;
-    let size = Size { cols: cols as usize, rows: rows as usize };
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
     let mut term = Crosswords::new(
         size,
         CursorShape::Block,
@@ -4684,7 +5219,9 @@ fn is_wrapped_prompt_continuation(
 fn wrapped_into_row(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
     let flags = our_wraps(bytes, cols, rows);
     let first = flags.len().saturating_sub(rows as usize);
-    (0..rows as usize).map(|row| first + row > 0 && flags[first + row - 1]).collect()
+    (0..rows as usize)
+        .map(|row| first + row > 0 && flags[first + row - 1])
+        .collect()
 }
 
 /// A6: prompt rows under the consensus rule, input as a question, output not at all.
@@ -4737,7 +5274,10 @@ fn prompt_rows_agree_under_the_consensus_rule() {
         one_sided.len()
     );
 
-    assert!(marked > 0, "корпус не дал ни одной строки промпта — сравнивать было нечего");
+    assert!(
+        marked > 0,
+        "корпус не дал ни одной строки промпта — сравнивать было нечего"
+    );
     assert!(
         ours_against_both.is_empty(),
         "{} строк(и), где мы расходимся с обоими эталонами при их согласии — по правилу \
@@ -4745,14 +5285,24 @@ fn prompt_rows_agree_under_the_consensus_rule() {
         ours_against_both.len(),
         continuation,
         one_sided.len(),
-        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(
         one_sided.is_empty(),
         "{} односторонних расхождений вне описанной сигнатуры переноса — это вопросы, но \
          неописанные, и молча их считать нельзя.\n{}",
         one_sided.len(),
-        one_sided.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        one_sided
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -4806,7 +5356,8 @@ fn wez_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
 /// which is the same vacuous shape A5's deaf witnesses had.
 #[test]
 fn input_rows_are_a_question_not_a_verdict() {
-    let (mut both, mut empty_command, mut wez_only, mut mine_total, mut wez_total) = (0, 0, 0, 0, 0);
+    let (mut both, mut empty_command, mut wez_only, mut mine_total, mut wez_total) =
+        (0, 0, 0, 0, 0);
     let mut unexplained = Vec::new();
 
     for seed in 0..seed_count() {
@@ -4842,8 +5393,14 @@ fn input_rows_are_a_question_not_a_verdict() {
         seed_count(),
         unexplained.len()
     );
-    assert!(mine_total > 0, "наш читатель ввода не увидел ни одной строки");
-    assert!(wez_total > 0, "читатель wezterm не увидел ни одной строки ввода");
+    assert!(
+        mine_total > 0,
+        "наш читатель ввода не увидел ни одной строки"
+    );
+    assert!(
+        wez_total > 0,
+        "читатель wezterm не увидел ни одной строки ввода"
+    );
     // Not a consensus gate — one witness cannot convict. But an *uncharacterised* difference
     // is not the same as a characterised one, and the write-up may only claim the shape it
     // can count.
@@ -4852,14 +5409,20 @@ fn input_rows_are_a_question_not_a_verdict() {
         "{} строк(и), где мы говорим «ввод», wezterm нет, и это не строка приглашения — \
          значит причина вторая, и её надо назвать.\n{}",
         unexplained.len(),
-        unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+        unexplained
+            .iter()
+            .take(10)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
 #[test]
 #[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
 fn probe_empty_command_input_row() {
-    for (name, command) in [("пустая команда", ""), ("непустая команда", "ls")] {
+    for (name, command) in [("пустая команда", ""), ("непустая команда", "ls")]
+    {
         let bytes = format!(
             "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07"
         )
@@ -4902,7 +5465,8 @@ fn probe_input_row_second_cause() {
 fn probe_our_mode_answers() {
     for (private, table) in [(true, PRIVATE_MODES), (false, ANSI_MODES)] {
         for &(mode, name) in table {
-            let ask = |setter: &str| our_mode_answer(&mode_probe(mode, private, setter), mode, private);
+            let ask =
+                |setter: &str| our_mode_answer(&mode_probe(mode, private, setter), mode, private);
             eprintln!(
                 "{}{mode:<5} умолчание {:<13?} после h {:<13?} после l {:<13?}  {name}",
                 if private { "?" } else { " " },
@@ -4952,7 +5516,11 @@ fn link_stream(seed: u64, runs: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for i in 0..runs {
         // Two URIs, alternating, so the corpus covers both a fresh intern and a repeat.
-        let uri = if i % 3 == 0 { "https://example.com/a" } else { "file:///tmp/b" };
+        let uri = if i % 3 == 0 {
+            "https://example.com/a"
+        } else {
+            "file:///tmp/b"
+        };
         out.extend_from_slice(b"\x1b]8;;");
         out.extend_from_slice(uri.as_bytes());
         out.push(0x07);
@@ -5032,7 +5600,10 @@ fn the_link_readers_actually_see_a_link() {
     let mut ours = Term::new(cols, rows);
     ours.advance(bytes, 0);
     let mut rio = Crosswords::new(
-        Size { cols: cols as usize, rows: rows as usize },
+        Size {
+            cols: cols as usize,
+            rows: rows as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -5045,13 +5616,37 @@ fn the_link_readers_actually_see_a_link() {
 
     // Column 0 is inside the run, column 8 is the unlinked text after the close.
     let expected = "https://example.com/a";
-    assert_eq!(our_link(&ours, 0, 0).as_deref(), Some(expected), "our reader sees nothing");
-    assert_eq!(rio_link(&rio, 0, 0).as_deref(), Some(expected), "the rio reader sees nothing");
-    assert_eq!(wez_link(&mut wez, 0, 0).as_deref(), Some(expected), "the wez reader sees nothing");
+    assert_eq!(
+        our_link(&ours, 0, 0).as_deref(),
+        Some(expected),
+        "our reader sees nothing"
+    );
+    assert_eq!(
+        rio_link(&rio, 0, 0).as_deref(),
+        Some(expected),
+        "the rio reader sees nothing"
+    );
+    assert_eq!(
+        wez_link(&mut wez, 0, 0).as_deref(),
+        Some(expected),
+        "the wez reader sees nothing"
+    );
 
-    assert_eq!(our_link(&ours, 8, 0), None, "our reader links unlinked text");
-    assert_eq!(rio_link(&rio, 8, 0), None, "the rio reader links unlinked text");
-    assert_eq!(wez_link(&mut wez, 8, 0), None, "the wez reader links unlinked text");
+    assert_eq!(
+        our_link(&ours, 8, 0),
+        None,
+        "our reader links unlinked text"
+    );
+    assert_eq!(
+        rio_link(&rio, 8, 0),
+        None,
+        "the rio reader links unlinked text"
+    );
+    assert_eq!(
+        wez_link(&mut wez, 8, 0),
+        None,
+        "the wez reader links unlinked text"
+    );
 }
 
 /// The sweep: every viewport cell of every seed, three ways.
@@ -5075,7 +5670,10 @@ fn hyperlinks_agree_under_the_consensus_rule() {
         let mut ours = Term::new(cols, rows);
         ours.advance(&bytes, 0);
         let mut rio = Crosswords::new(
-            Size { cols: cols as usize, rows: rows as usize },
+            Size {
+                cols: cols as usize,
+                rows: rows as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -5130,7 +5728,8 @@ fn hyperlinks_agree_under_the_consensus_rule() {
          stopped producing them, and agreement over nothing is not agreement"
     );
     assert_eq!(
-        our_bugs, 0,
+        our_bugs,
+        0,
         "we differ from both witnesses where they agree — first: {}",
         first_bug.unwrap_or_default()
     );
@@ -5162,8 +5761,12 @@ fn probe_ghostty_semantic_zones() {
     use libghostty_vt::terminal::{Options, Point, PointCoordinate, Terminal};
 
     let (cols, rows) = (20u16, 6u16);
-    let mut term = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
-        .expect("ghostty terminal");
+    let mut term = Terminal::new(Options {
+        cols,
+        rows,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
     // One command's worth of the four markers, in the order a shell emits them.
     term.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07ls -l\r\n");
     term.vt_write(b"\x1b]133;C\x07file one\r\nfile two\r\n");
@@ -5173,7 +5776,10 @@ fn probe_ghostty_semantic_zones() {
         let mut line = String::new();
         for col in 0..cols {
             let cell = term
-                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                .grid_ref(Point::Active(PointCoordinate {
+                    x: col,
+                    y: u32::from(row),
+                }))
                 .and_then(|r| r.cell());
             let tag = match cell.and_then(|c| c.semantic_content()) {
                 Ok(CellSemanticContent::Prompt) => 'P',
@@ -5185,22 +5791,27 @@ fn probe_ghostty_semantic_zones() {
         }
         println!("row {row}: {line}");
     }
-    println!(
-        "P = prompt (133;A), I = input (133;B), O = output (133;C), ? = the reader errored."
-    );
+    println!("P = prompt (133;A), I = input (133;B), O = output (133;C), ? = the reader errored.");
 
     // **The A5 test, and it is not optional.** `Output` reads like a verdict, but if it is
     // also what an untouched cell reports then it is a default wearing a verdict's name, and
     // a witness whose answer never changes is not a witness. Same stream shape, no OSC 133
     // in it at all.
-    let mut bare = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
-        .expect("ghostty terminal");
+    let mut bare = Terminal::new(Options {
+        cols,
+        rows,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
     bare.vt_write(b"$ ls -l\r\nfile one\r\nfile two\r\n$ ");
     for row in 0..rows {
         let mut line = String::new();
         for col in 0..cols {
             let cell = bare
-                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                .grid_ref(Point::Active(PointCoordinate {
+                    x: col,
+                    y: u32::from(row),
+                }))
                 .and_then(|r| r.cell());
             line.push(match cell.and_then(|c| c.semantic_content()) {
                 Ok(CellSemanticContent::Prompt) => 'P',
@@ -5245,16 +5856,23 @@ fn ghostty_semantic_rows(
 ) -> Vec<bool> {
     use libghostty_vt::terminal::{Options, Point, PointCoordinate, Terminal};
 
-    let mut term = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
-        .expect("ghostty terminal");
+    let mut term = Terminal::new(Options {
+        cols,
+        rows,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
     term.vt_write(bytes);
     (0..rows)
         .map(|row| {
             (0..cols).any(|col| {
-                term.grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
-                    .and_then(|r| r.cell())
-                    .and_then(|c| c.semantic_content())
-                    .is_ok_and(|s| s == want)
+                term.grid_ref(Point::Active(PointCoordinate {
+                    x: col,
+                    y: u32::from(row),
+                }))
+                .and_then(|r| r.cell())
+                .and_then(|c| c.semantic_content())
+                .is_ok_and(|s| s == want)
             })
         })
         .collect()
@@ -5338,12 +5956,25 @@ fn input_rows_agree_under_two_witnesses() {
     // per witness per state, and each is independently blindable: forcing any single reader to
     // a constant reddens exactly its own line and no other, which is the property that makes
     // four assertions worth more than two (verified by injection, R1-23).
-    assert!(ghostty_total > 0, "читатель libghostty не увидел ни одной строки ввода");
-    assert!(wez_total > 0, "читатель wezterm не увидел ни одной строки ввода");
-    assert!(ghostty_prompt_total > 0, "читатель libghostty не увидел ни одной строки промпта");
-    assert!(wez_prompt_total > 0, "читатель wezterm не увидел ни одной строки промпта");
+    assert!(
+        ghostty_total > 0,
+        "читатель libghostty не увидел ни одной строки ввода"
+    );
+    assert!(
+        wez_total > 0,
+        "читатель wezterm не увидел ни одной строки ввода"
+    );
+    assert!(
+        ghostty_prompt_total > 0,
+        "читатель libghostty не увидел ни одной строки промпта"
+    );
+    assert!(
+        wez_prompt_total > 0,
+        "читатель wezterm не увидел ни одной строки промпта"
+    );
     assert_eq!(
-        our_bugs, 0,
+        our_bugs,
+        0,
         "мы расходимся с обоими свидетелями там, где они согласны — первый: {}",
         first_bug.unwrap_or_default()
     );
@@ -5373,7 +6004,10 @@ fn ghostty_attrs(term: &libghostty_vt::terminal::Terminal, col: u16, row: u16) -
     use libghostty_vt::terminal::{Point, PointCoordinate};
 
     let Ok(style) = term
-        .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+        .grid_ref(Point::Active(PointCoordinate {
+            x: col,
+            y: u32::from(row),
+        }))
         .and_then(|r| r.style())
     else {
         return Attrs::default();
@@ -5398,8 +6032,12 @@ fn ghostty_attrs(term: &libghostty_vt::terminal::Terminal, col: u16, row: u16) -
 #[test]
 fn the_ghostty_attribute_reader_actually_sees_attributes() {
     use libghostty_vt::terminal::{Options, Terminal};
-    let mut term = Terminal::new(Options { cols: 20, rows: 3, max_scrollback: 1 << 20 })
-        .expect("ghostty terminal");
+    let mut term = Terminal::new(Options {
+        cols: 20,
+        rows: 3,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
     term.vt_write(b"\x1b[1;2;3;4;8;9mx\x1b[0my");
 
     let styled = ghostty_attrs(&term, 0, 0);
@@ -5432,7 +6070,10 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
 
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -5484,7 +6125,14 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
                     // blank-pen signature and B3's deferred-wrap one are: a permanently red
                     // test gates nothing, and the choice of *which* reading to implement is
                     // the owner's. Recorded in `oracle-divergences.md` (A12).
-                    Some(m) if m.underline && !mine.underline && Attrs { underline: false, ..m } == mine => {
+                    Some(m)
+                        if m.underline
+                            && !mine.underline
+                            && Attrs {
+                                underline: false,
+                                ..m
+                            } == mine =>
+                    {
                         known_sgr21 += 1;
                     }
                     // **The second signature, and it is the reason this pass reports rather
@@ -5504,7 +6152,11 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
                         if m.bold
                             && m.dim
                             && (mine.bold ^ mine.dim)
-                            && Attrs { bold: mine.bold, dim: mine.dim, ..m } == mine =>
+                            && Attrs {
+                                bold: mine.bold,
+                                dim: mine.dim,
+                                ..m
+                            } == mine =>
                     {
                         known_intensity += 1;
                     }
@@ -5519,7 +6171,11 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
                     // from the other side.
                     Some(m)
                         if is_known_blank_pen_divergence(&ours(&mine_term, col, row), mine, m)
-                            || is_known_blank_pen_divergence(&ours(&mine_term, col, row), m, mine) =>
+                            || is_known_blank_pen_divergence(
+                                &ours(&mine_term, col, row),
+                                m,
+                                mine,
+                            ) =>
                     {
                         known_blank_pen += 1;
                     }
@@ -5536,8 +6192,12 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
         }
     }
 
-    let against =
-        ties - we_are_with_the_majority - three_ways - known_sgr21 - known_intensity - known_blank_pen;
+    let against = ties
+        - we_are_with_the_majority
+        - three_ways
+        - known_sgr21
+        - known_intensity
+        - known_blank_pen;
     println!(
         "attribute ties over {} сидов: ничьих между rio и wezterm {ties}, из них большинство \
          за нас {we_are_with_the_majority}, известных (SGR 21) \
@@ -5549,7 +6209,10 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
 
     // The plausibility gate: this pass exists to adjudicate ties, and a corpus or a reader
     // that stopped producing them would report a clean sweep over nothing.
-    assert!(ties > 0, "ничьих не нашлось — свидетели перестали расходиться, и арбитраж пуст");
+    assert!(
+        ties > 0,
+        "ничьих не нашлось — свидетели перестали расходиться, и арбитраж пуст"
+    );
 
     // **A gate, and only because every shape is now named.** Four separations account for
     // all 5675 ties: `SGR 21` (decided against implementing — A13), the intensity question
@@ -5587,7 +6250,10 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
     // would have reverted A1. A majority is a question exactly as one witness was, and the
     // two agreeing here are independent lineages, so it is not even shared ancestry.
     if !against_us.is_empty() {
-        println!("неохарактеризованные ({against}):\n{}", against_us.join("\n"));
+        println!(
+            "неохарактеризованные ({against}):\n{}",
+            against_us.join("\n")
+        );
     }
 }
 
@@ -5606,7 +6272,10 @@ fn probe_which_sgr_the_third_witness_splits_on() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
         let mut rio_term = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -5615,8 +6284,12 @@ fn probe_which_sgr_the_third_witness_splits_on() {
         );
         Processor::default().advance(&mut rio_term, &bytes);
         let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS)[0][0];
-        let mut g = GT::new(GO { cols: SWEEP_COLS, rows: SWEEP_ROWS, max_scrollback: 1 << 20 })
-            .expect("ghostty");
+        let mut g = GT::new(GO {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty");
         g.vt_write(&bytes);
         let mine = our_attrs(&mine_term, 0, 0);
         let rio = rio_attrs(&rio_term, 0, 0);
@@ -5625,10 +6298,14 @@ fn probe_which_sgr_the_third_witness_splits_on() {
         println!(
             "SGR {code:<3}{} наш u={} b={} | rio u={} b={} | wez u={} b={} | ghost u={} b={}",
             if split { " ★" } else { "  " },
-            mine.underline as u8, mine.bold as u8,
-            rio.underline as u8, rio.bold as u8,
-            wez.underline as u8, wez.bold as u8,
-            gh.underline as u8, gh.bold as u8,
+            mine.underline as u8,
+            mine.bold as u8,
+            rio.underline as u8,
+            rio.bold as u8,
+            wez.underline as u8,
+            wez.bold as u8,
+            gh.underline as u8,
+            gh.bold as u8,
         );
     }
     println!("★ = кто-то из четверых не согласен; u = underline, b = bold");
@@ -5661,10 +6338,16 @@ fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it(
         let mine_narrow = our_cursor(&mine);
         mine.resize(W, 13);
         let mine_cursor = our_cursor(&mine);
-        let mine_row0 = (0..W).map(|c| ours(&mine, c, 0)).collect::<Vec<_>>().concat();
+        let mine_row0 = (0..W)
+            .map(|c| ours(&mine, c, 0))
+            .collect::<Vec<_>>()
+            .concat();
 
         let mut rio = Crosswords::new(
-            Size { cols: W as usize, rows: 13 },
+            Size {
+                cols: W as usize,
+                rows: 13,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -5673,12 +6356,20 @@ fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it(
         );
         let mut parser = Processor::default();
         parser.advance(&mut rio, bytes);
-        rio.resize::<Size>(Size { cols: N as usize, rows: 11 });
+        rio.resize::<Size>(Size {
+            cols: N as usize,
+            rows: 11,
+        });
         let rio_narrow = rio_cursor(&rio);
-        rio.resize::<Size>(Size { cols: W as usize, rows: 13 });
+        rio.resize::<Size>(Size {
+            cols: W as usize,
+            rows: 13,
+        });
         let rio_cursor = rio_cursor(&rio);
-        let rio_row0 =
-            (0..W).map(|c| theirs(&rio, c as usize, 0)).collect::<Vec<_>>().concat();
+        let rio_row0 = (0..W)
+            .map(|c| theirs(&rio, c as usize, 0))
+            .collect::<Vec<_>>()
+            .concat();
 
         let mut wez = wez_term(bytes, W, 13);
         let mut wez_narrow = (0u16, 0u16);
@@ -5700,9 +6391,15 @@ fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it(
 
         struct Shape(u16, u16);
         impl alacritty_terminal::grid::Dimensions for Shape {
-            fn total_lines(&self) -> usize { usize::from(self.1) + DEFAULT_SCROLLBACK_LIMIT }
-            fn screen_lines(&self) -> usize { usize::from(self.1) }
-            fn columns(&self) -> usize { usize::from(self.0) }
+            fn total_lines(&self) -> usize {
+                usize::from(self.1) + DEFAULT_SCROLLBACK_LIMIT
+            }
+            fn screen_lines(&self) -> usize {
+                usize::from(self.1)
+            }
+            fn columns(&self) -> usize {
+                usize::from(self.0)
+            }
         }
         let mut ala = alacritty_terminal::term::Term::new(
             alacritty_terminal::term::Config {
@@ -5721,42 +6418,65 @@ fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it(
         ala.resize(Shape(W, 13));
         let ala_pos = ala.grid().cursor.point;
 
-        let mut qw = qwertty_term_vt::stream::Stream::new(
-            qwertty_term_vt::stream::TerminalHandler::new(
+        let mut qw =
+            qwertty_term_vt::stream::Stream::new(qwertty_term_vt::stream::TerminalHandler::new(
                 qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
                     cols: W as _,
                     rows: 13,
                     ..Default::default()
                 }),
-            ),
-        );
+            ));
         qw.feed(bytes);
         qw.handler.terminal.resize(N as _, 11);
-        let qw_narrow = (qw.handler.terminal.screen().cursor.x, qw.handler.terminal.screen().cursor.y);
+        let qw_narrow = (
+            qw.handler.terminal.screen().cursor.x,
+            qw.handler.terminal.screen().cursor.y,
+        );
         qw.handler.terminal.resize(W as _, 13);
-        let qw_cursor = (qw.handler.terminal.screen().cursor.x, qw.handler.terminal.screen().cursor.y);
+        let qw_cursor = (
+            qw.handler.terminal.screen().cursor.x,
+            qw.handler.terminal.screen().cursor.y,
+        );
 
-        let _ = (mine_narrow, rio_narrow, ala_narrow, qw_narrow, wez_narrow, rio_row0, wez_row0);
+        let _ = (
+            mine_narrow,
+            rio_narrow,
+            ala_narrow,
+            qw_narrow,
+            wez_narrow,
+            rio_row0,
+            wez_row0,
+        );
         let theirs = [
             ("rio", (rio_cursor.0, rio_cursor.1)),
-            ("alacritty", (ala_pos.column.0 as u16, ala_pos.line.0 as u16)),
+            (
+                "alacritty",
+                (ala_pos.column.0 as u16, ala_pos.line.0 as u16),
+            ),
             ("qwertty", (qw_cursor.0, qw_cursor.1)),
             ("wezterm", (wez_pos.x as u16, wez_pos.y as u16)),
         ];
         eprintln!(
             "{name}: наш {mine_cursor:?}{}",
-            theirs.iter().map(|(who, p)| format!(", {who} {p:?}")).collect::<String>()
+            theirs
+                .iter()
+                .map(|(who, p)| format!(", {who} {p:?}"))
+                .collect::<String>()
         );
         // The majority of the witnesses, and how many hold it.
         let mut best = (0usize, mine_cursor);
         for &(_, candidate) in &theirs {
-            let votes = theirs.iter().filter(|&&(_, other)| other == candidate).count();
+            let votes = theirs
+                .iter()
+                .filter(|&&(_, other)| other == candidate)
+                .count();
             if votes > best.0 {
                 best = (votes, candidate);
             }
         }
         assert_eq!(
-            mine_cursor, best.1,
+            mine_cursor,
+            best.1,
             "{name}: {} of the four witnesses put the caret at {:?} and we put it at \
              {mine_cursor:?}; row0 {:?}",
             best.0,
@@ -5765,8 +6485,6 @@ fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it(
         );
     }
 }
-
-
 
 // ============ A14 (R2y-01): the consensus rule cannot tell agreement from ============
 // ============            coincidence, so the third lineage is asked      ============
@@ -5881,9 +6599,11 @@ fn our_reading_is_authoritative(term: &Term, col: u16, row: u16, witnesses: Attr
 fn attribute_agreement_is_corroborated_by_a_third_lineage() {
     use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
 
-    let (mut agreements, mut corroborated, mut not_alone, mut three_ways) = (0u64, 0u64, 0u64, 0u64);
+    let (mut agreements, mut corroborated, mut not_alone, mut three_ways) =
+        (0u64, 0u64, 0u64, 0u64);
     // The same counts again, restricted to the cells the named filters take out of the gate.
-    let (mut filtered_corroborated, mut filtered_not_alone, mut filtered_three_ways) = (0u64, 0u64, 0u64);
+    let (mut filtered_corroborated, mut filtered_not_alone, mut filtered_three_ways) =
+        (0u64, 0u64, 0u64);
     // R5-02: `WeAreNotAlone` cells where our `default` is the reader's silence rather than
     // the engine's answer (`our_reading_is_authoritative`). Counted apart because they are
     // not a lineage fact — libghostty painted nothing and our accessor declined to report
@@ -5897,7 +6617,10 @@ fn attribute_agreement_is_corroborated_by_a_third_lineage() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
 
-        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let size = Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        };
         let mut rio_term = Crosswords::new(
             size,
             CursorShape::Block,
@@ -5971,12 +6694,18 @@ fn attribute_agreement_is_corroborated_by_a_third_lineage() {
         seed_count()
     );
     if !corroborated_examples.is_empty() {
-        println!("подтверждённые (3-1 против нас):\n{}", corroborated_examples.join("\n"));
+        println!(
+            "подтверждённые (3-1 против нас):\n{}",
+            corroborated_examples.join("\n")
+        );
     }
 
     // The plausibility gate. A corpus or a reader that stopped producing agreements would
     // report a clean sweep over nothing — METHOD §6's `0 vs 0`.
-    assert!(agreements > 0, "эталоны ни разу не сошлись против нас — арбитражу нечего читать");
+    assert!(
+        agreements > 0,
+        "эталоны ни разу не сошлись против нас — арбитражу нечего читать"
+    );
 
     // **Both verdicts, from one corpus.** This is the control and it is structural rather
     // than hand-built: the same reader answers `Corroborated` on some cells of this corpus
@@ -6026,7 +6755,10 @@ fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(bytes, 0);
         let mut rio_term = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -6054,9 +6786,19 @@ fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
     let il_under_a_pen = b"\x1b[1;3;8m\x1b[1;1H\x1b[L";
     for col in 0..3u16 {
         let (mine, rio, wez, gh) = four(il_under_a_pen, col, 0);
-        assert_eq!(mine, Attrs::default(), "col {col}: we leave the inserted blank unpainted");
-        assert_eq!(rio, wez, "col {col}: the two witnesses agree, which is what the rule reads");
-        assert_ne!(rio, mine, "col {col}: and they agree against us — the rule would convict");
+        assert_eq!(
+            mine,
+            Attrs::default(),
+            "col {col}: we leave the inserted blank unpainted"
+        );
+        assert_eq!(
+            rio, wez,
+            "col {col}: the two witnesses agree, which is what the rule reads"
+        );
+        assert_ne!(
+            rio, mine,
+            "col {col}: and they agree against us — the rule would convict"
+        );
         assert_eq!(
             corroborate(mine, rio, gh),
             Corroboration::WeAreNotAlone,
@@ -6068,7 +6810,10 @@ fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
     let r2x04 = b"\x1b[4m\x1b[4M\x1b[7;20H\x1b[3P\x1b[1L\x1b[8;10H\x1b[3P";
     for col in 14..=15u16 {
         let (mine, rio, wez, gh) = four(r2x04, col, 7);
-        assert_ne!(mine, rio, "col {col}: R2x-04's cell is a conviction under the rule");
+        assert_ne!(
+            mine, rio,
+            "col {col}: R2x-04's cell is a conviction under the rule"
+        );
         assert_eq!(rio, wez, "col {col}: and the two witnesses agree on it");
         assert_eq!(
             corroborate(mine, rio, gh),
@@ -6114,11 +6859,27 @@ fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
     );
     let blank = Term::new(SWEEP_COLS, SWEEP_ROWS);
     assert!(
-        our_reading_is_authoritative(&blank, 0, 0, Attrs { underline: true, ..Attrs::default() }),
+        our_reading_is_authoritative(
+            &blank,
+            0,
+            0,
+            Attrs {
+                underline: true,
+                ..Attrs::default()
+            }
+        ),
         "a divergence confined to underline is answered by the accessor's silence itself"
     );
     assert!(
-        !our_reading_is_authoritative(&blank, 0, 0, Attrs { bold: true, ..Attrs::default() }),
+        !our_reading_is_authoritative(
+            &blank,
+            0,
+            0,
+            Attrs {
+                bold: true,
+                ..Attrs::default()
+            }
+        ),
         "and one on bold is not"
     );
 }
@@ -6146,7 +6907,11 @@ fn probe_which_mechanism_paints_the_pen_into_a_blank() {
         // on a space, so "we read default" has two causes and this column separates them.
         let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
         t.advance(bytes, 0);
-        let present = if t.cell(*col, *row).is_some() { "cell" } else { "None" };
+        let present = if t.cell(*col, *row).is_some() {
+            "cell"
+        } else {
+            "None"
+        };
         println!(
             "{name:34} ({col},{row})  наш {} [{present}]  rio {}  wez {}  gh {}   {verdict}",
             flags_of(mine),
@@ -6233,7 +6998,10 @@ fn four_attrs(bytes: &[u8], col: u16, row: u16) -> (Attrs, Attrs, Attrs, Attrs) 
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(bytes, 0);
     let mut rio_term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -6291,7 +7059,11 @@ fn probe_reduce_the_corroborated_blank_pen_cells() {
             seen.push((seed, row, col));
         }
     }
-    println!("corroborated cells at {} сидов: {}", seed_count(), seen.len());
+    println!(
+        "corroborated cells at {} сидов: {}",
+        seed_count(),
+        seen.len()
+    );
 
     let mut reduced_seeds: Vec<u64> = Vec::new();
     for (seed, row, col) in &seen {
@@ -6318,7 +7090,15 @@ fn probe_reduce_the_corroborated_blank_pen_cells() {
             flags_of(rio),
             flags_of(wez),
             flags_of(gh),
-            ours(&{ let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS); t.advance(&reduced.concat(), 0); t }, col, row)
+            ours(
+                &{
+                    let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+                    t.advance(&reduced.concat(), 0);
+                    t
+                },
+                col,
+                row
+            )
         );
     }
 }
@@ -6332,7 +7112,10 @@ fn corroborated_cells(bytes: &[u8]) -> Vec<(u16, u16)> {
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(bytes, 0);
     let mut rio_term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -6405,13 +7188,41 @@ fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the
     // Every one of these flips from "we carry nothing" to "we carry exactly what both
     // witnesses carry", which is a statement about `Screen::cell` and not about the scroll.
     for (name, blind, seeing, col, row) in [
-        ("IL", &b"\x1b[1;3;8m\x1b[1;1H\x1b[L"[..], &b"\x1b[1;3;8;41m\x1b[1;1H\x1b[L"[..], 2, 0),
-        ("DL", &b"\x1b[1;3;8m\x1b[1;1H\x1b[M"[..], &b"\x1b[1;3;8;41m\x1b[1;1H\x1b[M"[..], 2, 7),
-        ("LF", &b"A\x1b[1;3;8m\x1b[8;1H\n"[..], &b"A\x1b[1;3;8;41m\x1b[8;1H\n"[..], 2, 7),
-        ("RI", &b"A\x1b[1;3;8m\x1b[1;1H\x1bM"[..], &b"A\x1b[1;3;8;41m\x1b[1;1H\x1bM"[..], 2, 0),
+        (
+            "IL",
+            &b"\x1b[1;3;8m\x1b[1;1H\x1b[L"[..],
+            &b"\x1b[1;3;8;41m\x1b[1;1H\x1b[L"[..],
+            2,
+            0,
+        ),
+        (
+            "DL",
+            &b"\x1b[1;3;8m\x1b[1;1H\x1b[M"[..],
+            &b"\x1b[1;3;8;41m\x1b[1;1H\x1b[M"[..],
+            2,
+            7,
+        ),
+        (
+            "LF",
+            &b"A\x1b[1;3;8m\x1b[8;1H\n"[..],
+            &b"A\x1b[1;3;8;41m\x1b[8;1H\n"[..],
+            2,
+            7,
+        ),
+        (
+            "RI",
+            &b"A\x1b[1;3;8m\x1b[1;1H\x1bM"[..],
+            &b"A\x1b[1;3;8;41m\x1b[1;1H\x1bM"[..],
+            2,
+            0,
+        ),
     ] {
         let (mine, rio, wez, gh) = four_attrs(blind, col, row);
-        assert_eq!(mine, Attrs::default(), "{name}: the blind reading is A1's signature");
+        assert_eq!(
+            mine,
+            Attrs::default(),
+            "{name}: the blind reading is A1's signature"
+        );
         assert_eq!(rio, wez, "{name}: and the two witnesses agree against it");
         assert_eq!(
             corroborate(mine, rio, gh),
@@ -6462,7 +7273,11 @@ fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the
         ("seed 41", &b"\x1b[8m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
     ] {
         let (mine, rio, wez, gh) = four_attrs(bytes, col, row);
-        assert_eq!(mine, Attrs::default(), "{name}: we leave the straddle spacer unpainted");
+        assert_eq!(
+            mine,
+            Attrs::default(),
+            "{name}: we leave the straddle spacer unpainted"
+        );
         assert_eq!(rio, wez, "{name}: the two witnesses agree");
         assert_eq!(
             corroborate(mine, rio, gh),
@@ -6477,11 +7292,24 @@ fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the
     // the third lineage against the witnesses and never against us — the same three lineages,
     // and we are one of them.
     for (name, bytes, col, row) in [
-        ("seed 5 + bg", &b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac"[..], 19u16, 6u16),
-        ("seed 41 + bg", &b"\x1b[8;41m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
+        (
+            "seed 5 + bg",
+            &b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac"[..],
+            19u16,
+            6u16,
+        ),
+        (
+            "seed 41 + bg",
+            &b"\x1b[8;41m\x1b[4;19Ho\xe6\x9c\xac"[..],
+            19,
+            3,
+        ),
     ] {
         let (mine, rio, wez, gh) = four_attrs(bytes, col, row);
-        assert_eq!(mine, rio, "{name}: the straddle spacer carries the pen rio carries");
+        assert_eq!(
+            mine, rio,
+            "{name}: the straddle spacer carries the pen rio carries"
+        );
         assert_eq!(rio, wez, "{name}: and exactly what wezterm carries");
         assert_eq!(
             corroborate(mine, rio, gh),
@@ -6557,7 +7385,9 @@ fn probe_reduce_the_three_unexplained_2000_seed_cells() {
                         && m.col >= SWEEP_COLS - MAX_EDIT_COUNT
                         && m.theirs == " "
                         && m.ours != " ")
-                    && !wez.as_ref().is_some_and(|w| is_rio_dch_right_edge_overerase(m, w))
+                    && !wez
+                        .as_ref()
+                        .is_some_and(|w| is_rio_dch_right_edge_overerase(m, w))
             })
         };
         let reduced = minimise_ops(&ops, &fails);
@@ -6592,7 +7422,10 @@ fn probe_reduce_the_three_unexplained_2000_seed_cells() {
                     (0..SWEEP_COLS)
                         .map(|c| {
                             let cell = t
-                                .grid_ref(Point::Active(PointCoordinate { x: c, y: u32::from(r) }))
+                                .grid_ref(Point::Active(PointCoordinate {
+                                    x: c,
+                                    y: u32::from(r),
+                                }))
                                 .and_then(|g| g.cell());
                             match cell.and_then(|c| c.codepoint()) {
                                 Ok(0) | Err(_) => ' ',
@@ -6662,8 +7495,14 @@ fn the_three_unexplained_2000_seed_cells_are_rios_over_erase_with_wezterm_shifte
         let (r, c) = (usize::from(*row), usize::from(*col));
 
         let ours_cell = ours(&mine, *col, *row);
-        assert_ne!(ours_cell, " ", "{name}: we hold a character at the cell in question");
-        assert_eq!(rio[r][c], " ", "{name}: rio has blanked it — the `R2x-01` shape");
+        assert_ne!(
+            ours_cell, " ",
+            "{name}: we hold a character at the cell in question"
+        );
+        assert_eq!(
+            rio[r][c], " ",
+            "{name}: rio has blanked it — the `R2x-01` shape"
+        );
 
         // The reason the existing classifier cannot fire: wezterm's row is offset **inside
         // the row**, so the column that would confirm us names something else.
@@ -6714,7 +7553,10 @@ fn the_three_unexplained_2000_seed_cells_are_corroborated_against_rio_by_libghos
         .expect("ghostty terminal");
         g.vt_write(bytes);
         let gh = g
-            .grid_ref(Point::Active(PointCoordinate { x: *col, y: u32::from(*row) }))
+            .grid_ref(Point::Active(PointCoordinate {
+                x: *col,
+                y: u32::from(*row),
+            }))
             .and_then(|r| r.cell())
             .and_then(|c| c.codepoint())
             .ok()
@@ -6773,8 +7615,14 @@ fn row_aligned_reads_the_prefix_and_says_both() {
     // Identical rows are readable too, trivially.
     assert_eq!(row_aligned(&ours_row, &row("abcdefghij"), 9), Aligned::Is);
     // One column out of frame to the left and the coordinate no longer names our cell.
-    assert_eq!(row_aligned(&ours_row, &row("Xbcdefghij"), 9), Aligned::Blind);
-    assert_eq!(row_aligned(&ours_row, &row("abcdefgHij"), 9), Aligned::Blind);
+    assert_eq!(
+        row_aligned(&ours_row, &row("Xbcdefghij"), 9),
+        Aligned::Blind
+    );
+    assert_eq!(
+        row_aligned(&ours_row, &row("abcdefgHij"), 9),
+        Aligned::Blind
+    );
     // And the same displaced row is readable at a column left of the displacement.
     assert_eq!(row_aligned(&ours_row, &row("abcdefgHij"), 7), Aligned::Is);
 
@@ -6836,13 +7684,18 @@ fn probe_the_r4f06_rows_as_ink() {
             history_depths(bytes, SWEEP_COLS, SWEEP_ROWS)
         );
         let first_diff = (0..SWEEP_COLS).find(|x| ours(&mine, *x, *row) != wez[r][usize::from(*x)]);
-        println!("  first column where wez differs from us on this row: {first_diff:?} (cell is {col})");
+        println!(
+            "  first column where wez differs from us on this row: {first_diff:?} (cell is {col})"
+        );
         let last = usize::from(SWEEP_COLS - 1);
         for rr in 0..usize::from(SWEEP_ROWS) {
             let o = ours(&mine, SWEEP_COLS - 1, rr as u16);
             let w = &wez[rr][last];
             if o != *w {
-                println!("    last column row {rr}: mt {o:?} rio {:?} wez {w:?}", rio[rr][last]);
+                println!(
+                    "    last column row {rr}: mt {o:?} rio {:?} wez {w:?}",
+                    rio[rr][last]
+                );
             }
         }
         let our_tail: String = (*col..SWEEP_COLS).map(|x| ours(&mine, x, *row)).collect();
@@ -6850,7 +7703,9 @@ fn probe_the_r4f06_rows_as_ink() {
         for rr in 0..usize::from(SWEEP_ROWS) {
             println!(
                 "    grid row {rr}: mt {:?} | wez {:?}",
-                (0..SWEEP_COLS).map(|x| ours(&mine, x, rr as u16)).collect::<String>(),
+                (0..SWEEP_COLS)
+                    .map(|x| ours(&mine, x, rr as u16))
+                    .collect::<String>(),
                 wez[rr].concat()
             );
         }
@@ -6876,28 +7731,46 @@ fn probe_characterise_the_a12_tie_remainder() {
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
         for (row, col, mine, m, blank) in a12_remainder(&bytes) {
-            shapes.entry(format!("{:6} {}", if blank { "blank" } else { "CHAR" }, a12_shape(mine, m)))
+            shapes
+                .entry(format!(
+                    "{:6} {}",
+                    if blank { "blank" } else { "CHAR" },
+                    a12_shape(mine, m)
+                ))
                 .or_default()
                 .push((seed, row, col));
         }
     }
-    println!("A12 remainder over {} сидов: {} ячеек, {} форм", seed_count(),
-             shapes.values().map(Vec::len).sum::<usize>(), shapes.len());
+    println!(
+        "A12 remainder over {} сидов: {} ячеек, {} форм",
+        seed_count(),
+        shapes.values().map(Vec::len).sum::<usize>(),
+        shapes.len()
+    );
     for (shape, cells) in &shapes {
-        println!("  {shape:52} x{:<5} first {:?}", cells.len(), &cells[..cells.len().min(3)]);
+        println!(
+            "  {shape:52} x{:<5} first {:?}",
+            cells.len(),
+            &cells[..cells.len().min(3)]
+        );
     }
     for (shape, cells) in &shapes {
         let (seed, row, col) = cells[0];
         let ops = random_ops(seed, 400);
-        let fails =
-            move |ops: &[Vec<u8>]| a12_remainder(&ops.concat()).iter().any(|(r, c, ..)| *r == row && *c == col);
+        let fails = move |ops: &[Vec<u8>]| {
+            a12_remainder(&ops.concat())
+                .iter()
+                .any(|(r, c, ..)| *r == row && *c == col)
+        };
         let reduced = minimise_ops(&ops, &fails);
         if reduced.is_empty() {
             println!("\n{shape}: seed {seed} did not reduce");
             continue;
         }
         let bytes = reduced.concat();
-        let one = a12_remainder(&bytes).into_iter().find(|(r, c, ..)| *r == row && *c == col);
+        let one = a12_remainder(&bytes)
+            .into_iter()
+            .find(|(r, c, ..)| *r == row && *c == col);
         println!(
             "\n{shape}\n  seed {seed} row {row} col {col}: {} ops -> {} ops: {}\n  {:?}",
             ops.len(),
@@ -6925,7 +7798,11 @@ fn a12_shape(mine: Attrs, m: Attrs) -> String {
             parts.push(format!("{name}:{}", if a { "ours" } else { "theirs" }));
         }
     }
-    if parts.is_empty() { "identical?".to_string() } else { parts.join("+") }
+    if parts.is_empty() {
+        "identical?".to_string()
+    } else {
+        parts.join("+")
+    }
 }
 
 /// Every cell of one stream that A12 counts in `против нас необъяснённых`, as
@@ -6938,7 +7815,10 @@ fn a12_remainder(bytes: &[u8]) -> Vec<(u16, u16, Attrs, Attrs, bool)> {
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(bytes, 0);
     let mut rio_term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -6977,10 +7857,24 @@ fn a12_remainder(bytes: &[u8]) -> Vec<(u16, u16, Attrs, Attrs, bool)> {
             if m == mine {
                 continue;
             }
-            if m.underline && !mine.underline && (Attrs { underline: false, ..m }) == mine {
+            if m.underline
+                && !mine.underline
+                && (Attrs {
+                    underline: false,
+                    ..m
+                }) == mine
+            {
                 continue; // SGR 21
             }
-            if m.bold && m.dim && (mine.bold ^ mine.dim) && (Attrs { bold: mine.bold, dim: mine.dim, ..m }) == mine {
+            if m.bold
+                && m.dim
+                && (mine.bold ^ mine.dim)
+                && (Attrs {
+                    bold: mine.bold,
+                    dim: mine.dim,
+                    ..m
+                }) == mine
+            {
                 continue; // intensity, A1
             }
             let text = ours(&mine_term, col, row);
@@ -7060,7 +7954,9 @@ fn rio_ink_row(term: &Crosswords<VoidListener>, cols: u16, row: u16) -> Vec<Stri
                     "{:?}/{:?}/{}",
                     style.fg,
                     style.bg,
-                    style.flags.contains(rio_vt::crosswords::style::StyleFlags::INVERSE)
+                    style
+                        .flags
+                        .contains(rio_vt::crosswords::style::StyleFlags::INVERSE)
                 ),
                 None => "none".to_string(),
             }
@@ -7077,15 +7973,17 @@ fn wez_ink_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
     (0..rows)
         .map(|row| {
             (0..cols)
-                .map(|col| match screen.get_cell(usize::from(col), i64::from(row)) {
-                    Some(cell) => format!(
-                        "{:?}/{:?}/{}",
-                        cell.attrs().foreground(),
-                        cell.attrs().background(),
-                        cell.attrs().reverse()
-                    ),
-                    None => "none".to_string(),
-                })
+                .map(
+                    |col| match screen.get_cell(usize::from(col), i64::from(row)) {
+                        Some(cell) => format!(
+                            "{:?}/{:?}/{}",
+                            cell.attrs().foreground(),
+                            cell.attrs().background(),
+                            cell.attrs().reverse()
+                        ),
+                        None => "none".to_string(),
+                    },
+                )
                 .collect()
         })
         .collect()
@@ -7102,7 +8000,10 @@ fn the_ink_partition_readers_actually_see_a_partition() {
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(two_inks, 0);
     let mut rio_term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -7119,7 +8020,10 @@ fn the_ink_partition_readers_actually_see_a_partition() {
     ] {
         assert_eq!(row[0], row[1], "{name}: `\\e[31mAB` is one ink");
         assert_eq!(row[2], row[3], "{name}: `\\e[32mCD` is one ink");
-        assert_ne!(row[0], row[2], "{name}: red and green are not the same class");
+        assert_ne!(
+            row[0], row[2],
+            "{name}: red and green are not the same class"
+        );
         assert_ne!(row[2], row[4], "{name}: `SGR 0` starts a third class");
         assert!(
             row.iter().copied().max().unwrap_or(0) >= 2,
@@ -7134,7 +8038,10 @@ fn the_ink_partition_readers_actually_see_a_partition() {
     let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine_term.advance(one_ink, 0);
     let mut rio_term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -7214,14 +8121,19 @@ fn theme_collision_pairs() -> Vec<(String, String)> {
     // into our `fg`/`bg` at write time), so the same theme collision appears twice under two
     // different pairs of strings. Deriving from the uninverted probe alone missed the
     // inverted half and left three rows of 16 000 convicted at 2000 seeds by the theme.
-    for (prefix, code) in ["", "\x1b[7m"].into_iter().flat_map(|p| (30..=39u32).map(move |c| (p, c)))
+    for (prefix, code) in ["", "\x1b[7m"]
+        .into_iter()
+        .flat_map(|p| (30..=39u32).map(move |c| (p, c)))
     {
         let bytes = format!("{prefix}\x1b[{code}mX").into_bytes();
         let mut term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         term.advance(&bytes, 0);
         ours.push(our_ink_row(&term, SWEEP_COLS, 0)[0].clone());
         let mut rio = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -7268,7 +8180,10 @@ fn ink_partitions_agree_under_the_consensus_rule() {
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
         let mut rio_term = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -7292,7 +8207,11 @@ fn ink_partitions_agree_under_the_consensus_rule() {
                 .map(|col| !ours(&mine_term, col, row).trim().is_empty())
                 .collect();
             let keep = |keys: &[String]| -> Vec<String> {
-                keys.iter().zip(&written).filter(|(_, w)| **w).map(|(k, _)| k.clone()).collect()
+                keys.iter()
+                    .zip(&written)
+                    .filter(|(_, w)| **w)
+                    .map(|(k, _)| k.clone())
+                    .collect()
             };
             let mine = classes(&keep(&our_ink_row(&mine_term, SWEEP_COLS, row)));
             let rio = classes(&keep(&rio_ink_row(&rio_term, SWEEP_COLS, row)));
@@ -7326,7 +8245,11 @@ fn ink_partitions_agree_under_the_consensus_rule() {
                     }
                     if mine[i] == mine[j] && rio[i] != rio[j] {
                         let (a, b) = (&rio_keys[i], &rio_keys[j]);
-                        let pair = if a < b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) };
+                        let pair = if a < b {
+                            (a.clone(), b.clone())
+                        } else {
+                            (b.clone(), a.clone())
+                        };
                         if !colliding.contains(&pair) {
                             unexplained_merge = true;
                         }
@@ -7365,15 +8288,23 @@ fn ink_partitions_agree_under_the_consensus_rule() {
         ours_against_both.len(),
         one_sided,
         rows_compared,
-        ours_against_both.iter().take(6).map(String::as_str).collect::<Vec<_>>().join("\n")
+        ours_against_both
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
 /// One row of our grid as text, for a failure message only.
 fn ours_row(term: &Term, row: u16) -> String {
-    (0..SWEEP_COLS).map(|col| ours(term, col, row)).collect::<String>().trim_end().to_string()
+    (0..SWEEP_COLS)
+        .map(|col| ours(term, col, row))
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
-
 
 /// One row's ink spellings as `libghostty` holds them, in the shape the other three use.
 #[cfg(feature = "ghostty")]
@@ -7382,10 +8313,16 @@ fn ghostty_ink_row(term: &libghostty_vt::terminal::Terminal, cols: u16, row: u16
     (0..cols)
         .map(|col| {
             match term
-                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                .grid_ref(Point::Active(PointCoordinate {
+                    x: col,
+                    y: u32::from(row),
+                }))
                 .and_then(|r| r.style())
             {
-                Ok(style) => format!("{:?}/{:?}/{}", style.fg_color, style.bg_color, style.inverse),
+                Ok(style) => format!(
+                    "{:?}/{:?}/{}",
+                    style.fg_color, style.bg_color, style.inverse
+                ),
                 Err(_) => "none".to_string(),
             }
         })
@@ -7406,14 +8343,18 @@ fn ghostty_ink_row(term: &libghostty_vt::terminal::Terminal, cols: u16, row: u16
 fn ink_partition_agreement_is_corroborated_by_a_third_lineage() {
     use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
 
-    let (mut agreements, mut corroborated, mut not_alone, mut three_ways) = (0u64, 0u64, 0u64, 0u64);
+    let (mut agreements, mut corroborated, mut not_alone, mut three_ways) =
+        (0u64, 0u64, 0u64, 0u64);
 
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
         let mut rio_term = Crosswords::new(
-            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            Size {
+                cols: SWEEP_COLS as usize,
+                rows: SWEEP_ROWS as usize,
+            },
             CursorShape::Block,
             VoidListener,
             WindowId::from(0u64),
@@ -7435,7 +8376,11 @@ fn ink_partition_agreement_is_corroborated_by_a_third_lineage() {
                 .map(|col| !ours(&mine_term, col, row).trim().is_empty())
                 .collect();
             let keep = |keys: &[String]| -> Vec<String> {
-                keys.iter().zip(&written).filter(|(_, w)| **w).map(|(k, _)| k.clone()).collect()
+                keys.iter()
+                    .zip(&written)
+                    .filter(|(_, w)| **w)
+                    .map(|(k, _)| k.clone())
+                    .collect()
             };
             let mine = classes(&keep(&our_ink_row(&mine_term, SWEEP_COLS, row)));
             let rio = classes(&keep(&rio_ink_row(&rio_term, SWEEP_COLS, row)));
@@ -7459,7 +8404,10 @@ fn ink_partition_agreement_is_corroborated_by_a_third_lineage() {
          раскол на троих {three_ways}",
         seed_count()
     );
-    assert!(agreements > 0, "эталоны ни разу не сошлись против нас по краскам — читать нечего");
+    assert!(
+        agreements > 0,
+        "эталоны ни разу не сошлись против нас по краскам — читать нечего"
+    );
 }
 
 /// **`R2x-05`'s positive control, both directions (METHOD §6).** An alignment reader stuck on
@@ -7491,5 +8439,8 @@ fn a_depth_mismatch_is_blind_and_an_agreeing_depth_is_not() {
     let (mine, rio, wez) = history_depths(plain.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     assert_eq!(aligned(mine, rio), Aligned::Is, "наш {mine}, rio {rio}");
     assert_eq!(aligned(mine, wez), Aligned::Is, "наш {mine}, wez {wez}");
-    assert!(mine > 0, "the fixture must scroll, or both readings are of an empty history");
+    assert!(
+        mine > 0,
+        "the fixture must scroll, or both readings are of an empty history"
+    );
 }
