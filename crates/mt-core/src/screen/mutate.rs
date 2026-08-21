@@ -552,6 +552,37 @@ impl Screen {
         );
     }
 
+    /// Writes printable ASCII bytes without first widening them into a `Vec<char>`.
+    ///
+    /// The storage kernel remains [`Self::put_run_inner`], so damage, deletion, wide-pair
+    /// and repaint behaviour cannot drift from [`Self::put_run`]. The caller proves every
+    /// byte is an ordinary one-column printable character.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_ascii_run(
+        &mut self,
+        col: u16,
+        row: u16,
+        bytes: &[u8],
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        now_ms: u32,
+    ) {
+        debug_assert!(bytes.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' '));
+        self.put_run_inner(
+            col,
+            row,
+            bytes.len(),
+            bytes.iter().map(|&byte| char::from(byte)),
+            fg,
+            bg,
+            attrs,
+            ext,
+            now_ms,
+        );
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn put_run_inner<I>(

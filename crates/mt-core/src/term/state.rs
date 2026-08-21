@@ -835,6 +835,69 @@ impl TermState {
         self.tab_stops = default_tab_stops(self.cols());
     }
 
+    #[inline]
+    fn dec_graphics_active(&self) -> bool {
+        if self.shifted_out {
+            self.g1_is_dec_graphics
+        } else {
+            self.g0_is_dec_graphics
+        }
+    }
+
+    /// Writes a borrowed run without materialising the parser's `&str` as `Vec<char>`.
+    ///
+    /// `false` means some byte or terminal state needs the general character path. The
+    /// accepted subset is deliberately narrow: printable ASCII, replace mode, no side
+    /// table stamp, and no active DEC character translation. Every byte is therefore one
+    /// column wide and can use the screen's existing run-store kernel directly.
+    pub(super) fn print_ascii_str(&mut self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        if bytes.is_empty()
+            || self.insert_mode
+            || self.link_id != NO_LINK
+            || self.pen.ul_colour != NO_UL_COLOUR
+            || self.dec_graphics_active()
+        {
+            return false;
+        }
+
+        // A partial Unicode/replacement run can precede an ASCII span after malformed
+        // input. It must land first; the ordinary fast path starts with an empty buffer.
+        self.flush_print_run();
+
+        let (fg, bg) = self.pen.resolved(&self.theme);
+        let attrs = self.pen.write_attrs();
+        let ext = self.pen.ext;
+        let mut offset = 0;
+        while offset < bytes.len() {
+            self.flush_wrap();
+            let room = usize::from(self.cols().saturating_sub(self.col));
+            debug_assert!(room != 0);
+            let span = (bytes.len() - offset).min(room);
+            let (col, row, now) = (self.col, self.row, self.now_ms);
+            self.screen.put_ascii_run(
+                col,
+                row,
+                &bytes[offset..offset + span],
+                fg,
+                bg,
+                attrs,
+                ext,
+                now,
+            );
+
+            if span < room {
+                self.col += span as u16;
+            } else {
+                self.col = self.cols().saturating_sub(1);
+                self.wrap_pending = self.autowrap;
+            }
+            self.last_printed = Some(char::from(bytes[offset + span - 1]));
+            offset += span;
+        }
+        true
+    }
+
     /// Writes the buffered printable run and empties the buffer.
     ///
     /// The body is what `Perform::print` used to do per character, with everything that
@@ -857,11 +920,7 @@ impl TermState {
         // ASCII byte in its range draws a box-drawing glyph instead of the letter.
         // GL is G0 with no shift needed — the reason `smacs=\E(0` alone works without
         // ever sending `SO` — so this cannot just gate on `shifted_out` being true.
-        let dec_graphics = if self.shifted_out {
-            self.g1_is_dec_graphics
-        } else {
-            self.g0_is_dec_graphics
-        };
+        let dec_graphics = self.dec_graphics_active();
 
         // The pen cannot move inside a run, so its answers are taken once. This is the
         // whole point of collecting the run: `print_char` asked all of these per character.

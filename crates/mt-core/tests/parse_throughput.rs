@@ -13,12 +13,14 @@
 //!
 //! That table is the historical starting point. Re-measured on 2026-08-21 after the
 //! bounded-row, early-repaint, run-store and exact-history-reuse work, the shared oracle
-//! corpus reported `mt-core` at **123.6 / 141.1 MB/s** (whole / 64 KB), versus Alacritty
-//! at **107.0 / 109.6**, qwertty at **340.6 / 357.7**, and Rio at **465.7 / 442.6**.
-//! The standalone stand varies with laptop load but reached **152.4 / 150.7 MB/s**, while
-//! per-pass allocations fell from **22 505 to 9 041** (**7.4 MB requested**) without
-//! retaining spare history capacity. These are a dated measurement record, not thresholds
-//! asserted by the test.
+//! corpus reported `mt-core` at **123.6 / 141.1 MB/s** (whole / 64 KB). On the same date,
+//! dispatching borrowed printable ASCII runs directly from the local `vte` fork raised a
+//! fresh shared-oracle reading to **171.3 / 171.5 MB/s**, versus Alacritty at **107.4 /
+//! 110.6**, qwertty at **333.8 / 343.6**, and Rio at **460.1 / 471.0**. The standalone
+//! A/B varied with laptop load but moved from **153.3 / 153.1** to **174.1 / 179.7 MB/s**;
+//! later bulk runs reached **182–186 MB/s**. Per-pass allocations fell from **22 505 to
+//! 9 034** (**5.8 MB requested**) without retaining spare history capacity. These are a
+//! dated measurement record, not thresholds asserted by the test.
 //!
 //! ```text
 //! cargo test --release -p mt-core --test parse_throughput -- --ignored --nocapture
@@ -87,9 +89,11 @@
 //! The earlier 8.1 ns ablation was the floor of the per-cell path at that point. Hoisting
 //! occupancy/extent/damage bookkeeping to the run, making the repaint verdict irreversible
 //! as soon as its threshold is crossed, and stripping dead animation work after that verdict
-//! lowered the 2026-08-21 reading to **4.5 ns per printable character**. The same run measured
-//! line feeds at **80 ns** and the parser automaton at **4.6%** by subtraction, which is why
-//! further work targets cell/row layout before replacing the already-bulk-scanning parser.
+//! lowered the first 2026-08-21 reading to **4.5 ns per printable character**. Passing the
+//! printable ASCII slice through `Perform` without materialising `Vec<char>` then brought
+//! repeated readings to **3.0–3.2 ns**. The same runs measured line feeds at **83–90 ns**;
+//! further work still targets cell/row layout rather than replacing the already-SIMD-scanning
+//! parser automaton.
 //!
 //! # best-of-5 against best-of-6, and which figures are which (`R1d-01`)
 //!

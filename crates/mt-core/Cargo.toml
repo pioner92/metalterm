@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 libc = "0.2"
 unicode-width = "0.2.2"
-vte = "0.14"
+vte = { path = "../../vendor/vte" }
 
 # No dev-dependencies on purpose. The differential oracle used to live here and dragged
 # `rio-vt` into the workspace lockfile; it now sits in the excluded `crates/mt-oracle`, so

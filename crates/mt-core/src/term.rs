@@ -338,6 +338,22 @@ impl Perform for Performer<'_> {
         }
     }
 
+    /// Takes the borrowed printable ASCII run directly to the screen when the terminal
+    /// state makes every byte an ordinary one-column cell. All exceptional states retain
+    /// the original `print(char)` path through the default-shaped fallback below.
+    fn print_str(&mut self, text: &str) {
+        let t = &mut *self.0;
+        if t.print_ascii_str(text) {
+            return;
+        }
+        for c in text.chars() {
+            t.print_run.push(c);
+            if t.print_run.len() >= PRINT_RUN_CAP {
+                t.flush_print_run();
+            }
+        }
+    }
+
     fn execute(&mut self, byte: u8) {
         let t = &mut *self.0;
         t.flush_print_run();
