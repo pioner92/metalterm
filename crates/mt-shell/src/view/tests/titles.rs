@@ -196,20 +196,20 @@ fn a_modifier_alongside_command_still_arms_it() {
     }
 }
 
-/// The per-motion cost: nothing listening, no stream.
+/// The header button needs motion events even when nothing in the terminal grid does.
 #[test]
-fn an_idle_window_is_posted_no_mouse_moved_events() {
-    assert!(!wants_mouse_moved(false, false, false));
+fn the_settings_button_keeps_mouse_moves_enabled_for_hover_feedback() {
+    assert!(wants_mouse_moved(false, false, false, true));
 }
 
 /// Both clauses, separately — the ⌘ one was added on top of the panel's, not instead
 /// of it, and a panel open with ⌘ up still wants its row highlight.
 #[test]
 fn either_the_panel_or_command_turns_the_stream_on() {
-    assert!(wants_mouse_moved(true, false, false), "an open panel wants them");
-    assert!(wants_mouse_moved(false, true, false), "a held ⌘ wants them");
-    assert!(wants_mouse_moved(false, false, true), "DECSET 1003 wants them");
-    assert!(wants_mouse_moved(true, true, true));
+    assert!(wants_mouse_moved(true, false, false, false), "an open panel wants them");
+    assert!(wants_mouse_moved(false, true, false, false), "a held ⌘ wants them");
+    assert!(wants_mouse_moved(false, false, true, false), "DECSET 1003 wants them");
+    assert!(wants_mouse_moved(true, true, true, false));
 }
 
 /// Refused input is worth a sound only while there is still a child refusing it.

@@ -704,6 +704,14 @@ define_class!(
                     self.sync_mouse_moved_events();
                     return;
                 }
+                // The header is otherwise a drag surface. Check the gear before that
+                // branch so it remains a real control rather than an icon that starts a
+                // window drag. Settings itself is application-wide, so this follows the
+                // same shell action used by the command palette and application menu.
+                if iv.renderer.borrow().settings_button_hit_test(self.device_point(point)) {
+                    self.perform_shell_action(mt_gpu::ShellAction::OpenSettings);
+                    return;
+                }
                 if titlebar_contains_y(self.bounds().size.height, point.y) {
                     iv.selection_origin.set(None);
                     iv.selection_dragging.set(false);
@@ -999,11 +1007,23 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             guard("mouseMoved:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                // The gear's tracking is deliberately independent of the terminal's own
+                // mouse protocol: a header control must still answer while a program has
+                // enabled pointer reporting for the grid below it.
+                let hovered = self
+                    .ivars()
+                    .renderer
+                    .borrow()
+                    .settings_button_hit_test(self.device_point(point));
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .set_settings_button_hovered(hovered, current_time());
                 // Gated now that ⌘ alone turns this stream on: a pointer crossing the grid
                 // with no panel up has nothing to say to the panel's row highlight, and
                 // `device_point` asks the window for its backing scale on every sample.
                 if self.ivars().renderer.borrow().overlay_has_focus() {
-                    let point = self.convertPoint_fromView(event.locationInWindow(), None);
                     self.ivars()
                         .renderer
                         .borrow_mut()

@@ -1,5 +1,112 @@
 use super::*;
 
+/// The terminal header's entry point to the application-wide Settings window.
+///
+/// Its ink intentionally uses the Settings window's `saved on change` tier: both are
+/// `fg` at 34% alpha. Keeping the fraction here, next to the glyph that needs it,
+/// prevents a future chrome retheme from quietly making the two affordances disagree.
+pub(super) const SETTINGS_BUTTON_INK_ALPHA: f32 = 0.34;
+const SETTINGS_BUTTON_HOVER_INK_ALPHA: f32 = 0.72;
+/// Short enough to feel immediate, but long enough to soften a pointer crossing the edge.
+const SETTINGS_BUTTON_HOVER_FADE_SECONDS: f64 = 0.120;
+const SETTINGS_BUTTON_GLYPH: &str = "\u{2699}";
+/// `⚙`'s visible outline occupies only about 60% of its typographic em square. At 24 pt
+/// that outline, rather than the font's invisible side bearing, matches the 14 pt traffic
+/// lights on the other side of the header.
+const SETTINGS_BUTTON_SIZE_PT: f64 = 24.0;
+const SETTINGS_BUTTON_HIT_PT: f64 = 28.0;
+const SETTINGS_BUTTON_RIGHT_INSET_PT: f64 = 12.0;
+
+/// Geometry shared by the header's drawing and its hit test.
+///
+/// Coordinates are device pixels from the window's top-left, as are all chrome
+/// primitives. The visible gear remains 12 pt from the right edge while the target is
+/// enlarged to the platform's conventional 28 pt control size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SettingsButtonGeometry {
+    icon: [f64; 4],
+    hit: [f64; 4],
+}
+
+impl SettingsButtonGeometry {
+    fn contains(self, point: [f64; 2]) -> bool {
+        let [x, y, width, height] = self.hit;
+        point[0] >= x && point[0] < x + width && point[1] >= y && point[1] < y + height
+    }
+}
+
+fn settings_button_geometry(
+    viewport_width: f64,
+    header_height: f64,
+    backing_scale: f64,
+) -> Option<SettingsButtonGeometry> {
+    if viewport_width <= 0.0 || header_height <= 0.0 || backing_scale <= 0.0 {
+        return None;
+    }
+    let icon_size = SETTINGS_BUTTON_SIZE_PT * backing_scale;
+    let hit_size = SETTINGS_BUTTON_HIT_PT * backing_scale;
+    let icon_x =
+        (viewport_width - SETTINGS_BUTTON_RIGHT_INSET_PT * backing_scale - icon_size).max(0.0);
+    let icon_y = ((header_height - icon_size) / 2.0).max(0.0);
+    let hit_x =
+        (icon_x - (hit_size - icon_size) / 2.0).clamp(0.0, (viewport_width - hit_size).max(0.0));
+    let hit_y =
+        (icon_y - (hit_size - icon_size) / 2.0).clamp(0.0, (header_height - hit_size).max(0.0));
+    Some(SettingsButtonGeometry {
+        icon: [icon_x, icon_y, icon_size, icon_size],
+        hit: [hit_x, hit_y, hit_size, hit_size],
+    })
+}
+
+fn settings_button_alpha(from: f32, hovered: bool, start: Option<f64>, now: f64) -> f32 {
+    let target = if hovered {
+        SETTINGS_BUTTON_HOVER_INK_ALPHA
+    } else {
+        SETTINGS_BUTTON_INK_ALPHA
+    };
+    let progress = start.map_or(1.0, |start| {
+        crate::motion::ease_in_out_cubic(
+            ((now - start) / SETTINGS_BUTTON_HOVER_FADE_SECONDS).clamp(0.0, 1.0),
+        ) as f32
+    });
+    from + (target - from) * progress
+}
+
+#[cfg(test)]
+mod settings_button_tests {
+    use super::*;
+
+    #[test]
+    fn the_header_gear_is_right_aligned_and_its_target_contains_it() {
+        let geometry = settings_button_geometry(1200.0, 67.2, 2.0).expect("visible header");
+        assert_eq!(geometry.icon[0], 1128.0);
+        assert!((geometry.icon[1] - 9.6).abs() < 1e-9);
+        assert_eq!(geometry.icon[2..], [48.0, 48.0]);
+        assert_eq!(geometry.hit[0], 1124.0);
+        assert!((geometry.hit[1] - 5.6).abs() < 1e-9);
+        assert_eq!(geometry.hit[2..], [56.0, 56.0]);
+        assert!(geometry.contains([1163.0, 33.6]));
+        assert!(!geometry.contains([1123.9, 33.6]));
+    }
+
+    #[test]
+    fn the_header_gear_fade_reaches_each_hover_target() {
+        assert_eq!(
+            settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.0),
+            SETTINGS_BUTTON_INK_ALPHA,
+        );
+        assert!((settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.06) - 0.53).abs() < 1e-6);
+        assert_eq!(
+            settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.12),
+            SETTINGS_BUTTON_HOVER_INK_ALPHA,
+        );
+        assert_eq!(
+            settings_button_alpha(SETTINGS_BUTTON_HOVER_INK_ALPHA, false, Some(1.0), 1.12),
+            SETTINGS_BUTTON_INK_ALPHA,
+        );
+    }
+}
+
 impl Renderer {
     /// Rebuilds the overlay's geometry, but only when it has actually changed.
     ///
@@ -26,6 +133,7 @@ impl Renderer {
         // draw on every rebuild regardless of whether a panel is open, so they sit
         // outside the `is_visible` check below that gates the overlay's own geometry.
         self.draw_header_rule(&mut atlas);
+        self.draw_settings_button(&mut atlas);
         self.draw_status_bar(&mut atlas);
         self.draw_input_dock(&mut atlas, now);
         self.draw_preedit(&mut atlas);
@@ -98,6 +206,90 @@ impl Renderer {
             anim: 0,
             square_corners: 0,
         });
+    }
+
+    /// Draws the settings gear over the header in the same subdued ink as the Settings
+    /// screen's `saved on change` note.
+    fn draw_settings_button(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let Some(geometry) = settings_button_geometry(
+            self.layout.viewport[0],
+            self.layout.chrome_top,
+            self.layout.scale,
+        ) else {
+            return;
+        };
+        let ink = Role::Fg.at(&self.theme, self.settings_button_ink_alpha(self.clock.now()));
+        let m = self.dock_metrics();
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        let (baseline, line_height) = kit.text_metrics(
+            SETTINGS_BUTTON_SIZE_PT,
+            crate::elements::kit::WEIGHT_REGULAR,
+        );
+        let glyph_width = kit.text_width(
+            SETTINGS_BUTTON_GLYPH,
+            SETTINGS_BUTTON_SIZE_PT,
+            crate::elements::kit::WEIGHT_REGULAR,
+        );
+        let [x, y, width, height] = geometry.icon;
+        kit.text(
+            SETTINGS_BUTTON_GLYPH,
+            [
+                x + (width - glyph_width) / 2.0,
+                y + (height - line_height) / 2.0 + baseline,
+            ],
+            SETTINGS_BUTTON_SIZE_PT,
+            crate::elements::kit::WEIGHT_REGULAR,
+            ink,
+        );
+    }
+
+    /// Whether a device-pixel point lands in the Settings gear's enlarged hit target.
+    pub fn settings_button_hit_test(&self, point: [f64; 2]) -> bool {
+        settings_button_geometry(
+            self.layout.viewport[0],
+            self.layout.chrome_top,
+            self.layout.scale,
+        )
+        .is_some_and(|geometry| geometry.contains(point))
+    }
+
+    /// Sets the header gear's hover target and arms the finite 120 ms fade.
+    pub fn set_settings_button_hovered(&mut self, hovered: bool, now: f64) {
+        if self.settings_button_hovered == hovered {
+            return;
+        }
+        // A re-entry can happen before the previous fade lands. Starting from the value
+        // currently on screen, rather than either endpoint, keeps that reversal smooth.
+        self.settings_button_hover_from = self.settings_button_ink_alpha(now);
+        self.settings_button_hovered = hovered;
+        self.settings_button_hover_start = self.motion_enabled.then_some(now);
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
+        if self.motion_enabled {
+            self.pacer
+                .note_animation(now, SETTINGS_BUTTON_HOVER_FADE_SECONDS);
+        }
+    }
+
+    fn settings_button_ink_alpha(&self, now: f64) -> f32 {
+        settings_button_alpha(
+            self.settings_button_hover_from,
+            self.settings_button_hovered,
+            self.settings_button_hover_start,
+            now,
+        )
+    }
+
+    /// Rebuilds chrome only while the finite hover fade is alive, including its final
+    /// endpoint frame. The display link then goes back to its normal idle pacing.
+    pub(super) fn advance_settings_button_hover_fade(&mut self, now: f64) {
+        let Some(start) = self.settings_button_hover_start else {
+            return;
+        };
+        self.chrome_dirty = true;
+        if now - start >= SETTINGS_BUTTON_HOVER_FADE_SECONDS {
+            self.settings_button_hover_start = None;
+        }
     }
 
     /// Shared by [`Self::draw_rail`] (paint) and [`Self::rail_hit_rect`]/
@@ -846,5 +1038,4 @@ impl Renderer {
         )
         .with_device_scale(self.layout.scale)
     }
-
 }

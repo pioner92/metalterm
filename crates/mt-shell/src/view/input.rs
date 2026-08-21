@@ -1,20 +1,14 @@
 use super::*;
 
 impl TerminalView {
-    /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, or the child
-    /// enabled DECSET 1003.
+    /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, the child
+    /// enabled DECSET 1003, or the header Settings button needs hover feedback.
     ///
     /// A window posts them to nobody by default, and for good reason: it is one event per
-    /// pointer sample, on the main thread, for the whole life of the window. Two things
-    /// here want them — the palette's row highlight and the ⌘-link affordance — so both
-    /// are in the condition. Replacing the panel's clause with ⌘'s would only swap which
-    /// of the two is broken.
-    ///
-    /// Three things take the stream away again, and between them they cover every way ⌘
-    /// can stop being held: `flagsChanged:` for the ordinary release, the panel closing,
-    /// and the window ceasing to be key — `⌘⇥` away with ⌘ still down delivers no
-    /// `flagsChanged:` at all, and `NSWindowDidResignKeyNotification` is what covers it
-    /// (`sync_window_state` calls this).
+    /// pointer sample, on the main thread. The header gear intentionally keeps the stream
+    /// enabled while a terminal window is alive, because its hover is the only visual
+    /// feedback a button drawn by the Metal renderer can receive. The palette, ⌘-link
+    /// affordance and mouse-reporting protocol continue to share that same stream.
     pub(super) fn sync_mouse_moved_events(&self) {
         let Some(window) = self.window() else { return };
         let panel = self.ivars().renderer.borrow().overlay_has_focus();
@@ -22,7 +16,7 @@ impl TerminalView {
         // the pane holding the keyboard, and every pane in the window needs the answer.
         let armed = link_hover_armed(NSEvent::modifierFlags_class()) && window.isKeyWindow();
         let terminal_motion = self.ivars().renderer.borrow().tracks_mouse_motion();
-        let wanted = wants_mouse_moved(panel, armed, terminal_motion);
+        let wanted = wants_mouse_moved(panel, armed, terminal_motion, true);
         if self.ivars().mouse_moved_enabled.replace(Some(wanted)) != Some(wanted) {
             window.setAcceptsMouseMovedEvents(wanted);
         }

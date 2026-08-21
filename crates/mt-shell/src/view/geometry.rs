@@ -166,8 +166,13 @@ pub(super) fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
 ///
 /// This is a per-motion cost on the main thread, so the answer has to be `false` the
 /// instant nothing is listening — see `sync_mouse_moved_events` for what asks.
-pub(super) fn wants_mouse_moved(panel_open: bool, hover_armed: bool, terminal_motion: bool) -> bool {
-    panel_open || hover_armed || terminal_motion
+pub(super) fn wants_mouse_moved(
+    panel_open: bool,
+    hover_armed: bool,
+    terminal_motion: bool,
+    settings_button_hover: bool,
+) -> bool {
+    panel_open || hover_armed || terminal_motion || settings_button_hover
 }
 
 /// Whether refused input has earned a sound.

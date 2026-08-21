@@ -1205,6 +1205,12 @@ pub struct Renderer {
     /// The link currently wearing the hover underline, so the mark can be taken off again
     /// without re-scanning to find out where it was.
     hover_link: Option<detect::Link>,
+    /// Whether the pointer is inside the header Settings button's hit target.
+    settings_button_hovered: bool,
+    /// Alpha the Settings gear was showing when its hover target last changed.
+    settings_button_hover_from: f32,
+    /// `None` once the short hover fade has arrived.
+    settings_button_hover_start: Option<f64>,
     /// Scratch for the one row a hover scans. Reused: a pointer crossing the screen
     /// samples up to 120 times a second and must not allocate for any of them.
     link_chars: Vec<char>,

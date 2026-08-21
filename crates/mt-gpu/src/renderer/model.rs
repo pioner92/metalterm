@@ -7,6 +7,7 @@ impl Renderer {
     /// backpressure instead of accumulating an 8 MiB queue.
     pub fn poll_session(&mut self, now: f64) {
         self.clock.tick(now);
+        self.advance_settings_button_hover_fade(now);
         self.poll_settings_file(now);
         // The dock can only hand off the block it owned before this parser pump. Keep
         // that identity independently of the final semantic snapshot: a fast command
