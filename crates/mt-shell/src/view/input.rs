@@ -1,0 +1,1133 @@
+use super::*;
+
+impl TerminalView {
+    /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, or the child
+    /// enabled DECSET 1003.
+    ///
+    /// A window posts them to nobody by default, and for good reason: it is one event per
+    /// pointer sample, on the main thread, for the whole life of the window. Two things
+    /// here want them — the palette's row highlight and the ⌘-link affordance — so both
+    /// are in the condition. Replacing the panel's clause with ⌘'s would only swap which
+    /// of the two is broken.
+    ///
+    /// Three things take the stream away again, and between them they cover every way ⌘
+    /// can stop being held: `flagsChanged:` for the ordinary release, the panel closing,
+    /// and the window ceasing to be key — `⌘⇥` away with ⌘ still down delivers no
+    /// `flagsChanged:` at all, and `NSWindowDidResignKeyNotification` is what covers it
+    /// (`sync_window_state` calls this).
+    pub(super) fn sync_mouse_moved_events(&self) {
+        let Some(window) = self.window() else { return };
+        let panel = self.ivars().renderer.borrow().overlay_has_focus();
+        // Asked of the system rather than tracked in an ivar: `flagsChanged:` reaches only
+        // the pane holding the keyboard, and every pane in the window needs the answer.
+        let armed = link_hover_armed(NSEvent::modifierFlags_class()) && window.isKeyWindow();
+        let terminal_motion = self.ivars().renderer.borrow().tracks_mouse_motion();
+        let wanted = wants_mouse_moved(panel, armed, terminal_motion);
+        if self.ivars().mouse_moved_enabled.replace(Some(wanted)) != Some(wanted) {
+            window.setAcceptsMouseMovedEvents(wanted);
+        }
+        if !panel {
+            // The panel's own hover, dropped on the way out, or it would still be lit the
+            // next time the panel appears. Independent of the stream: ⌘ can be holding the
+            // events on while the panel that lit the row has already closed.
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .overlay_pointer(None, current_time());
+        }
+        self.sync_link_hover(armed, None);
+    }
+
+    /// The ⌘-hover affordance: the underline `set_link_hover` paints, and the pointing
+    /// hand that is the *whole* of it on a cell the program underlined itself.
+    ///
+    /// `at` is the pointer in window coordinates when an event carried one; `None` asks
+    /// the system, which is what lets ⌘ going down light the link already under the hand.
+    ///
+    /// The pane is not assumed to be `self`: this also runs from `flagsChanged:`, which
+    /// reaches only the pane holding the keyboard, and in a split the pointer is usually
+    /// over another one. `self` is still tried first, and by arithmetic — measured on this
+    /// machine, `convertPoint:fromView:` is 17 ns against `hitTest:`'s 1.73 µs, and this is
+    /// on the pointer-motion path.
+    pub(super) fn sync_link_hover(&self, armed: bool, at: Option<NSPoint>) {
+        let Some(window) = self.window() else { return };
+        let target = armed
+            .then(|| {
+                let in_window =
+                    at.unwrap_or_else(|| window.convertPointFromScreen(NSEvent::mouseLocation()));
+                let local = self.convertPoint_fromView(in_window, None);
+                let pane = if rect_contains(self.bounds(), local) {
+                    self.retain()
+                } else {
+                    window
+                        .contentView()
+                        .and_then(|content| content.hitTest(in_window))
+                        .and_then(|view| view.downcast::<TerminalView>().ok())?
+                };
+                let cell = pane.cell_at(pane.convertPoint_fromView(in_window, None));
+                Some((pane, cell))
+            })
+            .flatten();
+        // One pointer, one underline. The pane that lit it is not always the pane that
+        // sees ⌘ released, so the registry hands back whichever one still has a light on.
+        if let Some(stale) = crate::app::claim_link_hover(target.as_ref().map(|(pane, _)| &**pane))
+        {
+            stale.clear_link_hover();
+        }
+        let Some((pane, cell)) = target else { return };
+        let over_link = pane
+            .ivars()
+            .renderer
+            .borrow_mut()
+            .set_link_hover(cell, current_time());
+        pane.set_link_cursor(over_link);
+    }
+
+    /// Puts this pane's hover out, wherever the pointer has gone.
+    pub(super) fn clear_link_hover(&self) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .set_link_hover(None, current_time());
+        self.set_link_cursor(false);
+    }
+
+    /// The pointing-hand cursor, set only when it changes.
+    fn set_link_cursor(&self, over_link: bool) {
+        if self.ivars().link_cursor.replace(over_link) == over_link {
+            return;
+        }
+        if over_link {
+            NSCursor::pointingHandCursor().set();
+        } else {
+            NSCursor::arrowCursor().set();
+        }
+    }
+
+    pub(super) fn device_point(&self, point: NSPoint) -> [f64; 2] {
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        [
+            point.x * scale,
+            (self.bounds().size.height - point.y) * scale,
+        ]
+    }
+
+    pub(super) fn event_grid_location(&self, event: &NSEvent) -> (NSPoint, Option<(u16, u16)>) {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        (point, self.cell_at(point))
+    }
+
+    /// The grid cell under a point in this view's own coordinates, or `None` when the
+    /// point is outside the grid — which is also how a pointer over another pane reads.
+    fn cell_at(&self, point: NSPoint) -> Option<(u16, u16)> {
+        let bounds = self.bounds();
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        self.ivars()
+            .renderer
+            .borrow()
+            .grid_cell_at(point.x * scale, (bounds.size.height - point.y) * scale)
+    }
+
+    /// Reports a non-left button event, if the child asked for pointer events.
+    ///
+    /// Carries the same release debt as the left button — a right-drag that ends outside
+    /// the grid would otherwise leave button 2 down in the child's model.
+    pub(super) fn report_button(&self, event: &NSEvent, kind: MouseEvent) {
+        let iv = self.ivars();
+        let button = button_of(event);
+        let owed = if kind == MouseEvent::Release {
+            iv.release_owed.borrow_mut().take_owed(button)
+        } else {
+            None
+        };
+        if let Some(cell) = release_report_cell(self.event_grid_location(event).1, owed) {
+            let reported = iv.renderer.borrow_mut().report_mouse(
+                kind,
+                button,
+                cell,
+                modifiers_of(event),
+                current_time(),
+            );
+            if reported {
+                match kind {
+                    MouseEvent::Press => iv.release_owed.borrow_mut().mark_pressed(button, cell),
+                    MouseEvent::Drag => iv.release_owed.borrow_mut().note_drag(button, cell),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Resolves `automatic` only when a setting or the system input source changes. A
+    /// normal key press never touches the settings store or asks AppKit for a layout.
+    pub(super) fn sync_option_policy(&self) {
+        let us_layout = self
+            .inputContext()
+            .and_then(|context| context.selectedKeyboardInputSource())
+            // A view can briefly have no input context while it is being attached to a
+            // window. Keep the historical policy for that transient state; the input
+            // source notification (and `viewDidMoveToWindow`) resolves it afterwards.
+            .map_or(true, |source| is_us_input_source_id(&source.to_string()));
+        let settings = mt_gpu::settings_store::shared();
+        let settings = settings.borrow();
+        let left = mt_core::settings::MacosOptionMode::parse(
+            &settings.get(mt_core::Field::LeftOption),
+        );
+        let right = mt_core::settings::MacosOptionMode::parse(
+            &settings.get(mt_core::Field::RightOption),
+        );
+        let iv = self.ivars();
+        iv.left_option_mode.set(effective_option_mode(left, us_layout));
+        iv.right_option_mode.set(effective_option_mode(right, us_layout));
+    }
+
+    /// The common case is two cell reads. CoreGraphics is queried only when the user
+    /// deliberately configured the left and right Option keys differently.
+    pub(super) fn option_mode_for_event(&self, event: &NSEvent) -> EffectiveOptionMode {
+        if !event.modifierFlags().contains(NSEventModifierFlags::Option) {
+            return EffectiveOptionMode::Native;
+        }
+        let iv = self.ivars();
+        let left_mode = iv.left_option_mode.get();
+        let right_mode = iv.right_option_mode.get();
+        if left_mode == right_mode {
+            return left_mode;
+        }
+        let left_down = CGEventSource::key_state(
+            CGEventSourceStateID::CombinedSessionState,
+            LEFT_OPTION_KEY_CODE,
+        );
+        let right_down = CGEventSource::key_state(
+            CGEventSourceStateID::CombinedSessionState,
+            RIGHT_OPTION_KEY_CODE,
+        );
+        option_side_policy(left_down, right_down, left_mode, right_mode)
+    }
+
+    /// Hands a key event to the input method, returning true when it was consumed.
+    ///
+    /// Text keys only. Once a composition is open every key belongs to it — including
+    /// Return, which commits rather than sending a carriage return — so marked text
+    /// overrides the editing-key exclusion.
+    pub(super) fn route_through_input_method(&self, event: &NSEvent, option_mode: EffectiveOptionMode) -> bool {
+        let composing = !self.ivars().marked_text.borrow().is_empty();
+        if !text_input_owns_key(
+            composing,
+            event.modifierFlags(),
+            event.keyCode(),
+            option_mode,
+        ) {
+            return false;
+        }
+        let Some(context) = self.inputContext() else {
+            return false;
+        };
+        context.handleEvent(event)
+    }
+
+    pub(super) fn on_key(&self, event: &NSEvent, option_mode: EffectiveOptionMode) {
+        let flags = event.modifierFlags();
+        let mods = Modifiers {
+            control: flags.contains(NSEventModifierFlags::Control),
+            option: flags.contains(NSEventModifierFlags::Option),
+            shift: flags.contains(NSEventModifierFlags::Shift),
+            command: flags.contains(NSEventModifierFlags::Command),
+        };
+        let chars = event
+            .charactersIgnoringModifiers()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let key_code = event.keyCode();
+
+        // `⌘K` clears the screen and the scrollback, the way every terminal binds it.
+        // Straight through rather than via the palette: §6.3's second-`⏎` guards a row
+        // that can be landed on by accident, and a chord is not an accident.
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && chars.eq_ignore_ascii_case("k")
+        {
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .clear_screen(current_time());
+            return;
+        }
+
+        // `⌘+`/`⌘=`, `⌘-` and `⌘0` grow, shrink and reset the grid font — every browser's
+        // and terminal's binding. Not a palette action: nothing else in this app reaches
+        // font size, so there is no toggle here to guard.
+        if let Some(chord) = font_size_chord(&chars, mods) {
+            self.apply_font_size_chord(chord);
+            return;
+        }
+
+        // `⌘⇧P` and `⌘F` before anything else, including before the open panel: they are
+        // how it closes as well as how it opens.
+        //
+        // `⌘,` is not here any more. Settings is a window, and the menu owns that chord —
+        // it has to, because a chord handled in this method is unreachable the moment a
+        // window that is not a terminal becomes key.
+        //
+        // The design gives `⌘K` to the palette. Here it clears, because
+        // that is the binding people arrive with, and the palette takes `⌘⇧P`.
+        if mods.command && !mods.control && !mods.option {
+            let kind = if mods.shift && chars.eq_ignore_ascii_case("p") {
+                Some(mt_gpu::OverlayKind::Palette)
+            } else if !mods.shift && chars.eq_ignore_ascii_case("f") {
+                // `⌘F` — the find panel. Same toggle path as the other two, so a second
+                // press closes it.
+                Some(mt_gpu::OverlayKind::Find)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_overlay(kind, current_time());
+                self.sync_mouse_moved_events();
+                return;
+            }
+        }
+
+        // `⌘V` into an open panel's field. Before `on_overlay_key`, which has no
+        // clipboard and would pass the chord through — closing the panel and pasting
+        // into the shell behind it.
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && chars.eq_ignore_ascii_case("v")
+            && self.paste_into_overlay()
+        {
+            return;
+        }
+
+        // Everything else reaches the panel first while it has the keyboard — that is
+        // what makes `⌘⏎` and `⌘↑↓` mean what §6.2 says they mean rather than being
+        // eaten by the session's own bindings below. `perform_key_equivalent:` claims
+        // those chords, so this arm is the only place they can be intercepted.
+        if self.ivars().renderer.borrow().overlay_has_focus() && self.on_overlay_key(event) {
+            return;
+        }
+
+        // ⌘G / ⇧⌘G walk the matches. Handled before the palette check below so the
+        // shifted form is not read as a plain ⌘G with a stray modifier.
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("g") {
+            self.step_match(if mods.shift { -1 } else { 1 });
+            return;
+        }
+
+        // `⌘D` is iTerm2's split and the habit most people arrive with. `⌘⇧D` is iTerm2's
+        // *horizontal* split, which this app does not have yet, so it keeps making the
+        // side-by-side one — a chord that does nothing is worse than one that does the
+        // near thing, and this is the arm the horizontal-split task splits in two.
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("d") {
+            self.split_terminal(SplitSide::Right);
+            return;
+        }
+
+        // Split Left has no chord in Ghostty or Warp either, and none here: the File menu
+        // is where it lives.
+
+        // No `⌘T` arm. New Tab is a File menu item with its own target and this chord as
+        // its key equivalent; the claim in `performKeyEquivalent:` went with this arm, so
+        // the menu item is what runs. Measured through `NSApp.sendEvent:`: one press, one
+        // tab.
+        if mods.command && mods.shift && !mods.control && !mods.option && chars == "]" {
+            if let Some(window) = self.window() {
+                window.selectNextTab(None);
+            }
+            return;
+        }
+
+        if mods.command && mods.shift && !mods.control && !mods.option && chars == "[" {
+            if let Some(window) = self.window() {
+                window.selectPreviousTab(None);
+            }
+            return;
+        }
+
+        // `⌘1`…`⌘9`, the tab by position. Above `tab_step` rather than below it only
+        // because they are the same family; the two cannot both match.
+        if let Some(target) = goto_tab(&chars, mods) {
+            self.select_tab(target);
+            return;
+        }
+
+        // `⌃⇥` and `⌃⇧⇥` do the same as the two chords above — Warp's pairing beside the
+        // macOS one, not instead of it. See `tab_step` for what claiming them costs a TUI.
+        if let Some(step) = tab_step(key_code, mods) {
+            if let Some(window) = self.window() {
+                if step > 0 {
+                    window.selectNextTab(None);
+                } else {
+                    window.selectPreviousTab(None);
+                }
+            }
+            return;
+        }
+
+        // `⌘]` and `⌘[` move between panes, the way `⌘⇧]` and `⌘⇧[` above move between
+        // tabs. iTerm2's pairing, and the one this app committed to the moment it gave the
+        // shifted brackets to tabs. Cyclic rather than directional (⌘⌥ and an arrow):
+        // splitting is vertical-only, so there is no pane above or below any other, and a
+        // binding that promised one would have nothing to do three quarters of the time.
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && (chars == "]" || chars == "[")
+        {
+            self.focus_pane(if chars == "]" { 1 } else { -1 });
+            return;
+        }
+
+        // `⌘⌥` and an arrow move the keyboard by direction, next to the cyclic pair above
+        // rather than instead of it. Before the encoding path below: `⌘⌥←` used to pass
+        // `is_command_editing_shortcut` and reach the child as Ctrl-A.
+        if let Some(direction) = focus_direction(key_code, mods) {
+            self.focus_pane_toward(direction);
+            return;
+        }
+
+        // No `⌘F` arm here. The overlay toggle above claims it, unshifted; this one
+        // took *any* shift state and opened the legacy search field, so `⌘⇧F` fell past
+        // the toggle and landed on a second input surface nothing documented.
+
+        // The binding and the palette's `copy selection` are the same call — the palette
+        // is a second way to reach an action, never a second implementation of it.
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("c") {
+            self.copy_selection();
+            return;
+        }
+
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("v") {
+            self.paste_clipboard();
+            return;
+        }
+
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && matches!(key_code, keys::vk::UP | keys::vk::DOWN)
+        {
+            let now = current_time();
+            let iv = self.ivars();
+            let direction = if key_code == keys::vk::UP { -1 } else { 1 };
+            iv.renderer.borrow_mut().focus_command(direction, now);
+            return;
+        }
+
+        // `⌘⇧↩` before the fold below, which takes `⌘⏎` and never looked at shift — the two
+        // chords were one until this arm went in.
+        if is_maximize_chord(key_code, mods) {
+            self.toggle_maximized();
+            return;
+        }
+
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && key_code == keys::vk::RETURN
+        {
+            let now = current_time();
+            self.ivars().renderer.borrow_mut().toggle_focused_fold(now);
+            return;
+        }
+
+        // Shift+PageUp/PageDown page this terminal's own scrollback; ⌘Home/⌘End jump to
+        // an edge of it. Plain PageUp/PageDown/Home/End are untouched — they fall through
+        // to `encode_with_cursor_mode` below exactly as before, still headed for the
+        // child through `named_key_sequence`.
+        //
+        // A program running the mouse gets the same deference the wheel already gives it
+        // in `scrollWheel:` above — the terminal's own history is not what a
+        // mouse-tracking full-screen program wants moved. This falls through rather than
+        // returning, so the chord still reaches the child as whatever
+        // `encode_with_cursor_mode` builds for it (nothing, for the two ⌘ chords, since a
+        // Command combo never encodes outside the four text-editing keys).
+        if let Some(scroll_key) = scroll_history_key(key_code, mods)
+            && !self.ivars().renderer.borrow().mouse_tracking_active()
+        {
+            let now = current_time();
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            match scroll_key {
+                // A keyboard page is a discrete event with no journey of its own to
+                // follow — the same shape as a wheel notch, which is why the wheel's own
+                // `!precise` arm above reaches for `scroll_glide` too.
+                ScrollHistoryKey::PageUp => {
+                    let page = scroll_page_lines(renderer.layout().rows);
+                    renderer.scroll_glide(page, now);
+                }
+                ScrollHistoryKey::PageDown => {
+                    let page = scroll_page_lines(renderer.layout().rows);
+                    renderer.scroll_glide(-page, now);
+                }
+                // The palette's "jump to the top" (`Action::ScrollToTop`) glides to an
+                // absolute position rather than landing at once; this matches that feel
+                // rather than inventing a second one for the same destination.
+                // `scroll_glide` only takes a delta, not a target, but a delta at least
+                // as large as the scrollback clamps to the top from wherever the
+                // viewport already was.
+                ScrollHistoryKey::Top => {
+                    let max = renderer.scrollback_lines();
+                    renderer.scroll_glide(max, now);
+                }
+                // The palette's "jump to the bottom" (`Action::ScrollToBottom`) lands at
+                // once, and this is that same call.
+                ScrollHistoryKey::Bottom => renderer.scroll_to_bottom(now),
+            }
+            // Either edge, or no scrollback at all under a full-screen program: nothing
+            // to report, the same silence `focus_pane` uses when there is no other pane
+            // to move to — not `⌘G`'s beep, which is for a search that could have found
+            // a match elsewhere and did not.
+            return;
+        }
+
+        let (application_cursor, application_keypad, newline_mode, keyboard) = {
+            let renderer = self.ivars().renderer.borrow();
+            let keyboard = renderer.keyboard_protocol();
+            (
+                renderer.application_cursor(),
+                renderer.application_keypad(),
+                renderer.newline_mode(),
+                keys::KeyboardProtocol {
+                    kitty_flags: keyboard.kitty_flags(),
+                    modify_other_keys: keyboard.modify_other_keys(),
+                },
+            )
+        };
+        // The fourth mode, and the only one that can change what a *text* key sends: a
+        // program that pushed kitty flags or set `modifyOtherKeys` asked for its keys
+        // unambiguously encoded. Both are zero until one does, and `encode_with_keyboard`
+        // is then the legacy encoder byte for byte.
+        // Shortcut matching above uses the physical Option flag. Only the terminal
+        // encoder gets the resolved policy: native Option text must use AppKit's
+        // layout-produced characters and must never acquire an Escape prefix. Editing
+        // keys and multi-modifier chords remain terminal keys even in native mode.
+        let terminal_mods = terminal_modifiers(mods, option_mode, key_code);
+        let native_chars;
+        let encoded_chars = if mods.option && !terminal_mods.option {
+            native_chars = event.characters().map(|s| s.to_string()).unwrap_or_default();
+            native_chars.as_str()
+        } else {
+            chars.as_str()
+        };
+        let Some(bytes) = keys::encode_with_keyboard(
+            key_code,
+            encoded_chars,
+            terminal_mods,
+            application_cursor,
+            application_keypad,
+            newline_mode,
+            keyboard,
+        ) else {
+            return;
+        };
+
+        let now = current_time();
+        let text_deletion = keys::is_text_deletion(key_code, terminal_mods);
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let accepted = renderer.send_input(&bytes, now, text_deletion);
+        if input_loss_is_audible(accepted, renderer.child_exited()) {
+            objc2_app_kit::NSBeep();
+        }
+    }
+
+    /// Starts the animation clock, so the epoch is the first visible frame rather than
+    /// process start.
+    pub fn start_clock(&self) {
+        self.start_clock_in(None);
+    }
+
+    /// As [`Self::start_clock`], with the directory the new shell should start in.
+    ///
+    /// The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current. `None`
+    /// falls back to `$HOME` — see [`mt_gpu::Renderer::start_session_in`].
+    pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        renderer.start_clock(now);
+        renderer.motion_enabled = !reduce_motion();
+        renderer.pacer.note_activity(now);
+        drop(renderer);
+        self.ivars().renderer.borrow_mut().start_session_in(cwd);
+        self.start_model_pump();
+    }
+
+    /// Where this pane's shell currently is, for a new pane to inherit.
+    pub fn session_cwd(&self) -> Option<String> {
+        self.ivars()
+            .renderer
+            .borrow()
+            .session_cwd()
+            .map(str::to_owned)
+    }
+
+    /// A presentation-independent main-runloop pump. CADisplayLink stops when a window
+    /// is fully offscreen; without this, a hidden `yes` fills the bounded queue and
+    /// blocks the child indefinitely. At 20 Hz the worst-case parser budget is 4% of
+    /// one core under a flood, and an idle tick is just a lock/atomic check.
+    fn start_model_pump(&self) {
+        if self.ivars().model_pump_started.replace(true) {
+            return;
+        }
+        self.schedule_model_pump();
+    }
+
+    fn schedule_model_pump(&self) {
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(pumpSession),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.05f64,
+            ];
+        }
+    }
+
+    pub(super) fn on_model_pump(&self) {
+        // A delayed selector retains its target. Stop the chain as soon as the view is
+        // detached so a closed terminal can deallocate and drop its Session/PTY.
+        if !self.ivars().model_pump_started.get() || self.window().is_none() {
+            self.ivars().model_pump_started.set(false);
+            return;
+        }
+        // The pane count is read before the borrow: `panes_in_window` walks the view tree,
+        // and doing that with the renderer borrowed is how this file has re-entered itself
+        // before.
+        let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
+        let terminal_focused = owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
+        let rang;
+        let opacity;
+        let settings_changed;
+        {
+            let now = current_time();
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            renderer.poll_session(now);
+            // Only a change wakes the pacer — an unfocused pane whose caret is parked and
+            // still has no reason to hold frames open.
+            if renderer.set_pane_focused(owns_caret, now) {
+                renderer.pacer.wake_once(now);
+            }
+            renderer.report_focus(terminal_focused, now);
+            self.close_if_child_exited(&renderer);
+            // Taken inside the borrow and performed outside it: `NSBeep` and
+            // `requestUserAttention:` are AppKit calls that can turn the run loop, and
+            // this file has re-entered itself through a live `RefMut` before. Every pane
+            // pumps here — `start_model_pump` runs for the life of the session — so this
+            // is the one site the bell needs (`R9e-05`).
+            rang = renderer.take_bell();
+            // The `$EDITOR` route: `poll_settings_file` re-applies every row inside the
+            // renderer and tells nobody, so this compare is the only thing that carries a
+            // live `window.opacity` edit out to `isOpaque` and the window. A plain `f64`
+            // test against the value already applied — no AppKit call on the pump.
+            opacity = renderer.window_opacity();
+            settings_changed = renderer.took_setting_change();
+        }
+        self.ring_bell(rang);
+        // Includes `$EDITOR` reloads. The first renderer that observes the shared file
+        // stamp broadcasts after dropping its borrow, so every tab applies the same
+        // document and refreshes its cached Option policy.
+        if settings_changed {
+            crate::app::broadcast_settings();
+        }
+        if (self.ivars().window_opacity.get() - opacity).abs() >= f64::EPSILON {
+            self.sync_window_opacity(opacity);
+        }
+        // PTY output may have toggled DECSET 1003 in this pump.
+        self.sync_mouse_moved_events();
+        self.sync_window_title();
+        // Here rather than only on a focus change, because a tab bar is not built until a
+        // run loop turn *after* the group forms — a window that becomes key in the same turn
+        // it is tabbed finds no bar and would never look again. `install` gates itself on the
+        // group being two windows deep and on not having succeeded for this window already,
+        // so the steady state is one `tabGroup` call per pump and no view walk at all.
+        if let Some(window) = self.window() {
+            crate::tabmenu::install(&window);
+        }
+        self.schedule_model_pump();
+    }
+
+    /// Arms `MT_RUN_SECONDS`, if set.
+    pub fn arm_bring_up_deadline(&self) {
+        let Some(seconds) = self.ivars().run_seconds else {
+            return;
+        };
+        self.ivars().start_wall.set(current_time());
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(bringUpDeadline),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: seconds,
+            ];
+        }
+    }
+
+    /// Starts the frame loop. Must be called **after** the window is on screen.
+    ///
+    /// A `CAMetalDisplayLink` binds to its layer's current display. Called from
+    /// `viewDidMoveToWindow` — which runs during `setContentView`, before the window
+    /// has a screen — it can bind to no display and never fire. Measured: 0 ticks in
+    /// 6 s.
+    pub fn start_display_link(&self) {
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() || self.window().is_none() {
+            return;
+        }
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &iv.layer);
+        let delegate: &ProtocolObject<dyn CAMetalDisplayLinkDelegate> =
+            ProtocolObject::from_ref(self);
+        link.setDelegate(Some(delegate));
+        // One frame gives this lightweight renderer the lowest input-to-photon latency;
+        // Apple only permits 1.0 or 2.0 here.
+        link.setPreferredFrameLatency(1.0);
+
+        // Ask for the panel's full rate.
+        //
+        // The generic CADisplayLink previously settled at 60 Hz on this MacBook's
+        // ProMotion panel. The Metal-specific link follows this range and reaches the
+        // panel's full rate. The pacer still prevents command encoding and presentation
+        // when the terminal is idle; while active, the higher ceiling provides twice as
+        // many presentation opportunities.
+        //
+        // Keep the lower bound flexible so the system may save power when appropriate;
+        // maximum and preferred still request the panel's full rate. A measured fixed
+        // 120...120 range did not eliminate the occasional 60 Hz ProMotion interval.
+        *iv.link.borrow_mut() = Some(link.clone());
+        self.sync_frame_rate_range();
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    }
+
+    /// Asks the link for the rate of the display the window is actually on.
+    ///
+    /// Re-applied whenever the window changes screen: a laptop docked to a 60 Hz panel
+    /// and then undocked onto its own 120 Hz one would otherwise stay capped at the
+    /// rate it saw at startup, which is the wrong half of the difference to keep.
+    pub(super) fn sync_frame_rate_range(&self) {
+        let Some(link) = self.ivars().link.borrow().clone() else {
+            return;
+        };
+        let panel = self
+            .window()
+            .and_then(|window| window.screen())
+            .map_or(0, |screen| screen.maximumFramesPerSecond()) as f32;
+        if panel <= 0.0 {
+            return;
+        }
+        // §8's Frame cap: `display` follows the panel, which is the default; a number
+        // asks for that rate and never for more than the panel can give.
+        let refresh = self
+            .ivars()
+            .renderer
+            .borrow()
+            .frame_cap
+            .map_or(panel, |cap| cap.min(panel));
+        link.setPreferredFrameRateRange(CAFrameRateRange {
+            minimum: 30.0_f32.min(refresh),
+            maximum: refresh,
+            preferred: refresh,
+        });
+        if self.ivars().last_refresh.replace(refresh) != refresh {
+            eprintln!("mt-shell: display link asking for up to {refresh} Hz");
+        }
+    }
+
+    pub(super) fn observe_window(&self) {
+        let center = NSNotificationCenter::defaultCenter();
+        // `viewDidMoveToWindow` can fire more than once. Selector registrations stack,
+        // so clear the previous window's notifications before observing the new one.
+        unsafe { center.removeObserver(self.as_ref()) };
+        let Some(window) = self.window() else { return };
+        let names = [
+            "NSWindowDidBecomeKeyNotification",
+            "NSWindowDidResignKeyNotification",
+            "NSWindowDidChangeOcclusionStateNotification",
+            "NSWindowDidChangeScreenNotification",
+            "NSWindowWillCloseNotification",
+        ];
+        for name in names {
+            unsafe {
+                center.addObserver_selector_name_object(
+                    self.as_ref(),
+                    if name == "NSWindowWillCloseNotification" {
+                        sel!(windowWillClose:)
+                    } else {
+                        sel!(windowStateChanged:)
+                    },
+                    Some(&NSString::from_str(name)),
+                    Some(&window),
+                );
+            }
+        }
+        unsafe {
+            center.addObserver_selector_name_object(
+                self.as_ref(),
+                sel!(keyboardInputSourceChanged:),
+                Some(NSTextInputContextKeyboardSelectionDidChangeNotification),
+                None,
+            );
+        }
+        self.sync_option_policy();
+        self.sync_window_state();
+    }
+
+    /// Breaks the display-link/target retain cycle and stops callbacks owned by the
+    /// window. The pending model-pump selector may retain the view for at most one
+    /// final tick, but the flag makes that tick terminate instead of scheduling again.
+    ///
+    /// Then it ends the session, because this is the one place both close paths pass
+    /// through — `windowWillClose:` and `close_pane` — and the child has to be hung up on
+    /// in both. Waiting for the view to deallocate works only for the pane path: a window
+    /// is `releasedWhenClosed = false` and Rust still owns it, so its content view, its
+    /// `Renderer` and its `Session` outlive the close, and the shell with them. Measured
+    /// before the change: closing a window left its shells and their pty fds running for
+    /// as long as the app did.
+    ///
+    /// Last, deliberately: nothing may still be scheduled to reach a renderer whose
+    /// session has just gone, and the frame callback and the model pump are both stopped
+    /// above.
+    pub(super) fn teardown_window_runtime(&self) {
+        let iv = self.ivars();
+        iv.model_pump_started.set(false);
+        if let Some(link) = iv.link.borrow_mut().take() {
+            link.invalidate();
+        }
+        unsafe { NSNotificationCenter::defaultCenter().removeObserver(self.as_ref()) };
+        iv.renderer.borrow_mut().close_session();
+    }
+
+    pub(super) fn sync_window_state(&self) {
+        let Some(window) = self.window() else { return };
+        let iv = self.ivars();
+        let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
+        let now = current_time();
+        let mut renderer = iv.renderer.borrow_mut();
+        renderer.pacer.set_key(window.isKeyWindow());
+        renderer.pacer.set_occluded(!is_window_visible(&window));
+        // One frame owed, not merely noted. A window uncovered while another app or the
+        // settings panel holds focus is visible and not key, which is `Suspended` — it
+        // would come back on screen showing whatever it was showing when it went away.
+        renderer.pacer.wake_once(now);
+        renderer.report_focus(window.isKeyWindow() && owns_caret, now);
+        drop(renderer);
+        // `⌘⇥` away holds ⌘ down across the switch, so no `flagsChanged:` ever arrives to
+        // take the pointer stream back down. Resigning key is the edge that does.
+        self.sync_mouse_moved_events();
+    }
+
+    /// Puts the focused pane's title on the window — which is also its tab's label, so one
+    /// call answers both.
+    ///
+    /// Driven from the 20 Hz model pump, not the frame path: the pump is the one tick that
+    /// runs whatever the window's presentation state is, so a background window's tab is
+    /// labelled correctly for `⌘\``, and 50 ms after a program sets a title reads as
+    /// instant. A pane-focus change needs no trigger of its own for the same reason.
+    ///
+    /// The unchanged path is one `str` compare and no allocation; only a title that
+    /// actually differs allocates, and only then does AppKit hear about it.
+    ///
+    /// The foreground-process tier of `window_title` is `None` here for now:
+    /// `mt_core::pty::foreground_process_name` needs the pty master fd, and neither
+    /// `Renderer` nor `Session` exposes one. When it can be asked, it must be asked on a
+    /// *change of foreground process*, never per pump — the OSC 133 phase edge the session
+    /// already parses (Input → Output is a command starting) is that event, with a coarse
+    /// timer only as the backstop for a shell with no integration; two syscalls per command
+    /// against 20 a second is the whole of the difference.
+    fn sync_window_title(&self) {
+        let iv = self.ivars();
+        let Some(window) = self.window() else { return };
+        // The renderer borrow ends before AppKit is touched: `setTitle:` on a tabbed window
+        // lays out the tab bar, and that path comes back through `resize_drawable`, which
+        // borrows the renderer again.
+        let wanted = {
+            let renderer = iv.renderer.borrow();
+            let last = iv.last_title.borrow();
+            let folder = renderer
+                .session_cwd()
+                .and_then(|cwd| folder_label(cwd, home_dir()));
+            match title_update(
+                self.is_key_pane(),
+                renderer.title(),
+                None,
+                folder,
+                last.as_deref(),
+            ) {
+                TitleUpdate::Unchanged => return,
+                TitleUpdate::Forget => None,
+                TitleUpdate::Set(title) => Some(title.to_owned()),
+            }
+        };
+        let Some(wanted) = wanted else {
+            iv.last_title.borrow_mut().take();
+            return;
+        };
+        let next = NSString::from_str(&wanted);
+        // Cached before the call, not after: should `setTitle:` ever come back through here,
+        // a cache still holding the old title would agree to set it again.
+        *iv.last_title.borrow_mut() = Some(wanted);
+        window.setTitle(&next);
+    }
+
+    pub(super) fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
+        let iv = self.ivars();
+        iv.ticks.set(iv.ticks.get() + 1);
+
+        if !iv.sized.get() {
+            return;
+        }
+
+        // Apple defines this as the animation timestamp for a CAMetalDisplayLink
+        // update. It stays correct when ProMotion changes cadence dynamically.
+        let now = update.targetPresentationTimestamp();
+        let nominal = 1.0 / f64::from(iv.last_refresh.get().max(1.0));
+        let previous = iv.last_timestamp.replace(now);
+        let frame_dt = display_frame_delta(previous, now, nominal);
+        let first = if iv.first_timestamp.get() == 0.0 {
+            iv.first_timestamp.set(now);
+            now
+        } else {
+            iv.first_timestamp.get()
+        };
+        let warmed_up = now - first >= 0.5;
+        if warmed_up {
+            if iv.steady_first_timestamp.get() == 0.0 {
+                iv.steady_first_timestamp.set(now);
+            }
+            iv.steady_ticks.set(iv.steady_ticks.get() + 1);
+            let interval = now - previous;
+            iv.max_interval.set(iv.max_interval.get().max(interval));
+            if interval > nominal * 1.5 {
+                iv.long_intervals.set(iv.long_intervals.get() + 1);
+                if iv.log_long {
+                    eprintln!(
+                        "mt-shell: long interval {:.2} ms at t+{:.3}s",
+                        interval * 1_000.0,
+                        now - first
+                    );
+                }
+            }
+        }
+
+        // Ahead of the renderer borrow below, and deliberately: `setContentSize:` runs
+        // `resize_drawable` synchronously and that borrows the renderer too.
+        if warmed_up
+            && let Some((dw, dh)) = iv.resize_test
+            // A frame behind `MT_SELECT_TEST`, when that is set too: the selection has to
+            // exist before the rewrap for the rewrap to say anything about it.
+            && (iv.select_test.is_none() || iv.select_test_armed.get())
+            && !iv.resize_test_armed.replace(true)
+            && let Some(window) = self.window()
+        {
+            let grid = |r: &Renderer| (r.layout().cols, r.layout().rows);
+            let (before, grid_before) = {
+                let r = iv.renderer.borrow();
+                (r.selection_lines(), grid(&r))
+            };
+            let bounds = self.bounds().size;
+            window.setContentSize(NSSize::new(
+                (bounds.width + dw).max(200.0),
+                (bounds.height + dh).max(120.0),
+            ));
+            let (after, grid_after) = {
+                let r = iv.renderer.borrow();
+                (r.selection_lines(), grid(&r))
+            };
+            println!(
+                "resize {dw:+}x{dh:+} pt: grid {grid_before:?} -> {grid_after:?}, \
+                 selection {before:?} -> {after:?}"
+            );
+        }
+
+        // Also ahead of the renderer borrow: the split relays out the pane, which reaches
+        // `resize_drawable` and borrows the renderer too.
+        //
+        // `MT_SPLITS` cannot stand in for this. It splits before the first frame, and the
+        // defect under test is what a *geometry change with a frame already in the layer*
+        // leaves on screen — so the split has to happen after warm-up, exactly as the
+        // user's `⌘D` does.
+        // Armed once per *process*, not per view: the pane the split creates is another
+        // `TerminalView` reading the same environment, and a per-view latch had every new
+        // pane split again — measured, it ran 1200 pt down to 0 pt in ten steps.
+        if warmed_up
+            && iv.split_test
+            && !SPLIT_TEST_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let width_before = self.bounds().size.width;
+            self.split_terminal(SplitSide::Right);
+            println!(
+                "split right: pane {width_before:.0} -> {:.0} pt",
+                self.bounds().size.width
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+
+        let mut renderer = iv.renderer.borrow_mut();
+        if iv.force_active {
+            // Occlusion and key state gate ahead of everything else, so the override
+            // has to clear them, not just mark the frame dirty.
+            renderer.pacer.set_occluded(false);
+            renderer.pacer.set_key(true);
+            renderer.pacer.note_activity(now);
+        }
+        // Synthetic trackpad drag, through the entry point a real gesture uses, so the
+        // measurement covers the path that actually runs. The distance uses the same
+        // display interval as the animation state, so 60 and 120 Hz cover equal ground
+        // over equal wall-clock time.
+        if warmed_up
+            && let Some((rate, after)) = iv.scroll_test
+            // `@<seconds>` holds the drag off until that far into the run. Without it the
+            // scroll starts at warm-up and a TUI launched by the shell never gets seen:
+            // measured, at t+7 s the view was already 60 lines back in history while
+            // Claude Code was still drawing. What #63 is about is the scroll that happens
+            // *after* such a program exits, and that needs the delay to be reachable.
+            && now - first >= after
+            && !renderer.scroll_drag(rate * frame_dt, now)
+        {
+            // Reached the oldest line: start over, so the run keeps measuring
+            // scrolling rather than measuring a stuck viewport.
+            renderer.scroll_to_bottom(now);
+        }
+
+        // Synthetic held drag, armed once the display has settled: open a selection in the
+        // middle of the grid and leave a pointer parked outside it. Everything after this
+        // is the path a real drag takes.
+        if warmed_up
+            && let Some(points) = iv.select_test
+            && !iv.select_test_armed.replace(true)
+        {
+            let layout = *renderer.layout();
+            renderer.begin_selection((0, layout.rows / 2), now);
+            // Zero parks no pointer at all: a selection and nothing dragging it, which is
+            // how "does an ordinary scroll still clear the selection?" gets asked on its
+            // own rather than through an autoscroll that is also moving the view.
+            if points != 0.0 {
+                let top = layout.pad_y;
+                let bottom = top + f64::from(layout.rows) * layout.cell_h;
+                let y = if points < 0.0 { top } else { bottom } + points * layout.scale;
+                iv.autoscroll_from.set(Some([layout.pad_x + 1.0, y]));
+            }
+        }
+
+        // A selection drag held past the edge of the grid. Driven from here and not from
+        // `mouseDragged:` because a hand that has stopped moving stops sending events
+        // while still asking the view to keep going — and this is the callback the app
+        // already has, so no timer is added for it. `frame_dt` makes 60 Hz and 120 Hz
+        // cover the same ground per second, the way `MT_SCROLL_TEST` above does.
+        //
+        // Not gated on `mouse_tracking_active`: `selection_dragging` is only ever set on
+        // the path where `report_mouse` declined the drag, so a program running the mouse
+        // never reaches here — the same reasoning `mouseDragged:` already carries.
+        if let Some(pointer) = iv.autoscroll_from.get() {
+            let rate = autoscroll_lines_per_second(renderer.grid_overshoot(pointer[1]));
+            if rate != 0.0 {
+                renderer.autoscroll_selection(rate * frame_dt, pointer[0], now);
+            }
+        }
+
+        renderer.poll_session(now);
+        self.close_if_child_exited(&renderer);
+        // OSC 52: the child asked for something to be put on the pasteboard. Only a
+        // write is honoured — `mt-core` never answers a read, so nothing here can leak
+        // the clipboard back to a program that merely has the tty.
+        if let Some(text) = renderer.take_clipboard_request() {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            let string_type = unsafe { NSPasteboardTypeString };
+            pasteboard.setString_forType(&NSString::from_str(&text), string_type);
+        }
+        // J9: `OSC 9` / `OSC 777` asked for a desktop notification. The core parsed it;
+        // this is the only place that can post one.
+        if let Some(notification) = renderer.take_notification() {
+            post_desktop_notification(&notification);
+        }
+        // CAMetalDisplayLink already owns this update's drawable. Prepare immediately
+        // and commit before its targetTimestamp deadline; keeping this CPU section
+        // small is what preserves the one-frame latency requested above.
+        let Some(cpu_start) = renderer.prepare_frame(now, frame_dt) else {
+            return;
+        };
+
+        let drawable = update.drawable();
+        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
+        iv.submitted.set(iv.submitted.get() + 1);
+    }
+
+    /// Prints what the bring-up run measured, then quits.
+    ///
+    /// `submitted` versus `ticks` is the pacer's report card: the display link keeps
+    /// firing on an idle terminal, and the gap is every frame we did not burn.
+    pub(super) fn report_and_stop(&self, now: f64) {
+        let iv = self.ivars();
+        let elapsed = (now - iv.start_wall.get()).max(f64::EPSILON);
+        let (submitted, ticks) = (iv.submitted.get(), iv.ticks.get());
+        let steady_ticks = iv.steady_ticks.get();
+        let presentation_span = iv.last_timestamp.get() - iv.steady_first_timestamp.get();
+        let cadence_hz = if steady_ticks > 1 && presentation_span > 0.0 {
+            steady_ticks.saturating_sub(1) as f64 / presentation_span
+        } else {
+            0.0
+        };
+        println!(
+            "elapsed {elapsed:.3}s · display link {ticks} ticks \
+             ({:.1}/s wall · {cadence_hz:.1} Hz steady · {} long · {:.2} ms max) · \
+             submitted {submitted} frames ({:.1} Hz) · skipped {}",
+            ticks as f64 / elapsed,
+            iv.long_intervals.get(),
+            iv.max_interval.get() * 1_000.0,
+            submitted as f64 / elapsed,
+            ticks.saturating_sub(submitted),
+        );
+        {
+            let r = iv.renderer.borrow();
+            println!("{}", r.hud.summary());
+            let (max_rewrites, repaints, batches) = r.repaint_stats();
+            let cells = r.layout().cell_count();
+            println!(
+                "repaint gate: {batches} updates, largest rewrote {max_rewrites} of {cells} cells \
+                 ({:.0}%), {repaints} suppressed",
+                max_rewrites as f64 / cells.max(1) as f64 * 100.0
+            );
+            if iv.select_test.is_some() {
+                match r.selection_lines() {
+                    Some((first, last, rows)) => println!(
+                        "selection: absolute lines {first}..={last} ({} lines, {rows} on screen), \
+                         history {} lines back",
+                        last - first + 1,
+                        r.view_lines_back(),
+                    ),
+                    None => println!("selection: none"),
+                }
+            }
+        }
+        if let Some(w) = self.window() {
+            println!(
+                "state: key={} visible={} cadence={:?}",
+                w.isKeyWindow(),
+                is_window_visible(&w),
+                iv.renderer.borrow().pacer.cadence(now),
+            );
+        }
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        self.stop();
+    }
+
+    /// Tears down the display link and quits. Used by the bring-up mode.
+    fn stop(&self) {
+        self.teardown_window_runtime();
+        if let Some(mtm) = MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
+        }
+    }
+}

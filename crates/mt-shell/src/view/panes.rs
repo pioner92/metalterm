@@ -1,0 +1,1043 @@
+use super::*;
+
+impl TerminalView {
+    /// `MT_SPLITS=n` splits n times at startup and prints how many panes came out.
+    ///
+    /// Bring-up only, for the same reason `MT_SETTINGS_WINDOW` exists: ⌘⇧D is a chord, and
+    /// what it does is an AppKit *ownership* question — whether the previous split view
+    /// stayed alive — which no unit test in this crate can reach. `panes 3` after two
+    /// splits is the whole assertion; the bug this was written for printed `panes 2`.
+    pub(crate) fn split_for_bring_up(&self, count: usize) {
+        for _ in 0..count {
+            self.split_terminal(SplitSide::Right);
+        }
+        // SAFETY: main thread, and reading the view tree mutates nothing.
+        let panes = unsafe { self.superview() }
+            .and_then(|view| view.downcast::<NSSplitView>().ok())
+            .map_or(1, |split| split.subviews().len());
+        println!("panes {panes}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
+    /// Splits *this pane*: a second terminal beside it, drawing through the same context —
+    /// same device, same pipelines, same 16 MB glyph atlas. Panes elsewhere in the window
+    /// are not touched, so `⌘⇧D` twice gives three terminals, as it does in every other
+    /// terminal that splits.
+    ///
+    /// # Ownership
+    ///
+    /// Every step below either hands a view to a new owner before the old one lets go, or
+    /// holds it here in between. Getting that wrong does not crash — it silently drops a
+    /// pane with a live `Session` and a running child in it.
+    ///
+    /// The pane is the whole content (`SplitPlacement::ContentView`):
+    /// 1. `split` is created: the local `Retained` is its only owner.
+    /// 2. `split.addSubview(self)` retains `self`; the window still owns it as its content
+    ///    view at this point, so the move is covered from both sides.
+    /// 3. `setContentView(split)` retains `split` and releases the old content view — which
+    ///    is `self`, now owned by `split`.
+    /// 4. The local `split` drops on return; the window owns it.
+    ///
+    /// The pane sits in a split already (`SplitPlacement::InParentSplit`):
+    /// 1. `self.retain()` — an owner of this pane that belongs to this function, so no
+    ///    step below can be the last release. The parent split is *not* the pane's only
+    ///    owner by luck of `app::LIVE_VIEWS`; that is not something to lean on.
+    /// 2. `addSubview:positioned:relativeTo:` puts the new split into the parent directly
+    ///    above the pane. The parent retains it, the local `Retained` still owns it, and no
+    ///    view leaves the parent — so nothing is released here at all.
+    /// 3. `split.addSubview(&me)` moves the pane one level down. The parent releases it;
+    ///    the retain from step 1 and `split`'s new one both outlive that. Because the pane
+    ///    leaves the slot below the new split, the split slides into the pane's old index —
+    ///    every sibling keeps its position, and the parent's dividers keep theirs, because
+    ///    the split was built with the pane's exact frame.
+    /// 4. The local `split` drops on return; the parent owns it.
+    ///
+    /// The pane moves between two superviews that are both in the window, so its `window`
+    /// never becomes nil and none of its per-window runtime (observers, model pump, display
+    /// link) is torn down and rebuilt underneath it.
+    ///
+    /// `side` decides which of the new split's two slots the new pane takes, and nothing
+    /// else: both slots are inside the rectangle this pane already held, so neither the
+    /// parent's dividers nor its other panes can tell the two apart.
+    pub(super) fn split_terminal(&self, side: SplitSide) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(window) = self.window() else { return };
+        // A split changes the tree the maximized pane's saved dividers were measured
+        // against, so the layout goes back first and the split happens in it. The
+        // alternative — dropping the saved positions and splitting the collapsed layout —
+        // loses the arrangement the user had and leaves panes at zero width in it.
+        self.restore_maximized_in_window();
+
+        let me: &NSView = self;
+        let is_content_view = window
+            .contentView()
+            .is_some_and(|content| std::ptr::eq(&*content, me));
+        // A content view's superview is the window's private frame view, so this is only
+        // ever consulted for a pane that is not the content view.
+        let parent = unsafe { self.superview() };
+        let parent_split = parent
+            .as_deref()
+            .and_then(|view| view.downcast_ref::<NSSplitView>());
+        let index_in_parent = parent_split.and_then(|parent| {
+            parent
+                .subviews()
+                .iter()
+                .position(|sub| std::ptr::eq(&*sub, me))
+        });
+
+        let placement = split_placement(is_content_view, index_in_parent);
+        if placement == SplitPlacement::Unknown {
+            // Nothing is released on this path. Guessing where the result goes is what
+            // loses a pane, so the split simply does not happen.
+            eprintln!("metalterm: this terminal is not in a place that can be split");
+            return;
+        }
+
+        // After the decision: a failed split must not have created a session first.
+        let ctx = Rc::clone(self.ivars().renderer.borrow().context());
+        let renderer = match Renderer::new(ctx, window.backingScaleFactor()) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                eprintln!("metalterm: could not create split: {error}");
+                return;
+            }
+        };
+        let frame = match placement {
+            // The window resizes its content view anyway; `bounds` is what the first split
+            // has always used and what `adjustSubviews` below measures against.
+            SplitPlacement::ContentView => self.bounds(),
+            // In a parent, the split has to take over exactly the rectangle the pane held,
+            // or the parent's dividers move.
+            _ => self.frame(),
+        };
+        // The subclass, not a bare `NSSplitView`: its divider stops at the header band.
+        // `close_pane` and `split_placement` reach a parent by downcasting to
+        // `NSSplitView`, which a subclass still satisfies — asserted in `divider_probe`
+        // rather than assumed, because both of those paths fail silently.
+        let split = PaneSplitView::new(mtm, frame);
+        let second = TerminalView::new(mtm, frame, renderer);
+
+        match placement {
+            SplitPlacement::ContentView => {
+                for view in in_order(side, self, &second) {
+                    split.addSubview(view);
+                }
+                window.setContentView(Some(&split));
+            }
+            SplitPlacement::InParentSplit { index } => {
+                // `parent_split` is `Some` for this arm by construction.
+                let Some(parent) = parent_split else { return };
+                // An owner of this pane that belongs to this function, held across both
+                // moves below so neither can be the last release.
+                let pane = self.retain();
+                let pane_view: &NSView = &pane;
+                let split_view: &NSView = &split;
+                parent.addSubview_positioned_relativeTo(
+                    split_view,
+                    NSWindowOrderingMode::Above,
+                    Some(pane_view),
+                );
+                // The pane leaves the parent on whichever of these two moves carries it,
+                // and the split slides into its slot then — the order inside the new split
+                // does not change that.
+                for view in in_order(side, pane_view, &second) {
+                    split.addSubview(view);
+                }
+                // The pane's slot is the split's slot now. A mismatch would mean a sibling
+                // moved, and this is the one place that would ever be true.
+                let landed = parent
+                    .subviews()
+                    .iter()
+                    .position(|sub| std::ptr::eq(&*sub, split_view));
+                if landed != Some(index) {
+                    eprintln!(
+                        "metalterm: split landed at {landed:?}, not in its pane's slot {index}"
+                    );
+                }
+            }
+            // Returned above, before a session was created for it.
+            SplitPlacement::Unknown => return,
+        }
+
+        split.adjustSubviews();
+        // The new split holds exactly two panes, so this is a half — but through the same
+        // tested arithmetic every other divider goes through, rather than a second formula
+        // that happens to agree at n = 2.
+        even_dividers(&split);
+        window.makeFirstResponder(Some(&second));
+        // The new pane opens where this one is, which is what every terminal it competes
+        // with does. Read before the new session starts, from this pane's OSC 7 state.
+        let inherited = self.session_cwd();
+        second.start_clock_in(inherited.as_deref().map(std::path::Path::new));
+        second.start_display_link();
+    }
+
+    /// Closes *this pane*, and reports whether it did. `false` means the pane is the
+    /// window's whole content and `performClose:` has a window to close instead.
+    ///
+    /// # Ownership
+    ///
+    /// The mirror of `split_terminal`, and it earns the same care for the same reason:
+    /// nothing here crashes when the order is wrong. It either drops a pane whose child is
+    /// still running, or — the failure this whole path exists to avoid — leaves one alive
+    /// that nothing draws any more. `app::LIVE_VIEWS` retains every pane, so a pane removed
+    /// from the hierarchy and not taken off that list keeps its `Session`, keeps its child,
+    /// stops draining the pty, and is regridded by every settings change for the life of
+    /// the process. On screen that is indistinguishable from a pane that closed (7d0b59c).
+    ///
+    /// Common to every arm:
+    /// 1. `self.retain()` — an owner of this pane belonging to this function, so no step
+    ///    below can be the last release of the object running them.
+    /// 2. `teardown_window_runtime` — display link invalidated, model pump flagged to
+    ///    stop, window observers dropped, session closed. The same call `windowWillClose:`
+    ///    makes, because a pane that closes on its own has exactly the same runtime to
+    ///    take down.
+    /// 3. `removeFromSuperview` — the parent releases the pane. Step 1 covers it.
+    /// 4. `app::unregister_view` — *after* step 3, not before: removal makes the window
+    ///    nil, which fires `viewDidMoveToWindow`, which is where registration happens.
+    /// 5. The retain from step 1 is autoreleased rather than dropped, so the last release
+    ///    cannot land while the object is still inside one of its own methods. The pane
+    ///    deallocates on the run loop with its `Renderer` — which no longer carries a
+    ///    `Session` for `Drop` to shut down, step 2 having already hung up on the child
+    ///    (`SIGHUP`, then `SIGKILL` if it is still there 200 ms later) off the main thread.
+    ///    Deallocation is no longer what reaps the child, only what frees the pixels.
+    ///
+    /// Then, by shape:
+    ///
+    /// The parent split is the window's content view (`CollapseIntoContentView`):
+    /// 6. `setContentView(survivor)` retains the survivor and releases the split — which
+    ///    is the survivor's superview at that moment. The survivor was retained before the
+    ///    pane left, so which of those two AppKit does first cannot matter. The window
+    ///    sizes its new content view itself.
+    ///
+    /// The parent split sits in another split (`CollapseIntoGrandparent`):
+    /// 6. `addSubview:positioned:relativeTo:` moves the survivor into the grandparent
+    ///    directly above the parent. The grandparent retains it, the parent releases it,
+    ///    and the local `Retained` spans the gap. Nothing leaves the window, so no pane in
+    ///    the survivor's subtree sees its window go nil.
+    /// 7. The survivor takes the parent's exact frame **before** the parent is removed:
+    ///    that removal is what makes the grandparent lay out again, and a survivor still
+    ///    carrying parent-relative geometry is how a neighbouring divider moves.
+    /// 8. `parent.removeFromSuperview()` — the grandparent releases the parent, and the
+    ///    survivor slides down into its slot, exactly as the new split slid into the
+    ///    pane's slot in `split_terminal`.
+    pub(super) fn close_pane(&self) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        // Before the tree changes, for `split_terminal`'s reason: the saved dividers belong
+        // to the layout as it stands. Restoring first also means a pane closed while
+        // another is maximized gives the window back the arrangement it had, rather than
+        // leaving panes collapsed to nothing with no chord left to un-collapse them.
+        self.restore_maximized_in_window();
+
+        let me: &NSView = self;
+        let is_content_view = window
+            .contentView()
+            .is_some_and(|content| std::ptr::eq(&*content, me));
+        // A content view's superview is the window's private frame view, so this is only
+        // ever consulted for a pane that is not the content view.
+        let parent = unsafe { self.superview() };
+        let parent_split = parent
+            .as_deref()
+            .and_then(|view| view.downcast_ref::<NSSplitView>());
+        let siblings = parent_split.map(|parent| parent.subviews().len());
+        let parent_is_content_view = parent_split.is_some_and(|split| {
+            let split_view: &NSView = split;
+            window
+                .contentView()
+                .is_some_and(|content| std::ptr::eq(&*content, split_view))
+        });
+        let grandparent = parent_split.and_then(|split| unsafe { split.superview() });
+        let grandparent_split = grandparent
+            .as_deref()
+            .and_then(|view| view.downcast_ref::<NSSplitView>());
+        let parent_index = match (parent_split, grandparent_split) {
+            (Some(split), Some(grand)) => {
+                let split_view: &NSView = split;
+                grand
+                    .subviews()
+                    .iter()
+                    .position(|sub| std::ptr::eq(&*sub, split_view))
+            }
+            _ => None,
+        };
+
+        let removal = pane_removal(
+            is_content_view,
+            siblings,
+            parent_is_content_view,
+            parent_index,
+        );
+        match removal {
+            // Nothing to close but the window, which is not this method's to close.
+            PaneRemoval::LastPane => return false,
+            PaneRemoval::Unknown => {
+                eprintln!(
+                    "metalterm: this terminal is not in a place that can be closed on its own"
+                );
+                return true;
+            }
+            _ => {}
+        }
+
+        // Both taken while the tree is still whole. The survivor is retained here so that
+        // no step below can be its last release, and the focus target is a pane the
+        // removal does not touch — it is only read for its identity.
+        let survivor = parent_split.and_then(|split| {
+            let subviews = split.subviews();
+            subviews
+                .iter()
+                .find(|sub| !std::ptr::eq(&**sub, me))
+                .map(|sub| sub.retain())
+        });
+        let panes = self.panes_in_window();
+        let focus = panes
+            .iter()
+            .position(|pane| std::ptr::eq(&**pane, self))
+            .and_then(|index| pane_to_focus_after_close(panes.len(), index))
+            .map(|index| panes[index].clone());
+
+        let me_owned = self.retain();
+        self.teardown_window_runtime();
+        self.removeFromSuperview();
+        crate::app::unregister_view(self);
+
+        match (removal, parent_split, survivor, grandparent_split) {
+            (PaneRemoval::RemoveFromSplit, Some(split), _, _) => {
+                // Close the gap the pane left. Unreachable today — `split_terminal` only
+                // ever builds two-child splits — but a split that keeps its other children
+                // has to lay them out again, or the pane's rectangle stays empty.
+                split.adjustSubviews();
+            }
+            (PaneRemoval::CollapseIntoContentView, _, Some(survivor), _) => {
+                window.setContentView(Some(&survivor));
+            }
+            // The grandparent is matched rather than unwrapped — it is `Some` for this arm
+            // by construction, and a match keeps this function to one exit, so the retain
+            // taken above is always released the same way.
+            (
+                PaneRemoval::CollapseIntoGrandparent { index },
+                Some(split),
+                Some(survivor),
+                Some(grand),
+            ) => {
+                let split_view: &NSView = split;
+                let frame = split_view.frame();
+                grand.addSubview_positioned_relativeTo(
+                    &survivor,
+                    NSWindowOrderingMode::Above,
+                    Some(split_view),
+                );
+                survivor.setFrame(frame);
+                split_view.removeFromSuperview();
+                // The parent's slot is the survivor's slot now. A mismatch would mean a
+                // sibling moved, and this is the one place that would ever be true.
+                let landed = grand
+                    .subviews()
+                    .iter()
+                    .position(|sub| std::ptr::eq(&*sub, &*survivor));
+                if landed != Some(index) {
+                    eprintln!(
+                        "metalterm: the surviving pane landed at {landed:?}, not in its split's slot {index}"
+                    );
+                }
+            }
+            // Unreachable: every arm above `Unknown` has a parent split, and both collapses
+            // have a survivor. The pane is already out and torn down, so what is left is a
+            // split with one child in it — worth saying so rather than leaving it to be
+            // found by eye.
+            _ => eprintln!("metalterm: closed a pane but could not collapse its split"),
+        }
+
+        if let Some(target) = focus {
+            // Checked: `makeFirstResponder` refuses a view that is not in the window, and
+            // the fallback matters more than the target — a window whose first responder
+            // is the window swallows every keystroke typed into it.
+            if !window.makeFirstResponder(Some(&target)) {
+                window.makeFirstResponder(None);
+            }
+        }
+
+        // Not `drop`: this is a method on the object being released, and the run loop is
+        // the right place for the last one to land.
+        let _ = Retained::autorelease_ptr(me_owned);
+        true
+    }
+
+    /// `exit` closes the terminal, the way Ghostty does. Called straight after the pump
+    /// that may have seen the child go, from the frame path and from the model pump.
+    ///
+    /// One already-cached bool on every ordinary frame, no allocation; everything past it
+    /// runs at most once per session.
+    ///
+    /// # Why the close is handed to the run loop
+    ///
+    /// This runs with `ivars().renderer` mutably borrowed by the caller, and the close
+    /// borrows it again — `close_pane` → `teardown_window_runtime` → `borrow_mut`, which
+    /// is a `RefCell` panic. From `on_frame` it is worse than a panic: the close
+    /// invalidates the display link from inside that link's own delegate callback and
+    /// releases the view, so the callback would carry on running on a freed object. A
+    /// zero-delay `performSelector:` retains the view and fires on the next turn of the
+    /// main run loop, with the frame finished and every borrow dropped.
+    pub(super) fn close_if_child_exited(&self, renderer: &Renderer) {
+        if !renderer.child_exited() || self.ivars().kept_for_failed_start.get() {
+            return;
+        }
+        match exit_disposition(
+            renderer.child_exit(),
+            renderer.shell_reached_prompt(),
+            renderer.session_age(),
+            renderer.close_on_exit(),
+        ) {
+            // The pane stays because the user asked it to, and the exit footer already
+            // says whose shell ended and how. Nothing is latched and nothing is printed.
+            ExitDisposition::Stay | ExitDisposition::Wait => return,
+            ExitDisposition::Keep => {
+                self.ivars().kept_for_failed_start.set(true);
+                // Once per pane, and the only line this path prints: the footer and
+                // whatever the shell wrote before it died are already on screen, but a
+                // window that stays open for no visible reason is worth explaining to
+                // whoever launched the app from a terminal.
+                eprintln!(
+                    "metalterm: the shell exited before its first prompt — keeping the \
+                     window so its output can be read"
+                );
+                return;
+            }
+            ExitDisposition::Close => {}
+        }
+        if self.ivars().exit_close_scheduled.replace(true) {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(closeAfterChildExit),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.0f64,
+            ];
+        }
+    }
+
+    /// Closes the pane whose child has gone, a run-loop turn after the pump that saw it.
+    ///
+    /// The session is asked again rather than trusted: in between it can have been
+    /// restarted (`start_session`) or taken down with its window, and this is the one
+    /// place that would act on the answer from before.
+    pub(super) fn on_close_after_child_exit(&self) {
+        self.ivars().exit_close_scheduled.set(false);
+        if self.ivars().kept_for_failed_start.get() {
+            return;
+        }
+        let renderer = self.ivars().renderer.borrow();
+        let disposition = exit_disposition(
+            renderer.child_exit(),
+            renderer.shell_reached_prompt(),
+            renderer.session_age(),
+            renderer.close_on_exit(),
+        );
+        drop(renderer);
+        if disposition != ExitDisposition::Close {
+            return;
+        }
+        if self.close_pane() {
+            return;
+        }
+        // The last pane in the window, so the window goes — down the path `⌘W` already
+        // takes, `windowWillClose:` and all. A tab group's next tab is AppKit's to pick.
+        if let Some(window) = self.window() {
+            window.performClose(None);
+        }
+    }
+
+    /// Closes this window and every tab sharing its group — `⇧⌘W`.
+    ///
+    /// The group is copied out before the first close: closing a tab takes it out of the
+    /// group, and walking a collection that is being emptied underneath skips half of it.
+    /// A window with no group is just itself, which is the one-window case.
+    pub(super) fn close_window_group(&self) {
+        let Some(window) = self.window() else { return };
+        let group: Vec<Retained<NSWindow>> = window
+            .tabGroup()
+            .map(|group| group.windows().iter().collect())
+            .unwrap_or_default();
+        if group.is_empty() {
+            window.performClose(None);
+            return;
+        }
+        for tab in group {
+            tab.performClose(None);
+        }
+    }
+
+    /// One font-size step. `on_key`'s chord and the View menu's three items are the same
+    /// call — the palette is a second way to reach an action, never a second one.
+    pub(super) fn apply_font_size_chord(&self, chord: FontSizeChord) {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        match chord {
+            FontSizeChord::Grow => renderer.grow_font_size(),
+            FontSizeChord::Shrink => renderer.shrink_font_size(),
+            FontSizeChord::Reset => renderer.reset_font_size(),
+        }
+        drop(renderer);
+        // Tells the other windows, and — `broadcast_settings` re-enters every live view
+        // including this one — re-syncs this window's own resize increments, which a new
+        // cell size just invalidated.
+        self.flush_setting_change();
+    }
+
+    /// `⌘G` / `⌘⇧G`, and `Edit ▸ Find ▸ Find Next` / `Find Previous`.
+    pub(super) fn step_match(&self, direction: i8) {
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let stepped = if direction < 0 {
+            renderer.prev_match(now)
+        } else {
+            renderer.next_match(now)
+        };
+        drop(renderer);
+        if stepped.is_none() {
+            // Nothing to walk to. The system beep is what tells the hand that, rather than
+            // the key silently doing nothing.
+            objc2_app_kit::NSBeep();
+        }
+    }
+
+    /// `⌘1`…`⌘8` and `⌘9`: the tab by its position in the group.
+    ///
+    /// A window with no tab group is a window with one tab, and `⌘1` on it is already
+    /// where it asks to be — so the whole family is silent there rather than beeping at a
+    /// user who typed the chord they use everywhere else. Out of range is the same
+    /// silence: `⌘7` in a group of three is a request that cannot be honoured, not an
+    /// error, and Ghostty does nothing with it either.
+    pub(super) fn select_tab(&self, target: TabTarget) {
+        let Some(window) = self.window() else { return };
+        let Some(group) = window.tabGroup() else { return };
+        let tabs = group.windows();
+        let index = match target {
+            TabTarget::Index(index) => index,
+            TabTarget::Last => match tabs.len().checked_sub(1) {
+                Some(last) => last,
+                None => return,
+            },
+        };
+        let Some(tab) = tabs.iter().nth(index) else {
+            return;
+        };
+        // `makeKeyAndOrderFront:` rather than `setSelectedWindow:`: selecting the tab
+        // without giving it the keyboard leaves the typing in the tab that just went
+        // behind, which is the one thing this chord is for.
+        tab.makeKeyAndOrderFront(None);
+    }
+
+    /// Every terminal in this pane's window, left to right.
+    pub(super) fn panes_in_window(&self) -> Vec<Retained<TerminalView>> {
+        let mut panes = Vec::new();
+        if let Some(window) = self.window()
+            && let Some(content) = window.contentView()
+        {
+            collect_panes(&content, &mut panes);
+        }
+        panes
+    }
+
+    /// Moves the keyboard to the next pane along, wrapping. `⌘]` is 1 and `⌘[` is -1.
+    pub(super) fn focus_pane(&self, delta: isize) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let panes = self.panes_in_window();
+        let Some(index) = panes.iter().position(|pane| std::ptr::eq(&**pane, self)) else {
+            return;
+        };
+        // An unsplit window has nowhere to go. Silently, unlike `⌘G`'s beep: there is no
+        // failed search to report, only a chord that does not apply here.
+        let Some(target) = neighbour_pane(panes.len(), index, delta) else {
+            return;
+        };
+        window.makeFirstResponder(Some(&panes[target]));
+    }
+
+    /// Moves the keyboard to the pane in `direction`, and nowhere when there is none.
+    ///
+    /// The frames are converted into the window's space first: `frame` is in the parent
+    /// split's coordinates, and two panes in different nested splits have no common one.
+    pub(super) fn focus_pane_toward(&self, direction: FocusDirection) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let panes = self.panes_in_window();
+        let Some(index) = panes.iter().position(|pane| std::ptr::eq(&**pane, self)) else {
+            return;
+        };
+        let rects: Vec<PaneRect> = panes
+            .iter()
+            .map(|pane| {
+                let view: &NSView = pane;
+                let rect = view.convertRect_toView(view.bounds(), None);
+                [
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ]
+            })
+            .collect();
+        // Silently when there is no pane that way, like `focus_pane`: an arrow at the edge
+        // of the window is a chord that does not apply here, not a failure to report.
+        let Some(target) = pane_in_direction(&rects, index, direction) else {
+            return;
+        };
+        window.makeFirstResponder(Some(&panes[target]));
+    }
+
+    /// The splits between this pane and the window's content view, innermost first, each
+    /// with the index of the child the walk came up through.
+    ///
+    /// Empty for an unsplit window: its pane is the content view and has nothing to take
+    /// space from. The walk stops at the first superview that is not a split — for the
+    /// content view that is the window's private frame view, which is exactly where it
+    /// should stop.
+    fn split_chain(&self) -> Vec<(Retained<NSSplitView>, usize)> {
+        let mut chain = Vec::new();
+        let mut child: Retained<NSView> = Retained::into_super(self.retain());
+        // SAFETY: main thread, and reading the view tree mutates nothing.
+        while let Some(parent) = unsafe { child.superview() } {
+            let Ok(split) = parent.downcast::<NSSplitView>() else {
+                break;
+            };
+            let Some(index) = split
+                .subviews()
+                .iter()
+                .position(|sub| std::ptr::eq(&*sub, &*child))
+            else {
+                break;
+            };
+            chain.push((split.clone(), index));
+            child = Retained::into_super(split);
+        }
+        chain
+    }
+
+    /// `⌘⇧↩`: this pane fills the tab, or goes back to where it was.
+    ///
+    /// One toggle is a resize, so the child gets a `SIGWINCH` and a full-screen program
+    /// reflows — out and back again. That is what Warp does and is the point of the
+    /// feature; the collapsed panes are the ones that cost nothing, because a zero-width
+    /// pane never reaches `resize_drawable`'s one-pixel floor and is never told anything.
+    pub(super) fn toggle_maximized(&self) {
+        if self.restore_maximized() {
+            return;
+        }
+        // Whichever pane holds the tab gives it back first. `⌘]` still reaches a pane
+        // collapsed to nothing, so without this a second `⌘⇧↩` saved the *collapsed*
+        // layout as its own restore state — two panes then holding positions, one of them
+        // for a layout that no longer exists. The one-maximized-pane invariant
+        // `restore_maximized_in_window` leans on is enforced here or nowhere.
+        self.restore_maximized_in_window();
+        self.maximize_pane();
+    }
+
+    /// `⌃⌘←` / `⌃⌘→`: moves one divider by [`RESIZE_SPLIT_STEP_POINTS`].
+    ///
+    /// **The divider, not the pane.** Ghostty's own menu calls these *Move Divider Left*
+    /// and *Move Divider Right*, which is the honest description: which pane grows
+    /// depends on which side of the divider it is, and a title promising "grow this pane"
+    /// would be wrong for half the panes in the window.
+    ///
+    /// The divider is the one on the focused pane's trailing edge — its right, since
+    /// splits are vertical — and the one on its leading edge when it is the last pane and
+    /// has no trailing divider of its own. In the innermost split it sits in: an outer
+    /// divider moves whole subtrees, which is not what the hand asking for a nudge meant.
+    ///
+    /// The clamp is AppKit's. `setPosition:ofDividerAtIndex:` runs the split delegate's
+    /// `constrainMinCoordinate:`, which is where `MIN_PANE_COLUMNS` lives, so a target
+    /// past a neighbour's minimum lands on the minimum rather than through it.
+    pub(super) fn resize_split(&self, direction: f64) {
+        // A maximized pane's saved positions describe the splits as they were, and moving
+        // a divider makes them describe a layout that no longer exists — the very state
+        // `restore_maximized_in_window`'s own doc says not to leave a pane in. Un-maximize
+        // first, so `⌃⌘→` after `⌘⇧↩` nudges the layout the user can see rather than
+        // editing one they cannot, and the next `⌘⇧↩` maximizes instead of undoing them.
+        self.restore_maximized_in_window();
+        let chain = self.split_chain();
+        // An unsplit window has no divider. Silently, like `focus_pane` with nowhere to
+        // go: the chord does not apply here rather than having failed.
+        let Some((split, index)) = chain.first() else {
+            return;
+        };
+        let positions = divider_positions(split);
+        let Some((divider, target)) = divider_move(
+            &positions,
+            *index,
+            direction * RESIZE_SPLIT_STEP_POINTS,
+            split_length(split),
+        ) else {
+            return;
+        };
+        split.setPosition_ofDividerAtIndex(target, divider as isize);
+    }
+
+    /// `⌃⌘=`: every divider in the window back onto an even share.
+    ///
+    /// Every split, not just the focused pane's: Ghostty's `equalize_splits` is about the
+    /// window, and a nested layout half-equalised is a state nobody asked for.
+    ///
+    /// **Outermost first**, which is `restore_maximized`'s order and for its reason: an
+    /// inner split lives inside a pane of the one above it, so until that pane is its own
+    /// size the inner split's length — and every position computed from it — is wrong.
+    /// `settle_dividers` then does the sweeping, because one pass of `setPosition:` moves
+    /// width only between the two panes touching each divider.
+    pub(super) fn equalize_splits(&self) {
+        // Same reason as `resize_split`: equalizing over a maximized pane leaves a saved
+        // layout the next `⌘⇧↩` would restore, silently throwing the equalize away.
+        self.restore_maximized_in_window();
+        for split in self.splits_in_window() {
+            let panes = split.subviews().len();
+            let targets = equalize_moves(split_length(&split), panes, split.dividerThickness());
+            if targets.is_empty() {
+                continue;
+            }
+            settle_dividers(
+                &targets,
+                || divider_positions(&split),
+                |index, position| split.setPosition_ofDividerAtIndex(position, index as isize),
+            );
+        }
+    }
+
+    /// Every split in this pane's window, outermost first.
+    ///
+    /// The chain on its own is not enough to restore from. Maximizing collapses a
+    /// *sibling* subtree to nothing, and a split inside one loses its proportions on the
+    /// way: AppKit cannot scale `[0, 0]` back into anything but an even share. Measured
+    /// (`examples/maximize_probe.rs`): a 303/562 split beside the maximized pane came back
+    /// 433/433. So the whole tree is saved, and the whole tree is put back.
+    fn splits_in_window(&self) -> Vec<Retained<NSSplitView>> {
+        fn descend(view: &NSView, out: &mut Vec<Retained<NSSplitView>>) {
+            // Pre-order, which is what makes the list outermost-first.
+            if let Some(split) = view.downcast_ref::<NSSplitView>() {
+                out.push(split.retain());
+            }
+            for sub in view.subviews().iter() {
+                descend(&sub, out);
+            }
+        }
+        let mut splits = Vec::new();
+        if let Some(window) = self.window()
+            && let Some(content) = window.contentView()
+        {
+            descend(&content, &mut splits);
+        }
+        splits
+    }
+
+    /// Gives this pane every split it sits in, and remembers what that took away.
+    fn maximize_pane(&self) {
+        let chain = self.split_chain();
+        if chain.is_empty() {
+            // An unsplit window: the pane already has everything. Silently, like
+            // `focus_pane` with nowhere to go — the chord does not apply here.
+            return;
+        }
+        // Read before anything moves, and the splits themselves are kept rather than
+        // re-derived at restore time: identity is what makes the two lists line up.
+        let saved: Vec<SavedSplit> = self
+            .splits_in_window()
+            .into_iter()
+            .map(|split| SavedSplit {
+                positions: divider_positions(&split),
+                total: split_length(&split),
+                split,
+            })
+            .collect();
+        crate::split::without_pane_minimum(|| {
+            // Innermost first, so each split still has its own length when its dividers
+            // are set. The restore walks the other way for the same reason.
+            for (split, index) in &chain {
+                let panes = split.subviews().len();
+                let thickness = split.dividerThickness();
+                for (divider, position) in
+                    maximize_moves(split_length(split), panes, thickness, *index)
+                {
+                    split.setPosition_ofDividerAtIndex(position, divider as isize);
+                }
+            }
+        });
+        *self.ivars().maximized.borrow_mut() = Some(saved);
+    }
+
+    /// Puts every divider back where it was, and reports whether there was anything to put
+    /// back.
+    ///
+    /// **Outermost first**, which is the mirror of the walk that took them away: a nested
+    /// split is inside a pane of the one above it, so until that one is back at its own
+    /// size this one is still stretched across the whole window and its saved positions
+    /// mean nothing in it. Measured innermost-first (`examples/maximize_probe.rs`): a
+    /// 180/190 inner split came back 179.5/190.5 and drifted 3.5 pt over seven round trips.
+    ///
+    /// The saved positions are scaled by however much the split's own length has changed
+    /// since, which — in this order — is only ever the window itself having been resized
+    /// while the pane was maximized. The ratio is exactly 1.0 when it has not, and
+    /// multiplying by it is exact.
+    fn restore_maximized(&self) -> bool {
+        let Some(saved) = self.ivars().maximized.borrow_mut().take() else {
+            return false;
+        };
+        crate::split::without_pane_minimum(|| {
+            for level in &saved {
+                let split = &level.split;
+                let scale = if level.total > 0.0 {
+                    split_length(split) / level.total
+                } else {
+                    1.0
+                };
+                let targets: Vec<f64> = level.positions.iter().map(|p| p * scale).collect();
+                settle_dividers(
+                    &targets,
+                    || divider_positions(split),
+                    |index, position| split.setPosition_ofDividerAtIndex(position, index as isize),
+                );
+            }
+        });
+        true
+    }
+
+    /// Un-maximizes whichever pane in this window is maximized, if one is.
+    ///
+    /// Called before anything that changes the tree. A maximized pane's saved positions
+    /// describe the splits as they are now; a split added or removed underneath them would
+    /// restore the wrong dividers, and a pane left flagged over a layout that no longer
+    /// matches is a pane nothing can un-maximize.
+    fn restore_maximized_in_window(&self) {
+        for pane in self.panes_in_window() {
+            if pane.restore_maximized() {
+                // At most one pane in a window is ever maximized: maximizing takes the
+                // whole tab, so there is nothing left for a second one to take.
+                break;
+            }
+        }
+    }
+
+    /// Whether this pane holds the window's keyboard focus.
+    pub(super) fn is_key_pane(&self) -> bool {
+        self.window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| {
+                responder
+                    .downcast_ref::<TerminalView>()
+                    .is_some_and(|pane| std::ptr::eq(pane, self))
+            })
+    }
+
+    /// Delivers one key to the open panel. Returns whether it was consumed; `false` means
+    /// §6.2's unhandled chord, which closed the panel and now belongs to the session.
+    pub(super) fn on_overlay_key(&self, event: &NSEvent) -> bool {
+        let Some(key) = overlay_key_of(event) else {
+            return false;
+        };
+        let mods = overlay_mods_of(event);
+        let (outcome, action) =
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .overlay_key(key, mods, current_time());
+        if let Some(action) = action {
+            self.perform_shell_action(action);
+        }
+        self.flush_setting_change();
+        matches!(outcome, mt_gpu::KeyOutcome::Consumed)
+    }
+
+    /// Re-reads the settings another window changed. The renderer that made the change
+    /// applied it as it went; this is every other one.
+    pub(crate) fn adopt_settings(&self) {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        renderer.adopt_all_settings();
+        let opacity = renderer.window_opacity();
+        // `wake_once`, not `note_activity`: the settings window is key while this one is
+        // being changed, so every terminal here is unfocused and `Suspended` — it would
+        // note the change, render nothing, and hold the old theme until clicked.
+        renderer.pacer.wake_once(current_time());
+        drop(renderer);
+        self.sync_option_policy();
+        // After the borrow is dropped: this reaches `sync_layer_background`, which reads
+        // the renderer's theme.
+        self.sync_window_opacity(opacity);
+        // Font size and interface scale both move the cell, and the window's resize
+        // lattice is measured in cells.
+        self.sync_resize_increments();
+        // The divider takes its colours and its band from this pane, and AppKit has no
+        // idea either changed: the panes repaint through Metal and the divider would keep
+        // the old theme until something else marked it dirty.
+        // SAFETY: main thread, and reading the view tree mutates nothing.
+        if let Some(split) =
+            unsafe { self.superview() }.and_then(|view| view.downcast::<NSSplitView>().ok())
+        {
+            split.setNeedsDisplay(true);
+        }
+    }
+
+    /// Tells the other terminals to re-read, if this one just wrote.
+    ///
+    /// The borrow is taken and dropped inside the condition: `broadcast_settings` re-enters
+    /// every view, this one included, and a live `RefMut` here would panic on that
+    /// re-entry. Broadcasting back to the originator is deliberate — `adopt_all_settings`
+    /// is idempotent, so an "except this one" identity would buy nothing and add a way to
+    /// be wrong.
+    pub(super) fn flush_setting_change(&self) {
+        if self.ivars().renderer.borrow_mut().took_setting_change() {
+            crate::app::broadcast_settings();
+        }
+    }
+
+    /// The part of a palette command only the window can do.
+    pub(super) fn perform_shell_action(&self, action: mt_gpu::ShellAction) {
+        use mt_gpu::ShellAction;
+        match action {
+            ShellAction::NewTab => {
+                if let Some(window) = self.window() {
+                    crate::app::open_tab(&window);
+                }
+            }
+            ShellAction::NextTab => {
+                if let Some(window) = self.window() {
+                    window.selectNextTab(None);
+                }
+            }
+            ShellAction::PreviousTab => {
+                if let Some(window) = self.window() {
+                    window.selectPreviousTab(None);
+                }
+            }
+            // The palette's row, and `⌘D`'s side: the palette is a second way to reach an
+            // action, never a second answer about what it does.
+            ShellAction::SplitPane => self.split_terminal(SplitSide::Right),
+            // The Find overlay, the same surface `⌘F` toggles. There used to be a
+            // second one — a hidden `NSSearchField` in the view — and a window with two
+            // text inputs in it has no answer to "where does typing go".
+            ShellAction::ShowFind => {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_overlay(mt_gpu::OverlayKind::Find, current_time());
+                self.sync_mouse_moved_events();
+            }
+            ShellAction::Copy => self.copy_selection(),
+            ShellAction::Paste => self.paste_clipboard(),
+            // §4's palette row. The requirement that once made settings an overlay, now
+            // met by the shell opening the window the spec asked for.
+            ShellAction::OpenSettings => {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::settings_window::open_or_focus(mtm);
+                }
+            }
+        }
+    }
+
+    pub(super) fn copy_selection(&self) {
+        // Mutable: a selection taller than the viewport is gathered by walking the view
+        // over it and putting it back, because the model reads cells by visible row only.
+        let Some(text) = self.ivars().renderer.borrow_mut().selected_text() else {
+            return;
+        };
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        // SAFETY: AppKit initializes this process-wide constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        pasteboard.setString_forType(&NSString::from_str(&text), string_type);
+    }
+
+    /// `⌘V` while a panel owns the keyboard: the text belongs to its field, not to the
+    /// session behind it. Returns whether the panel took it.
+    pub(super) fn paste_into_overlay(&self) -> bool {
+        if !self.ivars().renderer.borrow().overlay_has_focus() {
+            return false;
+        }
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // SAFETY: AppKit initializes this process-wide constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        let Some(text) = pasteboard.stringForType(string_type) else {
+            // Nothing to paste, but the chord still belonged to the panel: letting it
+            // fall through would close it and paste into the shell.
+            return true;
+        };
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .overlay_paste(&text.to_string(), current_time());
+        true
+    }
+
+    pub(super) fn paste_clipboard(&self) {
+        self.insert_from_pasteboard(&NSPasteboard::generalPasteboard());
+    }
+
+    /// A drop, wherever it landed.
+    ///
+    /// This is the one entry point that can arrive while a panel owns the keyboard: a drop
+    /// never passes through the key handler, so nothing upstream has had the chance to
+    /// claim it the way `paste_into_overlay` claims `⌘V`. The overlay test lives here and
+    /// **not** in [`Self::insert_from_pasteboard`] — putting it there would also catch the
+    /// palette's own `Paste` command, which `⌘⏎` runs with the panel deliberately left
+    /// open, and send the clipboard into the search box the user was typing the command
+    /// into.
+    pub(super) fn insert_dropped(&self, pasteboard: &NSPasteboard) -> bool {
+        if self.ivars().renderer.borrow().overlay_has_focus() {
+            // Unescaped, because a panel's field is a search box and not a shell: the
+            // backslashes that keep a name one argument at the prompt would only stop the
+            // query matching the name it was taken from.
+            if let Some(text) = pasteboard::panel_paste(pasteboard) {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .overlay_paste(&text, current_time());
+                return true;
+            }
+            // Nothing a text field can hold — an image, which `panel_paste` will not
+            // materialise. Falling through to the session rather than refusing keeps
+            // `draggingEntered:` honest: it answers `Copy` without reading the pasteboard,
+            // so a drop it invited must not bounce back off a panel that happens to be up.
+        }
+        self.insert_from_pasteboard(pasteboard)
+    }
+
+    /// Text arriving from outside the terminal — a `⌘V` or a drop — sent to the session.
+    /// Returns whether anything was inserted.
+    ///
+    /// One function for both because they are one question: [`pasteboard::prompt_paste`]
+    /// decides what a pasteboard means, and this decides how it reaches the pty. A file
+    /// copied in Finder and the same file dragged in therefore behave identically, which
+    /// is the point.
+    fn insert_from_pasteboard(&self, pasteboard: &NSPasteboard) -> bool {
+        let Some(found) = pasteboard::prompt_paste(pasteboard) else {
+            return false;
+        };
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let bytes = match found {
+            // As if typed, never bracketed: under bracketed paste a shell takes the run as
+            // literal text, and having it read the escaping as characters is the one thing
+            // the escaping exists to prevent.
+            PromptPaste::Words(words) => words.into_bytes(),
+            PromptPaste::Text(text) => keys::encode_paste(&text, renderer.bracketed_paste()),
+            // The clipboard held a picture and the disk would not take it. Staying quiet
+            // is what would make that indistinguishable from an empty clipboard — `⌘V`
+            // pressed, nothing happened, nothing said — so it beeps like any other lost
+            // input.
+            PromptPaste::Unwritable => {
+                objc2_app_kit::NSBeep();
+                return false;
+            }
+        };
+        let accepted = renderer.send_input(&bytes, now, false);
+        if input_loss_is_audible(accepted, renderer.child_exited()) {
+            objc2_app_kit::NSBeep();
+        }
+        true
+    }
+}
