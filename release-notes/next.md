@@ -4,4 +4,6 @@
 
 ## Changed
 
+- Homebrew installs now support both Apple silicon and Intel Macs from the same cask.
+
 ## Fixed

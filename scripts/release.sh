@@ -523,7 +523,7 @@ step_brew() {
   [ "$DRY_RUN" != 1 ] && [ ! -f "$UPLOAD_DMG" ] \
     && die "no $UPLOAD_DMG — run the appcast and upload steps first"
 
-  local sha current_version current_sha changed other ahead
+  local sha current_version current_sha current_arch changed other ahead
   if [ "$DRY_RUN" = 1 ]; then
     printf '   [dry-run] update %s to version %s and sha256(local dmg)\n' "$cask" "$VERSION"
     printf '   [dry-run] brew audit + forced fetch, commit, and push %s\n' "$TAP_REPO"
@@ -535,6 +535,9 @@ step_brew() {
     || die "could not hash $UPLOAD_DMG for Homebrew"
   current_version="$(awk '/^  version "/ { gsub(/\"/, "", $2); print $2; exit }' "$cask")"
   current_sha="$(awk '/^  sha256 "/ { gsub(/\"/, "", $2); print $2; exit }' "$cask")"
+  current_arch="$(awk '/^  depends_on arch:/ { print; exit }' "$cask")"
+  [ -z "$current_arch" ] || [ "$current_arch" = "  depends_on arch: :arm64" ] \
+    || die "$TAP_CASK has an unexpected architecture requirement: $current_arch"
   changed="$(git -C "$MT_HOMEBREW_DIR" status --porcelain)"
   other="$(printf '%s\n' "$changed" | awk -v c="$TAP_CASK" 'NF && $2 != c { print }')"
   [ -z "$other" ] || die "the Homebrew tap contains unrelated changes:
@@ -544,6 +547,7 @@ $other"
   # commit; finish the one whose exact scope preflight already validated.
   ahead="$(git -C "$MT_HOMEBREW_DIR" rev-list --count origin/main..HEAD)"
   if [ "$current_version" = "$VERSION" ] && [ "$current_sha" = "$sha" ] \
+    && [ -z "$current_arch" ] \
     && [ -z "$changed" ]; then
     if [ "$ahead" -gt 0 ]; then
       confirm "push the existing Homebrew cask commit?"
@@ -556,17 +560,23 @@ $other"
     return 0
   fi
 
-  if [ "$current_version" != "$VERSION" ] || [ "$current_sha" != "$sha" ]; then
-    [ -z "$changed" ] || die "$TAP_CASK is already edited but does not match $VERSION/$sha"
+  if [ "$current_version" != "$VERSION" ] || [ "$current_sha" != "$sha" ] \
+    || [ -n "$current_arch" ]; then
+    [ -z "$changed" ] \
+      || die "$TAP_CASK is already edited but does not match the universal $VERSION/$sha cask"
     local tmp="$cask.tmp.$$"
     awk -v version="$VERSION" -v sha="$sha" '
       /^  version "/ { print "  version \"" version "\""; saw_version=1; next }
       /^  sha256 "/  { print "  sha256 \"" sha "\""; saw_sha=1; next }
+      /^  depends_on arch: :arm64$/ { next }
       { print }
       END { if (!saw_version || !saw_sha) exit 2 }
     ' "$cask" > "$tmp" || { rm -f "$tmp"; die "could not rewrite $TAP_CASK"; }
     mv "$tmp" "$cask" || die "could not replace $TAP_CASK"
   fi
+
+  ! grep -q '^  depends_on arch:' "$cask" \
+    || die "$TAP_CASK still restricts a universal release to one architecture"
 
   brew audit --cask --strict --git "$TAP_NAME/metalterm" \
     || die "Homebrew audit failed"

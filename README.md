@@ -45,6 +45,15 @@ opacity, key rebinding, default shell, startup command, or working directory. Th
 reserved titlebar and tab-strip chrome are still bare; the status bar band now draws
 live git status.
 
+## Install
+
+Metalterm is distributed through its Homebrew tap. The fully qualified name connects the
+tap automatically, so a fresh Mac needs only one command:
+
+```bash
+brew install --cask pioner92/tap/metalterm
+```
+
 ## Requirements
 
 macOS 14+, Xcode command line tools (for `xcrun metal` and `lipo`), Rust 1.90+.

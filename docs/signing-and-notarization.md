@@ -204,9 +204,11 @@ not enough: the appcast signature belongs to one exact byte sequence.
 
 ### Homebrew cask
 
-`pioner92/homebrew-tap` carries `Casks/metalterm.rb`. Its URL deliberately remains under
-the permanent `downloads` tag and interpolates the version into the filename, so each
-release changes only two fields: `version` and `sha256`.
+`pioner92/homebrew-tap` carries `Casks/metalterm.rb`. Users install it directly with
+`brew install --cask pioner92/tap/metalterm`; the fully qualified name connects the tap
+automatically and trusts only this cask. Its URL deliberately remains under the permanent
+`downloads` tag and interpolates the version into the filename, so routine releases change
+only `version` and `sha256`.
 
 The release script discovers the checkout with `brew --repo pioner92/tap` (or accepts
 `--tap DIR`), requires its `main` branch to be clean and current, and updates it only after
@@ -219,8 +221,10 @@ brew fetch --force --retry --cask pioner92/tap/metalterm
 
 The forced fetch is load-bearing: it downloads the published dmg through the cask URL and
 lets Homebrew verify the new SHA-256 instead of trusting that the Ruby file merely looks
-right. The tap commit is `metalterm: VERSION`. A failed push can be resumed without making
-a second commit; any unrelated tap change stops the release.
+right. The release step also removes the legacy `depends_on arch: :arm64` stanza and refuses
+any other architecture restriction: the same cask must expose both slices of the universal
+app. The tap commit is `metalterm: VERSION`. A failed push can be resumed without making a
+second commit; any unrelated tap change stops the release.
 
 ### Publishing an update
 
