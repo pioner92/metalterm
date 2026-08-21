@@ -311,6 +311,15 @@ pub const EDIT: &[Item] = &[
         control: false,
         children: &[],
     },
+    Item {
+        title: "Select All",
+        selector: "selectAll:",
+        key: "a",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
     SEPARATOR,
     Item {
         title: "Find",
@@ -355,6 +364,25 @@ const FIND: &[Item] = &[
         selector: "findPrevious:",
         key: "g",
         shift: true,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    SEPARATOR,
+    Item {
+        title: "Use Selection for Find",
+        selector: "useSelectionForFind:",
+        key: "e",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Jump to Selection",
+        selector: "jumpToSelection:",
+        key: "j",
+        shift: false,
         option: false,
         control: false,
         children: &[],
@@ -612,6 +640,7 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "terminate:" => sel!(terminate:),
         "copy:" => sel!(copy:),
         "paste:" => sel!(paste:),
+        "selectAll:" => sel!(selectAll:),
         "performMiniaturize:" => sel!(performMiniaturize:),
         "toggleMaximizePane:" => sel!(toggleMaximizePane:),
         "performClose:" => sel!(performClose:),
@@ -628,6 +657,8 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "showFind:" => sel!(showFind:),
         "findNext:" => sel!(findNext:),
         "findPrevious:" => sel!(findPrevious:),
+        "useSelectionForFind:" => sel!(useSelectionForFind:),
+        "jumpToSelection:" => sel!(jumpToSelection:),
         "resetFontSize:" => sel!(resetFontSize:),
         "increaseFontSize:" => sel!(increaseFontSize:),
         "decreaseFontSize:" => sel!(decreaseFontSize:),
@@ -937,24 +968,37 @@ mod tests {
     }
 
     /// `Edit ▸ Find ▸`, where Ghostty and every macOS application with a find bar put it.
-    /// All three chords were live and homeless.
+    /// The original three chords were live and homeless; `R9f-03` adds the standard
+    /// Use/Jump Selection pair beside them.
     #[test]
-    fn the_edit_menu_carries_the_three_search_chords() {
+    fn the_edit_menu_carries_the_search_chords() {
         let holder = WINDOW
             .iter()
             .chain(EDIT)
             .find(|entry| entry.title == "Find")
             .expect("no Find submenu");
-        assert!(holder.children.len() == 3, "Find…, Find Next, Find Previous");
+        assert!(
+            holder.children.len() == 6,
+            "Find…, Find Next, Find Previous, separator, Use Selection, Jump to Selection"
+        );
         for (selector, key, shift) in [
             ("showFind:", "f", false),
             ("findNext:", "g", false),
             ("findPrevious:", "g", true),
+            ("useSelectionForFind:", "e", false),
+            ("jumpToSelection:", "j", false),
         ] {
             let entry = item(FIND, selector);
             assert_eq!(entry.key, key, "{selector}");
             assert_eq!(entry.shift, shift, "{selector}: shift");
         }
+    }
+
+    #[test]
+    fn select_all_has_the_standard_edit_menu_home() {
+        let entry = item(EDIT, "selectAll:");
+        assert_eq!(entry.key, "a");
+        assert!(!entry.shift && !entry.option && !entry.control);
     }
 
     /// The chords that were live before `R9f-01` and had no menu home. Ghostty lists

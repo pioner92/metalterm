@@ -43,6 +43,90 @@ fn renderer_with_history(lines: usize) -> Option<Renderer> {
     Some(renderer)
 }
 
+/// `⌘A` names the retained model rather than the viewport: the oldest surviving history
+/// line through the last live row that still contains content (or the cursor).
+#[test]
+fn select_all_covers_history_and_the_occupied_live_screen() {
+    let Some(mut renderer) = renderer_with_history(300) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    assert!(renderer.scroll_drag(8.0, 0.0), "the fixture did not enter history");
+    let offset_before = renderer.view_lines_back();
+    let (first, last) = {
+        let session = renderer.session.as_ref().expect("no session");
+        let range = session.line_range();
+        let live_top = session.line_at_row(0) + session.view_offset() as u64;
+        (
+            range.start,
+            live_top + u64::from(feed_used_rows(session).max(1) - 1),
+        )
+    };
+
+    assert!(renderer.select_all(1.0), "the buffer was not selected");
+    let anchor = renderer.selection_anchor.expect("no select-all anchor");
+    let head = renderer.selection_head.expect("no select-all head");
+    assert_eq!((anchor.line, anchor.col), (first, 0));
+    assert_eq!(
+        (head.line, head.col),
+        (last, renderer.layout.cols.saturating_sub(1))
+    );
+    assert_eq!(
+        renderer.view_lines_back(),
+        offset_before,
+        "select all moved the viewport"
+    );
+    let copied = renderer.selected_text().expect("select all copied nothing");
+    assert!(copied.starts_with("line-"), "history was not at the start: {copied:?}");
+}
+
+/// `⌘J` reveals the closest edge of an off-screen selection and leaves the endpoints
+/// untouched. The glide is advanced here exactly as the frame loop advances it.
+#[test]
+fn scroll_to_selection_reveals_the_band_without_rewriting_it() {
+    let Some(mut renderer) = renderer_with_history(300) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    let first = renderer
+        .session
+        .as_ref()
+        .expect("no session")
+        .line_range()
+        .start;
+    renderer.selection_anchor = Some(point(first, 0));
+    renderer.selection_head = Some(point(first + 1, 8));
+    let endpoints = (renderer.selection_anchor, renderer.selection_head);
+    assert!(renderer.selection_in_view().is_none(), "fixture selection is already visible");
+
+    assert!(renderer.scroll_to_selection(1.0));
+    for frame in 0..180 {
+        if renderer.selection_in_view().is_some() {
+            break;
+        }
+        if renderer.scroll.advance(1.0 / 60.0) {
+            renderer.apply_scroll(1.0 + f64::from(frame) / 60.0);
+        }
+    }
+    assert!(renderer.selection_in_view().is_some(), "selection never entered the viewport");
+    assert_eq!((renderer.selection_anchor, renderer.selection_head), endpoints);
+}
+
+/// `⌘E` replaces the query, opens the real Find surface and keeps the selected text.
+#[test]
+fn search_selection_seeds_and_opens_find() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    let chosen = row_text(&renderer, 1);
+    assert!(renderer.select_line((0, 1), 0.0));
+    assert!(renderer.search_selection(1.0));
+    assert_eq!(renderer.overlay_kind(), overlay::Kind::Find);
+    assert_eq!(renderer.find_panel().query(), chosen);
+    assert_eq!(renderer.selected_text().as_deref(), Some(chosen.as_str()));
+}
+
 /// What the row currently reads, so an assertion can name the text rather than a
 /// coordinate — the coordinate is exactly the thing under test.
 fn row_text(renderer: &Renderer, row: u16) -> String {

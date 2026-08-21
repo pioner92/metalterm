@@ -245,6 +245,24 @@ impl Renderer {
         self.pacer.note_activity(now);
     }
 
+    /// Opens Find with the first selected terminal line as its query (`⌘E`). Nothing
+    /// selected — or a selection whose first line is empty — is a no-op rather than an
+    /// empty find panel that displaced whatever query the user already had.
+    pub fn search_selection(&mut self, now: f64) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        if !self.overlay.find.replace_query(&text) {
+            return false;
+        }
+        if self.overlay.kind() != overlay::Kind::Find {
+            self.overlay.toggle(overlay::Kind::Find);
+        }
+        self.apply_find(overlay::find::FindAction::Requery, now);
+        self.pacer.note_activity(now);
+        true
+    }
+
     /// Delivers a key to the open panel.
     ///
     /// [`KeyOutcome::PassThrough`] means the panel did not handle it and has closed:

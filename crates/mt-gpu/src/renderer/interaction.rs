@@ -520,6 +520,77 @@ impl Renderer {
         Some(text)
     }
 
+    /// Selects the terminal's whole retained buffer: scrollback first, then every live
+    /// row that still contains content (or the cursor row when the screen is empty).
+    ///
+    /// The end is the content extent rather than the grid's last row. A 60-row window
+    /// with a prompt on row 3 must not put 56 empty lines on the clipboard merely because
+    /// the window is tall. The start is `line_range().start`, so history that has fallen
+    /// past the configured scrollback limit is not named by an immortal anchor.
+    pub fn select_all(&mut self, now: f64) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let range = session.line_range();
+        let Some(last_available) = range.end.checked_sub(1) else {
+            return false;
+        };
+        // `line_at_row(0)` includes the current view offset. Add it back to recover live
+        // row zero no matter where the user is looking, then stop at the cached content
+        // extent used by the feed anchor and reflow code.
+        let live_top = session.line_at_row(0) + session.view_offset() as u64;
+        let content_rows = feed_used_rows(session).max(1);
+        let last = live_top
+            .saturating_add(u64::from(content_rows - 1))
+            .min(last_available);
+        if last < range.start {
+            return false;
+        }
+
+        self.selection_grain = SelectionGrain::Cell;
+        self.selection_anchor_span = (0, 0);
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(SelectionPoint {
+            line: range.start,
+            col: 0,
+        });
+        self.selection_head = Some(SelectionPoint {
+            line: last,
+            col: self.layout.cols.saturating_sub(1),
+        });
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Brings an existing selection back into view without changing either endpoint.
+    ///
+    /// If the band is already partly visible there is nothing to move. Otherwise the
+    /// nearest edge is revealed: the newest selected line when the band is above the
+    /// viewport, the oldest when it is below. That avoids jumping across a tall selection
+    /// to its far end.
+    pub fn scroll_to_selection(&mut self, now: f64) -> bool {
+        let (anchor, head) = match (self.selection_anchor, self.selection_head) {
+            (Some(anchor), Some(head)) => (anchor, head),
+            _ => return false,
+        };
+        if self.selection_in_view().is_some() {
+            return true;
+        }
+        let (start, end) = if anchor.key() <= head.key() {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        let target = if end.line < self.viewport_top_line() {
+            end.line
+        } else {
+            start.line
+        };
+        self.reveal_line(target, now);
+        true
+    }
+
     /// How far past the top or bottom of the grid a point sits, in **points**.
     ///
     /// Negative above the first row, positive below the last, zero anywhere inside — and

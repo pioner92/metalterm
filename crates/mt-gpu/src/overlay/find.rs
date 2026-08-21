@@ -267,6 +267,24 @@ impl FindUi {
         (self.query.len() != before).then_some(FindAction::Requery)
     }
 
+    /// Replaces the field with a terminal selection (`⌘E`). Like a paste, the find field
+    /// is one line and bounded: selecting several terminal rows searches the first one,
+    /// and control characters never enter the query model.
+    pub(crate) fn replace_query(&mut self, text: &str) -> bool {
+        let text = text.split(['\n', '\r']).next().unwrap_or_default();
+        let mut query = String::new();
+        query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(QUERY_CAP),
+        );
+        if query.is_empty() {
+            return false;
+        }
+        self.query = query;
+        true
+    }
+
     fn toggle(&mut self, switch: Switch) {
         match switch {
             Switch::Case => self.options.case = !self.options.case,

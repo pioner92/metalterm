@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSWindow, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTabbingMode,
+    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
@@ -92,6 +92,36 @@ fn install_pane(
     view
 }
 
+/// A key event delivered only to this process. `performKeyEquivalent:` is the shipped
+/// route for `⌘1`…`⌘9`; nothing is posted to the window server.
+fn send_command_digit(window: &NSWindow, digit: &str, key_code: u16) -> bool {
+    let text = NSString::from_str(digit);
+    let Some(event) =
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            NSEventModifierFlags::Command,
+            0.0,
+            window.windowNumber(),
+            None,
+            &text,
+            &text,
+            false,
+            key_code,
+        )
+    else {
+        return false;
+    };
+    window.performKeyEquivalent(&event)
+}
+
+fn is_selected(group_window: &NSWindow, expected: &NSWindow) -> bool {
+    group_window
+        .tabGroup()
+        .and_then(|group| group.selectedWindow())
+        .is_some_and(|selected| std::ptr::eq(&*selected, expected))
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -118,6 +148,23 @@ fn main() {
             problems.push(format!("{what}: {detail}"));
         }
     };
+
+    // R9f-11: the arithmetic and claim were unit-tested, but no test had ever put two
+    // windows in a group, pressed the chord and read AppKit's selected window.
+    one.makeKeyAndOrderFront(None);
+    pump(0.2);
+    expect(
+        "the first tab is selected before the chord",
+        is_selected(&one, &one),
+        format!("selectedWindow is first: {}", is_selected(&one, &one)),
+    );
+    let claimed = send_command_digit(&one, "2", 19);
+    pump(0.2);
+    expect(
+        "⌘2 selects the second tab",
+        claimed && is_selected(&one, &two),
+        format!("claimed={claimed}, second selected={}", is_selected(&one, &two)),
+    );
 
     // 1. The folder reaches the tab. Both windows, because only the *key* pane writes a
     //    title and a tab that lost focus keeps the last one it set.

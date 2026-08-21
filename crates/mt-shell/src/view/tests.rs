@@ -40,7 +40,7 @@ fn the_chords_that_act_on_one_pane_are_all_claimed_as_pane_chords() {
     assert!(claims_pane_chord(vk::UP, cmd, "", true, false));
     assert!(claims_pane_chord(vk::DOWN, cmd, "", true, false));
     assert!(claims_pane_chord(vk::RETURN, cmd, "", true, false));
-    for c in ["c", "v", "f", "k", "d", "[", "]"] {
+    for c in ["a", "c", "e", "f", "j", "k", "v", "d", "[", "]"] {
         assert!(claims_pane_chord(0, cmd, c, true, false), "⌘{c} is a pane chord");
     }
     let shift = Modifiers { shift: true, ..cmd };

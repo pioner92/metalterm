@@ -777,7 +777,10 @@ pub(super) fn claims_pane_chord(
     // Unshifted only. `⌘⇧F` was claimed here too and then matched nothing in `on_key`, so
     // it fell through to the legacy search field — a second input surface reachable by a
     // chord nothing documented.
-    !mods.shift && chars.eq_ignore_ascii_case("f")
+    !mods.shift
+        && ["a", "e", "f", "j"]
+            .iter()
+            .any(|chord| chars.eq_ignore_ascii_case(chord))
         || chars.eq_ignore_ascii_case("c")
         || chars.eq_ignore_ascii_case("v")
         // No `⌘T`: this claim is what returns `handled` to AppKit, so keeping it after

@@ -317,6 +317,24 @@ impl TerminalView {
             return;
         }
 
+        // The three selection actions macOS terminal users arrive with. They act on the
+        // terminal buffer, so the open overlay above gets first refusal; otherwise ⌘A in
+        // the find field would unexpectedly select the session behind it.
+        if mods.command && !mods.control && !mods.option && !mods.shift {
+            if chars.eq_ignore_ascii_case("a") {
+                self.select_all_buffer();
+                return;
+            }
+            if chars.eq_ignore_ascii_case("j") {
+                self.scroll_to_selection();
+                return;
+            }
+            if chars.eq_ignore_ascii_case("e") {
+                self.search_selection();
+                return;
+            }
+        }
+
         // ⌘G / ⇧⌘G walk the matches. Handled before the palette check below so the
         // shifted form is not read as a plain ⌘G with a stray modifier.
         if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("g") {
@@ -539,6 +557,31 @@ impl TerminalView {
         let accepted = renderer.send_input(&bytes, now, text_deletion);
         if input_loss_is_audible(accepted, renderer.child_exited()) {
             objc2_app_kit::NSBeep();
+        }
+    }
+
+    pub(super) fn select_all_buffer(&self) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .select_all(current_time());
+    }
+
+    pub(super) fn scroll_to_selection(&self) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .scroll_to_selection(current_time());
+    }
+
+    pub(super) fn search_selection(&self) {
+        let opened = self
+            .ivars()
+            .renderer
+            .borrow_mut()
+            .search_selection(current_time());
+        if opened {
+            self.sync_mouse_moved_events();
         }
     }
 

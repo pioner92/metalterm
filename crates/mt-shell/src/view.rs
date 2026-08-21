@@ -1315,6 +1315,13 @@ define_class!(
             });
         }
 
+        /// `Edit ▸ Select All` — every retained scrollback row and the occupied live
+        /// screen, the same action as `⌘A` in `keyDown:`.
+        #[unsafe(method(selectAll:))]
+        fn menu_select_all(&self, _sender: Option<&AnyObject>) {
+            guard("selectAll:", || self.select_all_buffer());
+        }
+
         /// A constant, and that is the design rather than a shortcut (#59): there is no
         /// borrow to fail and nothing to catch, so `guard` would wrap an answer that
         /// cannot go wrong — and `NSDragOperation` has no `Default` for it to return.
@@ -1504,6 +1511,18 @@ define_class!(
         #[unsafe(method(findPrevious:))]
         fn menu_find_previous(&self, _sender: Option<&AnyObject>) {
             guard("findPrevious:", || self.step_match(-1));
+        }
+
+        /// Standard macOS Find-menu names for Ghostty's `search_selection` (`⌘E`) and
+        /// `scroll_to_selection` (`⌘J`). The menu and the direct chords share the calls.
+        #[unsafe(method(useSelectionForFind:))]
+        fn menu_use_selection_for_find(&self, _sender: Option<&AnyObject>) {
+            guard("useSelectionForFind:", || self.search_selection());
+        }
+
+        #[unsafe(method(jumpToSelection:))]
+        fn menu_jump_to_selection(&self, _sender: Option<&AnyObject>) {
+            guard("jumpToSelection:", || self.scroll_to_selection());
         }
 
         #[unsafe(method(increaseFontSize:))]

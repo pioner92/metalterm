@@ -28,7 +28,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSPasteboardTypeFileURL,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPasteboardTypeFileURL, NSSplitView,
     NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
@@ -71,10 +72,85 @@ fn panes_accepting_files(window: &NSWindow) -> usize {
         .count()
 }
 
+fn divider_position(split: &NSSplitView) -> Option<f64> {
+    let subviews = split.subviews();
+    let first = subviews.iter().next()?.frame();
+    Some(first.origin.x + first.size.width)
+}
+
+fn menu_item_for_chord(
+    menu: &NSMenu,
+    chars: &str,
+    flags: NSEventModifierFlags,
+) -> Option<Retained<NSMenuItem>> {
+    for item in menu.itemArray().iter() {
+        if let Some(submenu) = item.submenu()
+            && let Some(found) = menu_item_for_chord(&submenu, chars, flags)
+        {
+            return Some(found);
+        }
+        if item.keyEquivalent().to_string() == chars
+            && item.keyEquivalentModifierMask() == flags
+        {
+            return Some(item.retain());
+        }
+    }
+    None
+}
+
+/// Sends a menu-owned chord through the real main menu. Divider chords deliberately are
+/// not claimed by `TerminalView`; the menu key equivalent is their live path.
+///
+/// `Prohibited` keeps this fixture invisible, but also means NSApp has no key window from
+/// which to begin an untargeted menu action. Point the actual item at this window's actual
+/// first responder for the duration of `performKeyEquivalent:`. The event still has to
+/// resolve the shipped item and the item still sends its shipped selector; only AppKit's
+/// unavailable key-window lookup is supplied explicitly.
+fn send_menu_chord(
+    app: &NSApplication,
+    window: &NSWindow,
+    chars: &str,
+    key_code: u16,
+    flags: NSEventModifierFlags,
+) -> bool {
+    let text = NSString::from_str(chars);
+    let Some(event) =
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            window.windowNumber(),
+            None,
+            &text,
+            &text,
+            false,
+            key_code,
+        )
+    else {
+        return false;
+    };
+    let Some(menu) = app.mainMenu() else {
+        return false;
+    };
+    let Some(item) = menu_item_for_chord(&menu, chars, flags) else {
+        return false;
+    };
+    let Some(responder) = window.firstResponder() else {
+        return false;
+    };
+    let previous = unsafe { item.target() };
+    unsafe { item.setTarget(Some(&*responder)) };
+    let claimed = menu.performKeyEquivalent(&event);
+    unsafe { item.setTarget(previous.as_deref()) };
+    claimed
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    mt_shell::menu::install(mtm, &app);
     let ctx = GpuContext::new(DRAWABLE_FORMAT).expect("no Metal device");
 
     let size = NSSize::new(900.0, 600.0);
@@ -138,6 +214,31 @@ fn main() {
         "the first split produced two panes",
         panes(&window).len() == 2,
         format!("{} panes (want 2)", panes(&window).len()),
+    );
+
+    // R9f-11: the real split, the real menu-owned chords, and AppKit's actual divider.
+    // Unit tests previously stopped at `divider_move`/`equalize_moves` arithmetic.
+    let split = window
+        .contentView()
+        .and_then(|content| content.downcast::<NSSplitView>().ok())
+        .expect("the first split did not install an NSSplitView");
+    let before_resize = divider_position(&split).expect("the split has no divider");
+    let both = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
+    let resized = send_menu_chord(&app, &window, "\u{f703}", 124, both);
+    pump(0.3);
+    let after_resize = divider_position(&split).expect("the resized split lost its divider");
+    expect(
+        "⌃⌘→ moves the real divider by ten points",
+        resized && (after_resize - before_resize - 10.0).abs() < 0.5,
+        format!("claimed={resized}, {before_resize:.1} → {after_resize:.1}"),
+    );
+    let equalized = send_menu_chord(&app, &window, "=", 24, both);
+    pump(0.3);
+    let after_equalize = divider_position(&split).expect("the equalized split lost its divider");
+    expect(
+        "⌃⌘= puts the real divider back on the even share",
+        equalized && (after_equalize - before_resize).abs() < 0.5,
+        format!("claimed={equalized}, {after_equalize:.1} vs even {before_resize:.1}"),
     );
 
     // ⌘D #2 — a split nested inside a parent that is *already* in the window, so the two
