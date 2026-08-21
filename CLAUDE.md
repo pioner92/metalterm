@@ -43,6 +43,35 @@ and the audit process reads those comments as evidence.
 What the global rule still forbids holds everywhere: a comment that restates what the code
 already says. Length is earned by rationale, never by narration.
 
+# File size
+
+Rust source files in `crates/` and `xtask/` should stay under **900 lines of non-test code**
+(warn) and must not exceed **1,800 lines of non-test code** (hard cap) — `#[cfg(test)]`
+sub-modules are excluded from the count and get their own 1,500-line budget per topic file.
+This is this repo's own convention, not a Rust or clippy default: there is no `rustfmt.toml`
+or `clippy.toml` at the root, and clippy's `too_many_lines` lints functions, not files. The
+cap exists so an agent session can load and edit one file's worth of a change instead of a
+multi-thousand-line file with the change buried in it. The numbers were revised from an
+initial 600/1,200 once Stage 1 of `docs/superpowers/plans/2026-08-21-file-size-split.md`
+landed and showed what a post-split file actually looks like: with tests already extracted
+into sibling files, most legitimate implementation files still sit 700–1,800 lines, so 600
+was warning on nearly everything and 1,200 was failing files with no more test weight left
+to shed.
+
+`crates/mt-gpu/src/renderer.rs` is a **documented exception**, not a violation to chase down:
+even after every method of `impl Renderer` is relocated, ~1,600 lines remain from the
+`Renderer` struct's own fields plus the free functions and constants that precede the impl
+block — a floor no amount of *moving* methods can cross without restructuring what the type
+itself holds, which is a materially bigger change than this convention asks for. Getting it
+under the cap for real is future work, not a rule to bend today.
+
+See `docs/superpowers/plans/2026-08-21-file-size-split.md` for the audited candidate list,
+the split-tests-first / split-impl-second staging, and the per-file status.
+
+Not enforced by a gate yet — that plan proposes landing it as a `Step` in `xtask/src/gate.rs`
+that fails only on regressions and new files, silent on today's existing files until each
+clears its own split.
+
 # Release notes
 
 Every task that changes tracked files must evaluate whether the change belongs in the next
