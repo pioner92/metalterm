@@ -175,13 +175,17 @@ impl Renderer {
         // §5's `Smear`, `Phosphor` and `Beam` put extra instances behind the caret. They
         // are drawn first so the caret itself reads over its own trail, and each is the
         // same 32-byte inline quad — at most eight of them, which is why this stayed a
-        // loop rather than becoming a buffer.
+        // loop rather than becoming a buffer. The shared caret can live on either the
+        // grid or the dock, but neither surface owns the status bar below it: restore
+        // that surface's clip before drawing the body and every ghost.
         if let Some(quad) = self.cursor_quad() {
+            enc.setScissorRect(caret_scissor(&self.layout, self.dock_is_input()));
             let mut ghosts = [CursorQuad::default(); CURSOR_GHOST_MAX];
             for ghost in self.cursor_ghosts(quad, &mut ghosts) {
                 draw_calls += self.text.encode_cursor(&enc, *ghost, uniforms.viewport);
             }
             draw_calls += self.text.encode_cursor(&enc, quad, uniforms.viewport);
+            enc.setScissorRect(full_scissor(&self.layout));
         }
 
         // Last, and only while a panel is up: `⌘⇧P` and `⌘,` cover the session rather than

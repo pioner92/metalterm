@@ -91,6 +91,20 @@ fn feed_scissor(layout: &GridLayout) -> MTLScissorRect {
     vertical_scissor(layout.viewport, top, bottom)
 }
 
+/// The shared caret moves between two surfaces, and neither may paint into the status
+/// bar. Grid text already uses `feed_scissor`; giving its caret the full drawable made
+/// vertical cursor motion visible below the prompt row during resize and scroll
+/// animation. The dock owns a separate band, so its caret is clipped to that band
+/// instead.
+fn caret_scissor(layout: &GridLayout, dock_is_input: bool) -> MTLScissorRect {
+    if dock_is_input {
+        let (top, height) = layout.card_band();
+        vertical_scissor(layout.viewport, top, top + height)
+    } else {
+        feed_scissor(layout)
+    }
+}
+
 fn full_scissor(layout: &GridLayout) -> MTLScissorRect {
     vertical_scissor(layout.viewport, 0.0, layout.viewport[1])
 }

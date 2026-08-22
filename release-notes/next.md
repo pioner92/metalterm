@@ -6,3 +6,5 @@
 ## Changed
 
 ## Fixed
+
+- Kept the prompt and animated cursor above the status bar during resize and scroll motion.

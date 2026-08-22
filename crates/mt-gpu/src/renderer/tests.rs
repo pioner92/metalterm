@@ -502,6 +502,51 @@ fn feed_scissor_rounds_inward_and_never_reaches_chrome() {
 }
 
 #[test]
+fn the_grid_caret_stops_at_the_same_edge_as_the_prompt() {
+    let a =
+        mt_atlas::Atlas::new(mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"));
+    let layout = GridLayout::new(&a, 1200.0, 700.0);
+    let prompt = feed_scissor(&layout);
+    let caret = caret_scissor(&layout, false);
+
+    assert_eq!(
+        caret.x, prompt.x,
+        "grid text and its caret must share one clip"
+    );
+    assert_eq!(
+        caret.y, prompt.y,
+        "grid text and its caret must share one clip"
+    );
+    assert_eq!(
+        caret.width, prompt.width,
+        "grid text and its caret must share one clip"
+    );
+    assert_eq!(
+        caret.height, prompt.height,
+        "grid text and its caret must share one clip"
+    );
+    let (status_top, _) = layout.status_bar_band();
+    assert!(
+        caret.y + caret.height <= status_top as usize,
+        "the caret clip reaches into the status bar"
+    );
+}
+
+#[test]
+fn the_dock_caret_cannot_cross_the_status_bar() {
+    let a =
+        mt_atlas::Atlas::new(mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"));
+    let layout = GridLayout::new(&a, 1200.0, 700.0);
+    let caret = caret_scissor(&layout, true);
+    let (card_top, card_height) = layout.card_band();
+    let (status_top, _) = layout.status_bar_band();
+
+    assert_eq!(caret.y, card_top as usize);
+    assert_eq!(caret.y + caret.height, status_top as usize);
+    assert_eq!(caret.height, card_height as usize);
+}
+
+#[test]
 fn an_idle_poll_does_not_erase_a_sparse_new_line_event() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
