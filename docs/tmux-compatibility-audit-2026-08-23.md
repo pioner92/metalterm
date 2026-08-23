@@ -5,6 +5,9 @@ Target: Metalterm at the current worktree, tmux 3.7c from Homebrew on macOS
 Scope: Metalterm as the terminal *outside* tmux. tmux's emulation of the terminal
 presented to programs inside panes is a separate layer.
 
+Remediation update: 2026-08-23, Metalterm feature commit `f0f5fef`, merged into
+`master` as `c5baa33`.
+
 ## Verdict
 
 Metalterm is compatible with ordinary local tmux use, but it is not yet fully compatible.
@@ -17,9 +20,26 @@ Metalterm is compatible with ordinary local tmux use, but it is not yet fully co
   cell/window-size queries. Metalterm has implementations for these. The unsupported private
   mode `?7727` is explicitly designed by tmux to be safe to ignore.
 - The local `xterm-metalterm` entry resolves and its contract tests pass.
-- Full compatibility is blocked by remote terminfo availability, capability negotiation for
-  features Metalterm already has, one end-to-end cursor-colour gap, and several optional tmux
-  features Metalterm does not implement.
+- The cheap capability-negotiation and cursor-colour gaps found by this audit are closed.
+  Full compatibility is still blocked by remote terminfo availability, the absence of a real
+  tmux regression fixture, incomplete extended-key support, and optional tmux features
+  Metalterm does not implement.
+
+## Remediation update
+
+The following findings are closed and must not be reopened without a failing regression test:
+
+- `Hls` and `Swd` are declared in `metalterm.terminfo`, so tmux can forward pane hyperlinks and
+  working-directory updates through the OSC 8 and OSC 7 implementations Metalterm already had.
+- `Cs` and `Cr` are declared with the exact tmux 3.7c expansions. OSC 12 cursor colours now flow
+  through `Session`, wake an idle renderer, and affect the active grid cursor; OSC 112 restores
+  the theme-owned cursor colour. Parked and input-dock cursors retain their own theme roles.
+- The terminfo contract test expands `Cs`, `Cr`, `Hls`, and `Swd` with `tput` and compares the
+  exact emitted bytes. Core tests cover default/query/reset semantics and a colour-only session
+  update, while the GPU suite asserts that OSC 12 reaches the rendered grid cursor.
+
+The remaining remediation work is intentionally retained below: remote terminfo policy, a real
+tmux PTY/attached-client fixture, complete extended-key negotiation, and optional protocol work.
 
 ## Measurements
 
@@ -66,6 +86,13 @@ cargo test -p mt-core --test pty_corpus     9 passed, 1 ignored
 cargo test -p mt-shell --lib keys           58 passed
 ```
 
+Post-remediation validation on the merged `master` passed:
+
+```text
+cargo test -p mt-core        711 passed, 11 ignored
+cargo test -p mt-gpu --lib   601 passed, 10 ignored
+```
+
 The corpus still uses GNU screen as a stand-in and does not contain a tmux recording, so these
 green tests do not close the tmux integration gap by themselves.
 
@@ -102,11 +129,11 @@ capabilities come from the pinned 3.7c
 | Clipboard read | OSC 52 `?`, tmux `get-clipboard=request|both` | Deliberately absent | Metalterm refuses reads as an exfiltration risk. tmux 3.7c supports requesting the outside clipboard, so those two option values cannot work. The default `buffer` mode does not require an outside read. |
 | Title | `tsl`, `fsl`, OSC 0/1/2 | Full | Negotiated and implemented. |
 | Cursor style | `Ss`, `Se`, DECSCUSR | Full | Negotiated and wired through model and renderer. |
-| Cursor colour | `Cs`, `Cr`, OSC 12/112 | Partial | `xterm*` makes tmux synthesize `ccolour` even though Metalterm cancels `Cs`/`Cr`. The core stores and answers OSC 12, but the renderer still chooses only theme accent/parked colour, so a pane-requested cursor colour is not drawn. |
+| Cursor colour | `Cs`, `Cr`, OSC 12/112 | Full | The terminfo declares the exact tmux expansions. The model stores, resets, and answers OSC 12/112; `Session` treats a colour-only change as visible, and the active grid cursor renders the requested colour. Parked and input-dock cursors remain theme-owned. |
 | Synchronized output | `Sync`, mode 2026 | Full | Direct terminfo capability; real tmux used it. Model state and renderer gate are present. |
 | Text decoration | `smxx`, `Smol`, `Smulx`, `Setulc`, `Setulc1`, SGR 59 | Full | Strike, overline, underline style, and underline colour are declared and rendered. |
-| Hyperlinks | `Hls`, OSC 8 | Implemented, not exposed to tmux | Metalterm stores, renders, and hit-tests OSC 8 links, but the terminfo has no `Hls` and tmux does not infer `hyperlinks` for an unknown XTVERSION name. tmux therefore does not emit pane hyperlinks to the outer terminal. |
-| Working directory | `Swd`, OSC 7 | Implemented, not exposed to tmux | Metalterm consumes OSC 7, but the terminfo has no `Swd`; tmux's `tty_set_path` consequently emits nothing. |
+| Hyperlinks | `Hls`, OSC 8 | Full | `Hls` is declared with tmux's exact expansion; Metalterm stores, renders, and hit-tests the resulting OSC 8 links. |
+| Working directory | `Swd`, OSC 7 | Full | `Swd` is declared with tmux's exact prefix, allowing `tty_set_path` to reach Metalterm's OSC 7 consumer. |
 | Extended keys | `Eneks=CSI >4;2m`, `Dseks=CSI >4m` | Partial, not exposed to tmux | Metalterm parses `modifyOtherKeys` and encodes many Ctrl combinations, but `fullkbd` is not a capability tmux 3.7c reads and `Eneks`/`Dseks` are absent. The current mode-2 encoder also intentionally leaves named editing keys and several modifier cases on legacy encodings, so advertising `extkeys` now would overstate coverage. |
 | Application Escape | mode 7727 | Safe fallback | tmux enables it on every VT100-like client. Metalterm ignores it, like several mainstream terminals; tmux falls back to `escape-time`. This is latency/ambiguity, not drawing corruption. |
 | Left/right margins | `Enmg`, `Dsmg`, `Clmg`, `Cmg` / DECSLRM | Absent | tmux falls back to wider redraws. Correctness should survive; pane-local scrolling and redraw efficiency are worse. |
@@ -126,11 +153,10 @@ clipboard, ccolour, cstyle, focus, title
 ```
 
 `COLORTERM=truecolor` adds `RGB`, and the VT100-like rule adds `bpaste`, `focus`, and `title`.
-This explains the measured list exactly. It also explains both classes of mismatch:
-
-1. tmux does not learn about implemented `hyperlinks`, `osc7`, or the partial extended-key path.
-2. tmux *does* force `ccolour` from the `xterm*` name even though the terminfo explicitly cancels
-   it, exposing the renderer gap.
+This explains the original measured list exactly. The remediation does not depend on tmux
+recognizing the `Metalterm` XTVERSION name: direct `Hls`, `Swd`, `Cs`, and `Cr` terminfo
+capabilities now expose hyperlinks, OSC 7, and cursor colour explicitly. Extended keys remain
+partial and intentionally unadvertised until their full input contract is implemented.
 
 ## Remediation order
 
@@ -148,16 +174,11 @@ This explains the measured list exactly. It also explains both classes of mismat
      user configuration.
    Merely installing `~/.terminfo` locally cannot solve the remote case.
 
-### P1 — close false-negative and false-positive negotiation
+### P1 — finish extended-key negotiation
 
-1. Add `Hls` and `Swd` to `metalterm.terminfo`, with expansion tests tied to the existing OSC 8
-   and OSC 7 end-to-end tests.
-2. Complete xterm `modifyOtherKeys` mode 2 for the key matrix tmux recognizes, add a real
+1. Complete xterm `modifyOtherKeys` mode 2 for the key matrix tmux recognizes, add a real
    Metalterm -> tmux -> pane round-trip test, then declare `Eneks` and `Dseks`. Do not advertise
    `extkeys` before the encoder and AppKit input routes satisfy that test.
-3. Wire `TermState::cursor_colour` through `Session` to the grid cursor renderer, add a rendered
-   assertion, then stop cancelling `Cs`/`Cr`. tmux already assumes them because of `xterm*`, so
-   this fixes an existing false positive rather than adding a new feature.
 
 ### P2 — optional full-feature parity
 
@@ -170,8 +191,9 @@ This explains the measured list exactly. It also explains both classes of mismat
 
 ## Immediate user workaround
 
-On a machine where `xterm-metalterm` is installed, tmux can be told about the two fully
-implemented but hidden features without waiting for a Metalterm release:
+Current Metalterm builds expose hyperlinks and OSC 7 directly through terminfo and do not need a
+`terminal-features` override. For an older build whose entry lacks `Hls` and `Swd`, the temporary
+workaround remains:
 
 ```tmux
 set -as terminal-features ',xterm-metalterm:hyperlinks:osc7'
@@ -190,4 +212,3 @@ mode-2 key matrix is not implemented. On a remote host without the custom entry,
 - [tmux 3.7c option defaults](https://github.com/tmux/tmux/blob/3.7c/options-table.c)
 - [tmux modifier-key documentation](https://github.com/tmux/tmux/wiki/Modifier-Keys)
 - [tmux clipboard documentation](https://github.com/tmux/tmux/wiki/Clipboard)
-
