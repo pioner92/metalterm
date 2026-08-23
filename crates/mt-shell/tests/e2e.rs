@@ -127,7 +127,7 @@ impl Report {
 
         let outcome = body();
         // AppKit defers teardown, and a window closing can raise a callback of its own.
-        pump(0.3);
+        pump(common::TEARDOWN_PUMP);
 
         let raised = guard_failures() - before;
         let failures = drain_guard_failures();
@@ -690,7 +690,7 @@ fn menu_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) 
                         .tryToPerform_with(entry.action, Some(&*fixture.pane))
                 },
             };
-            pump(0.3);
+            pump(ACTION_PUMP);
             for window in app.windows().iter() {
                 if window.isVisible() {
                     window.close();
@@ -740,7 +740,7 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
         report.run(&scenario, || {
             let fixture = Fixture::new(mtm, ctx, "chord-sweep");
             let sent = send_chord(mtm, &fixture, &entry.key, entry.mask);
-            pump(0.3);
+            pump(ACTION_PUMP);
             for window in app.windows().iter() {
                 if window.isVisible() {
                     window.close();
@@ -760,7 +760,7 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
             let _: () = unsafe {
                 objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()]
             };
-            pump(0.3);
+            pump(ACTION_PUMP);
             let panes = fixture.panes();
             let target = panes
                 .last()
@@ -768,7 +768,7 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
                 .unwrap_or_else(|| fixture.pane.clone());
             fixture.window.makeFirstResponder(Some(&*target));
             let sent = send_chord(mtm, &fixture, chord.chars, mask);
-            pump(0.3);
+            pump(ACTION_PUMP);
             fixture.close();
             sent.map(|claimed| format!("delivered to the right-hand pane, {claimed}"))
         });
@@ -933,6 +933,16 @@ fn visible_windows(app: &NSApplication) -> usize {
 }
 
 // ---------------------------------------------------------------- resize probes
+
+/// How long the menu and chord sweeps let the run loop turn after delivering an action.
+///
+/// What the sweeps assert is that delivering the action raises nothing and reaches a
+/// target; the effect itself — a split made, a window opened — is not read back, so there
+/// is no condition to wait on and the pump only has to outlast the deferred work the
+/// action queues. 150 ms is nine display-link ticks at 60 Hz. It was 300 ms, and at
+/// eighty-four sweep scenarios the difference is 13 s of a run; the guard-failure counts
+/// were identical at both over repeated runs.
+const ACTION_PUMP: f64 = 0.15;
 
 /// Run AppKit while waiting for a model/layer condition. Sleeping the main thread would
 /// stop the display link, the PTY pump and the layout callbacks that make it become true.
@@ -2008,6 +2018,21 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
 // ---------------------------------------------------------------- main
 
 fn main() {
+    // `cargo nextest` asks every test binary for `--list --format terse` before running it
+    // and expects libtest's `<name>: test` lines back; without this the probe ran the whole
+    // suite and nextest refused the binary. The suite is one test to it, so it answers with
+    // one line — and with **nothing** when the probe carries `--ignored`, because that is
+    // the second probe nextest makes to learn which tests are `#[ignore]`d, and a suite that
+    // answers both is filed as ignored and silently skipped. `cargo test` never passes
+    // `--list` and is unaffected, and the filter arguments nextest passes afterwards
+    // (`--exact`, `--nocapture`) were always ignored.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("e2e: test");
+        }
+        return;
+    }
     let mtm = MainThreadMarker::new().expect("main thread");
     install_panic_recorder();
     let app = NSApplication::sharedApplication(mtm);

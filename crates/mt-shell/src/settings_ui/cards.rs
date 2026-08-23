@@ -9,31 +9,62 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSBezierPath, NSEvent, NSGraphicsContext, NSImage, NSView};
+use objc2_app_kit::{NSBezierPath, NSEvent, NSFont, NSGraphicsContext, NSImage, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
 use mt_core::THEMES;
 use mt_core::settings::{Field, Value};
 
 use super::palette::{Palette, fonts};
-use super::{CARD_GAP, CARD_W, draw_text, read, sc, write};
+use super::{CARD_GAP, CARD_W, read, sc, write};
 use crate::view::guard;
 
-/// Card padding — same 10pt on all four sides, top/bottom/left/right alike.
-const CARD_PAD: f64 = 10.0;
-/// Gap between the name and the swatch row, and between the swatches and the note.
-const CARD_ROW_GAP: f64 = 8.0;
-const CARD_SWATCH: f64 = 10.0;
-/// Content height, derived from the exact spacing `draw()` uses below — name
-/// (`fonts::LABEL_PT`) + gap + swatch row + gap + note (`fonts::SUBLABEL_PT`), padded
-/// equally top and bottom.
-const CARD_H: f64 = CARD_PAD
-    + fonts::LABEL_PT
-    + CARD_ROW_GAP
-    + CARD_SWATCH
-    + CARD_ROW_GAP
-    + fonts::SUBLABEL_PT
-    + CARD_PAD;
+/// Card padding: 8 pt top and bottom, 9 pt left and right.
+const CARD_PAD_Y: f64 = 8.0;
+const CARD_PAD_X: f64 = 9.0;
+/// Gap between the name row and the note under it.
+const CARD_ROW_GAP: f64 = 5.0;
+/// Content height: name row + gap + note, padded top and bottom. **Two rows, not three.**
+/// The swatch used to be a row of its own between them; the design moved it onto the name
+/// row, flush right, which is what takes the card from three lines to two and lets
+/// thirty-five of them fit a window.
+const CARD_H: f64 = CARD_PAD_Y + fonts::LABEL_PT + CARD_ROW_GAP + fonts::SUBLABEL_PT + CARD_PAD_Y;
+
+/// The material swatch: one small chip of the real surface, flush right on the name row.
+const SWATCH_W: f64 = 38.0;
+const SWATCH_H: f64 = 14.0;
+/// A flat palette's five colour chips, and the gap between them.
+const CHIP_W: f64 = 8.0;
+const CHIP_H: f64 = 12.0;
+const CHIP_GAP: f64 = 2.0;
+
+/// The segmented control above the grid: a track with two pills in it.
+const TAB_PAD: f64 = 3.0;
+const TAB_PILL_H: f64 = 22.0;
+const TAB_PILL_PAD_X: f64 = 12.0;
+const TAB_H: f64 = TAB_PILL_H + 2.0 * TAB_PAD;
+/// Breathing room around the grid, on every side.
+///
+/// `NSBezierPath` strokes **centred on the path**, so half of a card's border falls
+/// outside its own rect. At the view's left edge that half is outside the view, and the
+/// selected card — the only one drawn at 1.5 pt, in the accent — came out with its left
+/// border sliced down the middle while every other card looked fine. Two points clears it
+/// at any line width this draws and at any UI scale.
+const GRID_INSET: f64 = 2.0;
+/// Space between the control and the first row of cards, and — by way of
+/// [`CARDS_HEAD_H`] — between the `THEMES` heading and the control. The two are one
+/// number so the strip sits evenly between them. 12 pt is the design's own
+/// `flex-direction:column;gap:12px` around the heading block and the grid.
+const TAB_GAP: f64 = 12.0;
+
+/// What the document advances by after the `THEMES` eyebrow, instead of the 30 pt
+/// `SECTION_HEAD_H` every other group gets.
+///
+/// The standard head leaves about 20 pt under its text, which is right above a list of
+/// rows and twice too much above a control that is itself only 28 pt tall — the strip
+/// ended up floating between the title and the grid instead of belonging to either. This
+/// is the eyebrow's own line box plus [`TAB_GAP`], less the inset the view adds back.
+const CARDS_HEAD_H: f64 = fonts::EYEBROW_PT * 1.2 + TAB_GAP - GRID_INSET;
 
 pub struct CardsIvars {
     palette: RefCell<Palette>,
@@ -140,82 +171,234 @@ impl CardsView {
 
     #[must_use]
     pub(crate) fn columns_for(width: f64) -> usize {
+        let width = Self::usable(width);
         (((width + sc(CARD_GAP)) / (sc(CARD_W) + sc(CARD_GAP))).floor() as usize).max(1)
     }
 
-    /// How tall the grid is at a width. The document needs it to lay out around it.
+    /// The empty margin the grid keeps below its last row so a selected card's border is
+    /// not clipped. The document takes it back off when it measures the gap to whatever
+    /// comes next — the clearance is real, but it is not spacing.
+    #[must_use]
+    pub(crate) const fn bottom_clearance() -> f64 {
+        GRID_INSET
+    }
+
+    /// What the document should advance by after the `THEMES` eyebrow. See
+    /// [`CARDS_HEAD_H`].
+    #[must_use]
+    pub(crate) const fn head_height() -> f64 {
+        CARDS_HEAD_H
+    }
+
+    /// The width the grid may actually use, once [`GRID_INSET`] is taken off both sides.
+    fn usable(width: f64) -> f64 {
+        (width - 2.0 * sc(GRID_INSET)).max(1.0)
+    }
+
+    /// The themes the showing tab draws, as indices into `THEMES`.
+    ///
+    /// An index into this list is a *card* position; an index into `THEMES` is a theme.
+    /// Everything below that positions a card walks this, and `pick` maps back through it.
+    fn visible() -> Vec<usize> {
+        let tab = super::palette_tab();
+        THEMES
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| tab.holds(t))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// How tall the control and grid are together at a width. The document needs it to
+    /// lay out around them.
     #[must_use]
     pub(crate) fn height_for(width: f64) -> f64 {
         let columns = Self::columns_for(width);
-        let rows = THEMES.len().div_ceil(columns);
-        rows as f64 * sc(CARD_H) + (rows.saturating_sub(1)) as f64 * sc(CARD_GAP)
+        let rows = Self::visible().len().div_ceil(columns);
+        sc(GRID_INSET)
+            + sc(TAB_H)
+            + sc(TAB_GAP)
+            + rows as f64 * sc(CARD_H)
+            + (rows.saturating_sub(1)) as f64 * sc(CARD_GAP)
+            + sc(GRID_INSET)
     }
 
-    /// Where card `index` sits at a width.
-    fn frame_of(index: usize, width: f64) -> NSRect {
+    /// Where the `slot`-th *visible* card sits at a width.
+    fn frame_of(slot: usize, width: f64) -> NSRect {
         let columns = Self::columns_for(width);
-        // Capped at the design's own card width. Left to stretch, fourteen cards on a wide
-        // window become fourteen billboards; §2 draws a grid of fixed cards that wraps.
+        let width = Self::usable(width);
+        // Capped at the design's own card width. Left to stretch, the cards on a wide
+        // window become billboards; the design draws a grid of fixed cards that wraps.
         let cell = (((width - (columns - 1) as f64 * sc(CARD_GAP)) / columns as f64).max(1.0))
             .min(sc(CARD_W));
-        let (row, column) = (index / columns, index % columns);
+        let (row, column) = (slot / columns, slot % columns);
         NSRect::new(
             NSPoint::new(
-                column as f64 * (cell + sc(CARD_GAP)),
-                row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
+                sc(GRID_INSET) + column as f64 * (cell + sc(CARD_GAP)),
+                sc(GRID_INSET)
+                    + sc(TAB_H)
+                    + sc(TAB_GAP)
+                    + row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
             ),
             NSSize::new(cell, sc(CARD_H)),
         )
     }
 
+    /// The two pills, left to right: the tab, its name, its count, and its box.
+    ///
+    /// Sized from the text rather than fixed, because "Material" and "Classic" are not the
+    /// same length and a fixed pill would centre one of them in dead space.
+    fn tab_frames(&self) -> [(super::PaletteTab, &'static str, String, NSRect); 2] {
+        let palette = self.ivars().palette.borrow();
+        let name_font = fonts::medium(fonts::LABEL_PT);
+        let count_font = fonts::body(fonts::SUBLABEL_PT);
+        let counts = [
+            (
+                super::PaletteTab::Material,
+                "Material",
+                THEMES.iter().filter(|t| t.material.is_some()).count(),
+            ),
+            (
+                super::PaletteTab::Classic,
+                "Classic",
+                THEMES.iter().filter(|t| t.material.is_none()).count(),
+            ),
+        ];
+        let mut x = sc(GRID_INSET) + sc(TAB_PAD);
+        counts.map(|(tab, name, count)| {
+            let count = count.to_string();
+            let width = super::text_width(name, &name_font, &palette.fg)
+                + sc(6.0)
+                + super::text_width(&count, &count_font, &palette.fg)
+                + 2.0 * sc(TAB_PILL_PAD_X);
+            let rect = NSRect::new(
+                NSPoint::new(x, sc(GRID_INSET) + sc(TAB_PAD)),
+                NSSize::new(width, sc(TAB_PILL_H)),
+            );
+            x += width + sc(TAB_PAD);
+            (tab, name, count, rect)
+        })
+    }
+
+    /// The segmented control, drawn above the grid.
+    fn draw_tabs(&self) {
+        let palette = self.ivars().palette.borrow();
+        let name_font = fonts::medium(fonts::LABEL_PT);
+        let count_font = fonts::body(fonts::SUBLABEL_PT);
+        let frames = self.tab_frames();
+        let showing = super::palette_tab();
+
+        // The track: one rounded well the two pills sit in, so the selected one reads as
+        // raised out of a group rather than as a lone button.
+        let track = NSRect::new(
+            NSPoint::new(sc(GRID_INSET), sc(GRID_INSET)),
+            NSSize::new(
+                frames[1].3.origin.x + frames[1].3.size.width + sc(TAB_PAD) - sc(GRID_INSET),
+                sc(TAB_H),
+            ),
+        );
+        palette.line2.setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(track, sc(9.0), sc(9.0)).fill();
+
+        for (tab, name, count, rect) in &frames {
+            let on = *tab == showing;
+            if on {
+                // The design fills the selected pill with the accent at 16 % and letters
+                // it in `l`, not `f`: it is the same "this one is live" language the
+                // selected card uses, at the same strength.
+                super::palette::swatch_colour((super::current_theme().accent & 0xffff_ff00) | 0x29)
+                    .setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(*rect, sc(6.0), sc(6.0))
+                    .fill();
+            }
+            let ink = if on {
+                palette.accent.clone()
+            } else {
+                palette.tier(0.55)
+            };
+            // Each run centred in the pill on its **cap height**, not on its line box and
+            // not on its point size.
+            //
+            // `drawAtPoint:` places a run by the top of its line box, and the baseline
+            // sits `ascender` below that. Three rules were tried and only the third is
+            // right for this control: the point size is not a height at all and left both
+            // runs low; the line box (`ascender - descender`) centres the *typographic*
+            // box, and since neither "Material 21" nor "Classic 14" contains a single
+            // descender, the space a descender would occupy is empty and the letters ride
+            // about a point high — measured at 4x, the caps sat ~1 px above the pill's
+            // centre while the digits sat on it. Centring the cap block puts the ink in
+            // the middle of the pill and the two faces level with each other, which is
+            // what the eye is actually checking.
+            // Both runs **optically** centred: each one's ink block centred on the pill's
+            // middle, rather than the two sharing a baseline.
+            //
+            // A shared baseline is what inline text does and what this tried second. It is
+            // typographically right and it looks wrong here, because a smaller run hung
+            // off a larger run's baseline puts less of its mass above that line — the
+            // count read as sitting low, which is what it was doing.
+            //
+            // Centring each ink block instead needs the block's real height, and
+            // `capHeight` is not it for the count: JetBrains Mono's lining figures stop
+            // short of the cap line. Measured off a 4x capture, the digits came out half a
+            // point below centre at 9.5 pt when placed by `capHeight` alone — that is the
+            // shortfall below, as a fraction of the point size so it holds at any UI scale.
+            // Letters are unaffected, so it is applied to the count only.
+            const FIGURE_SHORTFALL: f64 = 0.105;
+            let ink_centre = |font: &NSFont, block: f64| {
+                // `drawAtPoint:` places the line box top; the baseline is `ascender` below
+                // it, and the ink runs `block` up from the baseline.
+                rect.origin.y + rect.size.height / 2.0 - font.ascender() + block / 2.0
+            };
+            let x = rect.origin.x + sc(TAB_PILL_PAD_X);
+            let used = super::draw_text(
+                name,
+                NSPoint::new(x, ink_centre(&name_font, name_font.capHeight())),
+                &name_font,
+                &ink,
+            );
+            let figures = count_font.capHeight() - FIGURE_SHORTFALL * count_font.pointSize();
+            super::draw_text(
+                count,
+                NSPoint::new(x + used + sc(6.0), ink_centre(&count_font, figures)),
+                &count_font,
+                &palette.tier(0.32),
+            );
+        }
+    }
+
     fn draw(&self, dirty: NSRect) {
         let width = self.bounds().size.width;
-        let palette = self.ivars().palette.borrow();
         let active = read(Field::Theme);
         let active = active.as_text().unwrap_or_default().to_string();
+
+        self.draw_tabs();
 
         let name_font = fonts::medium(fonts::LABEL_PT);
         let note_font = fonts::body(fonts::SUBLABEL_PT);
 
-        for (index, theme) in THEMES.iter().enumerate() {
-            let rect = Self::frame_of(index, width);
+        for (slot, index) in Self::visible().into_iter().enumerate() {
+            let theme = &THEMES[index];
+            let rect = Self::frame_of(slot, width);
             if !rects_intersect(rect, dirty) {
                 continue;
             }
             let selected = theme.key == active;
+            let palette = self.ivars().palette.borrow();
 
-            // The card's own surface, and an accent border on the one in use.
-            let path = unsafe {
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 10.0, 10.0)
-            };
-            if let Some(material) = theme.material {
-                // By design the swatch is the real surface, not a screenshot of
-                // one. The four dark palettes share Metalterm's ink — the five colour
-                // chips below are identical on all of them — so the surface is the only
-                // thing that tells them apart, and a card that did not show it would be
-                // four cards with the same picture and different names.
-                self.draw_material(material, rect, &path);
-            } else {
-                palette.bg_up.setFill();
-                path.fill();
-            }
-            // **A material card is drawn in its own ink, not the active palette's.**
+            // **The card is flat now, and the surface is a chip on the name row.**
             //
-            // Every other card is filled with `palette.bg_up` — the *active* theme's
-            // raised surface — so labelling it in the active theme's `fg` is correct by
-            // construction. A material card is the exception: it paints its own
-            // substrate, and until light mode existed every substrate was near-black and
-            // the active palette was always dark, so borrowing the active ink happened to
-            // work. It does not any more. Metalterm's `#e2d8c9` over Bone China's
-            // `#f5f0e8` is an invisible label, and so is the mirror image — a light
-            // palette active, with fourteen dark cards below it.
-            let ink = |fraction: f64| match theme.material {
-                Some(_) => {
-                    let alpha = (fraction.clamp(0.0, 1.0) * 255.0).round() as u32;
-                    super::palette::swatch_colour((theme.fg & 0xffff_ff00) | alpha)
-                }
-                None => palette.tier(fraction),
-            };
+            // It used to be the other way round: the whole card was the real substrate,
+            // and the comment here argued that a material card which did not show its
+            // surface would be "cards with the same picture and different names". That was
+            // written for eight materials. At twenty-one it inverts — twenty-one
+            // full-bleed near-black rectangles is a wall you cannot read a name off, and
+            // the design's answer is a flat card with a small chip of the real surface,
+            // which is what this draws. The chip is still the shader's own output, not a
+            // screenshot, so the argument survives at a size that lets the grid be read.
+            let path =
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, sc(8.0), sc(8.0));
+            palette.bg_up.setFill();
+            path.fill();
             if selected {
                 palette.accent.setStroke();
             } else {
@@ -224,44 +407,80 @@ impl CardsView {
             path.setLineWidth(if selected { 1.5 } else { 1.0 });
             path.stroke();
 
-            // `rect` was built from `sc(CARD_H)`/`sc(CARD_GAP)` in `frame_of`, so every
-            // offset placed inside it has to go through `sc()` too — otherwise the box
-            // grows with `UI scale` while the content stacked inside it does not, and the
-            // gap between the two piles up as slack under the note.
-            let pad = sc(CARD_PAD);
-            draw_text(
+            // Every card is now filled with the *active* palette's raised surface, so the
+            // ink is the active palette's too — the exception that used to apply to
+            // material cards went away with the full-bleed substrate.
+            let pad_x = sc(CARD_PAD_X);
+            let pad_y = sc(CARD_PAD_Y);
+            let swatch_w = if theme.material.is_some() {
+                sc(SWATCH_W)
+            } else {
+                5.0 * sc(CHIP_W) + 4.0 * sc(CHIP_GAP)
+            };
+
+            // The name, ellipsised at the swatch rather than run under it.
+            super::draw_text_ellipsised(
                 theme.name,
-                NSPoint::new(rect.origin.x + pad, rect.origin.y + pad),
+                NSRect::new(
+                    NSPoint::new(rect.origin.x + pad_x, rect.origin.y + pad_y),
+                    NSSize::new(
+                        (rect.size.width - 2.0 * pad_x - swatch_w - sc(8.0)).max(1.0),
+                        sc(fonts::LABEL_PT) * 1.4,
+                    ),
+                ),
                 &name_font,
-                &ink(0.92),
+                &palette.tier(0.92),
             );
 
-            // §2's five swatches. Read from the theme, so a card is a real preview of what
-            // picking it does rather than a decoration.
-            let swatch = sc(CARD_SWATCH);
-            let gap = sc(5.0);
-            let y = rect.origin.y + pad + sc(fonts::LABEL_PT) + sc(CARD_ROW_GAP);
-            for (slot, packed) in [theme.bg_up(), theme.fg, theme.dim, theme.accent, theme.warn]
-                .into_iter()
-                .enumerate()
-            {
-                let x = rect.origin.x + pad + slot as f64 * (swatch + gap);
-                super::palette::swatch_colour(packed).setFill();
-                unsafe {
+            let swatch_x = rect.origin.x + rect.size.width - pad_x - swatch_w;
+            if let Some(material) = theme.material {
+                // One chip of the real surface. Centred on the name row's cap height so it
+                // sits with the text rather than on the padding.
+                let chip = NSRect::new(
+                    NSPoint::new(
+                        swatch_x,
+                        rect.origin.y + pad_y + (sc(fonts::LABEL_PT) - sc(SWATCH_H)) / 2.0,
+                    ),
+                    NSSize::new(swatch_w, sc(SWATCH_H)),
+                );
+                self.draw_material(material, chip);
+            } else {
+                // Five colour chips — read from the theme, so a card is a real preview of
+                // what picking it does rather than a decoration.
+                let (w, h, gap) = (sc(CHIP_W), sc(CHIP_H), sc(CHIP_GAP));
+                let y = rect.origin.y + pad_y + (sc(fonts::LABEL_PT) - h) / 2.0;
+                for (i, packed) in
+                    [theme.bg_up(), theme.fg, theme.accent, theme.ok, theme.err]
+                        .into_iter()
+                        .enumerate()
+                {
+                    super::palette::swatch_colour(packed).setFill();
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        NSRect::new(NSPoint::new(x, y), NSSize::new(swatch, swatch)),
-                        3.0,
-                        3.0,
+                        NSRect::new(
+                            NSPoint::new(swatch_x + i as f64 * (w + gap), y),
+                            NSSize::new(w, h),
+                        ),
+                        sc(2.0),
+                        sc(2.0),
                     )
+                    .fill();
                 }
-                .fill();
             }
 
-            draw_text(
+            super::draw_text_ellipsised(
                 theme.note,
-                NSPoint::new(rect.origin.x + pad, y + swatch + sc(CARD_ROW_GAP)),
+                NSRect::new(
+                    NSPoint::new(
+                        rect.origin.x + pad_x,
+                        rect.origin.y + pad_y + sc(fonts::LABEL_PT) + sc(CARD_ROW_GAP),
+                    ),
+                    NSSize::new(
+                        (rect.size.width - 2.0 * pad_x).max(1.0),
+                        sc(fonts::SUBLABEL_PT) * 1.4,
+                    ),
+                ),
                 &note_font,
-                &ink(0.38),
+                &palette.tier(0.38),
             );
         }
     }
@@ -269,11 +488,12 @@ impl CardsView {
     /// Paints one card with its cached material, clipped to the card's rounded rect.
     ///
     /// Scrolling invalidates thin strips of a document view. Doing procedural CPU work
-    /// here therefore turns a cheap scroll exposure into eight full pixel renders on the
+    /// here therefore turns a cheap scroll exposure into twenty-one full pixel renders on the
     /// main thread. A missing or stale cache starts one background render and uses the
     /// material's base colour for this frame; the main run loop installs the images when
     /// the worker has filled them.
-    fn draw_material(&self, material: mt_core::Material, rect: NSRect, path: &NSBezierPath) {
+    fn draw_material(&self, material: mt_core::Material, rect: NSRect) {
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, sc(3.0), sc(3.0));
         let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
         let accent = super::current_theme().accent;
         let key = PreviewKey::new(rect.size, scale, accent);
@@ -397,23 +617,39 @@ impl CardsView {
         *self.ivars().previews.borrow_mut() = Some(PreviewCache { key, images });
 
         let width = self.bounds().size.width;
-        for (index, theme) in THEMES.iter().enumerate() {
-            if theme.material.is_some() {
-                self.setNeedsDisplayInRect(Self::frame_of(index, width));
+        for (slot, index) in Self::visible().into_iter().enumerate() {
+            if THEMES[index].material.is_some() {
+                self.setNeedsDisplayInRect(Self::frame_of(slot, width));
             }
         }
     }
 
     fn pick(&self, point: NSPoint) {
-        let width = self.bounds().size.width;
-        for (index, theme) in THEMES.iter().enumerate() {
-            let rect = Self::frame_of(index, width);
-            if point.x >= rect.origin.x
+        let inside = |rect: NSRect| {
+            point.x >= rect.origin.x
                 && point.x <= rect.origin.x + rect.size.width
                 && point.y >= rect.origin.y
                 && point.y <= rect.origin.y + rect.size.height
-            {
-                write(Field::Theme, &Value::Text(theme.key.to_string()));
+        };
+
+        // The control first: it sits above the grid, and a click that lands on it must not
+        // fall through to whatever card happens to be behind the strip.
+        for (tab, _, _, rect) in &self.tab_frames() {
+            if inside(*rect) {
+                if super::palette_tab() != *tab {
+                    super::set_palette_tab(*tab);
+                    // The grid changed height, so the document has to re-lay-out around
+                    // it — `setNeedsDisplay` alone would redraw the cards into the old box.
+                    super::rebuild_open_window();
+                }
+                return;
+            }
+        }
+
+        let width = self.bounds().size.width;
+        for (slot, index) in Self::visible().into_iter().enumerate() {
+            if inside(Self::frame_of(slot, width)) {
+                write(Field::Theme, &Value::Text(THEMES[index].key.to_string()));
                 // The whole window changes colour, not just this card.
                 super::repaint_open_window();
                 return;

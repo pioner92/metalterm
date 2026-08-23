@@ -78,18 +78,18 @@ fn no_palette_pairs_light_ink_with_a_dark_surface() {
 }
 
 #[test]
-fn there_are_twenty_two_themes_with_unique_keys() {
-    assert_eq!(THEMES.len(), 22);
+fn there_are_thirty_five_themes_with_unique_keys() {
+    assert_eq!(THEMES.len(), 35);
     let keys: std::collections::HashSet<_> = keys().collect();
-    assert_eq!(keys.len(), 22, "duplicate theme key");
+    assert_eq!(keys.len(), 35, "duplicate theme key");
 }
 
-/// The eight material palettes lead the array, dark before light.
+/// The twenty-one material palettes lead the array, dark before light.
 ///
 /// This array's order *is* the settings grid's and the command palette's — both walk
 /// it as it stands — so the order is a product decision and not an accident of where
 /// a `theme!` call was pasted. Pinned here because nothing else would fail if the
-/// materials drifted back down: the grid would still draw twenty-two cards.
+/// materials drifted back down: the grid would still draw thirty-five cards.
 ///
 /// It also has one consequence worth stating: `THEMES[0]` is no longer Metalterm. A
 /// fallback that reaches for the first entry now lands on Anodised Obsidian, which is
@@ -98,20 +98,28 @@ fn there_are_twenty_two_themes_with_unique_keys() {
 fn the_material_palettes_lead_the_list() {
     let with_material = THEMES.iter().take_while(|t| t.material.is_some()).count();
     assert_eq!(
-        with_material, 8,
-        "the material palettes are not the first eight"
+        with_material, 21,
+        "the material palettes are not the first twenty-one"
     );
     assert!(
-        THEMES[..4].iter().all(|t| t.is_dark()),
+        THEMES[..17].iter().all(|t| t.is_dark()),
         "the dark materials do not lead the material run"
     );
     assert!(
-        THEMES[4..8].iter().all(|t| !t.is_dark()),
+        THEMES[17..21].iter().all(|t| !t.is_dark()),
         "the light materials do not close the material run"
     );
     assert!(
-        THEMES[8..].iter().all(|t| t.material.is_none()),
+        THEMES[21..].iter().all(|t| t.material.is_none()),
         "a material palette is stranded below the flat fourteen"
+    );
+    // The array's order is the enum's order, and the grid walks the array while the
+    // shader switches on the enum. Nothing else would notice them disagreeing.
+    let named: Vec<_> = THEMES[..21].iter().filter_map(|t| t.material).collect();
+    assert_eq!(
+        named,
+        crate::material::Material::ALL.to_vec(),
+        "the palette order and `Material::ALL` have drifted apart"
     );
     // The default is a key, not an index, and it did not move with the array.
     // (`default_theme()` itself reads `MT_THEME` first, so it is deliberately not
@@ -125,7 +133,7 @@ fn the_material_palettes_lead_the_list() {
 /// did before materials existed. This is the test that catches a substrate
 /// leaking onto a palette that never asked for one.
 #[test]
-fn only_the_eight_material_palettes_name_a_material() {
+fn only_the_twenty_one_material_palettes_name_a_material() {
     let with: Vec<&str> = THEMES
         .iter()
         .filter(|t| t.material.is_some())
@@ -138,6 +146,19 @@ fn only_the_eight_material_palettes_name_a_material() {
             "dark-ceramic",
             "carbon-surface",
             "smoked-glass",
+            "obsidian-paper",
+            "soft-oled",
+            "volcanic-stone",
+            "graphite-fabric",
+            "liquid-graphite",
+            "soft-touch-polymer",
+            "meteorite-steel",
+            "urushi-nightfall",
+            "charred-oak",
+            "nocturne-velvet",
+            "deep-field",
+            "slate-vellum",
+            "forged-carbon",
             "bone-china",
             "cold-pressed",
             "sunlit-alabaster",

@@ -20,12 +20,23 @@ const POINTS: [(&str, usize, usize); 10] = [
     ("glow anchor       (174, 741)", 174, 741),
 ];
 
-/// The table, in `Material::ALL` order: Obsidian, Ceramic, Carbon, Glass.
+/// The four materials `MATERIALS.md` §8.2 publishes a sample table for, and the order
+/// their rows are in below.
 ///
-/// The four dark ones only. `MATERIALS_LIGHT.md` publishes no §8.2-style sample table for
-/// its four, so they are printed below the diff rather than checked against nothing —
-/// which is also what stops this indexing past the end of a four-row table now that
-/// `Material::ALL` is eight long.
+/// Everything else — light mode's four, and the four §14/`MATERIALS_SHELVED.md` specify
+/// without approving — is printed after the diff rather than checked against nothing.
+/// **This list, not `!is_light()`, is what the diff loop walks.** It used to filter on
+/// darkness and index `EXPECTED` by the enumeration counter, which was the same thing
+/// while every dark material had a published row and panics past the fourth now that
+/// four more darks exist.
+const PUBLISHED: [Material; 4] = [
+    Material::AnodisedObsidian,
+    Material::DarkCeramic,
+    Material::CarbonSurface,
+    Material::SmokedGlass,
+];
+
+/// The table, in [`PUBLISHED`] order: Obsidian, Ceramic, Carbon, Glass.
 const EXPECTED: [[u32; 10]; 4] = [
     // 10 Anodised Obsidian
     [
@@ -54,7 +65,7 @@ fn main() {
     let mut buf = vec![0u8; w * h * 4];
     let mut worst = 0i32;
 
-    for (slot, material) in Material::ALL.iter().filter(|m| !m.is_light()).enumerate() {
+    for (slot, material) in PUBLISHED.iter().enumerate() {
         mt_core::material::preview(*material, 0xffb4_6eff, w, h, &mut buf);
         println!("\n{}", material.name());
         for (index, (label, x, y)) in POINTS.iter().enumerate() {
@@ -89,7 +100,7 @@ fn main() {
     // a build screenshot against in the meantime. §10 asks for the comparison to be made
     // with `brightness(.56) contrast(4.4…5)` applied first — on a near-white surface a
     // brightness lift clips to white and shows nothing.
-    for material in Material::ALL.iter().filter(|m| m.is_light()) {
+    for material in Material::ALL.iter().filter(|m| !PUBLISHED.contains(m)) {
         mt_core::material::preview(*material, 0xffb4_6eff, w, h, &mut buf);
         println!("\n{} (no published table)", material.name());
         for (label, x, y) in &POINTS {

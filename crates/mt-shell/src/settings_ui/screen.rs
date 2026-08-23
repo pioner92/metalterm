@@ -69,7 +69,7 @@ pub struct Group {
     pub title: &'static str,
     pub note: &'static str,
     pub rows: &'static [Row],
-    /// True for `PALETTE`, which is the theme grid rather than a list of rows.
+    /// True for `THEMES`, which is the theme grid rather than a list of rows.
     pub cards: bool,
     // `gutter: bool` — true for Motion's two groups — was here until 2026-08-18. Nothing
     // read it: `RowView::control_box` always places the label column at §2's fixed 216 pt,
@@ -87,6 +87,30 @@ pub struct Group {
 pub struct Tab {
     pub title: &'static str,
     pub groups: &'static [Group],
+}
+
+/// The THEMES eyebrow's note, which says what the showing tab holds.
+///
+/// It cannot live on the `Group` like every other note: a `&'static str` in a `static`
+/// cannot count `THEMES`, and this one changes with the segmented control above the grid.
+/// Both strings are still `&'static` — the choice is what is dynamic, not the text — so
+/// the document draws them exactly the way it draws every other note.
+///
+/// The counts in them are written by hand and checked by
+/// `the_palette_note_counts_the_palettes`. That test exists because these were wrong once:
+/// the note read "22 built in · 8 with a shader surface" while the app drew twenty-one
+/// material palettes. Adding a `theme!` entry does not fail to compile, does not fail a
+/// test and does not fail to draw — the grid is sized from `THEMES.len()` and simply grew.
+/// The only thing that was wrong was the sentence above it.
+pub(crate) const PALETTE_NOTE_MATERIAL: &str = "21 surfaces \u{00b7} grain and sheen are live";
+pub(crate) const PALETTE_NOTE_CLASSIC: &str =
+    "14 flat palettes \u{00b7} ~/.config/metalterm/themes";
+
+pub(crate) fn palette_note() -> &'static str {
+    match super::palette_tab() {
+        super::PaletteTab::Material => PALETTE_NOTE_MATERIAL,
+        super::PaletteTab::Classic => PALETTE_NOTE_CLASSIC,
+    }
 }
 
 const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) -> Group {
@@ -134,8 +158,11 @@ pub static TABS: &[Tab] = &[
         title: "Appearance",
         groups: &[
             Group {
-                title: "PALETTE",
-                note: "22 built in \u{00b7} 8 with a shader surface \u{00b7} 4 of those light",
+                title: "THEMES",
+                // Unused: the PALETTE eyebrow's note depends on which tab is showing, so
+                // it comes from `palette_note()` rather than from here. Left empty rather
+                // than left stale — a string in this slot would be the one nothing reads.
+                note: "",
                 rows: &[],
                 cards: true,
                 ruled: false,
@@ -554,6 +581,65 @@ pub static TABS: &[Tab] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The THEMES group's notes state counts, and a `&'static str` in a `static` cannot
+    /// compute them. So they are written by hand and checked here.
+    ///
+    /// This is not hypothetical. The note read "22 built in · 8 with a shader surface"
+    /// while the app drew twenty-one material palettes: adding a `theme!` entry does not
+    /// fail to compile, does not fail a test, and does not fail to draw — the grid is
+    /// sized from `THEMES.len()` and simply grew. The only thing that was wrong was the
+    /// one sentence above the grid telling the user how many cards there are.
+    /// The two tabs partition `THEMES`: every palette is on exactly one, and between
+    /// them they hold all of it.
+    ///
+    /// The grid draws one tab at a time and `frame_of` indexes the *filtered* list, so a
+    /// palette that fell through both filters would simply never be reachable — no panic,
+    /// no missing card in a count, just a theme the picker cannot select.
+    #[test]
+    fn the_two_tabs_partition_the_palettes() {
+        use super::super::PaletteTab;
+        let mut seen = 0;
+        for theme in &mt_core::theme::THEMES {
+            let on: Vec<_> = [PaletteTab::Material, PaletteTab::Classic]
+                .into_iter()
+                .filter(|t| t.holds(theme))
+                .collect();
+            assert_eq!(on.len(), 1, "{} is on {on:?}", theme.key);
+            assert_eq!(PaletteTab::of(theme), on[0], "{}", theme.key);
+            seen += 1;
+        }
+        assert_eq!(seen, mt_core::theme::THEMES.len());
+    }
+
+    #[test]
+    fn the_palette_note_counts_the_palettes() {
+        let material = mt_core::theme::THEMES
+            .iter()
+            .filter(|t| t.material.is_some())
+            .count();
+        let classic = mt_core::theme::THEMES.len() - material;
+        assert_eq!(
+            PALETTE_NOTE_MATERIAL,
+            format!("{material} surfaces \u{00b7} grain and sheen are live"),
+            "the Material tab's note no longer counts the surfaces"
+        );
+        assert_eq!(
+            PALETTE_NOTE_CLASSIC,
+            format!("{classic} flat palettes \u{00b7} ~/.config/metalterm/themes"),
+            "the Classic tab's note no longer counts the flat palettes"
+        );
+        // And the group carries no note of its own, so nothing can go stale beside them.
+        assert!(
+            TABS.iter()
+                .flat_map(|t| t.groups)
+                .find(|g| g.title == "THEMES")
+                .expect("no THEMES group")
+                .note
+                .is_empty(),
+            "the THEMES group grew a static note that nothing draws"
+        );
+    }
 
     /// How a menu item's chord is written on a keycap: macOS's own modifier order,
     /// `⌃⌥⇧⌘`, then the key.

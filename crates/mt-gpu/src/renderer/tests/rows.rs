@@ -197,9 +197,23 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
         }
         false
     };
+    // Two readings of the same prompt, in two coordinate spaces, and the test needs both.
+    //
+    // `live` is the *grid* span — what `row_is_hidden` is asserted against at the end,
+    // because hiding is something done to grid rows. But it is `None` whenever the
+    // prompt is outside the model viewport, and at the live bottom it always is: the
+    // dock hides the prompt row and the feed anchor fills it from history
+    // (`view_offset == 1`). Waiting on `live` for the prompt to *arrive* therefore never
+    // released, and this test skipped with "no live prompt to move" on every run of
+    // the gate. The waits use `on_screen`, the view-independent reading, which is the
+    // same distinction `live_prompt_screen_rows` exists to draw for the anchor itself.
     let live = |renderer: &Renderer| {
         let session = renderer.session.as_ref()?;
         live_prompt_rows(session, session.semantic_phase())
+    };
+    let on_screen = |renderer: &Renderer| {
+        let session = renderer.session.as_ref()?;
+        live_prompt_screen_rows(session, session.semantic_phase())
     };
     let buffer = |renderer: &Renderer| {
         renderer
@@ -210,7 +224,7 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
     };
 
     if !settle(&mut renderer, &mut now, &|renderer| {
-        live(renderer).is_some()
+        on_screen(renderer).is_some()
     }) {
         eprintln!("the shell never reported a prompt; skipping");
         return;
@@ -218,7 +232,7 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
     // `git` alone fills the screen, so the candidate list has to scroll it.
     renderer.send_input(b"git\r", now, false);
     settle(&mut renderer, &mut now, &|renderer| {
-        live(renderer).is_some_and(|(_, last)| last + 1 == renderer.layout.rows)
+        on_screen(renderer).is_some_and(|(_, last)| last + 1 == renderer.layout.rows)
     });
     renderer.send_input(b"git st", now, false);
     if !settle(&mut renderer, &mut now, &|renderer| {
@@ -227,14 +241,14 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
         eprintln!("the shell never reported the typed prefix; skipping");
         return;
     }
-    let Some(before) = live(&renderer) else {
+    let Some(before) = on_screen(&renderer) else {
         eprintln!("no live prompt to move; skipping");
         return;
     };
 
     renderer.send_input(b"\t", now, false);
     if !settle(&mut renderer, &mut now, &|renderer| {
-        live(renderer).is_some_and(|span| span != before)
+        on_screen(renderer).is_some_and(|span| span != before)
     }) {
         eprintln!("Tab produced no scrolling candidate list here; skipping");
         return;

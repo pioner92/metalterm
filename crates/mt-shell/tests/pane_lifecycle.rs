@@ -149,6 +149,21 @@ fn send_menu_chord(
 }
 
 fn main() {
+    // `cargo nextest` asks every test binary for `--list --format terse` before running it
+    // and expects libtest's `<name>: test` lines back; without this the probe ran the whole
+    // suite and nextest refused the binary. The suite is one test to it, so it answers with
+    // one line — and with **nothing** when the probe carries `--ignored`, because that is
+    // the second probe nextest makes to learn which tests are `#[ignore]`d, and a suite that
+    // answers both is filed as ignored and silently skipped. `cargo test` never passes
+    // `--list` and is unaffected, and the filter arguments nextest passes afterwards
+    // (`--exact`, `--nocapture`) were always ignored.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("pane_lifecycle: test");
+        }
+        return;
+    }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);

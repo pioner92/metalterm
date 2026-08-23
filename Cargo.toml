@@ -52,3 +52,12 @@ debug = 1           # keep frame pointers and line tables for Instruments
 
 [profile.bench]
 inherits = "release"
+
+# mt-noise's own tests bake every tile at its authored size and build the blue-noise tile
+# by void-and-cluster, and in an unoptimised build that is 17 s per blue-noise test and
+# 37 s for the crate single-threaded — most of the non-AppKit wall clock of `cargo test`.
+# The crate is pure arithmetic with nothing to debug in it, so it is compiled optimised
+# under `dev` (and therefore `test`, which inherits this). `build.rs` bakes through
+# `build-override`, which this does not touch: that bake is 1.5 s.
+[profile.dev.package.mt-noise]
+opt-level = 3
