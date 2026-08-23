@@ -249,8 +249,7 @@ struct Tiles {
     texture2d<half> flake;
     texture2d<half> tooth;      // light mode, MATERIALS_LIGHT.md §5
     texture2d<half> brushH;     // light mode, 6 x 320, sampled in y only
-    texture2d<half> marble;     // §14's forged tow. R is a constant 1 -- §3.3's own row
-    texture2d<half> crackle;    // ridges, shared by 13 and 21
+    texture2d<half> crackle;    // Charred Oak ridges
     texture2d<half> wood;       // 13's vertical grain
     // The two dust fields, and the one pair of tiles where G is **not** luma: the SVG
     // floods a flat colour through an alpha field, so the luma carries nothing and the
@@ -259,6 +258,9 @@ struct Tiles {
     texture2d<half> dustWarm;
     texture2d<half> dustCool;
     texture2d<half> lattice;    // §11's Widmanstätten bands, cover-sampled, never tiled
+    texture2d<half> forgedChop; // §14b: opaque, discrete sRGB plateaus
+    texture2d<half> forgedShard;
+    texture2d<half> forgedSpec; // R is sparse glint alpha
     texture2d<half> blue;
 };
 
@@ -852,68 +854,54 @@ inline float3 slateVellum(float2 p, constant SubstrateUniforms& u, Tiles t) {
 // §14 of MATERIALS.md (21, proposed) and §3, §4 and §6 of MATERIALS_SHELVED.md (12, 13
 // and 15).
 
-// §14 -- the only glossy material in the set. Everything else is soft-lit, and softness
-// reads as drawn; a hard specular reads as manufactured to a tolerance.
+// §14b -- Forged Carbon v2. Flat chips at discrete angles replace §14's cloudy marble;
+// a wide diffused sheet replaces its hard wet-clearcoat highlight.
 inline float3 forgedCarbon(float2 p, constant SubstrateUniforms& u, Tiles t) {
     float2 S = u.sizePt;
     float3 c = baseBody(p, S, u);
 
-    // The marble, and §14.3's one absolute pitch: 420 pt, **not** a window-relative
-    // cover. "A cover puts the tile's lowest frequency across the whole window and the
-    // marble disappears into a cloud." Patches stay ~80 pt across at every window size.
-    //
-    // The hard edges are in the tile -- `marble.svg`'s `0 0.04 0.92 1` transfer table --
-    // and §14.3 says to implement that or the shader's `smoothstep(0.42, 0.58, ...)`,
-    // "one or the other, not both". This is the tile, which is the source of truth.
-    half2 mb = t.marble.sample(repeatSmp, p / (420.0 * u.materialScale)).rg;
-    c = blendOverlay(c, float(mb.g), 0.34 * u.gm * float(mb.r));
+    // Four coprime absolute pitches keep the combined repeat outside a real display.
+    // Point sampling is intentional: the baked `type="discrete"` ladders are flat chips
+    // with hard, device-clamped edges. A linear sample or smoothstep rebuilds v1.
+    float scale = max(u.materialScale, 1e-3);
+    half chop = t.forgedChop.sample(pointSmp, p / (600.0 * scale)).g;
+    c = blendOverlay(c, float(chop), 0.20 * u.gm);
+    half chop2 = t.forgedChop.sample(
+        pointSmp, (p - float2(173.0, 89.0) * scale) / (787.0 * scale)).g;
+    c = blendOverlay(c, float(chop2), 0.12 * u.gm);
+    half shard = t.forgedShard.sample(pointSmp, p / (340.0 * scale)).g;
+    c = blendOverlay(c, float(shard), 0.16 * u.gm);
+    // §14b.6 explicitly names fleck as the layer to drop under a strict performance
+    // budget. Chop + re-pitch + cross-grain shard retain the platelet read at one fewer
+    // full-screen texture fetch.
 
-    half2 ck = t.crackle.sample(repeatSmp, p / (260.0 * u.materialScale)).rg;
-    c = blendOverlay(c, float(ck.g), 0.06 * u.gm * float(ck.r));
+    // The one screen layer: sparse neutral glints attached to fragments, never a shape.
+    half glint = t.forgedSpec.sample(pointSmp, p / (271.0 * scale)).r;
+    float3 glintColour = float3(0.97, 0.97, 0.98);
+    float3 screened = 1.0 - (1.0 - c) * (1.0 - glintColour);
+    c = mix(c, screened, saturate(0.05 * u.gm * float(glint)));
 
     half2 bl = t.blotch.sample(clampSmp, blotchUV(p, S)).rg;
-    c = blendSoftLight(c, float(bl.g), 0.36 * u.gm * float(bl.r));
+    c = blendSoftLight(c, float(bl.g), 0.13 * u.gm * float(bl.r));
 
     half2 mg = t.micro.sample(repeatSmp, p / (128.0 * u.materialScale)).rg;
-    c = blendOverlay(c, float(mg.g), 0.07 * u.gm * float(mg.r));
+    c = blendOverlay(c, float(mg.g), 0.06 * u.gm * float(mg.r));
 
-    // 6a, the wet clearcoat, and the second load-bearing number in §14.1: it **dies at
-    // 26 %** of its ramp. "A wide low-alpha sheet is a soft studio light; a narrow one
-    // that stops is wet varnish. If it reaches the middle of the window it is no longer
-    // a clearcoat." 7.5 % is also the highest lighting peak in the dark set, above §1's
-    // 5.5 % ceiling for a sheet, and it is allowed only because of where it stops.
-    float tg = gradT_linear(p, S, 163.0);
-    c = over(c, srgb(0xecf2ff),
-             u.sh * rampStops3(tg, 0.0, 0.075, 0.11, 0.014, 0.26, 0.0));
+    // Soft-touch clearcoat: a broad 168° sheet and diffuse hotspot. `softboxGain` is
+    // the focus hook specified for the sheet; as elsewhere it is currently pinned at 1.
+    float tg = gradT_linear(p, S, 168.0);
+    c = over(c, srgb(0xe8eefa), u.sh * u.softboxGain
+             * rampStops3(tg, 0.0, 0.05, 0.16, 0.012, 0.34, 0.0));
 
-    // 6b, the hotspot, and the **only** layer in this material that §14.4 gives a
-    // response: window focus lifts it 0.05 -> 0.056, instantly, and nothing else moves.
-    // That is why `softboxGain` rides here and not on the gloss above. The two are not
-    // the same shape -- the shared channel is a 0.7 dim when the window loses focus,
-    // against §14.4's +12 % when it gains it -- but it is pinned at 1.0 and unwired, and
-    // this is the layer a future wiring would attach to.
-    //
-    // It never follows the pointer. "A highlight that tracks the cursor turns a solid
-    // object into a material preview -- this is the one material where the temptation is
-    // strong and the answer is no."
-    float ts = length((p - float2(0.68, -0.06) * S) / (float2(0.54, 0.24) * S));
-    c = over(c, srgb(0xf4f8ff),
-             u.sh * u.softboxGain * mix(0.05, 0.0, saturate(ts / 0.68)));
+    float ts = length((p - float2(0.62, -0.10) * S) / (float2(0.62, 0.34) * S));
+    c = over(c, srgb(0xf0f5ff), u.sh * mix(0.035, 0.0, saturate(ts / 0.70)));
 
     float tc = gradT_linear(p, S, 300.0);
-    c = over(c, srgb(0xd2e0ff), u.sh * mix(0.018, 0.0, saturate(tc / 0.20)));
+    c = over(c, srgb(0xd2e0ff), u.sh * mix(0.014, 0.0, saturate(tc / 0.22)));
 
-    // 7, the coat. `inset 0 -64px 84px -58px rgba(0,0,0,.82)` read the way Bone China's
-    // is in `coatEdges`: reach is the offset plus half the blur (64 + 42 = 106 pt) and
-    // the alpha is halved (0.41), because a blur that wide puts roughly half its nominal
-    // alpha at the border it is convolved across. Taken literally as a linear ramp at
-    // 0.82 it would crush the bottom 64 pt of a body already at L* 5.7 to black, and the
-    // status bar sits in that band.
-    //
-    // The top edge is `rgba(240,246,255,.11)` and `coatEdges` draws white; at 11 % that
-    // is under 2/255 on one channel, and a ninth parameter on a helper four other
-    // materials share costs more than it buys.
-    c = coatEdges(c, p, S, u, 0.11, 0.41, float3(0.0), 106.0);
+    // 8, the quieter coat: 8 % top edge over the same 106 pt shadow reach, at half of
+    // the authored 80 % blur alpha.
+    c = coatEdges(c, p, S, u, 0.08, 0.40, float3(0.0), 106.0);
 
     return occlude(c, p, S, u);
 }
@@ -1240,15 +1228,18 @@ fragment float4 substrate_fragment(float4 position [[position]],
                                    texture2d<half> flake  [[texture(5)]],
                                    texture2d<half> tooth  [[texture(6)]],
                                    texture2d<half> brushH [[texture(7)]],
-                                   texture2d<half> marble [[texture(8)]],
-                                   texture2d<half> crackle [[texture(9)]],
-                                   texture2d<half> wood   [[texture(10)]],
-                                   texture2d<half> dustWarm [[texture(11)]],
-                                   texture2d<half> dustCool [[texture(12)]],
-                                   texture2d<half> lattice [[texture(13)]],
-                                   texture2d<half> blue   [[texture(14)]]) {
+                                   texture2d<half> crackle [[texture(8)]],
+                                   texture2d<half> wood   [[texture(9)]],
+                                   texture2d<half> dustWarm [[texture(10)]],
+                                   texture2d<half> dustCool [[texture(11)]],
+                                   texture2d<half> lattice [[texture(12)]],
+                                   texture2d<half> forgedChop [[texture(13)]],
+                                   texture2d<half> forgedShard [[texture(14)]],
+                                   texture2d<half> forgedSpec [[texture(15)]],
+                                   texture2d<half> blue   [[texture(16)]]) {
     Tiles t = { blotch, mid, micro, fiberH, fiberV, flake, tooth, brushH,
-                marble, crackle, wood, dustWarm, dustCool, lattice, blue };
+                crackle, wood, dustWarm, dustCool, lattice,
+                forgedChop, forgedShard, forgedSpec, blue };
 
     // Points, not device pixels: every number in §5-§8 is in points, and micro grain is
     // a 2-device-pixel cell at 2x by construction (§2.4).

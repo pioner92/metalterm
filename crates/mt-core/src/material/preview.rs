@@ -289,38 +289,37 @@ pub fn preview(material: Material, accent: u32, w: usize, h: usize, out: &mut [u
                 // is the body and the light, and a card is not where a 1 pt flake would
                 // survive resampling anyway.
                 Material::ForgedCarbon => {
-                    // The wet gloss, dead at 26 % — §14.1's second load-bearing number.
-                    let t = grad_t(p, 163.0);
-                    let a = if t <= 0.11 {
-                        0.075 + (0.014 - 0.075) * (t / 0.11)
-                    } else if t <= 0.26 {
-                        0.014 * (1.0 - (t - 0.11) / 0.15)
+                    // v2's broad diffused sheet, dead at 34 % instead of the original
+                    // narrow wet gloss. The quantised platelet identity lives in Metal.
+                    let t = grad_t(p, 168.0);
+                    let a = if t <= 0.16 {
+                        0.05 + (0.012 - 0.05) * (t / 0.16)
+                    } else if t <= 0.34 {
+                        0.012 * (1.0 - (t - 0.16) / 0.18)
                     } else {
                         0.0
                     };
-                    c = over(c, [236.0 / 255.0, 242.0 / 255.0, 1.0], a);
-                    // The hotspot: the only sharp highlight in the whole set.
-                    let ts = (((p[0] - 0.68 * sw) / (0.54 * sw)).powi(2)
-                        + ((p[1] + 0.06 * sh) / (0.24 * sh)).powi(2))
+                    c = over(c, [232.0 / 255.0, 238.0 / 255.0, 250.0 / 255.0], a);
+                    let ts = (((p[0] - 0.62 * sw) / (0.62 * sw)).powi(2)
+                        + ((p[1] + 0.10 * sh) / (0.34 * sh)).powi(2))
                     .sqrt();
                     c = over(
                         c,
-                        [244.0 / 255.0, 248.0 / 255.0, 1.0],
-                        0.05 * (1.0 - (ts / 0.68).clamp(0.0, 1.0)),
+                        [240.0 / 255.0, 245.0 / 255.0, 1.0],
+                        0.035 * (1.0 - (ts / 0.70).clamp(0.0, 1.0)),
                     );
                     let tc = grad_t(p, 300.0);
                     c = over(
                         c,
                         [210.0 / 255.0, 224.0 / 255.0, 1.0],
-                        0.018 * (1.0 - (tc / 0.20).clamp(0.0, 1.0)),
+                        0.014 * (1.0 - (tc / 0.22).clamp(0.0, 1.0)),
                     );
-                    // The clearcoat, at the same halved alpha and 106 pt reach the
-                    // shader uses; scaled to the card so the ratio survives.
+                    // Soft-touch coat: the same 106 pt reach, with the v2 edge/shadow.
                     if p[1] < 1.0 {
-                        c = over(c, white(1.0), 0.11);
+                        c = over(c, white(1.0), 0.08);
                     }
                     let t = ((sh - p[1]) / (0.137 * sh).max(1.0)).clamp(0.0, 1.0);
-                    c = over(c, [0.0, 0.0, 0.0], 0.41 * (1.0 - t));
+                    c = over(c, [0.0, 0.0, 0.0], 0.40 * (1.0 - t));
                 }
                 Material::UrushiNightfall => {
                     let t = grad_t(p, 128.0);

@@ -26,16 +26,17 @@ pub enum TileId {
     /// offset in `mt_gpu::tiles::LAYOUT` stays where it was.
     Tooth,
     BrushH,
-    /// `MATERIALS.md` §3.1's twelfth row and `MATERIALS_SHELVED.md` §1's five. Appended
-    /// after the light two for the same reason those were appended after the dark six:
-    /// `mt_gpu::tiles::LAYOUT` is a table of byte offsets, and an insert moves every
-    /// offset below it.
-    Marble,
+    /// `MATERIALS_SHELVED.md` §1's five, after light mode's two.
     Crackle,
     Wood,
     DustWarm,
     DustCool,
     Lattice,
+    /// `MATERIALS.md` §14b's performance profile. `forged-fleck` is deliberately
+    /// omitted per §14b.6; chop, shard and glint carry the material at one fewer fetch.
+    ForgedChop,
+    ForgedShard,
+    ForgedSpec,
 }
 
 impl TileId {
@@ -50,23 +51,21 @@ impl TileId {
             Self::Flake => "flake",
             Self::Tooth => "tooth",
             Self::BrushH => "brush-h",
-            Self::Marble => "marble",
             Self::Crackle => "crackle",
             Self::Wood => "wood",
             Self::DustWarm => "dust-warm",
             Self::DustCool => "dust-cool",
             Self::Lattice => "lattice",
+            Self::ForgedChop => "forged-chop",
+            Self::ForgedShard => "forged-shard",
+            Self::ForgedSpec => "forged-spec",
         }
     }
 }
 
 /// What the SVG does to the turbulence before it becomes a tile.
 ///
-/// Nine of the fourteen are `feTurbulence` + `feColorMatrix type="saturate" values="0"`
-/// and nothing else — [`Kind::Plain`], and the only shape `MATERIALS.md` §3.1 has. The
-/// other three shapes come from §14's `marble` and from `MATERIALS_SHELVED.md` §1, which
-/// says outright that three of its tiles "are not plain noise and will not reproduce if
-/// you treat them as such".
+/// Plain turbulence plus the shaped filters required by the material specifications.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     /// G = sRGB(luma), R = the turbulence's own alpha field (§3.2).
@@ -74,20 +73,17 @@ pub enum Kind {
     /// `saturate(0)` then one `feComponentTransfer` `type="table"` on R, G and B.
     ///
     /// The table is what turns noise into structure: `crackle`'s `1 0.15 0 0.05 0.4`
-    /// makes ridges out of blobs, and `marble`'s `0 0.04 0.92 1` makes patches with
-    /// edges out of a very low frequency. Because `saturate(0)` has already made
-    /// R = G = B = luma, one lookup on the luma is all three `feFunc`s.
+    /// makes ridges out of blobs. Because `saturate(0)` has already made R = G = B =
+    /// luma, one lookup on the luma is all three `feFunc`s.
+    Table { values: &'static [f64] },
+    /// `feComponentTransfer type="discrete"` in an explicitly sRGB filter.
     ///
-    /// `opaque` is `marble` alone. §3.3's own note on that row: it "carries no alpha
-    /// information, so the R channel of its baked R8G8 is unused". Baking R = 255 is
-    /// what makes the shared `opacity * gm * tile.r` layer form come out at §14.3's
-    /// `0.017 * mar` — overlay on a body near 0.05 is `a * b * (2s - 1)`, so
-    /// `0.34 * 0.05 = 0.017` exactly, and a noisy alpha at mean 0.25 would put it at a
-    /// quarter of that.
-    Table {
-        values: &'static [f64],
-        opaque: bool,
-    },
+    /// Unlike [`Kind::Table`], these values are already sRGB output values: encoding
+    /// them again would lift the plateaus and turn the surface grey.
+    Discrete { values: &'static [f64] },
+    /// Forged Carbon v2's sparse glint. RGB is constant in the SVG and supplied by the
+    /// shader; R carries the discretised turbulence alpha and G is a harmless constant.
+    Glint { alpha_values: &'static [f64] },
     /// `lattice.svg` alone, and the only tile that is two fields rather than one.
     ///
     /// Two anisotropic `fractalNoise` rects, each **rotated inside the tile** — 34° and
@@ -146,6 +142,13 @@ fn table_lookup(values: &[f64], c: f64) -> f64 {
     values[k] + t * (values[k + 1] - values[k])
 }
 
+/// SVG `feFunc* type="discrete"`: `N` entries divide the input into `N` equal bins,
+/// with no interpolation between adjacent output values.
+fn discrete_lookup(values: &[f64], c: f64) -> f64 {
+    let i = (c.clamp(0.0, 1.0) * values.len() as f64).floor() as usize;
+    values[i.min(values.len() - 1)]
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TileSpec {
     pub id: TileId,
@@ -169,7 +172,7 @@ pub struct TileSpec {
 }
 
 /// The design's tile specs, exactly.
-pub static SPECS: [TileSpec; 14] = [
+pub static SPECS: [TileSpec; 16] = [
     TileSpec {
         id: TileId::Blotch,
         width: 256,
@@ -290,44 +293,9 @@ pub static SPECS: [TileSpec; 14] = [
         blur_sigma: 0.0,
         kind: Kind::Plain,
     },
-    // ---- the six the unshipped materials add --------------------------------------
-    //
-    // `marble` is `MATERIALS.md` §3.1's own twelfth row (added with §14); the other five
-    // are `MATERIALS_SHELVED.md` §1. Appended after light mode's two, so every offset in
-    // `mt_gpu::tiles::LAYOUT` above them is the byte it always was.
+    // ---- the five shelved-material tiles -----------------------------------------
 
-    // §14's marble, and the whole of Forged Carbon's structure. **420², its authored
-    // size, and the one tile here that is not allowed to shrink.**
-    //
-    // Nyquist says otherwise and Nyquist is answering the wrong question. The pre-table
-    // field is `turbulence` at 0.012 over 2 octaves — a top frequency of 0.024 cycles
-    // per unit, or 10 cycles across the tile — so 256 samples is 25× oversampled and
-    // §3.3's licence for blotch and flake ("they carry nothing above that frequency")
-    // appears to apply. It does not, because what the eye reads here is not in the field:
-    // it is the transfer table's steep middle segment, which multiplies the field's local
-    // gradient by 2.64 and turns a ≈ 6-unit slope into a patch edge. §2.4 then pins the
-    // tile to an **absolute** 420 pt pitch, so a 256² bake is displayed at 1.64 texels
-    // per point and the linear sampler spreads every edge by that factor.
-    //
-    // Rendered, the difference is not subtle and it is exactly the failure §14.1 names:
-    // "blur it, or scale it up, and the material becomes 02 with the contrast turned up."
-    // The 221 KiB is the price of the one thing this material is for.
-    TileSpec {
-        id: TileId::Marble,
-        width: 420,
-        height: 420,
-        authored: [420.0, 420.0],
-        base_freq: [0.012, 0.012],
-        octaves: 2,
-        seed: 19,
-        fractal: false,
-        blur_sigma: 0.0,
-        kind: Kind::Table {
-            values: &[0.0, 0.04, 0.92, 1.0],
-            opaque: true,
-        },
-    },
-    // The char/tow ridges, shared by 13 and 21. Baked at the authored size: `turbulence`
+    // The char/tow ridges used by Charred Oak. Baked at the authored size: `turbulence`
     // at 0.045 over 3 octaves tops out at 0.18 cycles/unit — 65 cycles across the tile —
     // and the transfer table doubles that where it folds the noise back on itself, so
     // 360 samples is ~2.8× Nyquist and there is nothing to shed.
@@ -343,7 +311,6 @@ pub static SPECS: [TileSpec; 14] = [
         blur_sigma: 0.0,
         kind: Kind::Table {
             values: &[1.0, 0.15, 0.0, 0.05, 0.4],
-            opaque: false,
         },
     },
     // Charred Oak's vertical grain. Halved on its slow axis exactly as the two fibre
@@ -461,6 +428,50 @@ pub static SPECS: [TileSpec; 14] = [
             second_freq: [0.022, 0.34],
             second_seed: 41,
             second_weight: 0.55,
+        },
+    },
+    // Forged Carbon v2's performance profile. The three retained fields are baked at
+    // authored sizes because downsampling would soften the load-bearing plateau edges.
+    TileSpec {
+        id: TileId::ForgedChop,
+        width: 600,
+        height: 600,
+        authored: [600.0, 600.0],
+        base_freq: [0.0095, 0.025],
+        octaves: 3,
+        seed: 11,
+        fractal: false,
+        blur_sigma: 0.0,
+        kind: Kind::Discrete {
+            values: &[0.20, 0.74, 0.42, 0.92],
+        },
+    },
+    TileSpec {
+        id: TileId::ForgedShard,
+        width: 340,
+        height: 340,
+        authored: [340.0, 340.0],
+        base_freq: [0.03, 0.012],
+        octaves: 3,
+        seed: 29,
+        fractal: false,
+        blur_sigma: 0.0,
+        kind: Kind::Discrete {
+            values: &[0.28, 0.66, 0.46, 0.84, 0.50],
+        },
+    },
+    TileSpec {
+        id: TileId::ForgedSpec,
+        width: 271,
+        height: 271,
+        authored: [271.0, 271.0],
+        base_freq: [0.02, 0.045],
+        octaves: 2,
+        seed: 43,
+        fractal: false,
+        blur_sigma: 0.0,
+        kind: Kind::Glint {
+            alpha_values: &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.75, 1.0],
         },
     },
 ];
@@ -581,14 +592,15 @@ pub fn bake_unblurred(spec: &TileSpec) -> Vec<u8> {
             // treating alpha as 1.0 roughly doubles every grain layer's contrast and
             // removes its clumping.
             let luma = luma_of(&v);
-            let (alpha, luma) = match spec.kind {
-                Kind::Plain => (v[3].clamp(0.0, 1.0), luma),
+            let (alpha, luma, encode_luma) = match spec.kind {
+                Kind::Plain => (v[3].clamp(0.0, 1.0), luma, true),
                 // The table runs in the filter's linearRGB, before the sRGB encode
                 // below — it is a primitive, not an output transform.
-                Kind::Table { values, opaque } => {
-                    let a = if opaque { 1.0 } else { v[3].clamp(0.0, 1.0) };
-                    (a, table_lookup(values, luma))
-                }
+                Kind::Table { values } => (v[3].clamp(0.0, 1.0), table_lookup(values, luma), true),
+                // These four SVGs explicitly run their filters in sRGB. Their transfer
+                // values are therefore final encoded values, not linear light.
+                Kind::Discrete { values } => (1.0, discrete_lookup(values, luma), false),
+                Kind::Glint { alpha_values } => (discrete_lookup(alpha_values, v[3]), 0.97, false),
                 // Not luma at all: the `feColorMatrix` alpha row reads the turbulence's
                 // **red** channel and nothing else, and the RGB rows are constants. The
                 // G plane is filled in the blur pass below.
@@ -597,12 +609,21 @@ pub fn bake_unblurred(spec: &TileSpec) -> Vec<u8> {
                     slope,
                     flood,
                     ..
-                } => (flood * (slope * (v[0] - intercept)).clamp(0.0, 1.0), 0.0),
+                } => (
+                    flood * (slope * (v[0] - intercept)).clamp(0.0, 1.0),
+                    0.0,
+                    true,
+                ),
                 Kind::Lattice { .. } => unreachable!("handled above"),
             };
             let i = (y * spec.width as usize + x) * 2;
             out[i] = (alpha * 255.0).round() as u8;
-            out[i + 1] = (linear_to_srgb(luma) * 255.0).round() as u8;
+            let luma = if encode_luma {
+                linear_to_srgb(luma)
+            } else {
+                luma
+            };
+            out[i + 1] = (luma * 255.0).round() as u8;
         }
     }
     out
@@ -847,41 +868,31 @@ mod tests {
         );
     }
 
-    /// The eight noise tiles together, in the sizes actually shipped. The blue-noise tile
-    /// adds 4 KiB on top, for 2 015 920 B (1 968.7 KiB) of total texture residency.
+    /// The sixteen noise tiles together, in the sizes actually shipped. The blue-noise
+    /// tile adds 4 KiB on top, for 2 761 202 B of total texture residency.
     ///
     /// Light mode's two tiles cost 32 640 B of that — `tooth` at 120² is nearly all of
     /// it, and it is baked 1:1 with its authored size for the same reason `micro` is:
     /// §2.4 wants a grain cell two device pixels wide at 2×, which is what a
     /// 0.95 cycles/pt field sampled once per point gives.
     ///
-    /// The six the unshipped materials add cost 1 348 400 B — twice the approved eight,
-    /// and `lattice` (460 800 B) and `marble` (352 800 B) are most of it. Each carries
-    /// the argument for its own size on its `TileSpec`; both of those two are cases where
-    /// spending the bytes is what buys the per-frame cost back.
+    /// Forged Carbon v2 adds 1 098 082 B for the three retained hard-edged fields. The
+    /// optional fleck and superseded marble consume no residency or bindings.
     #[test]
     fn the_texture_budget_is_what_the_plan_claims() {
         let bytes: usize = SPECS
             .iter()
             .map(|s| s.width as usize * s.height as usize * 2)
             .sum();
-        assert_eq!(
-            bytes, 2_011_824,
-            "tile residency moved; update the plan's number"
-        );
-        assert!(
-            bytes + 4096 < 1970 * 1024,
-            "tile residency is over the stated 1.92 MiB"
-        );
-        // The unshipped materials' share of it, stated on its own so the split stays
-        // visible: 1 348 400 B against the approved eight's 663 424.
+        assert_eq!(bytes, 2_757_106, "tile residency moved");
+        assert_eq!(bytes + 4096, 2_761_202, "dither residency moved");
+        // The five shelved-material tiles stay visible as their own budget.
         let added: usize = SPECS
             .iter()
             .filter(|s| {
                 matches!(
                     s.id,
-                    TileId::Marble
-                        | TileId::Lattice
+                    TileId::Lattice
                         | TileId::Crackle
                         | TileId::Wood
                         | TileId::DustWarm
@@ -890,50 +901,54 @@ mod tests {
             })
             .map(|s| s.width as usize * s.height as usize * 2)
             .sum();
-        assert_eq!(added, 1_348_400, "the six added tiles moved");
+        assert_eq!(added, 995_600, "the five shelved tiles moved");
     }
 
-    /// The four tiles whose filter chain is `saturate(0)` and then something else; the
-    /// lattice, which is two fields rather than a chain, has no fingerprint yet.
-    ///
-    /// Each number here is measured, not published — `MATERIALS.md` §3.3 prints a row
-    /// for `marble` only, and `MATERIALS_SHELVED.md` §1 prints none — so this test is a
-    /// drift alarm rather than a conformance gate, and each assertion carries what the
-    /// design says the number *means*.
+    /// §14b's defining property is a finite ladder of flat values. A continuous
+    /// transfer or a second sRGB encode would create extra levels and lose the material.
+    #[test]
+    fn forged_platelets_are_exact_discrete_srgb_ladders() {
+        for (id, expected) in [
+            (TileId::ForgedChop, &[51, 107, 189, 235][..]),
+            (TileId::ForgedShard, &[71, 117, 128, 168, 214][..]),
+        ] {
+            let spec = SPECS.iter().find(|s| s.id == id).unwrap();
+            let bytes = bake_unblurred(spec);
+            let mut levels: Vec<u8> = bytes.chunks_exact(2).map(|p| p[1]).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            assert!(
+                levels.len() >= 2 && levels.iter().all(|level| expected.contains(level)),
+                "{id:?} stopped being a discrete ladder: {levels:?}"
+            );
+            assert!(
+                bytes.chunks_exact(2).all(|p| p[0] == 255),
+                "{id:?} is not opaque"
+            );
+        }
+    }
+
+    #[test]
+    fn forged_glint_is_sparse_and_discrete() {
+        let spec = SPECS.iter().find(|s| s.id == TileId::ForgedSpec).unwrap();
+        let bytes = bake_unblurred(spec);
+        let mut levels: Vec<u8> = bytes.chunks_exact(2).map(|p| p[0]).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        assert!(
+            levels.len() >= 2
+                && levels
+                    .iter()
+                    .all(|level| [0, 102, 191, 255].contains(level)),
+            "glint stopped being discrete: {levels:?}"
+        );
+        let lit = bytes.chunks_exact(2).filter(|p| p[0] != 0).count();
+        assert!(lit * 20 < spec.width as usize * spec.height as usize * 7);
+    }
+
+    /// The shaped shelved-material tiles, pinned to their authored filter chains.
     #[test]
     fn the_shaped_tiles_reproduce_their_filter_chains() {
-        let marble = native_stats(TileId::Marble);
-        // §3.3's marble row: "its luma mean is 0.262, not 0.73 — that is the
-        // `0 0.04 0.92 1` transfer table pushing two thirds of the tile to near-black,
-        // not a missing encode. Judge it by σ … and by the full 0–1 range."
-        //
-        // **We measure 0.227 / σ 0.138 / max 0.804, against the published
-        // 0.262 / 0.179 / 1.000.** The shape is right and the diagnosis the row exists
-        // to make is reproduced — the mean is a third of the plain tiles' 0.73, and σ is
-        // the highest in the set, above `flake`'s 0.117. The gap is the field's own
-        // extent: at 0.012 over 2 octaves there are five lattice periods across the tile,
-        // so ~25 cells carry the whole distribution and its tails are never reached.
-        // Every other order of operations lands further away, which is what rules out the
-        // two ways this could be a bug: applying the table after the sRGB encode gives
-        // ≈ 0.50, and skipping the encode gives ≈ 0.06.
-        assert!(
-            (marble.luma_mean - 0.227).abs() <= 0.005,
-            "marble luma mean {:.4} moved (published 0.262, measured 0.227)",
-            marble.luma_mean
-        );
-        assert!(
-            marble.luma_sd > 0.117,
-            "marble σ {:.4} is no longer the highest in the set",
-            marble.luma_sd
-        );
-        // "it is **opaque**: unlike every other tile it carries no alpha information."
-        // This is the assertion that keeps §14's marble at its authored amplitude: the
-        // shared `opacity * gm * tile.r` layer form multiplies by this channel, so a
-        // noisy alpha at mean 0.25 would render the marble at a quarter of §14.3's
-        // `0.017 * mar`.
-        assert_eq!(marble.alpha_mean, 1.0, "marble is not opaque");
-        assert_eq!(marble.alpha_sd, 0.0, "marble's alpha is not flat");
-
         // `crackle`'s table is `1 0.15 0 0.05 0.4` — a fold, not a ramp — so its luma
         // spans the full range and sits between the two families. Its alpha is a plain
         // `turbulence` field like `flake`'s, so it keeps §3.2's second channel.
@@ -975,7 +990,11 @@ mod tests {
             let sharp = baked.chunks_exact(2).filter(|px| px[0] > 0).count();
             let far = baked.chunks_exact(2).filter(|px| px[1] > 0).count();
             let ink = |c: usize| {
-                baked.chunks_exact(2).map(|px| f64::from(px[c])).sum::<f64>() / n as f64
+                baked
+                    .chunks_exact(2)
+                    .map(|px| f64::from(px[c]))
+                    .sum::<f64>()
+                    / n as f64
             };
             assert!(
                 far > sharp,
