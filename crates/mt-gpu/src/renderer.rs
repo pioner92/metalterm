@@ -1457,11 +1457,9 @@ pub struct Renderer {
     /// trip — an A/B baseline for the chrome-redraw cost scrolling adds, in the same
     /// binary rather than a separate build.
     rail_enabled: bool,
-    /// Fractional primary-screen scroll position parked while an alternate-screen
-    /// application owns the surface. The model preserves the primary buffer and its
-    /// whole-line offset; this preserves the visual half of the same coordinate without
-    /// ever applying it to the alternate screen.
-    primary_scroll_fraction: Option<f64>,
+    /// The primary screen's view, parked while an alternate-screen application owns the
+    /// surface; `Some` exactly while the model holds `saved_primary`.
+    parked_primary: Option<ParkedPrimary>,
     /// The bottom anchor's offset as the rows currently on hand were built with it. The
     /// sub-line scroll path moves those rows by a delta rather than rebuilding them, and
     /// the anchor now shrinks as that same gesture spends it — so the delta has to carry
@@ -1779,6 +1777,7 @@ use dock_selection::DockSelection;
 
 #[path = "renderer/model.rs"]
 mod model;
+use model::ParkedPrimary;
 
 #[path = "renderer/grid.rs"]
 mod grid;

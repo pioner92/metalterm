@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::inline::{ElementId, InlineObject};
 use crate::pty::{Pty, WinSize};
-use crate::screen::Deletion;
+use crate::screen::{Deletion, ViewAnchor};
 use crate::semantic::{CommandBlock, SemanticPhase};
 use crate::source::{GridSource, RowSemantic, SourceCell};
 use crate::term::Term;
@@ -736,13 +736,12 @@ impl Session {
     /// the window. Child notification is a separate policy: primary transcripts can be
     /// coalesced until mouse-up, while coordinate-addressed alternate-screen TUIs must
     /// receive each grid. `bounded` keeps the hot path to the history needed for the
-    /// viewport; the final unbounded pass finishes the scrollback.
-    pub fn resize_model(&mut self, size: WinSize, bounded: bool) {
-        if bounded {
-            self.term.resize_bounded(size.cols, size.rows);
-        } else {
-            self.term.resize(size.cols, size.rows);
-        }
+    /// viewport; the final unbounded pass finishes the scrollback. `anchor` is whether
+    /// the view is following the live bottom or holding a line the user scrolled to —
+    /// the caller's scroll state, which the model cannot read off its own offset.
+    pub fn resize_model(&mut self, size: WinSize, bounded: bool, anchor: ViewAnchor) {
+        let window = bounded.then(|| Term::bounded_window(size.rows));
+        self.term.resize_anchored(size.cols, size.rows, window, anchor);
     }
 
     /// Sends the settled grid and pixel geometry to the foreground process.
@@ -755,7 +754,7 @@ impl Session {
     /// Kept for discrete resize callers and tests. A live window drag deliberately uses
     /// [`Self::resize_model`] followed by one [`Self::notify_resize`] at mouse-up.
     pub fn resize(&mut self, size: WinSize, bounded: bool) {
-        self.resize_model(size, bounded);
+        self.resize_model(size, bounded, ViewAnchor::TopLine);
         self.notify_resize(size);
     }
 

@@ -149,7 +149,7 @@ impl Renderer {
             applied_scroll_lines: 0,
             rail: crate::rail::Rail::new(),
             rail_enabled: std::env::var("MT_RAIL").as_deref() != Ok("0"),
-            primary_scroll_fraction: None,
+            parked_primary: None,
             applied_anchor_shift: 0.0,
             seen_atlas_generation: 0,
             overlay: Overlay::new(),

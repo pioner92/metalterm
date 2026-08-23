@@ -911,6 +911,14 @@ fn drawable_paths_do_not_prepare_a_half_drawn_synchronized_frame() {
     );
 }
 
+/// Mouse-up runs the unbounded rewrap at the columns the last bounded step already had,
+/// so the live rows map to themselves and only history above the bounded window is
+/// rewrapped — and history sources carry `NO_PREV`. That is read off the model's own
+/// settle table here, because the renderer no longer arms a settle for a pass whose
+/// columns did not change (`flush_pty_resize`), and the old reading — "no row's
+/// `prev_y` differs from its `y` after the release" — is true of an unarmed settle
+/// whatever the table held. The second half pins that policy: a real mouse-up leaves
+/// nothing to animate, so it animates nothing.
 #[test]
 fn a_real_drag_leaves_the_settle_nothing_to_travel() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -928,19 +936,56 @@ fn a_real_drag_leaves_the_settle_nothing_to_travel() {
         return;
     }
     renderer.start_clock(0.0);
+    // Enough long lines that every bounded step rewraps, and the unbounded pass has
+    // history above the bounded window left to do.
+    let body = "=".repeat(usize::from(renderer.layout.cols) * 3 / 4);
+    let mut setup = String::new();
+    for line in 0..200 {
+        setup.push_str(&format!("line {line} {body}\r\n"));
+    }
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(setup.as_bytes(), 0);
 
     renderer.set_live_resizing(true);
     for step in 0..10 {
         renderer.resize(1200.0 - f64::from(step) * 60.0, 700.0, 2.0);
     }
-    renderer.set_live_resizing(false);
-    // Mouse-up. AppKit sends the size the drag already ended on.
-    renderer.resize(1200.0 - 9.0 * 60.0, 700.0, 2.0);
 
-    let moved = renderer.rows.iter().any(|row| row.prev_y != row.y);
+    // The unbounded pass the release would run, taken on the model so its table can be
+    // read before `arm_settle` drains it.
+    let size = renderer.win_size();
+    let session = renderer.session.as_mut().unwrap();
     assert!(
-        !moved,
+        session.scrollback_len() > usize::from(size.rows) * 2,
+        "the setup left no history above the bounded window"
+    );
+    session.resize_model(size, false, mt_core::ViewAnchor::LiveBottom);
+    let settle = session.take_settle().expect("the unbounded pass recorded no settle");
+    let cols = usize::from(size.cols);
+    assert!(
+        settle.prev_row.iter().any(|&from| from != mt_core::screen::NO_PREV),
+        "the table names no live source at all, so identity below would be vacuous"
+    );
+    let identity = settle.prev_row.iter().enumerate().all(|(row, &from)| {
+        from == mt_core::screen::NO_PREV || usize::from(from) == row
+    }) && settle.prev_col.iter().enumerate().all(|(index, &from)| {
+        from == mt_core::screen::NO_PREV || usize::from(from) == index % cols
+    });
+    assert!(
+        identity,
         "the release still had distance to animate — the drag no longer keeps up"
+    );
+
+    // Mouse-up. AppKit sends the size the drag already ended on.
+    renderer.set_live_resizing(false);
+    renderer.resize(1200.0 - 9.0 * 60.0, 700.0, 2.0);
+    assert!(
+        renderer.settle_start.is_none(),
+        "a mouse-up with nothing to travel armed a settle"
     );
 }
 

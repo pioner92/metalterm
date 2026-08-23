@@ -68,19 +68,38 @@ impl Renderer {
         )
     }
 
-    /// Takes the layout the rewrap moved away from and starts the settle.
+    /// Takes the layout the resize moved away from and starts a width-reflow settle.
     ///
     /// **Not armed during a drag.** A drag rewraps at every column count, so the stamp
     /// would reset twenty times a second and the grid would sit at the animation's start
     /// — offset and dim — for as long as the mouse was down, snapping into place only on
-    /// release. The effect wants a discrete resize: mouse-up, an interface-zoom step, a
-    /// font-size change, the window's zoom button.
-    pub(super) fn arm_settle(&mut self, live_resizing: bool) {
+    /// release.
+    ///
+    /// **Not armed for a rows-only resize either.** No line changed its wrapping, yet the
+    /// settle's map would say every surviving row came from one row over — the old
+    /// index of the same line — and slide the whole grid a row for 420 ms. Whether that
+    /// is real motion depends on which edge moved: the lattice is anchored to the pane's
+    /// bottom, so the lower pane of a horizontal split (bottom edge fixed) draws each row
+    /// where it was, while the upper pane (bottom edge is the divider) really did move
+    /// its text a row. The renderer receives a size, not an edge, so it cannot tell the
+    /// two apart and must animate neither.
+    pub(super) fn arm_settle(&mut self, live_resizing: bool, width_reflow: bool) {
         let Some(session) = &mut self.session else {
             return;
         };
         let alternate = session.is_alternate_screen();
         let settle = session.take_settle();
+        if !width_reflow {
+            // A rows-only reshape invalidates any older settle's coordinates: left running
+            // it would animate the new grid by a map of the geometry before the move.
+            if self.settle_start.take().is_some() {
+                self.settle = Settle::default();
+                self.refresh_row_infos();
+                self.slot_dirty.mark_row_info();
+                self.mark_dirty();
+            }
+            return;
+        }
         if live_resizing || !self.motion_enabled || alternate {
             // Under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
@@ -235,6 +254,12 @@ impl Renderer {
     /// [`selection_after_reflow`] owns the decision and is tested on its own.
     pub(super) fn resize_session(&mut self, size: WinSize, bounded: bool, notify_child: bool) {
         let cell_px = (self.layout.cell_w as u16, self.layout.cell_h as u16);
+        // `view_offset` carries §5's fill as well as the user's scroll and only the
+        // animator knows which (`ViewAnchor`); a parked primary answers for itself
+        // (`ParkedPrimary`).
+        let anchor = self
+            .parked_primary
+            .map_or_else(|| self.view_anchor(), |parked| parked.anchor);
         let Some(session) = &mut self.session else {
             return;
         };
@@ -258,7 +283,7 @@ impl Renderer {
         // *and* the chrome flip, so nothing can move the cell size without passing here.
         // Two stores; not a per-frame path.
         session.set_cell_size(cell_px.0, cell_px.1);
-        session.resize_model(size, bounded);
+        session.resize_model(size, bounded, anchor);
         if notify_child {
             session.notify_resize(size);
             // `?2048`: the child asked to be told in band as well as by `SIGWINCH`, which
@@ -326,6 +351,13 @@ impl Renderer {
             .session
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
+        // Only a column change has a settle worth animating (`arm_settle`). Mouse-up needs
+        // no exception: its columns already match the last bounded pass, and
+        // `a_real_drag_leaves_the_settle_nothing_to_travel` shows it has nothing to travel.
+        let width_reflow = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.cols() != size.cols);
         let live = self.live_resizing;
         let alternate = self
             .session
@@ -349,7 +381,7 @@ impl Renderer {
             // The rewrap is the settle to animate, not the New line lift — and unlike
             // the chrome's, this one happens outside the pump entirely.
             self.rewrapped = true;
-            self.arm_settle(live);
+            self.arm_settle(live, width_reflow);
         }
 
         // A taller window widens §5's gap, the anchor fills more of it from history, and

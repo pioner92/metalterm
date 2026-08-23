@@ -1,5 +1,20 @@
 use super::*;
 
+/// What the animator knew about the primary screen's view when a full-screen program
+/// parked it. The model preserves the primary buffer and its whole-line offset; this
+/// preserves the rest of the same coordinate without ever applying it to the alternate
+/// screen. One value rather than two fields so the pair cannot fall out of step.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParkedPrimary {
+    /// The sub-line scroll position, rejoined on the way out.
+    pub(super) fraction: f64,
+    /// Whether the view was at its live bottom. A resize behind the program rewraps the
+    /// parked buffer — so does the chrome flip on the way out, which runs before the
+    /// animator is handed the primary back — and the animator, jumped to zero for the
+    /// alternate screen, cannot say where the primary was; this can.
+    pub(super) anchor: mt_core::ViewAnchor,
+}
+
 impl Renderer {
     /// Advances terminal state without acquiring a drawable or touching an in-flight
     /// frame slot. Called on every display-link tick, including Idle and Suspended, so
@@ -196,7 +211,10 @@ impl Renderer {
         }
         let alternate_now = self.on_alternate_screen();
         if !alternate_before && alternate_now {
-            self.primary_scroll_fraction = Some(self.scroll.position().fract());
+            self.parked_primary = Some(ParkedPrimary {
+                fraction: self.scroll.position().fract(),
+                anchor: self.view_anchor(),
+            });
         }
         // The observation half of the agent handoff. Prediction (`send_input`) covers
         // names already seen; this probe covers everything else by the class's defining
@@ -264,7 +282,7 @@ impl Renderer {
                 // `Screen` restored the primary buffer and its whole-line viewport.
                 // Rejoin the parked visual remainder without manufacturing another
                 // sparse-feed fill or a one-frame jump through the live bottom.
-                let fraction = self.primary_scroll_fraction.take();
+                let fraction = self.parked_primary.take().map(|parked| parked.fraction);
                 self.sync_scroll_to_view_with_fraction(fraction);
             }
         }

@@ -122,7 +122,7 @@ fn a_rewrap_keeps_a_marked_trailing_space_r3f_04() {
 
     // Three rows of content laid back down on one live row: the first two go to history
     // through the reflow push, not through `push_history`.
-    s.reflow(10, 1, (0, 2), None, 0);
+    s.reflow(10, 1, (0, 2), None, 0, ViewAnchor::TopLine);
 
     let line = s
         .history
@@ -177,7 +177,7 @@ fn a_rewrap_keeps_ink_on_a_trailing_space_r3g_01() {
         s.write_row(2, "third", 100);
         // Three rows of content laid back down on one live row: the first two go to
         // history through the reflow push, not through `push_history`.
-        s.reflow(10, 1, (0, 2), None, 0);
+        s.reflow(10, 1, (0, 2), None, 0, ViewAnchor::TopLine);
         let line = s.history.front().expect("the row never reached history");
         (line.cells.len(), line.cells.get(1).map_or(0, |c| c.flags()))
     };
@@ -233,7 +233,7 @@ fn a_second_rewrap_reads_a_history_line_whose_marks_outlast_its_cells() {
     s.add_combining(1, 0, '\u{0301}');
     s.write_row(1, "second", 100);
     s.write_row(2, "third", 100);
-    s.reflow(10, 1, (0, 2), None, 0);
+    s.reflow(10, 1, (0, 2), None, 0, ViewAnchor::TopLine);
 
     let line = s
         .history
@@ -248,7 +248,7 @@ fn a_second_rewrap_reads_a_history_line_whose_marks_outlast_its_cells() {
 
     // The same buffer rewrapped again: that history line goes back in as a `SourceRow`
     // with 2 cells and 10 marks.
-    s.reflow(6, 2, (0, 1), None, 0);
+    s.reflow(6, 2, (0, 1), None, 0, ViewAnchor::TopLine);
 
     let line = s
         .history

@@ -500,15 +500,15 @@ fn main() {
                 .abs()
                 < 0.5
     });
-    let vertical_reflow_settling = after_vertical_nudge
+    let horizontal_reflow_landed = after_vertical_nudge
         .iter()
-        .any(|snapshot| snapshot.reflow_settling);
+        .all(|snapshot| !snapshot.reflow_settling);
     expect(
-        "⌃⌘↓ presents a horizontal split without scaling and preserves reflow",
-        resized_down && newly_presented == 2 && vertical_sizes_match && vertical_reflow_settling,
+        "⌃⌘↓ presents a horizontal split without scaling or reflow",
+        resized_down && newly_presented == 2 && vertical_sizes_match && horizontal_reflow_landed,
         format!(
             "claimed={resized_down}, newly presented {newly_presented}, \
-             sizes_match={vertical_sizes_match}, settling={vertical_reflow_settling}"
+             sizes_match={vertical_sizes_match}, no settle={horizontal_reflow_landed}"
         ),
     );
     pump(0.3);

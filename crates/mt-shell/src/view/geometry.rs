@@ -32,7 +32,12 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     //
     // Only the horizontal axis is covered, because `⌘D` changes width alone. Left is
     // certain either way — the text is left-aligned, so the crop happens on the far side
-    // from the ink. The vertical corner is still a choice nothing here has measured.
+    // from the ink. The vertical corner is still a choice nothing here has measured: a
+    // horizontal divider drag never shows a stale texture at all, because `NSSplitView`
+    // raises `inLiveResize` on its panes for the drag (measured 2026-08-23 with a
+    // stand-alone probe, nested containers included), so every `setFrameSize:` of the
+    // drag draws its frame synchronously into the same transaction as the bounds change
+    // (`resize_drawable`, `presentsWithTransaction`).
     layer.setContentsGravity(unsafe { kCAGravityTopLeft });
 
     // CAMetalDisplayLink owns drawable acquisition and hands each update its drawable;

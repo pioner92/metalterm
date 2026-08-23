@@ -173,9 +173,10 @@ impl Renderer {
     /// it — so it snaps rather than glides.
     ///
     /// At the live bottom, which is where the view spends nearly all of its time, the
-    /// rewrap leaves the offset at zero (`reflow` only anchors when `view_offset > 0`)
-    /// and the animator is already there, so this is a `placement` and a comparison and
-    /// nothing else runs.
+    /// rewrap leaves the offset at zero (`ViewAnchor::LiveBottom`) and the animator is
+    /// already there. With no fill to put back this is a `placement` and a comparison
+    /// and nothing else runs; with one — the dock's hidden prompt row — it is a snap to
+    /// zero and one `apply_scroll`, on a resize and never per frame.
     pub(super) fn sync_scroll_to_view(&mut self) {
         self.sync_scroll_to_view_with_fraction(None);
     }
@@ -1046,6 +1047,17 @@ impl Renderer {
 
     pub fn is_live_resizing(&self) -> bool {
         self.live_resizing
+    }
+
+    /// Where a rewrap should leave the view, read off the animator — the authority on
+    /// the view's position. `ViewAnchor` explains why the model cannot answer this
+    /// itself.
+    pub(super) fn view_anchor(&self) -> mt_core::ViewAnchor {
+        if self.scroll.is_at_bottom() {
+            mt_core::ViewAnchor::LiveBottom
+        } else {
+            mt_core::ViewAnchor::TopLine
+        }
     }
 
     /// Whether rows are currently interpolating from a previous wrap. Used by the

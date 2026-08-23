@@ -190,7 +190,9 @@ impl Screen {
     ///
     /// `first_line` is the absolute display line of the oldest history row, which is the
     /// only thing this type cannot work out for itself. `window` bounds the pass to that
-    /// many history lines for a drag; `None` rewraps everything.
+    /// many history lines for a drag; `None` rewraps everything. `anchor` says whether a
+    /// positive `view_offset` is a scroll to preserve or the renderer's fill to leave
+    /// alone — see [`ViewAnchor`].
     pub fn reflow(
         &mut self,
         cols: u16,
@@ -198,6 +200,7 @@ impl Screen {
         cursor: (u16, u16),
         window: Option<usize>,
         first_line: u64,
+        anchor: ViewAnchor,
     ) -> Reflowed {
         let (cols, rows) = (cols.max(1), rows.max(1));
         // Rewraps the whole buffer and lays it back down against a new geometry; the ring
@@ -336,10 +339,12 @@ impl Screen {
             cursor_line.saturating_sub(u64::from(keep_row)).max(base)
         };
 
-        // The anchor: the line the user is reading keeps its
-        // absolute number, so the offset is recomputed from where it now sits relative
-        // to the live bottom. Read before `view_offset` is overwritten.
-        let watched = (self.view_offset > 0)
+        // The anchor: the line the user is reading keeps its absolute number, so the
+        // offset is recomputed from where it now sits relative to the live bottom. Read
+        // before `view_offset` is overwritten. Only when the caller says the offset *is*
+        // a scroll: at the live bottom the offset is the renderer's fill, and the view
+        // goes back to the bottom below for the caller to fill again.
+        let watched = (anchor == ViewAnchor::TopLine && self.view_offset > 0)
             .then(|| first_line + history_len as u64 - self.view_offset as u64);
 
         self.cols = cols;
@@ -424,6 +429,9 @@ impl Screen {
         self.dirty = vec![true; usize::from(rows)];
         self.refresh_last_content_row();
 
+        if anchor == ViewAnchor::LiveBottom {
+            self.view_offset = 0;
+        }
         if let Some(watched) = watched {
             let moved = map.point(watched, 0).0;
             self.view_offset = (live_start.saturating_sub(moved) as usize).min(self.history.len());
