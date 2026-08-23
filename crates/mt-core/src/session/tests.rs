@@ -33,6 +33,67 @@ fn pump_until(s: &mut Session, needle: &str, timeout: Duration) -> bool {
     false
 }
 
+/// Feeds one parser batch through the same queue and `pending` edge the PTY reader owns.
+/// Kept here rather than exposed by `Session`: production callers must never be able to
+/// impersonate child output.
+fn enqueue_child_output(s: &Session, bytes: &[u8]) {
+    let (lock, _) = &*s.queue;
+    lock.lock()
+        .expect("session queue poisoned")
+        .bytes
+        .extend(bytes);
+    s.pending.store(true, Ordering::Release);
+}
+
+#[test]
+fn a_cursor_colour_only_batch_is_a_visible_session_update() {
+    let Ok(mut s) = Session::spawn(size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    s.write(b"echo mt-cursor-colour-ready\r");
+    assert!(
+        pump_until(&mut s, "mt-cursor-colour-ready", Duration::from_secs(20)),
+        "the shell never reached an idle prompt"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut quiet_since = None;
+    let mut settled = false;
+    while Instant::now() < deadline {
+        let update = s.pump(1000);
+        if update.changed || s.has_pending() || s.has_foreground_command() {
+            quiet_since = None;
+        } else if quiet_since.get_or_insert_with(Instant::now).elapsed()
+            >= Duration::from_millis(100)
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(settled, "the shell never became quiet");
+
+    // Drain the prompt's rows first. The injected batch below contains no printable
+    // bytes, so an empty dirty-row set proves `changed` came from OSC 12 itself.
+    while s.has_pending() {
+        s.pump(1000);
+    }
+    s.take_dirty_rows();
+    enqueue_child_output(&s, b"\x1b]12;#123456\x07");
+
+    let update = s.pump(1000);
+    assert_eq!(s.cursor_colour(), Some(0x12_34_56_ff));
+    assert!(
+        s.take_dirty_rows().is_empty(),
+        "OSC 12 unexpectedly dirtied grid rows"
+    );
+    assert!(
+        update.changed,
+        "a colour-only cursor change did not wake the renderer"
+    );
+}
+
 /// The whole point of `has_foreground_command`: it must say *no* while the shell waits
 /// at its prompt, and *yes* while a command runs. Anything looser and a close either
 /// nags on every window or takes a build down without asking.

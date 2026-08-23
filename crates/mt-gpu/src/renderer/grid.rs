@@ -176,6 +176,11 @@ impl Renderer {
         };
         u.reveal_scale = self.reveal_scale;
         u.new_line_variant = self.motion.new_line.code();
+        // Only the row's entrance changes direction. The signed feed displacement below
+        // remains geometry-driven, so a full dockless terminal still scrolls upward.
+        u.new_line_slide_direction = self.session.as_ref().map_or(1.0, |session| {
+            new_line_slide_direction(session.feed_bottom_anchor())
+        });
         // §4's Keypress reaches this pass only for cells a keystroke echoed into a screen
         // the program draws itself — never for ordinary program output.
         // `note_typed_cells` is the whole classification; the shader matches the pair.

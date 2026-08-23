@@ -109,10 +109,16 @@ fn full_scissor(layout: &GridLayout) -> MTLScissorRect {
     vertical_scissor(layout.viewport, 0.0, layout.viewport[1])
 }
 
-/// The active caret is the theme accent in the final blueprint. When a modal surface
-/// owns keyboard focus, the session caret parks at `--d3` until that surface closes.
-fn cursor_colour(theme: &Theme, parked: bool) -> u32 {
-    if parked { theme.d3() } else { theme.accent }
+/// The active grid caret follows OSC 12 when a child asked for one; otherwise it uses
+/// the theme accent. A parked caret remains a terminal-owned focus cue, so `--d3` wins
+/// while a modal or another pane owns input. Callers for terminal-owned surfaces such
+/// as the input dock pass `None`.
+fn cursor_colour(theme: &Theme, requested: Option<u32>, parked: bool) -> u32 {
+    if parked {
+        theme.d3()
+    } else {
+        requested.unwrap_or(theme.accent)
+    }
 }
 
 /// Splits a packed `0xRRGGBBAA` into sRGB bytes.
@@ -669,7 +675,68 @@ fn visible_feed_used_rows(session: &Session) -> u16 {
     feed_used_rows(session).saturating_sub(trailing_live_prompt_rows(session))
 }
 
-/// The geometry key for bottom-anchoring a sparse primary screen.
+/// Whether a sparse screen belongs on Metalterm's dock or at a plain terminal's top.
+///
+/// A dock-reporting zsh keeps §5's bottom anchor. A shell started with
+/// `shell.input_dock = false` owns the ordinary terminal grid, so its first prompt starts
+/// at row zero and subsequent output grows downward. Other shells retain their existing
+/// policy; edit-line reporting is a capability, not an anchor preference. The alternate
+/// screen always owns its complete grid and is never sparse-anchored.
+fn feed_anchor_enabled(screen_mode: mt_core::ScreenMode, feed_bottom_anchor: bool) -> bool {
+    screen_mode == mt_core::ScreenMode::Primary && feed_bottom_anchor
+}
+
+/// Which side of its settled row New line `Slide` enters from.
+///
+/// Device-space y grows downward. The pinned dock therefore keeps the original positive
+/// offset (below → up), while a plain top-to-bottom prompt uses a negative offset
+/// (under the prompt → down). This is intentionally independent of the feed animator:
+/// once a terminal fills its viewport, real output still scrolls upward in both modes.
+fn new_line_slide_direction(feed_bottom_anchor: bool) -> f32 {
+    if feed_bottom_anchor { 1.0 } else { -1.0 }
+}
+
+/// Where a committed command block begins its handoff.
+///
+/// The custom input dock owns a real off-grid source rectangle, while a plain terminal
+/// has no card to fly from: its command and immediate output enter from the preceding
+/// grid row instead. Keeping the distinction explicit prevents a dockless prompt from
+/// inheriting the dock's bottom-to-top flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitSource {
+    Dock,
+    TopGrid,
+}
+
+/// Selects the block and source for a commit animation.
+///
+/// The legacy/default bottom-anchored path keeps the old candidate rule exactly: it must
+/// match the semantic Input block recorded before the parser pump; a fast command may
+/// already have emitted the following prompt by the time the pump returns. This decision
+/// is keyed by the session's immutable anchor policy rather than transient render
+/// ownership, so enabling the new setting cannot perturb the default path.
+/// A plain top-to-bottom grid has no hidden dock copy to identify, so OSC 133 C's newest
+/// committed block is authoritative on the first command as well as later ones. When the
+/// live screen actually scrolled, `top_grid_still` is false and the feed animator owns
+/// that upward motion instead.
+fn commit_handoff(
+    legacy_bottom_anchor: bool,
+    dock_input_block: Option<u32>,
+    top_grid_still: bool,
+    committed_blocks: &[u32],
+) -> Option<(u32, CommitSource)> {
+    if legacy_bottom_anchor {
+        return dock_input_block
+            .filter(|block| committed_blocks.contains(block))
+            .map(|block| (block, CommitSource::Dock));
+    }
+    top_grid_still
+        .then(|| committed_blocks.last().copied())
+        .flatten()
+        .map(|block| (block, CommitSource::TopGrid))
+}
+
+/// The geometry key for bottom-anchoring a sparse dock session.
 ///
 /// `None` means anchoring is disabled, so content changes on a full/scrolled/alternate
 /// screen do not trigger row-geometry rebuilds. A changed `Some` value means every row's
@@ -684,7 +751,8 @@ fn visible_feed_used_rows(session: &Session) -> u16 {
 /// screen needs no exception here — `feed_anchor_shift` is already zero when the rows
 /// are all used.
 fn feed_anchor_rows(session: &Session) -> Option<u16> {
-    (session.screen_mode() == mt_core::ScreenMode::Primary).then(|| visible_feed_used_rows(session))
+    feed_anchor_enabled(session.screen_mode(), session.feed_bottom_anchor())
+        .then(|| visible_feed_used_rows(session))
 }
 
 /// Recolours the matched cells' foreground.
@@ -1163,6 +1231,9 @@ pub struct Renderer {
     /// Stored because font, UI-scale, dock, and alternate-screen changes all rebuild the
     /// layout independently of AppKit geometry callbacks.
     header_visible: bool,
+    /// Titlebar area AppKit places over the full-size content view, in window points.
+    /// Native tabs enlarge it after the renderer has already been constructed.
+    system_top_inset: f64,
     /// Whether this pane owns controls in the window-wide header. Top-row split panes
     /// still reserve the band, but only the rightmost one draws and hit-tests Settings.
     header_controls_visible: bool,

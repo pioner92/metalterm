@@ -16,6 +16,10 @@ else
   _metalterm_restore_aliases=0
 fi
 setopt no_aliases
+if [[ -z ${_metalterm_input_dock_mode+x} ]]; then
+  typeset -gr _metalterm_input_dock_mode=${METALTERM_INPUT_DOCK:-1}
+fi
+unset METALTERM_INPUT_DOCK
 if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -g METALTERM_SHELL_INTEGRATION_ACTIVE=1
   typeset -g _metalterm_command_running=0
@@ -92,9 +96,12 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
 
   # Bound once. An alias beats a function in zsh's lookup, so the `eza`/`gls` aliases
   # above take precedence wherever those are installed.
-  ls() { _metalterm_ls "$@" }
+  if (( _metalterm_input_dock_mode )); then
+    ls() { _metalterm_ls "$@" }
+  fi
 
   _metalterm_apply_shell_colors() {
+    (( _metalterm_input_dock_mode )) || return 0
     [[ ${MT_MANAGE_SHELL_COLORS:-1} == 0 ]] && return 0
 
     typeset -gA ZSH_HIGHLIGHT_STYLES
@@ -294,7 +301,8 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # copies of the output on screen where one belonged, which `mt-gpu`'s
     # `a_wide_drag_does_not_duplicate_the_output_behind_it` catches. The prefix test
     # allows for the marker this function appends below.
-    if [[ -n ${_metalterm_prompt+x} && $PROMPT != ${_metalterm_prompt}* ]]; then
+    if (( _metalterm_input_dock_mode )) \
+      && [[ -n ${_metalterm_prompt+x} && $PROMPT != ${_metalterm_prompt}* ]]; then
       PROMPT=$_metalterm_prompt
       RPROMPT=$_metalterm_rprompt
     fi
@@ -649,6 +657,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # plugin that binds afterwards simply replaces the binding, which is how the `B` marker
   # came to go missing in the first place.
   _metalterm_setup_line_editor() {
+    (( _metalterm_input_dock_mode )) || return 0
     (( ${_metalterm_line_editor_ready:-0} )) && return 0
     typeset -gi _metalterm_line_editor_ready=1
     _metalterm_setup_completion

@@ -72,9 +72,9 @@ fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
     }
 }
 
-/// The shell comes up with the user's own configuration and none of its prompt: their
-/// aliases, functions, `PATH` and plugins have nothing to do with painting a prompt,
-/// so only the prompt is taken away from them.
+/// The default dock mode loads the user's configuration and takes only its prompt away.
+/// The wrapper carries both modes, so the replacement must stay behind the per-session
+/// guard rather than becoming unconditional cache state.
 #[test]
 fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
     let rc = zsh_interactive_wrapper();
@@ -87,6 +87,10 @@ fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
     assert!(rc.contains("PROMPT='\u{276f} '"), "wrong prompt:\n{rc}");
     assert!(rc.contains("RPROMPT=''"));
     assert!(rc.contains("metalterm-integration.zsh"));
+    assert!(
+        rc.contains("if (( _metalterm_input_dock_mode )); then"),
+        "the cached wrapper does not choose dock mode per session:\n{rc}"
+    );
 
     // The user's own file first: the integration has to install its hooks *after*
     // anything of theirs that assigns `precmd_functions` wholesale, or OSC 133 and the
@@ -97,12 +101,14 @@ fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
     let metaltermrc = rc.find("metaltermrc").unwrap();
     let line_editor = rc.find("_metalterm_setup_line_editor").unwrap();
     let prompt = rc.find("PROMPT='").unwrap();
+    let mode = rc.find("typeset -gr _metalterm_input_dock_mode").unwrap();
     assert!(
-        users_rc < integration
+        mode < users_rc
+            && users_rc < integration
             && integration < metaltermrc
             && metaltermrc < line_editor
             && line_editor < prompt,
-        "wrong order:\n{rc}"
+        "the mode was not frozen before user code or startup order changed:\n{rc}"
     );
     assert!(
         rc.find("_metalterm_apply_shell_colors").unwrap() < prompt,
@@ -120,6 +126,36 @@ fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
     assert!(
         captured > rc.find("METALTERM_STARTUP").unwrap(),
         "the prompt is captured before the startup command can override it:\n{rc}"
+    );
+}
+
+#[test]
+fn only_dockless_zsh_retires_the_existing_feed_anchor() {
+    assert!(!feed_bottom_anchor_for(Some(Integration::Zsh), false));
+    assert!(feed_bottom_anchor_for(Some(Integration::Zsh), true));
+    assert!(feed_bottom_anchor_for(Some(Integration::Bash), false));
+    assert!(feed_bottom_anchor_for(Some(Integration::Fish), false));
+    assert!(feed_bottom_anchor_for(None, false));
+}
+
+#[test]
+fn zsh_wrapper_cache_key_tracks_every_generated_file() {
+    let original = [
+        ("metalterm-integration.zsh", b"integration".as_slice()),
+        (".zshrc", b"wrapper".as_slice()),
+    ];
+    let changed_body = [
+        ("metalterm-integration.zsh", b"integration".as_slice()),
+        (".zshrc", b"new wrapper".as_slice()),
+    ];
+    let changed_phase = [
+        ("metalterm-integration.zsh", b"integration".as_slice()),
+        (".zprofile", b"wrapper".as_slice()),
+    ];
+    assert_ne!(zsh_wrapper_hash(&original), zsh_wrapper_hash(&changed_body));
+    assert_ne!(
+        zsh_wrapper_hash(&original),
+        zsh_wrapper_hash(&changed_phase)
     );
 }
 

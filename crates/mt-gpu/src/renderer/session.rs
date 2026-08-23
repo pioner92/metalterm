@@ -137,6 +137,28 @@ impl Renderer {
         header_visible: bool,
         header_controls_visible: bool,
     ) {
+        self.resize_with_header_controls_inset(
+            width_px,
+            height_px,
+            scale,
+            header_visible,
+            header_controls_visible,
+            self.system_top_inset,
+        );
+    }
+
+    /// Recomputes the grid with the unobscured-content inset supplied by AppKit.
+    /// `FullSizeContentView` lets native titlebar accessories cover the drawable, so a
+    /// tab group can change this value without changing the window's outer frame.
+    pub fn resize_with_header_controls_inset(
+        &mut self,
+        width_px: f64,
+        height_px: f64,
+        scale: f64,
+        header_visible: bool,
+        header_controls_visible: bool,
+        system_top_inset: f64,
+    ) {
         if self.header_controls_visible != header_controls_visible {
             self.header_controls_visible = header_controls_visible;
             if !header_controls_visible {
@@ -147,6 +169,11 @@ impl Renderer {
             self.mark_dirty();
         }
         self.header_visible = header_visible;
+        self.system_top_inset = if system_top_inset.is_finite() {
+            system_top_inset.max(0.0)
+        } else {
+            0.0
+        };
         // A window dragged to a display with a different backing scale needs glyphs
         // rasterized for that scale. The context keys its atlases on scale, so this is
         // a lookup that usually finds an existing one rather than a rebuild.
@@ -170,13 +197,14 @@ impl Renderer {
             }
         }
         let chrome = self.chrome_wanted();
-        let layout = GridLayout::session_with_header(
+        let layout = GridLayout::session_with_header_inset(
             &self.atlas(),
             width_px,
             height_px,
             chrome,
             self.ui_zoom,
             self.header_visible,
+            self.system_top_inset,
         );
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport

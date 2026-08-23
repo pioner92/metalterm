@@ -768,6 +768,134 @@ fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
     assert_eq!(feed_anchor_rows(&session), anchor_before);
 }
 
+#[test]
+fn sparse_feed_obeys_the_spawned_sessions_anchor_policy() {
+    assert!(feed_anchor_enabled(mt_core::ScreenMode::Primary, true));
+    assert!(!feed_anchor_enabled(mt_core::ScreenMode::Primary, false));
+    assert!(!feed_anchor_enabled(mt_core::ScreenMode::Alternate, true));
+}
+
+#[test]
+fn new_line_slide_enters_toward_the_layouts_content_flow() {
+    assert_eq!(new_line_slide_direction(true), 1.0);
+    assert_eq!(new_line_slide_direction(false), -1.0);
+}
+
+#[test]
+fn dockless_commits_use_the_first_c_event_and_enter_from_the_top_grid() {
+    // There is no previous dock-owned Input block on the first command. The C event is
+    // nevertheless authoritative for a plain grid, which fixes the missing first flight.
+    assert_eq!(
+        commit_handoff(false, None, true, &[7]),
+        Some((7, CommitSource::TopGrid))
+    );
+    // Later commands take the newest event rather than a stale semantic snapshot.
+    assert_eq!(
+        commit_handoff(false, Some(7), true, &[7, 8]),
+        Some((8, CommitSource::TopGrid))
+    );
+}
+
+#[test]
+fn a_top_grid_commit_starts_one_row_above_and_moves_down() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.rows = vec![crate::grid::RowInfo {
+        y: 200.0,
+        prev_y: 200.0,
+        block: 7,
+        packed: u32::from(mt_core::row_flags::PROMPT),
+        ..Default::default()
+    }];
+
+    renderer.begin_commit(0.0, 7, CommitSource::TopGrid);
+
+    assert!(
+        renderer.commit_active,
+        "the first grid commit did not animate"
+    );
+    assert_eq!(renderer.commit_block, 7);
+    assert_eq!(renderer.commit_from[0], 0.0);
+    assert_eq!(
+        renderer.commit_from[1],
+        -(renderer.layout.cell_h as f32),
+        "device-space y must start above the settled row so it travels downward"
+    );
+}
+
+#[test]
+fn a_default_dock_commit_keeps_the_legacy_measured_origin() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    let settled_y = 200.0;
+    renderer.rows = vec![crate::grid::RowInfo {
+        y: settled_y,
+        prev_y: settled_y,
+        block: 7,
+        packed: u32::from(mt_core::row_flags::PROMPT),
+        ..Default::default()
+    }];
+    let (band_top, band_height) = renderer.layout.card_band();
+    let band = crate::elements::kit::Rect {
+        x: 0.0,
+        y: band_top,
+        w: renderer.layout.viewport[0],
+        h: band_height,
+    };
+    let expected = [
+        (crate::elements::dock::prompt_x(band, renderer.layout.scale) - renderer.layout.pad_x)
+            as f32,
+        renderer.layout.card_row_y() as f32 - settled_y,
+    ];
+
+    renderer.begin_commit(0.0, 7, CommitSource::Dock);
+
+    assert!(
+        renderer.commit_active,
+        "the legacy dock commit did not animate"
+    );
+    assert_eq!(renderer.commit_block, 7);
+    assert_eq!(
+        renderer.commit_from, expected,
+        "the default dock no longer uses its measured card-to-row displacement"
+    );
+}
+
+#[test]
+fn default_commit_handoff_preserves_the_legacy_candidate_rule() {
+    assert_eq!(
+        commit_handoff(true, Some(7), false, &[7, 8]),
+        Some((7, CommitSource::Dock)),
+        "the next prompt stole the dock's committed block"
+    );
+    assert_eq!(
+        commit_handoff(true, Some(6), false, &[7]),
+        None,
+        "a dock flight started for a block the dock never owned"
+    );
+}
+
+#[test]
+fn dockless_commit_handoff_defers_real_scroll_to_the_feed() {
+    assert_eq!(
+        commit_handoff(false, None, false, &[7]),
+        None,
+        "a top-grid flight fought the terminal's real upward scroll"
+    );
+}
+
 /// A menu taller than the window scrolls lines into history, and ZLE then erases it
 /// and redraws a one-line prompt. That history is not the session filling the screen:
 /// §5 still wants the nearly-empty screen on the dock. Anchoring keyed off an empty

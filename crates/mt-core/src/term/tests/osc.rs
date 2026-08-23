@@ -54,6 +54,10 @@ fn an_osc_colour_query_reports_what_the_set_stored() {
         feed(&mut t, "\x1b]12;?\x07");
         String::from_utf8(t.state.reply.clone()).unwrap()
     };
+    assert_eq!(
+        default_reply, "\x1b]12;rgb:ffff/b4b4/6e6e\x07",
+        "the query must report the same theme accent the renderer uses"
+    );
     feed(&mut t, "\x1b]12;#abcdef\x07");
     assert_eq!(
         t.state.cursor_colour,
@@ -70,6 +74,15 @@ fn an_osc_colour_query_reports_what_the_set_stored() {
     assert_ne!(
         reply, default_reply,
         "the reply moved — the reader is not stuck on a constant"
+    );
+
+    feed(&mut t, "\x1b]112\x07");
+    t.state.reply.clear();
+    feed(&mut t, "\x1b]12;?\x07");
+    assert_eq!(
+        String::from_utf8(t.state.reply.clone()).unwrap(),
+        default_reply,
+        "OSC 112 must restore the colour that a default query reports"
     );
 }
 
@@ -97,6 +110,36 @@ fn osc_4_customization_reaches_sgr_38_5_n_too() {
         t.cell(0, 0).unwrap().fg,
         pack(0xff, 0x00, 0x00),
         "38;5;1 must resolve through the same OSC-4-customized table as SGR 31"
+    );
+}
+
+/// Herdr 0.8 queries the complete host palette on macOS before drawing its first frame.
+/// Keep that compatibility contract in the ordinary `mt-core` suite rather than only in
+/// the excluded differential oracle: every valid index must answer promptly, while an
+/// out-of-range query must remain silent instead of wrapping through `u8`.
+#[test]
+fn herdr_host_palette_probe_answers_every_index_without_wrapping() {
+    let mut t = term(20, 5);
+    for index in 0u16..=255 {
+        t.state.reply.clear();
+        feed(&mut t, &format!("\x1b]4;{index};?\x1b\\"));
+        let prefix = format!("\x1b]4;{index};rgb:");
+        assert!(
+            t.state.reply.starts_with(prefix.as_bytes()),
+            "palette index {index} did not answer: {:?}",
+            String::from_utf8_lossy(&t.state.reply)
+        );
+        assert!(
+            t.state.reply.ends_with(b"\x1b\\"),
+            "palette index {index} did not preserve Herdr's ST terminator"
+        );
+    }
+
+    t.state.reply.clear();
+    feed(&mut t, "\x1b]4;256;?\x1b\\");
+    assert!(
+        t.state.reply.is_empty(),
+        "index 256 wrapped onto a valid palette slot"
     );
 }
 

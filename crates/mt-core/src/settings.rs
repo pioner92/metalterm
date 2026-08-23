@@ -34,10 +34,10 @@ pub enum Apply {
     /// Needs a new pty; affects new tabs only. Shown as a dim `new tabs`.
     ///
     /// **Nothing respawns in-process, and nothing is meant to**: a live pty cannot change
-    /// the program it is already running. The three `shell.*` rows are read at the fork by
-    /// `pty.rs`'s `configured_shell` / `configured_startup_command` and by
-    /// `Renderer::session_start_dir`, so what this variant promises is about the next new
-    /// tab — which is exactly why the hint is the behaviour.
+    /// the program it is already running. The four respawn-scoped `shell.*` rows are read
+    /// at the fork by `pty.rs`'s configured values and by `Renderer::session_start_dir`,
+    /// so what this variant promises is about the next new tab — which is exactly why the
+    /// hint is the behaviour.
     Respawn,
 }
 
@@ -111,6 +111,7 @@ pub enum Field {
     CursorShape,
     CursorBlink,
     ShellCommand,
+    InputDock,
     ShellWorkingDirectory,
     ShellStartupCommand,
     Scrollback,
@@ -189,7 +190,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -218,6 +219,7 @@ impl Field {
         // §3.1: within a section, most likely to be changed first. Which shell a session
         // starts is asked before how much of it is kept.
         Self::ShellCommand,
+        Self::InputDock,
         Self::ShellWorkingDirectory,
         Self::ShellStartupCommand,
         Self::Scrollback,
@@ -259,6 +261,7 @@ impl Field {
             Self::CursorShape => ("typography", "cursor"),
             Self::CursorBlink => ("typography", "cursor_blink"),
             Self::ShellCommand => ("shell", "command"),
+            Self::InputDock => ("shell", "input_dock"),
             Self::ShellWorkingDirectory => ("shell", "working_directory"),
             Self::ShellStartupCommand => ("shell", "startup_command"),
             Self::Scrollback => ("shell", "scrollback"),
@@ -317,6 +320,7 @@ impl Field {
             // unlisted to `Renderer`, and a Shell field that lands there is one
             // `reset_section(Section::Shell)` silently does not reach.
             Self::ShellCommand
+            | Self::InputDock
             | Self::ShellWorkingDirectory
             | Self::ShellStartupCommand
             | Self::Scrollback
@@ -354,15 +358,17 @@ impl Field {
             Self::FontFamily => Apply::Live,
             // Read once, by `Pty::spawn_in`, at the moment a session forks. A live pty
             // cannot change the program it is already running.
-            Self::ShellCommand | Self::ShellWorkingDirectory | Self::ShellStartupCommand => {
-                Apply::Respawn
-            }
+            Self::ShellCommand
+            | Self::InputDock
+            | Self::ShellWorkingDirectory
+            | Self::ShellStartupCommand => Apply::Respawn,
             _ => Apply::Live,
         }
     }
 
     /// The dim tag a row draws beside its label when its change does not land where the
-    /// user is looking.
+    /// user is looking. `InputDock` is called out separately because its shell integration
+    /// is installed when the app starts and therefore needs an app restart.
     ///
     /// This is what `Apply` is *for*, and until 2026-08-18 nothing drew it: three
     /// `Respawn` rows shipped that day and each of them silently did nothing to the open
@@ -370,10 +376,13 @@ impl Field {
     /// a tag on all twenty-seven would say nothing about any of them.
     #[must_use]
     pub const fn apply_hint(self) -> Option<&'static str> {
-        match self.apply() {
-            Apply::Live => None,
-            Apply::Regrid => Some("resizes the grid"),
-            Apply::Respawn => Some("new tabs"),
+        match self {
+            Self::InputDock => Some("restart required"),
+            _ => match self.apply() {
+                Apply::Live => None,
+                Apply::Regrid => Some("resizes the grid"),
+                Apply::Respawn => Some("applies to new tabs"),
+            },
         }
     }
 
@@ -440,6 +449,9 @@ impl Field {
             // shape makes `parse_value` reject every string in the file as
             // `invalid in file`.
             Self::ShellCommand => Value::Text(String::new()),
+            // Preserve the input surface existing installs already use. Turning it off is
+            // an explicit request for zsh and its prompt theme to own the terminal grid.
+            Self::InputDock => Value::Bool(true),
             // `same` is today's behaviour — `cwd.or(home)` at the spawn — and a row must not
             // change what the build does merely by existing.
             Self::ShellWorkingDirectory => Value::Text(String::from("same")),
@@ -515,6 +527,7 @@ impl Field {
             Self::CursorShape => "Shape",
             Self::CursorBlink => "Blink",
             Self::ShellCommand => "Shell",
+            Self::InputDock => "Input dock",
             // The design writes "New tab opens in", which is four words; §5's cap is three
             // and `the_copy_rules_hold` enforces it. The sub-label carries the rest.
             Self::ShellWorkingDirectory => "New tab in",
@@ -568,6 +581,7 @@ impl Field {
             // The design's own note under this row. It is also the honest one: `Respawn`,
             // so the tab you are looking at keeps the shell it started with.
             Self::ShellCommand => "used by every new session",
+            Self::InputDock => "replaces zsh's prompt and input",
             Self::ShellWorkingDirectory => "working directory for \u{2318}T",
             Self::ShellStartupCommand => "runs before the first prompt",
             Self::Scrollback => "lines kept above the screen",
@@ -987,6 +1001,7 @@ pub fn control_of(field: Field) -> Control {
         Field::Grain | Field::Sheen => Control::Slider,
         Field::CommandGutter
         | Field::BlockDepth
+        | Field::InputDock
         | Field::CursorBlink
         | Field::WindowCloseOnExit
         | Field::EnergySaving

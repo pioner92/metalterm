@@ -140,6 +140,14 @@ mod settings_button_tests {
 }
 
 impl Renderer {
+    /// The app-owned top strip where header controls live. AppKit may reserve a taller
+    /// `contentLayoutRect` for native tabs, but that extension belongs to terminal
+    /// content avoidance, not to the controls already positioned above the tab strip.
+    fn header_control_height(&self) -> f64 {
+        let own = crate::grid::CHROME_TOP_POINTS * self.layout.ui_scale * self.layout.scale;
+        own.min(self.layout.chrome_top)
+    }
+
     /// Rebuilds the overlay's geometry, but only when it has actually changed.
     ///
     /// The generation is bumped on the rebuild, not on the call: a panel sitting open
@@ -251,7 +259,7 @@ impl Renderer {
         }
         let Some(geometry) = settings_button_geometry(
             self.layout.viewport[0],
-            self.layout.chrome_top,
+            self.header_control_height(),
             self.layout.scale,
         ) else {
             return;
@@ -314,7 +322,7 @@ impl Renderer {
         }
         settings_button_geometry(
             self.layout.viewport[0],
-            self.layout.chrome_top,
+            self.header_control_height(),
             self.layout.scale,
         )
         .is_some_and(|geometry| geometry.contains(point))
@@ -885,13 +893,14 @@ impl Renderer {
             return false;
         }
         let viewport = self.layout.viewport;
-        let layout = GridLayout::session_with_header(
+        let layout = GridLayout::session_with_header_inset(
             &self.atlas(),
             viewport[0],
             viewport[1],
             wanted,
             self.ui_zoom,
             self.header_visible,
+            self.system_top_inset,
         );
         let rewrapped = layout.cols != self.layout.cols;
         write_column_buckets(&layout, &mut self.column_buckets);

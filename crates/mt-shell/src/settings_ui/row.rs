@@ -10,10 +10,10 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSPasteboard,
-    NSPasteboardTypeString, NSView,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSBezierPath, NSEvent,
+    NSEventModifierFlags, NSGraphicsContext, NSPasteboard, NSPasteboardTypeString, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSTimer};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
 use mt_core::settings::{
     Control, Field, Value, choices, control_of, format_value, max_value, range,
@@ -47,6 +47,46 @@ pub struct TextPress {
     pub double: bool,
 }
 
+/// What the Input dock restart prompt chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputDockChange {
+    Restart,
+    Later,
+    Cancel,
+}
+
+/// Explains the only settings change that needs a process restart.
+fn confirm_input_dock_change(mtm: MainThreadMarker) -> InputDockChange {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(
+        "Restart Metalterm to apply Input dock?",
+    ));
+    alert.setInformativeText(&NSString::from_str(
+        "Input dock changes take effect only after Metalterm restarts. Restarting closes any \
+         active terminal sessions.",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("Restart now"));
+    alert.addButtonWithTitle(&NSString::from_str("Later"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    match alert.runModal() {
+        response if response == NSAlertFirstButtonReturn => InputDockChange::Restart,
+        response if response == NSAlertSecondButtonReturn => InputDockChange::Later,
+        _ => InputDockChange::Cancel,
+    }
+}
+
+/// The preference is already saved if spawning the replacement process fails, so leave the
+/// user with an actionable next step instead of silently keeping the old running process.
+fn report_restart_failure(mtm: MainThreadMarker, error: &std::io::Error) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Couldn’t restart Metalterm"));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "The Input dock preference was saved. Quit and reopen Metalterm to apply it.\n\n{error}",
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    alert.runModal();
+}
+
 /// What a row is: a real setting, or something the design draws that this build does not
 /// implement yet.
 pub enum Kind {
@@ -78,6 +118,9 @@ pub struct RowIvars {
     knob: Cell<f64>,
     knob_target: Cell<f64>,
     knob_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// A proposed Input dock value, held until the pointer is released. An alert opens a
+    /// nested event loop, so asking on `mouseDown:` would swallow the matching `mouseUp:`.
+    pending_input_dock: Cell<Option<bool>>,
     /// `Control::Text` only: the draft being typed, with its caret.
     ///
     /// The draft is separate from the stored value on purpose. §1.1 says there is no Save
@@ -196,7 +239,10 @@ define_class!(
         /// The press is over: the next drag is somebody else's.
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) {
-            guard("row mouseUp:", || self.ivars().text_dragging.set(false));
+            guard("row mouseUp:", || {
+                self.ivars().text_dragging.set(false);
+                self.commit_input_dock_change();
+            });
         }
 
         /// Only a text row takes the keyboard. Every other control is a click, and a row
@@ -289,6 +335,7 @@ impl RowView {
             knob: Cell::new(-1.0),
             knob_target: Cell::new(0.0),
             knob_timer: RefCell::new(None),
+            pending_input_dock: Cell::new(None),
             editing: Cell::new(false),
             draft: RefCell::new(Line::new(String::new())),
             text_scroll: Cell::new(0.0),
@@ -323,11 +370,9 @@ impl RowView {
     }
 
     /// Where the control starts, and how wide it may be.
-    /// Where the control starts, and how wide it may be.
     ///
-    /// Always the design's fixed gutter — `width:216px;flex:none` then `gap:16px`. The
-    /// flush-right variant was this implementation's, and it put every control at a
-    /// different x down the column.
+    /// Always the settings column plus its calibrated control gap. Keeping both values
+    /// fixed makes every control line up while leaving the deferred-apply hint readable.
     fn control_box(&self, width: f64) -> (f64, f64) {
         let x = sc(super::LABEL_COL_W) + sc(LABEL_GAP);
         let room = (width - x).max(0.0);
@@ -507,21 +552,24 @@ impl RowView {
             &faint,
         );
 
-        // §6's dim tag, at the label gutter's right edge so it lines up down the column:
-        // `new tabs` on a row the tab in front of you will not show, `resizes the grid` on
-        // the two that move the cell. `Apply` promised this tag and nothing drew it —
-        // three `Respawn` rows shipped on 2026-08-18 and each silently did nothing to the
-        // open tab (`R9e-01`). Every hint fits beside its label, which
-        // `an_apply_hint_fits_beside_its_label` measures rather than assumes.
+        // §6's dim tag, at the label gutter's right edge and vertically centred with the
+        // control it qualifies:
+        // `applies to new tabs` on a row the tab in front of you will not show, `restart
+        // required` on the input dock, and `resizes the grid` on the two that move the cell.
+        // `Apply` promised this tag and nothing drew it — three `Respawn` rows shipped on
+        // 2026-08-18 and each silently did nothing to the open tab (`R9e-01`). Every hint fits
+        // beside its label, which `an_apply_hint_fits_beside_its_label` measures rather than
+        // assumes.
         if let Some(hint) = field.apply_hint() {
             let hint_x = column - text_width(hint, &sub_font, &faint);
             if hint_x > text_width(field.label(), &label_font, &strong) + sc(LABEL_GAP) {
                 super::draw_text_clipped(
                     hint,
                     NSRect::new(
-                        // Half the difference in point size, so the smaller tag sits on
-                        // the label's optical line rather than riding above it.
-                        NSPoint::new(hint_x, top + sc(fonts::LABEL_PT - fonts::SUBLABEL_PT) / 2.0),
+                        NSPoint::new(
+                            hint_x,
+                            bounds.size.height / 2.0 - (sc(fonts::SUBLABEL_PT) + 4.0) / 2.0,
+                        ),
                         NSSize::new(column - hint_x, sc(fonts::SUBLABEL_PT) + 4.0),
                     ),
                     &sub_font,
@@ -1832,8 +1880,12 @@ impl RowView {
             .map(|(_, value)| value.clone());
         if let Some(value) = picked {
             if commit {
-                write(field, &value);
-                self.changed();
+                if field == Field::InputDock {
+                    self.ivars().pending_input_dock.set(value.as_bool());
+                } else {
+                    write(field, &value);
+                    self.changed();
+                }
             }
             return true;
         }
@@ -1863,6 +1915,36 @@ impl RowView {
             }
         }
         false
+    }
+
+    /// Completes an Input dock toggle after the pointer is released.
+    ///
+    /// The choice is deliberately made before writing. `Cancel` must leave both the file
+    /// and the currently drawn switch alone, while `Later` keeps the new preference for
+    /// the next launch and `Restart now` can safely spawn a successor before this process
+    /// closes its terminal sessions.
+    fn commit_input_dock_change(&self) {
+        let Some(enabled) = self.ivars().pending_input_dock.take() else {
+            return;
+        };
+        match confirm_input_dock_change(
+            MainThreadMarker::new().expect("Input dock confirmation must run on the main thread"),
+        ) {
+            InputDockChange::Cancel => self.setNeedsDisplay(true),
+            InputDockChange::Later => {
+                write(Field::InputDock, &Value::Bool(enabled));
+                self.changed();
+            }
+            InputDockChange::Restart => {
+                write(Field::InputDock, &Value::Bool(enabled));
+                self.changed();
+                let mtm = MainThreadMarker::new()
+                    .expect("Input dock restart must run on the main thread");
+                if let Err(error) = crate::app::restart(mtm) {
+                    report_restart_failure(mtm, &error);
+                }
+            }
+        }
     }
 
     /// Moves the knob one 60 Hz step towards its target, stopping the timer when it lands.

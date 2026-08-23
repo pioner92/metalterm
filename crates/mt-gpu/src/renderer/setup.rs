@@ -59,6 +59,7 @@ impl Renderer {
             text,
             layout,
             header_visible: true,
+            system_top_inset: 0.0,
             header_controls_visible: true,
             column_buckets,
             cells: Vec::new(),
@@ -647,13 +648,15 @@ impl Renderer {
                 // phase, and enabling installs the first scheduled transition.
                 self.pacer.note_activity(self.clock.now());
             }
-            // `Apply::Respawn`, and the only two arms here that are deliberately empty:
-            // neither the program a pty is already running nor the directory it was
-            // started in can be changed under it. `Pty::spawn_in` reads the first at the
-            // next fork and `Self::session_start_dir` reads the second. Written out rather
-            // than folded into a `_` arm — the match is exhaustive on purpose (D-11), so
-            // that adding a setting forces this decision instead of skipping it.
-            Field::ShellCommand | Field::ShellWorkingDirectory | Field::ShellStartupCommand => {}
+            // `Apply::Respawn`, deliberately empty here: the shell, its input-surface
+            // integration, startup command and initial directory are all decided at the
+            // next fork. Written out rather than folded into a `_` arm — the match is
+            // exhaustive on purpose (D-11), so adding a setting forces this decision
+            // instead of skipping it.
+            Field::ShellCommand
+            | Field::InputDock
+            | Field::ShellWorkingDirectory
+            | Field::ShellStartupCommand => {}
             // AppKit owns keyboard-layout translation. `TerminalView` reads these rows
             // into its cached routing policy when settings are adopted; keeping an
             // explicit arm here preserves this match's compile-time exhaustiveness.
@@ -819,13 +822,14 @@ impl Renderer {
                 // `Ref` into the shared cell, and holding it across the write would
                 // borrow `self` twice.
                 let chrome = self.chrome_wanted();
-                let layout = GridLayout::session_with_header(
+                let layout = GridLayout::session_with_header_inset(
                     &self.atlas(),
                     viewport[0],
                     viewport[1],
                     chrome,
                     self.ui_zoom,
                     self.header_visible,
+                    self.system_top_inset,
                 );
                 self.layout = layout;
                 write_column_buckets(&self.layout, &mut self.column_buckets);
@@ -893,13 +897,14 @@ impl Renderer {
         let chrome = self.chrome_wanted();
         let layout = {
             let atlas = self.atlas();
-            GridLayout::session_with_header(
+            GridLayout::session_with_header_inset(
                 &atlas,
                 viewport[0],
                 viewport[1],
                 chrome,
                 ui_scale,
                 self.header_visible,
+                self.system_top_inset,
             )
         };
         self.layout = layout;

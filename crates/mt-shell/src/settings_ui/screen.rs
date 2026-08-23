@@ -242,6 +242,7 @@ pub static TABS: &[Tab] = &[
                 // not in it. The empty value still reads `/bin/zsh` — dimmed, as the
                 // placeholder it is.
                 Row::Wired(Field::ShellCommand),
+                Row::Wired(Field::InputDock),
                 Row::stub(
                     "Login shell",
                     "sources your profile on start",

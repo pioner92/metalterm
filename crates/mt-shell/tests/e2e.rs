@@ -951,6 +951,15 @@ fn close_enough(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1.0
 }
 
+fn appkit_top_inset_px(window: &NSWindow, scale: f64) -> Result<f64, String> {
+    let content = window
+        .contentView()
+        .ok_or_else(|| "window lost its content view".to_owned())?;
+    let full = content.convertRect_toView(content.bounds(), None);
+    let safe = window.contentLayoutRect();
+    Ok((full.origin.y + full.size.height - safe.origin.y - safe.size.height).max(0.0) * scale)
+}
+
 fn describe_resize(snapshot: ResizeSnapshot) -> String {
     format!(
         "{:.0}×{:.0} pt @ {:.0}x → layer {:.0}×{:.0} px, grid {:?}, PTY {:?}, \
@@ -1217,6 +1226,79 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
             pump(0.4);
         }
         let opened = live_shells();
+        fixture.window.makeKeyAndOrderFront(None);
+        fixture.window.makeFirstResponder(Some(&fixture.pane));
+        pump(0.25);
+        let tab_inset_px = appkit_top_inset_px(
+            &fixture.window,
+            fixture.pane.resize_snapshot().backing_scale,
+        );
+        insert_text(&fixture.pane, "printf '\\033[?1049h'\r");
+        let geometry = tab_inset_px.and_then(|tab_inset_px| {
+            let mut snapshot = fixture.pane.resize_snapshot();
+            let protected = wait_until(3.0, || {
+                snapshot = fixture.pane.resize_snapshot();
+                snapshot.alternate
+                    && snapshot.chrome_top_pixels + 1.0 >= tab_inset_px
+                    && snapshot.feed_clip_pixels[0] + 1.0 >= tab_inset_px
+            });
+            if protected {
+                Ok((
+                    format!(
+                        "alt screen begins at {:.0}px below AppKit's {:.0}px tab inset",
+                        snapshot.feed_clip_pixels[0], tab_inset_px
+                    ),
+                    tab_inset_px,
+                ))
+            } else {
+                Err(format!(
+                    "alt={} and begins at {:.0}px with {:.0}px chrome under AppKit's \
+                     {:.0}px tab inset",
+                    snapshot.alternate,
+                    snapshot.feed_clip_pixels[0],
+                    snapshot.chrome_top_pixels,
+                    tab_inset_px
+                ))
+            }
+        });
+        insert_text(&fixture.pane, "printf '\\033[?1049l'\r");
+        let left_alt = wait_until(2.0, || !fixture.pane.resize_snapshot().alternate);
+        let geometry = if left_alt {
+            geometry
+        } else {
+            Err("tab geometry fixture did not leave the alternate screen".to_owned())
+        };
+        let geometry = geometry.and_then(|(detail, tab_inset_px)| {
+            if let Some(group) = fixture.window.tabGroup() {
+                let remaining = fixture.window.windowNumber();
+                let siblings: Vec<_> = group
+                    .windows()
+                    .iter()
+                    .filter(|window| window.windowNumber() != remaining)
+                    .collect();
+                for sibling in siblings {
+                    sibling.close();
+                }
+            }
+            let mut snapshot = fixture.pane.resize_snapshot();
+            let restored = wait_until(3.0, || {
+                snapshot = fixture.pane.resize_snapshot();
+                snapshot.chrome_top_pixels + 1.0 < tab_inset_px
+            });
+            let single_inset_px = appkit_top_inset_px(&fixture.window, snapshot.backing_scale)?;
+            if restored && snapshot.chrome_top_pixels + 1.0 >= single_inset_px {
+                Ok(format!(
+                    "{detail}; closing sibling tabs restored {:.0}px chrome",
+                    snapshot.chrome_top_pixels
+                ))
+            } else {
+                Err(format!(
+                    "closing sibling tabs left {:.0}px chrome; single-window inset {:.0}px, \
+                     tabbed inset {:.0}px",
+                    snapshot.chrome_top_pixels, single_inset_px, tab_inset_px
+                ))
+            }
+        });
         for window in app.windows().iter() {
             if window.isVisible() {
                 window.close();
@@ -1234,7 +1316,7 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
         // "more than before" would pass with one, which is what a broken New Tab looks
         // like. Teardown backgrounds a 200 ms grace, so the return is "came back down".
         if opened == alone + 2 && left <= baseline {
-            Ok(detail)
+            geometry.map(|geometry| format!("{detail}; {geometry}"))
         } else {
             Err(detail)
         }

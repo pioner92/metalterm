@@ -14,6 +14,11 @@ impl Renderer {
         // may already have produced the next prompt by the time `pump` returns.
         let dock_input_block = (self.semantic_event_phase == SemanticPhase::Input)
             .then_some(self.semantic_event_block);
+        // A plain grid grows down until the terminal itself scrolls. Remember its live
+        // top around the pump: unlike history length this remains correct when the ring
+        // is full, and unlike row count it distinguishes filling the last free row from
+        // pushing the viewport upward.
+        let live_top_before = self.session.as_ref().map(|session| session.line_at_row(0));
         let alternate_before = self.on_alternate_screen();
         // Row y positions cache sparse-feed anchoring. Content can grow below a cursor
         // ZLE later restores, so cell damage alone is insufficient: remember the O(1)
@@ -326,9 +331,26 @@ impl Renderer {
             self.apply_scroll(now);
         }
 
-        let committed_block = dock_input_block
-            .filter(|block| committed_blocks.iter().any(|committed| committed == block));
-        if committed_block.is_some() {
+        let top_grid_still = self.session.as_ref().is_some_and(|session| {
+            !session.feed_bottom_anchor()
+                && session.screen_mode() == mt_core::ScreenMode::Primary
+                && live_top_before == Some(session.line_at_row(0))
+        });
+        // `true` is the shipped/default path and deliberately selects the exact legacy
+        // candidate rule below. It is a spawn-time invariant, unlike the dock's transient
+        // render ownership, so a report split across parser pumps cannot make the default
+        // session fall into the new top-grid behaviour.
+        let legacy_bottom_anchor = self
+            .session
+            .as_ref()
+            .is_none_or(Session::feed_bottom_anchor);
+        let committed = commit_handoff(
+            legacy_bottom_anchor,
+            dock_input_block,
+            top_grid_still,
+            &committed_blocks,
+        );
+        if committed.is_some_and(|(_, source)| source == CommitSource::Dock) {
             // Clearing the editor buffer on Enter is a handoff, not a deletion. A fast
             // command can already be at its next Input phase in this same pump, so the
             // final semantic state alone cannot distinguish it from Backspace.
@@ -348,7 +370,7 @@ impl Renderer {
             self.chrome_dirty = true;
         }
         if semantic_changed
-            || committed_block.is_some()
+            || committed.is_some()
             || feed_anchor_changed
             || live_rows_changed
             || dock_ownership_changed
@@ -360,11 +382,11 @@ impl Renderer {
             // as an event rather than inferred from the final phase because C/D/A/B can
             // all land in one pump. Measure after the rebuild, when the old input block
             // is no longer pinned into the card.
-            if let Some(block) = committed_block
+            if let Some((block, source)) = committed
                 && self.motion_enabled
                 && self.motion.commit != variants::Commit::Off
             {
-                self.begin_commit(now, block);
+                self.begin_commit(now, block, source);
             }
         }
 
@@ -780,14 +802,13 @@ impl Renderer {
         self.pin_input_card(rows);
     }
 
-    /// Starts §3's flight, measuring where the row is coming *from*.
+    /// Starts §3's flight from the surface that owned the command before OSC 133 C.
     ///
-    /// The card's y is the position the row was pinned to one frame ago; the row's own y
-    /// is where it settles now that the block owns it. The difference is `dx, dy` — the
-    /// spec's "measured, never assumed", and it is non-zero only because the card's band
-    /// is reserved off the grid rather than floated over it.
-    pub(super) fn begin_commit(&mut self, now: f64, block: u32) {
-        let card_y = self.layout.card_row_y() as f32;
+    /// For the custom dock, its y is the position the row was pinned to one frame ago and
+    /// the row's own y is where it settles now that the block owns it. For a plain grid,
+    /// the preceding row is the source: immediate output emerges below the prompt and
+    /// grows downward until a real terminal scroll takes over.
+    pub(super) fn begin_commit(&mut self, now: f64, block: u32, source: CommitSource) {
         let settled = self
             .rows
             .iter()
@@ -801,6 +822,18 @@ impl Renderer {
         self.commit_active = true;
         self.commit_ms = self.clock.time_ms();
         self.commit_block = block;
+        if source == CommitSource::TopGrid {
+            // Device-space y grows downward. Starting one row above means the result
+            // emerges from beneath its prompt and settles downward. The source is a
+            // neighbouring grid row, so there is deliberately no horizontal travel.
+            self.commit_from = [0.0, -(self.layout.cell_h as f32)];
+            let scale = f64::from(self.motion.scale);
+            self.pacer
+                .note_animation(now, (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * scale);
+            return;
+        }
+
+        let card_y = self.layout.card_row_y() as f32;
         // §6: "absolute translate computed from the two rects". The two rects are the
         // dock's content box and the row's, and they no longer share an origin on either
         // axis — the dock is inset 28 pt where the grid is inset 12, and its one line

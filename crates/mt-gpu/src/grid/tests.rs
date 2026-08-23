@@ -84,6 +84,58 @@ fn a_lower_split_gives_the_header_band_back_to_its_grid() {
     );
 }
 
+#[test]
+fn appkit_top_inset_is_a_floor_for_the_alternate_screen_header() {
+    let a = atlas();
+    let alt = Chrome {
+        dock: false,
+        alt: true,
+    };
+    let system_top_inset_pt = 68.0;
+    let l = GridLayout::session_with_header_inset(
+        &a,
+        1600.0,
+        1000.0,
+        alt,
+        1.0,
+        true,
+        system_top_inset_pt,
+    );
+    assert_eq!(
+        l.chrome_top,
+        system_top_inset_pt * l.scale,
+        "the native tab strip must extend the fixed app header"
+    );
+    assert_eq!(
+        l.row_y(0),
+        l.chrome_top.round(),
+        "alternate row zero must begin below the native tab strip"
+    );
+
+    for inset in [1.0, f64::NAN, f64::INFINITY, -20.0] {
+        let own = GridLayout::session_with_header_inset(&a, 1600.0, 1000.0, alt, 1.0, true, inset);
+        assert_eq!(
+            own.chrome_top,
+            CHROME_TOP_POINTS * own.ui_scale * own.scale,
+            "inset {inset:?} must not shrink or poison the app-owned header"
+        );
+    }
+
+    let hidden = GridLayout::session_with_header_inset(
+        &a,
+        1600.0,
+        1000.0,
+        alt,
+        1.0,
+        false,
+        system_top_inset_pt,
+    );
+    assert_eq!(
+        hidden.chrome_top, 0.0,
+        "a lower split must not inherit the window's top inset"
+    );
+}
+
 /// A full-screen program draws its own frame; every point we inset is a column it
 /// cannot use.
 #[test]
@@ -738,6 +790,7 @@ fn uniform_offsets_match_metal_alignment_rules() {
     assert_eq!(offset_of!(Uniforms, underline_y), 104);
     assert_eq!(offset_of!(Uniforms, strike_y), 108);
     assert_eq!(offset_of!(Uniforms, rule_thickness), 112);
+    assert_eq!(offset_of!(Uniforms, new_line_slide_direction), 116);
     // §3's commit fields were appended, so nothing above them moved.
     assert_eq!(offset_of!(Uniforms, commit_from), 120);
     assert_eq!(offset_of!(Uniforms, commit_variant), 128);
