@@ -585,10 +585,43 @@ fn a_commit_at_wrapping_timestamp_zero_is_still_active() {
 }
 
 #[test]
-fn active_and_parked_cursors_use_blueprint_theme_roles() {
+fn application_cursor_colour_overrides_only_the_active_grid_caret() {
     let theme = default_theme();
-    assert_eq!(cursor_colour(&theme, false), theme.accent);
-    assert_eq!(cursor_colour(&theme, true), theme.d3());
+    let requested = 0x12_34_56_ff;
+    assert_eq!(cursor_colour(&theme, None, false), theme.accent);
+    assert_eq!(cursor_colour(&theme, Some(requested), false), requested);
+    assert_eq!(cursor_colour(&theme, Some(requested), true), theme.d3());
+}
+
+#[test]
+fn osc_12_reaches_the_rendered_grid_cursor() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(b"\x1b]12;#123456\x07", 0);
+    renderer.session = Some(session);
+    renderer.cursor_source_ready = true;
+
+    let cursor = renderer.cursor_quad().expect("no active grid cursor");
+    assert_eq!(
+        &cursor.color[..3],
+        &[
+            srgb_to_linear(0x12) as f32,
+            srgb_to_linear(0x34) as f32,
+            srgb_to_linear(0x56) as f32,
+        ],
+        "the grid cursor ignored the application's OSC 12 colour"
+    );
 }
 
 /// A split draws one caret per pane, and the panes nobody is typing into have to say
@@ -625,7 +658,7 @@ fn an_unfocused_pane_parks_its_caret_and_a_lone_pane_never_notices() {
     );
     assert!(renderer.caret_is_parked(), "the caret is still the accent");
     assert_eq!(
-        cursor_colour(&renderer.theme, renderer.caret_is_parked()),
+        cursor_colour(&renderer.theme, None, renderer.caret_is_parked()),
         renderer.theme.d3(),
         "an unfocused pane drew the accent caret of the pane being typed into"
     );
@@ -638,7 +671,7 @@ fn an_unfocused_pane_parks_its_caret_and_a_lone_pane_never_notices() {
         "and focus coming back is news too"
     );
     assert_eq!(
-        cursor_colour(&renderer.theme, renderer.caret_is_parked()),
+        cursor_colour(&renderer.theme, None, renderer.caret_is_parked()),
         renderer.theme.accent
     );
 }
