@@ -5,6 +5,7 @@
 //! display and touches no other application.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, Message};
@@ -18,6 +19,32 @@ use mt_shell::TerminalView;
 pub fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
 }
+
+/// Run AppKit until `ready` holds or `timeout` passes, and say which. Sleeping the main
+/// thread would stop the display link, the PTY pump and the layout callbacks that make the
+/// condition true, so this pumps between polls instead.
+pub fn wait_until(timeout: f64, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        pump(0.02);
+    }
+    ready()
+}
+
+/// How long a window is given to finish the teardown AppKit defers past `close`.
+///
+/// A closed window's views are released on a later run-loop turn, and a callback raised
+/// from that teardown is exactly the crash class these suites exist to catch, so the run
+/// loop has to turn a few times after every close. It does not have to turn for 350 ms:
+/// that was the figure before anyone measured, and at one fixture per scenario it was the
+/// largest single cost in the suite — 120 scenarios × (0.35 s to open + 0.35 s to close +
+/// 0.3 s between scenarios) was 120 s of a 156 s run in which nothing was being tested.
+/// 100 ms is six or more display-link ticks and several autorelease-pool drains, and the
+/// guard-failure counts came out the same as at 350 ms over repeated runs.
+pub const TEARDOWN_PUMP: f64 = 0.1;
 
 /// Shells this process is the parent of. `pgrep` never matches itself, so this counts the
 /// sessions and nothing else — a pane whose child outlived it shows up here.
@@ -94,7 +121,15 @@ impl Fixture {
         // anything that goes wrong around `nextDrawable`. `app::install_terminal`'s order.
         pane.start_clock();
         pane.start_display_link();
-        pump(0.35);
+        // Ready means the display link has ticked: the session is already live
+        // (`start_clock` spawns it synchronously), and a tick proves the link is attached
+        // to the layer and driving the pane. **Ticks, not submitted frames** — a window
+        // parked at −9000 never acquires a drawable, so `submitted_frames` stays 0 for the
+        // whole run (every resize report says `frames 0/N`) and waiting on it is a 2 s
+        // timeout per fixture. A fixed 350 ms wait was standing in for this and was over
+        // by an order of magnitude; the cap stays generous for a loaded machine.
+        let pane_ref = &pane;
+        wait_until(2.0, || pane_ref.resize_snapshot().display_ticks > 0);
         Self { window, pane }
     }
 
@@ -108,6 +143,6 @@ impl Fixture {
         if self.window.isVisible() {
             self.window.close();
         }
-        pump(0.35);
+        pump(TEARDOWN_PUMP);
     }
 }

@@ -5,6 +5,7 @@
 //! activation policy that sticks, and no `Contents/Resources` for the `.metallib`.
 
 mod gate;
+mod test;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         "bundle" => bundle(release, bundle_kind(release, native)).map(|_| ()),
         "run" => bundle(release, BundleKind::Native).and_then(|app| launch(&app)),
         "stress" => stress(),
+        "test" => test::test(),
         "release" => cut_release(),
         "appcast" => appcast(),
         _ => {
@@ -84,6 +86,7 @@ fn main() -> ExitCode {
             eprintln!("       cargo xtask run [--release]");
             eprintln!("       cargo xtask stress --combined [--mb N] [--seconds N]");
             eprintln!("       cargo xtask gate --list");
+            eprintln!("       cargo xtask test          # the whole suite, binaries in parallel");
             return ExitCode::FAILURE;
         }
     };
