@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 /// `⌘]` and `⌘[` cycle rather than stopping at the ends, which is what makes two
 /// panes reachable from each other with one chord.
@@ -289,6 +290,20 @@ fn only_the_top_titlebar_band_starts_a_window_drag() {
     assert!(titlebar_contains_y(height, top_of_band));
     assert!(titlebar_contains_y(height, height));
     assert!(!titlebar_contains_y(height, height + 0.1));
+}
+
+#[test]
+fn content_layout_reports_the_native_tab_strips_top_inset() {
+    let content = NSRect::new(NSPoint::ZERO, NSSize::new(900.0, 600.0));
+    let unobscured = NSRect::new(NSPoint::ZERO, NSSize::new(900.0, 532.0));
+    assert_eq!(content_layout_top_inset(content, unobscured), 68.0);
+
+    let malformed = NSRect::new(NSPoint::ZERO, NSSize::new(900.0, 700.0));
+    assert_eq!(
+        content_layout_top_inset(content, malformed),
+        0.0,
+        "an out-of-bounds layout rect must not move the grid upward"
+    );
 }
 
 #[test]

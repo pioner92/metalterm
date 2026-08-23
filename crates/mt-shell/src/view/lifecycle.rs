@@ -113,6 +113,8 @@ impl TerminalView {
             scroll_carry_owner: Cell::new(0),
             mouse_moved_enabled: Cell::new(None),
             last_refresh: Cell::new(0.0),
+            observed_layout_window: RefCell::new(None),
+            system_top_inset: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
             marked_selection: Cell::new(NSRange::new(NSNotFound as usize, 0)),
             // Preserve the historical terminal-Alt behaviour until the first policy
@@ -390,6 +392,34 @@ impl TerminalView {
         let scale = window.as_ref().map_or(2.0, |w| w.backingScaleFactor());
         let bounds = self.bounds();
         let px = NSSize::new(bounds.size.width * scale, bounds.size.height * scale);
+        let (header_visible, header_controls_visible, system_top_inset) = window
+            .as_ref()
+            .and_then(|window| window.contentView().map(|content| (window, content)))
+            .map_or((true, true, 0.0), |(window, content)| {
+                let pane = self.convertRect_toView(bounds, None);
+                let content_bounds = content.bounds();
+                let content = content.convertRect_toView(content_bounds, None);
+                let pane = [
+                    pane.origin.x,
+                    pane.origin.y,
+                    pane.size.width,
+                    pane.size.height,
+                ];
+                let content_rect = [
+                    content.origin.x,
+                    content.origin.y,
+                    content.size.width,
+                    content.size.height,
+                ];
+                (
+                    pane_owns_header(pane, content_rect),
+                    pane_owns_header_controls(pane, content_rect),
+                    content_layout_top_inset(content, window.contentLayoutRect()),
+                )
+            });
+        // Store before changing the layer: if AppKit synchronously publishes another
+        // layout notification, the KVO filter sees that this inset is already handled.
+        iv.system_top_inset.set(system_top_inset);
 
         if px.width < 1.0 || px.height < 1.0 {
             iv.sized.set(false);
@@ -409,36 +439,13 @@ impl TerminalView {
         // Before the resize, not after: this is the moment the stale texture stops
         // covering the whole layer, so the colour behind it has to be right already.
         self.sync_layer_background(renderer.theme.bg);
-        let (header_visible, header_controls_visible) = window
-            .as_ref()
-            .and_then(|window| window.contentView())
-            .map_or((true, true), |content| {
-                let pane = self.convertRect_toView(bounds, None);
-                let content_bounds = content.bounds();
-                let content = content.convertRect_toView(content_bounds, None);
-                let pane = [
-                    pane.origin.x,
-                    pane.origin.y,
-                    pane.size.width,
-                    pane.size.height,
-                ];
-                let content = [
-                    content.origin.x,
-                    content.origin.y,
-                    content.size.width,
-                    content.size.height,
-                ];
-                (
-                    pane_owns_header(pane, content),
-                    pane_owns_header_controls(pane, content),
-                )
-            });
-        renderer.resize_with_header_controls(
+        renderer.resize_with_header_controls_inset(
             px.width,
             px.height,
             scale,
             header_visible,
             header_controls_visible,
+            system_top_inset,
         );
         let now = current_time();
         renderer.pacer.note_activity(now);
@@ -477,5 +484,20 @@ impl TerminalView {
             iv.layer.setPresentsWithTransaction(false);
             self.start_display_link();
         }
+    }
+
+    /// Current AppKit-owned strip over the full-size content view, in window points.
+    /// Kept separate from `resize_drawable` so the KVO callback can cheaply discard
+    /// content-layout changes that only reflect an ordinary window resize.
+    pub(super) fn current_system_top_inset(&self) -> f64 {
+        let Some(window) = self.window() else {
+            return 0.0;
+        };
+        let Some(content) = window.contentView() else {
+            return 0.0;
+        };
+        let bounds = content.bounds();
+        let content = content.convertRect_toView(bounds, None);
+        content_layout_top_inset(content, window.contentLayoutRect())
     }
 }

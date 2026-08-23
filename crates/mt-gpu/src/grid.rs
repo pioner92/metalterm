@@ -609,7 +609,35 @@ impl GridLayout {
         ui_scale: f64,
         header_visible: bool,
     ) -> Self {
+        Self::session_with_header_inset(
+            atlas,
+            width_px,
+            height_px,
+            chrome,
+            ui_scale,
+            header_visible,
+            0.0,
+        )
+    }
+
+    /// The live-window layout, including any titlebar area AppKit places over a
+    /// full-size content view. The system inset is a floor rather than an addition:
+    /// without native tabs the app's own scaled header remains the larger one.
+    pub fn session_with_header_inset(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        chrome: Chrome,
+        ui_scale: f64,
+        header_visible: bool,
+        system_top_inset_pt: f64,
+    ) -> Self {
         let ui_scale = effective_ui_scale(ui_scale);
+        let system_top_inset_pt = if system_top_inset_pt.is_finite() {
+            system_top_inset_pt.max(0.0)
+        } else {
+            0.0
+        };
         let band = if chrome.dock {
             // The same band `card_band` draws, from the same constants: this reserves the
             // space and that fills it, and a number written twice is how they came apart.
@@ -622,7 +650,7 @@ impl GridLayout {
             width_px,
             height_px,
             if header_visible {
-                CHROME_TOP_POINTS * ui_scale
+                (CHROME_TOP_POINTS * ui_scale).max(system_top_inset_pt)
             } else {
                 0.0
             },
