@@ -285,6 +285,8 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
         now += 0.01;
         renderer.poll_session(now);
         renderer.prepare_frame_unpaced(now, 0.01);
+        let stale = rows_drawn_from_a_stale_view(&renderer);
+        assert!(stale.is_empty(), "rows {stale:?} were drawn from a stale view");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let stray: Vec<f64> = renderer
@@ -569,5 +571,188 @@ fn output_after_a_shell_clear_still_animates_the_feed_lift() {
     assert!(
         renderer.scroll.feed_offset() > 0.0,
         "the feed moved with no animation under it: the rows already on screen stepped"
+    );
+}
+
+/// Output arriving at a dock-owning prompt on a full screen has to be drawn in the frame
+/// that follows it, not in the one after the next keystroke.
+///
+/// The dock's hidden prompt row is filled from history, so the model's `view_offset` is
+/// 1 while the animator is at the live bottom. `push_history` reads that offset as "the
+/// user is reading here" and holds the view as the output scrolls the screen, so the
+/// rows the pump rebuilt were read through a view that had just slid up — the new lines
+/// below it. The frame's `apply_scroll` then puts the fill back, and it used to compare
+/// only against its own last placement, so a model that had moved on its own was a
+/// no-op: the instances kept the held view until the next wheel event or keystroke
+/// rebuilt them. `git` then `pwd` in a full window showed neither the command nor its
+/// output until a key was pressed.
+#[test]
+fn output_under_the_dock_fill_is_drawn_in_the_next_frame() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(b"\x1b]7784;buf;0;\x07", 0);
+    renderer.session = Some(session);
+    renderer.sync_chrome();
+    let mut setup = String::new();
+    for line in 0..120 {
+        setup.push_str(&format!("line {line}\r\n"));
+    }
+    setup.push_str("\x1b]133;A\x07\u{276f} \x1b]133;B\x07\x1b]7784;buf;0;\x07");
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(setup.as_bytes(), 0);
+    let mut now = 0.0;
+    renderer.poll_session(now);
+    renderer.prepare_frame_unpaced(now, 0.0);
+    assert_eq!(renderer.anchor_gap().1, 1, "the hidden prompt row should be filled");
+    assert_eq!(renderer.session.as_ref().unwrap().view_offset(), 1);
+
+    // The command's echo and its output, then the next prompt: two lines into history
+    // while the model believes the view is one line up.
+    renderer.session.as_mut().unwrap().term_mut().advance(
+        "pwd\r\n/Users/alex\r\n\x1b]133;A\x07\u{276f} \x1b]133;B\x07\x1b]7784;buf;0;\x07".as_bytes(),
+        100,
+    );
+    now += 0.016;
+    renderer.poll_session(now);
+    renderer.prepare_frame_unpaced(now, 0.016);
+
+    let session = renderer.session.as_ref().unwrap();
+    assert_eq!(
+        session.view_offset(),
+        1,
+        "the frame did not put the view back on the fill"
+    );
+    let stale = rows_drawn_from_a_stale_view(&renderer);
+    assert!(
+        stale.is_empty(),
+        "rows {stale:?} of {} were drawn from the view the output had slid away from",
+        renderer.layout.rows
+    );
+}
+
+/// The reported recipe, end to end on a real zsh: `git` fills the screen, `pwd` follows.
+/// Both the echo and the output have to be on screen in the frames that follow — drawn,
+/// not merely present in the model — with no keystroke or wheel event in between.
+///
+/// The model-level probes in this file were all green while this was broken, which is
+/// the whole reason it reads the instance buffer.
+#[test]
+fn a_command_after_a_screenful_is_drawn_without_a_keystroke() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| std::path::Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    // Small enough that `git` fills it: the fill under the hidden prompt exists only
+    // with history above the screen.
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    renderer.start_clock(0.0);
+
+    let mut now = 0.0;
+    // Every poll is followed by the frame that draws it, as the display link does, and
+    // every frame is checked: a stale picture on any of them is the defect.
+    let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+        for _ in 0..500 {
+            *now += 0.01;
+            renderer.poll_session(*now);
+            renderer.prepare_frame_unpaced(*now, 0.01);
+            let stale = rows_drawn_from_a_stale_view(renderer);
+            assert!(stale.is_empty(), "rows {stale:?} were drawn from a stale view");
+            if until(renderer) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    let visible = |renderer: &Renderer| -> Vec<String> {
+        let Some(session) = renderer.session.as_ref() else {
+            return Vec::new();
+        };
+        (0..renderer.layout.rows)
+            .map(|row| {
+                (0..renderer.layout.cols)
+                    .map(|col| session.cell(col, row).map_or(' ', |c| c.ch))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    };
+    let at_prompt = |renderer: &Renderer| {
+        renderer.session.as_ref().is_some_and(|session| {
+            session.semantic_phase() == mt_core::SemanticPhase::Input
+                && live_prompt_screen_rows(session, session.semantic_phase()).is_some()
+        })
+    };
+    if !settle(&mut renderer, &mut now, &at_prompt) {
+        eprintln!("the shell never reported a prompt; skipping");
+        return;
+    }
+    for command in ["git\r", "pwd\r"] {
+        let before = renderer.session.as_ref().unwrap().cursor_line();
+        renderer.send_input(command.as_bytes(), now, false);
+        // Let the whole of a fast command — echo, output, next prompt — land in one
+        // pump, as it does at a real display link's pace: the phase then goes
+        // Input → Output → Input inside a single poll, the anchor reads the same on both
+        // sides of it, and nothing but the frame's own `apply_scroll` is left to notice
+        // that the model moved the view.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let returned = settle(&mut renderer, &mut now, &|renderer| {
+            renderer.session.as_ref().unwrap().cursor_line() > before && at_prompt(renderer)
+        });
+        assert!(returned, "{command:?} never came back to a prompt");
+        if command == "git\r" {
+            assert_eq!(
+                renderer.anchor_gap().1,
+                1,
+                "`git` did not fill the screen, so there is no fill to hold the view"
+            );
+        }
+        // A few more frames at the prompt, each one checked, before the next command.
+        for _ in 0..10 {
+            now += 0.01;
+            renderer.poll_session(now);
+            renderer.prepare_frame_unpaced(now, 0.01);
+            let stale = rows_drawn_from_a_stale_view(&renderer);
+            assert!(stale.is_empty(), "rows {stale:?} were drawn from a stale view");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let rows = visible(&renderer);
+    assert!(
+        rows.iter().any(|row| row.contains("pwd")),
+        "the echo of `pwd` is not on screen: {rows:#?}"
     );
 }

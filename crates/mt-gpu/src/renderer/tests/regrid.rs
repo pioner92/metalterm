@@ -985,8 +985,18 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
     let top_before = session.line_at_row(0);
     let cell_h = renderer.layout.cell_h;
 
+    // Each resize is followed by the frame that draws it, and the picture has to agree
+    // with the model the frame left behind — the model alone can be right while the
+    // instances still hold a view that moved under them.
+    let drawn_matches = |renderer: &mut Renderer, what: &str| {
+        renderer.prepare_frame_unpaced(1.0, 0.016);
+        let stale = rows_drawn_from_a_stale_view(renderer);
+        assert!(stale.is_empty(), "{what}: rows {stale:?} were drawn from a stale view");
+    };
+
     // One row fewer: the top pane of a horizontal split shrinking by a cell.
     renderer.resize(1200.0, 700.0 - cell_h, 2.0);
+    drawn_matches(&mut renderer, "after the shrink");
     let session = renderer.session.as_ref().unwrap();
     assert_eq!(renderer.layout.rows, rows_before - 1, "the test did not lose a row");
     assert_eq!(
@@ -1004,6 +1014,7 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
 
     // And back: the view returns to where it was, with nothing left over.
     renderer.resize(1200.0, 700.0, 2.0);
+    drawn_matches(&mut renderer, "after the regrowth");
     let session = renderer.session.as_ref().unwrap();
     assert_eq!(session.view_offset(), fill, "the regrowth left a stray offset");
     assert_eq!(session.line_at_row(0), top_before, "the regrowth did not restore the view");
@@ -1011,6 +1022,7 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
     // Width is the same bug: a narrowing wraps lines into more rows, and a pinned top
     // line leaves the prompt further below the view with every column lost.
     renderer.resize(900.0, 700.0, 2.0);
+    drawn_matches(&mut renderer, "after the narrowing");
     let session = renderer.session.as_ref().unwrap();
     assert_eq!(
         session.view_offset(),

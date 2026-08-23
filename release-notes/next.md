@@ -17,3 +17,4 @@
 - Removed the empty terminal row between command output and the pinned input dock.
 - Kept the prompt and animated cursor above the status bar during resize and scroll motion.
 - Kept the view on the prompt when a window or pane changes height with the Input dock on: the latest output stays just above the dock instead of the view drifting up a line per row lost and the prompt slipping out of sight.
+- Drew a command's echo and output the moment they arrived on a full screen with the Input dock on, instead of only after the next keystroke or scroll.

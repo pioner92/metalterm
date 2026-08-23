@@ -103,11 +103,22 @@ impl Renderer {
         // `applied_scroll_lines` — the caret's row, the content origin — maps through the
         // same number.
         let fill = self.anchor_gap().1;
-        let reached = match &mut self.session {
-            Some(session) => session.set_view_lines(placement.lines + fill),
-            None => 0,
+        // The model moves its own offset between two of these calls: `push_history`
+        // holds a positive `view_offset` still as output scrolls, and at the live bottom
+        // of a dock-owning prompt that offset is §5's fill, not a scroll. The pump then
+        // rebuilt its rows through that held view — the new lines just below it — and
+        // putting the fill back here landed on the same `applied_scroll_lines` as before,
+        // so nothing was rebuilt: `git` then `pwd` on a full screen drew neither until a
+        // keystroke. Either side moving means every visible row changed.
+        let (reached, model_moved) = match &mut self.session {
+            Some(session) => {
+                let held = session.view_offset();
+                let reached = session.set_view_lines(placement.lines + fill);
+                (reached, reached != held)
+            }
+            None => (0, false),
         };
-        let lines_changed = reached != self.applied_scroll_lines;
+        let lines_changed = reached != self.applied_scroll_lines || model_moved;
         self.applied_scroll_lines = reached;
         self.scroll_shift = placement.shift;
 
