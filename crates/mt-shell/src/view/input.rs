@@ -825,7 +825,19 @@ impl TerminalView {
         // `viewDidMoveToWindow` can fire more than once. Selector registrations stack,
         // so clear the previous window's notifications before observing the new one.
         unsafe { center.removeObserver(self.as_ref()) };
+        self.stop_observing_content_layout();
         let Some(window) = self.window() else { return };
+        let key = NSString::from_str("contentLayoutRect");
+        unsafe {
+            let _: () = msg_send![
+                &*window,
+                addObserver: self,
+                forKeyPath: &*key,
+                options: 0usize,
+                context: content_layout_context()
+            ];
+        }
+        *self.ivars().observed_layout_window.borrow_mut() = Some(Weak::from(&window));
         let names = [
             "NSWindowDidBecomeKeyNotification",
             "NSWindowDidResignKeyNotification",
@@ -859,6 +871,22 @@ impl TerminalView {
         self.sync_window_state();
     }
 
+    fn stop_observing_content_layout(&self) {
+        let previous = self.ivars().observed_layout_window.borrow_mut().take();
+        let Some(window) = previous.and_then(|window| window.load()) else {
+            return;
+        };
+        let key = NSString::from_str("contentLayoutRect");
+        unsafe {
+            let _: () = msg_send![
+                &*window,
+                removeObserver: self,
+                forKeyPath: &*key,
+                context: content_layout_context()
+            ];
+        }
+    }
+
     /// Breaks the display-link/target retain cycle and stops callbacks owned by the
     /// window. The pending model-pump selector may retain the view for at most one
     /// final tick, but the flag makes that tick terminate instead of scheduling again.
@@ -876,6 +904,7 @@ impl TerminalView {
     /// above.
     pub(super) fn teardown_window_runtime(&self) {
         let iv = self.ivars();
+        self.stop_observing_content_layout();
         iv.model_pump_started.set(false);
         if let Some(link) = iv.link.borrow_mut().take() {
             link.invalidate();

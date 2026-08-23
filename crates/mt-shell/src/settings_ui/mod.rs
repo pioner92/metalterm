@@ -86,11 +86,10 @@ pub(crate) const CELL_MIN_W: f64 = 300.0;
 pub(crate) const CELL_GAP_X: f64 = 28.0;
 /// §2: the label column is a fixed gutter **in Motion**, so its chip runs line up down the
 /// section. Everywhere else the label and its control sit at opposite ends of the cell.
-/// The design's own numbers, read off `Metalterm Settings.dc.html`:
-/// `width:216px;flex:none` for the label column, `gap:16px` beside it, `gap:3px` between a
-/// label and its sub-label, and `min-height:30px` for the row itself.
-pub(crate) const LABEL_COL_W: f64 = 216.0;
-pub(crate) const LABEL_GAP: f64 = 16.0;
+/// The label column gives the right-hand controls a deliberate visual lead over the labels;
+/// deferred-apply hints stay in the same lane with breathing room before the controls begin.
+pub(crate) const LABEL_COL_W: f64 = 320.0;
+pub(crate) const LABEL_GAP: f64 = 32.0;
 pub(crate) const LABEL_STACK_GAP: f64 = 3.0;
 pub(crate) const ROW_H: f64 = 30.0;
 /// `height:1px;background:rgba(255,255,255,.06)`.
@@ -407,7 +406,9 @@ pub(crate) fn current_theme() -> mt_core::Theme {
 
 /// §2's frame, in the design's own units. Ships at 1120×780, not §2's 1180×800.
 const DESIGN_SIZE: NSSize = NSSize::new(1120.0, 780.0);
-pub(crate) const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
+/// Wide enough for the label lane, its gap, and a full-size text control. Keeping the old
+/// 640 pt minimum after moving controls right left text fields only 44 pt wide.
+pub(crate) const DESIGN_MIN: NSSize = NSSize::new(800.0, 420.0);
 
 /// One of the two sizes above, scaled like everything else and then held to the screen.
 ///
@@ -580,6 +581,18 @@ mod tests {
             content_width(100.0),
             0.0,
             "a narrow window has no column, not a negative one"
+        );
+    }
+
+    /// Moving the control lane right must move the window minimum with it. Otherwise the
+    /// minimum-width window clips the text fields even though resizing is still allowed.
+    #[test]
+    fn the_minimum_window_keeps_a_full_text_control_visible() {
+        let content = DESIGN_MIN.width - SIDEBAR_W - 2.0 * CONTENT_PAD_X;
+        let required = LABEL_COL_W + LABEL_GAP + TEXT_W;
+        assert!(
+            content >= required,
+            "minimum content is {content:.0} pt but the lanes need {required:.0} pt"
         );
     }
 

@@ -301,8 +301,11 @@ pub struct Uniforms {
     pub underline_y: f32,
     pub strike_y: f32,
     pub rule_thickness: f32,
-    /// Explicit padding for MSL's 8-byte `float2` alignment.
-    pub _motion_pad: u32,
+    /// Vertical origin for New line `Slide`: `1` enters from below for the dock layout,
+    /// `-1` enters from above for a plain top-to-bottom terminal. This occupies the word
+    /// that used to be explicit padding before `commit_from`, so the uniform upload and
+    /// every later ABI offset stay unchanged.
+    pub new_line_slide_direction: f32,
 
     /// The commit variant. Appended rather than inserted so every offset above
     /// stays where the shader's struct already puts it.
@@ -606,7 +609,35 @@ impl GridLayout {
         ui_scale: f64,
         header_visible: bool,
     ) -> Self {
+        Self::session_with_header_inset(
+            atlas,
+            width_px,
+            height_px,
+            chrome,
+            ui_scale,
+            header_visible,
+            0.0,
+        )
+    }
+
+    /// The live-window layout, including any titlebar area AppKit places over a
+    /// full-size content view. The system inset is a floor rather than an addition:
+    /// without native tabs the app's own scaled header remains the larger one.
+    pub fn session_with_header_inset(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        chrome: Chrome,
+        ui_scale: f64,
+        header_visible: bool,
+        system_top_inset_pt: f64,
+    ) -> Self {
         let ui_scale = effective_ui_scale(ui_scale);
+        let system_top_inset_pt = if system_top_inset_pt.is_finite() {
+            system_top_inset_pt.max(0.0)
+        } else {
+            0.0
+        };
         let band = if chrome.dock {
             // The same band `card_band` draws, from the same constants: this reserves the
             // space and that fills it, and a number written twice is how they came apart.
@@ -619,7 +650,7 @@ impl GridLayout {
             width_px,
             height_px,
             if header_visible {
-                CHROME_TOP_POINTS * ui_scale
+                (CHROME_TOP_POINTS * ui_scale).max(system_top_inset_pt)
             } else {
                 0.0
             },
@@ -932,6 +963,7 @@ impl GridLayout {
             new_line_variant: crate::variants::NewLine::default().code(),
             keypress_variant: crate::variants::Keypress::default().code(),
             duration_scale: 1.0,
+            new_line_slide_direction: 1.0,
             underline_y: self.underline_y as f32,
             strike_y: self.strike_y as f32,
             rule_thickness: self.rule_thickness as f32,

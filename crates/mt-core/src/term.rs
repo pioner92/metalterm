@@ -1500,7 +1500,7 @@ impl Perform for Performer<'_> {
                 } else if *kind == b"12" {
                     // The renderer's default until a program says otherwise, which is what
                     // `None` means; the query must then answer what the cursor actually is.
-                    t.cursor_colour.unwrap_or(t.theme.fg)
+                    t.cursor_colour.unwrap_or(t.theme.accent)
                 } else {
                     t.theme.fg
                 };

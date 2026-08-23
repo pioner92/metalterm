@@ -149,6 +149,30 @@ fn energy_saving_is_a_live_renderer_toggle_that_defaults_off() {
 }
 
 #[test]
+fn input_dock_is_a_new_session_toggle_that_defaults_on() {
+    assert_eq!(Field::InputDock.default_value(), Value::Bool(true));
+    assert_eq!(Field::InputDock.section(), Section::Shell);
+    assert_eq!(Field::InputDock.apply(), Apply::Respawn);
+    assert_eq!(Field::InputDock.apply_hint(), Some("restart required"));
+    assert_eq!(control_of(Field::InputDock), Control::Toggle);
+
+    let mut settings = Settings {
+        document: Document::parse(""),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    settings.set(Field::InputDock, &Value::Bool(false));
+    assert_eq!(settings.get(Field::InputDock), Value::Bool(false));
+    assert!(
+        settings
+            .document
+            .to_string()
+            .contains("[shell]\ninput_dock = false")
+    );
+}
+
+#[test]
 fn option_modes_are_live_independent_and_layout_aware() {
     for field in [Field::LeftOption, Field::RightOption] {
         assert_eq!(field.default_value(), Value::Text(String::from("auto")));
@@ -779,9 +803,10 @@ fn every_row_that_defers_its_change_carries_a_tag_saying_so() {
         vec![
             (Field::UiZoom, "resizes the grid"),
             (Field::FontSize, "resizes the grid"),
-            (Field::ShellCommand, "new tabs"),
-            (Field::ShellWorkingDirectory, "new tabs"),
-            (Field::ShellStartupCommand, "new tabs"),
+            (Field::ShellCommand, "applies to new tabs"),
+            (Field::InputDock, "restart required"),
+            (Field::ShellWorkingDirectory, "applies to new tabs"),
+            (Field::ShellStartupCommand, "applies to new tabs"),
         ],
         "the rows whose change does not land where the user is looking"
     );

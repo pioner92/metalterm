@@ -417,6 +417,8 @@ struct TextHarness {
     new_line: NewLine,
     /// `Uniforms::new_rows_from` — 0 while a harness draws first appearances.
     new_rows_from: u32,
+    /// `Uniforms::new_line_slide_direction`: dock-style below/up by default.
+    new_line_slide_direction: f32,
     keypress: Keypress,
     /// `Uniforms::typed_row` / `typed_col` / `typed_ms` — §4's Keypress on the one cell a
     /// program echoed a keystroke into. `None` while a harness draws ordinary output.
@@ -504,6 +506,7 @@ fn text_harness_from(gpu: Gpu, target: Offscreen, atlas: Atlas) -> Option<TextHa
         shape_generation: 0,
         new_line: NewLine::default(),
         new_rows_from: 0,
+        new_line_slide_direction: 1.0,
         keypress: Keypress::default(),
         typed: None,
         commit: Commit::default(),
@@ -536,7 +539,26 @@ impl TextHarness {
         commit_age_ms: u32,
     ) -> Vec<u8> {
         let commit_ms = 100_000u32.wrapping_sub(commit_age_ms);
-        self.draw_commit_cells_at(cells, rows, commit_ms, 100_000)
+        self.draw_commit_cells_with_from(
+            cells,
+            rows,
+            commit_ms,
+            100_000,
+            [0.0, self.layout.cell_h as f32 * 3.0],
+        )
+    }
+
+    /// A commit from an explicit neighbouring surface, used by the plain-grid direction
+    /// check rather than the dock-origin checks above.
+    fn draw_commit_cells_from(
+        &mut self,
+        cells: &[mt_gpu::CellInstance],
+        rows: &[mt_gpu::RowInfo],
+        commit_age_ms: u32,
+        from: [f32; 2],
+    ) -> Vec<u8> {
+        let commit_ms = 100_000u32.wrapping_sub(commit_age_ms);
+        self.draw_commit_cells_with_from(cells, rows, commit_ms, 100_000, from)
     }
 
     /// As above, but with `commit_ms` set literally — including wrapping timestamp zero.
@@ -546,6 +568,23 @@ impl TextHarness {
         rows: &[mt_gpu::RowInfo],
         commit_ms: u32,
         time_ms: u32,
+    ) -> Vec<u8> {
+        self.draw_commit_cells_with_from(
+            cells,
+            rows,
+            commit_ms,
+            time_ms,
+            [0.0, self.layout.cell_h as f32 * 3.0],
+        )
+    }
+
+    fn draw_commit_cells_with_from(
+        &mut self,
+        cells: &[mt_gpu::CellInstance],
+        rows: &[mt_gpu::RowInfo],
+        commit_ms: u32,
+        time_ms: u32,
+        from: [f32; 2],
     ) -> Vec<u8> {
         self.flush_atlas();
         self.text.begin_frame();
@@ -559,7 +598,7 @@ impl TextHarness {
         u.time_ms = time_ms;
         u.commit_ms = commit_ms;
         u.commit_variant = self.commit.code();
-        u.commit_from = [0.0, self.layout.cell_h as f32 * 3.0];
+        u.commit_from = from;
         u.semantic_block = 1;
         u.commit_block = 1;
         u.duration_scale = 1.0;
@@ -629,6 +668,7 @@ impl TextHarness {
         let mut uniforms = self.layout.uniforms();
         uniforms.time_ms = time_ms;
         uniforms.new_line_variant = self.new_line.code();
+        uniforms.new_line_slide_direction = self.new_line_slide_direction;
         uniforms.keypress_variant = self.keypress.code();
         if let Some((row, col, ms)) = self.typed {
             uniforms.typed_row = row;
@@ -729,6 +769,22 @@ impl TextHarness {
                 u64::from(p.0) + u64::from(p.1) + u64::from(p.2)
             })
             .sum()
+    }
+
+    /// Luminance-weighted vertical centre of the frame's ink, in device pixels.
+    fn ink_y_centroid(&self, pixels: &[u8]) -> f64 {
+        let mut weighted = 0.0;
+        let mut ink = 0.0;
+        for y in 0..self.height {
+            for x in 0..TEXT_W {
+                let p = self.target.pixel(pixels, x, y);
+                let luminance = f64::from(p.0) + f64::from(p.1) + f64::from(p.2);
+                weighted += y as f64 * luminance;
+                ink += luminance;
+            }
+        }
+        assert!(ink > 0.0, "the frame contains no ink");
+        weighted / ink
     }
 
     /// Total luminance inside the cell at (col, row).
@@ -2282,6 +2338,48 @@ fn every_new_line_variant_ramps_up_and_then_settles() {
     }
 }
 
+/// `Slide` follows the input surface rather than imposing the dock's direction on a
+/// plain terminal. Device-space y grows down: the dock enters from positive y and rises,
+/// while a top prompt enters from negative y and drops into the result row. Both must
+/// converge on the exact same settled pixels.
+#[test]
+fn new_line_slide_enters_from_opposite_sides_for_dock_and_plain_prompts() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let settled = h.draw_new_line(&["MMMM"], fg, 900, NewLine::Slide);
+    let settled_y = h.ink_y_centroid(&settled);
+
+    h.new_line_slide_direction = 1.0;
+    let dock = h.draw_new_line(&["MMMM"], fg, 90, NewLine::Slide);
+    let dock_y = h.ink_y_centroid(&dock);
+
+    h.new_line_slide_direction = -1.0;
+    let plain = h.draw_new_line(&["MMMM"], fg, 90, NewLine::Slide);
+    let plain_y = h.ink_y_centroid(&plain);
+    h.new_line_slide_direction = 1.0;
+
+    assert!(
+        dock_y > settled_y + 1.0,
+        "dock Slide did not begin below its row: {dock_y:.2} <= {settled_y:.2}"
+    );
+    assert!(
+        plain_y < settled_y - 1.0,
+        "plain Slide did not begin above its row: {plain_y:.2} >= {settled_y:.2}"
+    );
+
+    let dock_settled = h.draw_new_line(&["MMMM"], fg, 900, NewLine::Slide);
+    h.new_line_slide_direction = -1.0;
+    let plain_settled = h.draw_new_line(&["MMMM"], fg, 900, NewLine::Slide);
+    h.new_line_slide_direction = 1.0;
+    assert_eq!(
+        dock_settled, plain_settled,
+        "the two directions settled on different pixels"
+    );
+}
+
 /// §2's `Stagger` is a claim about **one row**, and the burst governor has to shorten the
 /// sweep, not only the per-character fade.
 ///
@@ -2422,6 +2520,46 @@ fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
     );
     h.new_line = NewLine::default();
     h.commit = Commit::default();
+}
+
+/// A dockless command has no card below the viewport to fly from. Its immediate result
+/// begins in the preceding grid row and settles downward, while the final pixels remain
+/// identical to the static render.
+#[test]
+fn a_top_grid_commit_moves_down_from_beneath_the_prompt() {
+    let Some(mut h) = text_harness_at(6.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    assert!(h.layout.rows >= 2, "the harness needs a result row");
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let owned = vec![String::new(), "RESULT".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    let mut cells = Vec::new();
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    for cell in &mut cells {
+        cell.flags = 0;
+        cell.birth_ms = 0;
+    }
+    let mut rows = h.layout.row_infos();
+    rows[1].block = 1;
+    rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT);
+    h.commit = Commit::Streak;
+    let from = [0.0, -(h.layout.cell_h as f32)];
+
+    let flying = h.draw_commit_cells_from(&cells, &rows, 80, from);
+    let settled = h.draw_commit_cells_from(&cells, &rows, 4_000, from);
+    assert!(
+        h.ink_y_centroid(&flying) < h.ink_y_centroid(&settled) - 1.0,
+        "the dockless result did not begin above its settled row"
+    );
+
+    h.commit = Commit::Off;
+    let static_pixels = h.draw_commit_cells_from(&cells, &rows, 4_000, from);
+    assert_eq!(
+        settled, static_pixels,
+        "the downward flight did not settle exactly"
+    );
 }
 
 /// Immediate output belongs to the same spatial handoff as its command. If only the

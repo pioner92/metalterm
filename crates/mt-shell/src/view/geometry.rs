@@ -458,6 +458,20 @@ pub(super) fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
     y >= (view_height - TITLEBAR_POINTS).max(0.0) && y <= view_height
 }
 
+/// How much of a full-size content view is covered at the top by AppKit chrome.
+/// Both rectangles are in window coordinates; `contentLayoutRect` is the public
+/// unobscured-content boundary and grows downward when a native tab strip appears.
+pub(super) fn content_layout_top_inset(content: NSRect, layout: NSRect) -> f64 {
+    let content_top = content.origin.y + content.size.height;
+    let layout_top = layout.origin.y + layout.size.height;
+    let inset = content_top - layout_top;
+    if inset.is_finite() {
+        inset.clamp(0.0, content.size.height.max(0.0))
+    } else {
+        0.0
+    }
+}
+
 /// Where the split view `split_terminal` builds has to go.
 ///
 /// Split out of the AppKit call because that call cannot be tested: an `NSView` needs a

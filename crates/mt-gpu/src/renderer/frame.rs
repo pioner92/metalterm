@@ -832,7 +832,7 @@ impl Renderer {
             size[0] = width * geometry.cell + size[0];
         }
 
-        let fg = cursor_colour(&self.theme, self.caret_is_parked());
+        let fg = cursor_colour(&self.theme, None, self.caret_is_parked());
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, (geometry.row_top + offset[1]) as f32],
@@ -944,7 +944,11 @@ impl Renderer {
             size[0] = width * l.cell_w + size[0];
         }
 
-        let fg = cursor_colour(&self.theme, self.caret_is_parked());
+        let requested = self
+            .session
+            .as_ref()
+            .and_then(|session| session.cursor_colour());
+        let fg = cursor_colour(&self.theme, requested, self.caret_is_parked());
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, y as f32],
