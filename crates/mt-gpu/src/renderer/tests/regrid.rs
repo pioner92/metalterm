@@ -56,15 +56,48 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
         false,
     );
 
-    /// The text of one viewport row, which is what a reflow would slide out from
+    /// The text of one **live-screen** row, which is what a reflow would slide out from
     /// under the caret.
+    ///
+    /// Read by absolute line, never through `term.cell(col, row)`. That accessor answers
+    /// for the *view*, and at the live bottom the view is not the screen: the dock hides
+    /// the shell's prompt row, and the feed anchor spends that row on one more line of
+    /// history (`view_offset == 1`, applied by `poll_session` since the hidden-gap fix). Read through the view, the prompt is below the window and `line 120` is the
+    /// last row forever — which is how this test came to skip on every run of the gate
+    /// while reporting a shell that "did not come back". The caret this is compared with
+    /// is `Session::cursor`, a screen coordinate, so the screen is the one space both
+    /// sides share.
     fn row_text(renderer: &Renderer, row: u16) -> String {
-        let term = renderer.session.as_ref().expect("no session").term();
-        (0..renderer.layout.cols)
-            .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
-            .collect::<String>()
-            .trim_end()
-            .to_string()
+        row_chars(renderer, row).trim_end().to_string()
+    }
+
+    /// One live-screen row as exactly one `char` per column, blank past the end — the
+    /// shape a wrapped row must keep so joining it to the next loses no inner blank.
+    fn row_chars(renderer: &Renderer, row: u16) -> String {
+        let session = renderer.session.as_ref().expect("no session");
+        let mut chars = Vec::new();
+        match session.absolute_line(live_top(session) + u64::from(row)) {
+            Some(line) => line.write_chars(0, renderer.layout.cols, &mut chars),
+            None => chars.resize(usize::from(renderer.layout.cols), ' '),
+        }
+        chars.into_iter().collect()
+    }
+
+    /// The absolute line on live-screen row zero: the view's top plus however far the
+    /// anchor has scrolled the view above it. The same arithmetic
+    /// `live_prompt_screen_rows` uses, for the same reason.
+    fn live_top(session: &mt_core::Session) -> u64 {
+        session
+            .line_at_row(0)
+            .saturating_add(session.view_offset() as u64)
+    }
+
+    /// Whether live-screen `row` wraps onto the next one.
+    fn row_wrapped(renderer: &Renderer, row: u16) -> bool {
+        let session = renderer.session.as_ref().expect("no session");
+        session
+            .absolute_line(live_top(session) + u64::from(row))
+            .is_some_and(|line| line.wrapped())
     }
 
     // Waited for on its own, before the scrollback is piled on top of it. Sending both
@@ -118,16 +151,15 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
     /// leave it below (`oracle-divergences.md`, B7). A test of §10 must not be a
     /// hostage to which of those a shell's prompt happens to trigger.
     fn logical_lines(renderer: &Renderer) -> Vec<(String, u16)> {
-        let (cols, rows) = (renderer.layout.cols, renderer.layout.rows);
-        let term = renderer.session.as_ref().expect("no session").term();
+        let rows = renderer.layout.rows;
         let mut out = Vec::new();
         let mut row = 0;
         while row < rows {
             let start = row;
             let mut text = String::new();
             loop {
-                text.extend((0..cols).map(|col| term.cell(col, row).map_or(' ', |c| c.ch)));
-                if !term.screen().is_wrapped(row) || row + 1 >= rows {
+                text.push_str(&row_chars(renderer, row));
+                if !row_wrapped(renderer, row) || row + 1 >= rows {
                     break;
                 }
                 row += 1;
