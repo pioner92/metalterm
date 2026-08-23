@@ -28,6 +28,10 @@ fn reader_missing(detail: &str) -> ObservationReason {
     ObservationReason::new(ReasonCode::ReaderApiMissing, detail)
 }
 
+fn not_captured(detail: &str) -> ObservationReason {
+    ObservationReason::new(ReasonCode::CaptureNotRequested, detail)
+}
+
 fn observed_attributes() -> CellAttributesSnapshot {
     CellAttributesSnapshot {
         bold: Observation::Observed(false),
@@ -49,9 +53,26 @@ fn observed_attributes() -> CellAttributesSnapshot {
     }
 }
 
+fn observed_rows() -> Vec<RowSnapshot> {
+    let cell = mt_oracle::CellSnapshot {
+        grapheme: Observation::Observed(" ".to_string()),
+        width: Observation::Observed(1),
+        spacer: Observation::Observed(false),
+        continuation: Observation::Observed(false),
+        attributes: observed_attributes(),
+        protected: Observation::Observed(false),
+    };
+    (0..2)
+        .map(|_| RowSnapshot {
+            wrapped: Observation::Observed(false),
+            cells: Observation::Observed(vec![cell.clone(); 4]),
+        })
+        .collect()
+}
+
 fn fully_observed_snapshot() -> SemanticSnapshot {
     let mut snapshot =
-        SemanticSnapshot::unavailable("fixture", reader_missing("construction sentinel"));
+        SemanticSnapshot::unavailable("fixture", not_captured("construction sentinel"));
     snapshot.engine.version = Observation::Observed("1".to_string());
     snapshot.engine.build = Observation::Observed("test".to_string());
 
@@ -77,11 +98,11 @@ fn fully_observed_snapshot() -> SemanticSnapshot {
 
     snapshot.screens.active = Observation::Observed(ScreenKind::Primary);
     snapshot.screens.primary = ScreenBufferSnapshot {
-        viewport: Observation::Observed(Vec::new()),
+        viewport: Observation::Observed(observed_rows()),
         scrollback: Observation::Observed(Vec::new()),
     };
     snapshot.screens.alternate = ScreenBufferSnapshot {
-        viewport: Observation::Observed(Vec::new()),
+        viewport: Observation::Observed(observed_rows()),
         scrollback: Observation::Observed(Vec::new()),
     };
     snapshot.cursor.position = Observation::Observed(Position { row: 0, column: 0 });
@@ -125,7 +146,7 @@ fn fully_observed_snapshot() -> SemanticSnapshot {
 
 #[test]
 fn snapshot_round_trips_with_version_and_explicit_observation_states() {
-    let mut snapshot = SemanticSnapshot::unavailable("fixture", reader_missing("fixture gap"));
+    let mut snapshot = SemanticSnapshot::unavailable("fixture", not_captured("fixture gap"));
     snapshot.engine.version = Observation::Observed("1.2.3".to_string());
     snapshot.cursor.position = Observation::Observed(Position { row: 2, column: 4 });
     snapshot.replies = Observation::Observed(Vec::new());
@@ -146,17 +167,17 @@ fn snapshot_round_trips_with_version_and_explicit_observation_states() {
 
 #[test]
 fn schema_names_every_contract_axis_even_when_the_reader_cannot_observe_it() {
-    let mut snapshot = SemanticSnapshot::unavailable("fixture", reader_missing("not exposed"));
+    let mut snapshot = SemanticSnapshot::unavailable("fixture", not_captured("not captured"));
     let cell = mt_oracle::CellSnapshot {
-        grapheme: Observation::Unavailable(reader_missing("grapheme reader absent")),
-        width: Observation::Unavailable(reader_missing("width reader absent")),
-        spacer: Observation::Unavailable(reader_missing("spacer reader absent")),
-        continuation: Observation::Unavailable(reader_missing("continuation reader absent")),
+        grapheme: Observation::Unsupported(reader_missing("grapheme reader absent")),
+        width: Observation::Unsupported(reader_missing("width reader absent")),
+        spacer: Observation::Unsupported(reader_missing("spacer reader absent")),
+        continuation: Observation::Unsupported(reader_missing("continuation reader absent")),
         attributes: snapshot.saved_state.primary.attributes.clone(),
-        protected: Observation::Unavailable(reader_missing("protection reader absent")),
+        protected: Observation::Unsupported(reader_missing("protection reader absent")),
     };
     snapshot.screens.primary.viewport = Observation::Observed(vec![RowSnapshot {
-        wrapped: Observation::Unavailable(reader_missing("wrap reader absent")),
+        wrapped: Observation::Unsupported(reader_missing("wrap reader absent")),
         cells: Observation::Observed(vec![cell]),
     }]);
     let value = serde_json::to_value(snapshot).expect("serialize snapshot");
@@ -230,8 +251,8 @@ fn schema_names_every_contract_axis_even_when_the_reader_cannot_observe_it() {
 
 #[test]
 fn comparison_reports_exact_nested_paths_and_separates_mismatch_from_unobservable() {
-    let mut left = SemanticSnapshot::unavailable("left", reader_missing("left baseline"));
-    let mut right = SemanticSnapshot::unavailable("right", reader_missing("right baseline"));
+    let mut left = SemanticSnapshot::unavailable("left", not_captured("left baseline"));
+    let mut right = SemanticSnapshot::unavailable("right", not_captured("right baseline"));
     left.engine.version = Observation::Observed("1".to_string());
     right.engine.version = Observation::Observed("1".to_string());
     left.engine.build = Observation::Observed("same".to_string());
@@ -291,7 +312,7 @@ fn comparison_reports_exact_nested_paths_and_separates_mismatch_from_unobservabl
 
 #[test]
 fn two_identical_unavailable_readings_are_not_reported_as_equal() {
-    let reason = reader_missing("no saved cursor reader");
+    let reason = ObservationReason::new(ReasonCode::RuntimeFailure, "saved cursor reader failed");
     let left = SemanticSnapshot::unavailable("engine", reason.clone());
     let right = SemanticSnapshot::unavailable("engine", reason);
     let report = left.compare(&right);
@@ -316,6 +337,27 @@ fn fully_observed_identical_snapshots_compare_equal() {
     assert!(report.differences.is_empty());
 }
 
+#[test]
+fn engine_provenance_is_preserved_without_poisoning_semantic_equality() {
+    let mut left = fully_observed_snapshot();
+    left.engine.name = "mt-core".to_string();
+    left.engine.version = Observation::Observed("0.1.5".to_string());
+    left.engine.build = Observation::Observed("left-build".to_string());
+    let mut right = left.clone();
+    right.engine.name = "libghostty-vt".to_string();
+    right.engine.version = Observation::Observed("0.2.1".to_string());
+    right.engine.build = Observation::Unavailable(ObservationReason::new(
+        ReasonCode::CaptureNotRequested,
+        "build id not captured",
+    ));
+
+    let report = left.compare(&right);
+
+    assert!(report.is_equal(), "provenance became state: {report:#?}");
+    assert_eq!(report.left_engine.name, "mt-core");
+    assert_eq!(report.right_engine.name, "libghostty-vt");
+}
+
 struct CursorAdapter<'a, T, F> {
     engine: &'a mut T,
     name: &'static str,
@@ -329,7 +371,7 @@ where
     fn snapshot(&mut self) -> SemanticSnapshot {
         let mut snapshot = SemanticSnapshot::unavailable(
             self.name,
-            reader_missing("adapter has not wired this field yet"),
+            not_captured("adapter has not wired this field yet"),
         );
         snapshot.cursor.position = Observation::Observed((self.read_cursor)(self.engine));
         snapshot
@@ -340,7 +382,7 @@ where
 fn existing_oracle_engines_compile_and_read_through_the_adapter_boundary() {
     let mut trio = engines::Trio::new(8, 3);
 
-    let mt = snapshot_from(&mut CursorAdapter {
+    let mut mt_adapter = CursorAdapter {
         engine: &mut trio.mt,
         name: "mt-core",
         read_cursor: |term: &mut mt_core::Term| {
@@ -350,7 +392,9 @@ fn existing_oracle_engines_compile_and_read_through_the_adapter_boundary() {
                 column: u32::from(column),
             }
         },
-    });
+    };
+    let erased_mt_adapter: &mut dyn SnapshotAdapter = &mut mt_adapter;
+    let mt = snapshot_from(erased_mt_adapter);
     let rio = snapshot_from(&mut CursorAdapter {
         engine: &mut trio.rio,
         name: "rio-vt",

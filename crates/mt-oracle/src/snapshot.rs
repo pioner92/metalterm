@@ -118,14 +118,27 @@ impl SemanticSnapshot {
     }
 
     /// Semantic equality. Unlike `PartialEq`, this never calls two absent readings equal.
+    /// Engine identity is provenance rather than terminal state: it is retained on the report
+    /// but deliberately excluded from the difference walk, so two different engines can agree.
     pub fn compare(&self, other: &Self) -> SnapshotComparison {
-        let left =
+        let mut left =
             serde_json::to_value(self).expect("SemanticSnapshot serialization is infallible");
-        let right =
+        let mut right =
             serde_json::to_value(other).expect("SemanticSnapshot serialization is infallible");
+        left.as_object_mut()
+            .expect("SemanticSnapshot serializes as an object")
+            .remove("engine");
+        right
+            .as_object_mut()
+            .expect("SemanticSnapshot serializes as an object")
+            .remove("engine");
         let mut differences = Vec::new();
         compare_values("$", &left, &right, &mut differences);
-        SnapshotComparison { differences }
+        SnapshotComparison {
+            left_engine: self.engine.clone(),
+            right_engine: other.engine.clone(),
+            differences,
+        }
     }
 }
 
@@ -135,7 +148,7 @@ pub trait SnapshotAdapter {
     fn snapshot(&mut self) -> SemanticSnapshot;
 }
 
-pub fn snapshot_from(adapter: &mut impl SnapshotAdapter) -> SemanticSnapshot {
+pub fn snapshot_from<A: SnapshotAdapter + ?Sized>(adapter: &mut A) -> SemanticSnapshot {
     adapter.snapshot()
 }
 
@@ -563,6 +576,9 @@ pub enum PtyReplyPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotComparison {
+    /// Provenance only; these values never participate in semantic equality.
+    pub left_engine: EngineIdentity,
+    pub right_engine: EngineIdentity,
     pub differences: Vec<SnapshotDifference>,
 }
 
