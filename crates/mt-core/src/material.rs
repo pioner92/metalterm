@@ -26,6 +26,9 @@
 
 use crate::theme::{oklab, srgb_to_linear};
 
+mod preview;
+pub use preview::preview;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Material {
@@ -33,20 +36,48 @@ pub enum Material {
     DarkCeramic = 1,
     CarbonSurface = 2,
     SmokedGlass = 3,
-    // `MATERIALS_LIGHT.md`'s four. The discriminants continue the dark run rather than
-    // starting a second one, because the shader switches on this number and
+    // `MATERIALS_ARCHIVE.md`'s six. Appended after the four `MATERIALS.md`
+    // approves rather than sorted in by design number, so the four cards that
+    // already shipped keep their place in the grid and their discriminants.
+    ObsidianPaper = 4,
+    SoftOled = 5,
+    VolcanicStone = 6,
+    GraphiteFabric = 7,
+    LiquidGraphite = 8,
+    SoftTouchPolymer = 9,
+    // `MATERIALS_SHELVED.md`'s six.
+    MeteoriteSteel = 10,
+    UrushiNightfall = 11,
+    CharredOak = 12,
+    NocturneVelvet = 13,
+    DeepField = 14,
+    SlateVellum = 15,
+    // `MATERIALS.md` §14, the one the file itself calls proposed.
+    ForgedCarbon = 16,
+    // `MATERIALS_LIGHT.md`'s four. The discriminants continue the dark run rather
+    // than starting a second one, because the shader switches on this number and
     // `>= LIGHT_FIRST` is what tells it which physics and which chrome to use.
-    BoneChina = 4,
-    ColdPressed = 5,
-    SunlitAlabaster = 6,
-    BrushedAluminium = 7,
+    BoneChina = 17,
+    ColdPressed = 18,
+    SunlitAlabaster = 19,
+    BrushedAluminium = 20,
 }
 
 /// §8 is the default and the one every screenshot ships with.
 pub const DEFAULT: Material = Material::AnodisedObsidian;
 
-/// The first light discriminant. The one number the shader's `u.material >= 4` branch
+/// The first light discriminant. The one number the shader's `u.material >= 17` branch
 /// and this module have to agree on.
+///
+/// It was 4 while there were four dark materials, and the thirteen that landed with the
+/// rest of the reference's twenty-one were **inserted** ahead of the light run rather
+/// than appended after it. Appending would have left every existing discriminant alone
+/// and made this test silently wrong in the one direction nothing catches: `is_light()`
+/// and the shader's branch would both have claimed every new dark material was light,
+/// and each would have rendered with paper grain, a hue-tinted corner and black chrome
+/// — plausible enough in a screenshot to survive review. Nothing persists the number
+/// (settings store a theme *key*, and [`Material::by_key`] resolves it), so the cost of
+/// moving it is this paragraph.
 pub const LIGHT_FIRST: u32 = Material::BoneChina as u32;
 
 /// How a material's base gradient is laid out.
@@ -65,11 +96,24 @@ pub enum Base {
 impl Material {
     /// Card order: the dark default first, then the other three in the reference file's
     /// own order, then the four light ones in `MATERIALS_LIGHT.md`'s.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 21] = [
         Self::AnodisedObsidian,
         Self::DarkCeramic,
         Self::CarbonSurface,
         Self::SmokedGlass,
+        Self::ObsidianPaper,
+        Self::SoftOled,
+        Self::VolcanicStone,
+        Self::GraphiteFabric,
+        Self::LiquidGraphite,
+        Self::SoftTouchPolymer,
+        Self::MeteoriteSteel,
+        Self::UrushiNightfall,
+        Self::CharredOak,
+        Self::NocturneVelvet,
+        Self::DeepField,
+        Self::SlateVellum,
+        Self::ForgedCarbon,
         Self::BoneChina,
         Self::ColdPressed,
         Self::SunlitAlabaster,
@@ -95,6 +139,19 @@ impl Material {
             Self::DarkCeramic => "dark-ceramic",
             Self::CarbonSurface => "carbon-surface",
             Self::SmokedGlass => "smoked-glass",
+            Self::ObsidianPaper => "obsidian-paper",
+            Self::SoftOled => "soft-oled",
+            Self::VolcanicStone => "volcanic-stone",
+            Self::GraphiteFabric => "graphite-fabric",
+            Self::LiquidGraphite => "liquid-graphite",
+            Self::SoftTouchPolymer => "soft-touch-polymer",
+            Self::MeteoriteSteel => "meteorite-steel",
+            Self::UrushiNightfall => "urushi-nightfall",
+            Self::CharredOak => "charred-oak",
+            Self::NocturneVelvet => "nocturne-velvet",
+            Self::DeepField => "deep-field",
+            Self::SlateVellum => "slate-vellum",
+            Self::ForgedCarbon => "forged-carbon",
             Self::BoneChina => "bone-china",
             Self::ColdPressed => "cold-pressed",
             Self::SunlitAlabaster => "sunlit-alabaster",
@@ -109,6 +166,19 @@ impl Material {
             Self::DarkCeramic => "Dark Ceramic",
             Self::CarbonSurface => "Carbon Surface",
             Self::SmokedGlass => "Smoked Glass",
+            Self::ObsidianPaper => "Obsidian Paper",
+            Self::SoftOled => "Soft OLED",
+            Self::VolcanicStone => "Volcanic Stone",
+            Self::GraphiteFabric => "Graphite Fabric",
+            Self::LiquidGraphite => "Liquid Graphite",
+            Self::SoftTouchPolymer => "Soft Touch Polymer",
+            Self::MeteoriteSteel => "Meteorite Steel",
+            Self::UrushiNightfall => "Urushi Nightfall",
+            Self::CharredOak => "Charred Oak",
+            Self::NocturneVelvet => "Nocturne Velvet",
+            Self::DeepField => "Deep Field",
+            Self::SlateVellum => "Slate & Vellum",
+            Self::ForgedCarbon => "Forged Carbon",
             Self::BoneChina => "Bone China",
             Self::ColdPressed => "Cold-Pressed",
             Self::SunlitAlabaster => "Sunlit Alabaster",
@@ -124,6 +194,19 @@ impl Material {
             Self::DarkCeramic => "ceramic \u{b7} luxury \u{b7} sintered",
             Self::CarbonSurface => "carbon \u{b7} engineering \u{b7} industrial",
             Self::SmokedGlass => "glass \u{b7} reflection \u{b7} layered",
+            Self::ObsidianPaper => "paper \u{b7} graphite \u{b7} matte \u{b7} editorial",
+            Self::SoftOled => "oled \u{b7} infinite contrast \u{b7} display glass",
+            Self::VolcanicStone => "stone \u{b7} basalt \u{b7} mineral \u{b7} honed",
+            Self::GraphiteFabric => "fabric \u{b7} textile \u{b7} acoustic \u{b7} calm",
+            Self::LiquidGraphite => "liquid metal \u{b7} flow \u{b7} frozen \u{b7} anisotropic",
+            Self::SoftTouchPolymer => "soft touch \u{b7} polymer \u{b7} tactile \u{b7} warm",
+            Self::MeteoriteSteel => "crystalline \u{b7} horological \u{b7} etched \u{b7} rare",
+            Self::UrushiNightfall => "lacquer \u{b7} suspended dust \u{b7} ceremonial",
+            Self::CharredOak => "shou sugi ban \u{b7} burnt \u{b7} zero gloss",
+            Self::NocturneVelvet => "suede \u{b7} retroreflective \u{b7} soft bloom",
+            Self::DeepField => "void \u{b7} two dust planes \u{b7} oled",
+            Self::SlateVellum => "slate base \u{b7} vellum sheen \u{b7} architectural",
+            Self::ForgedCarbon => "forged tow \u{b7} wet clearcoat \u{b7} motorsport",
             Self::BoneChina => "porcelain \u{b7} warm white \u{b7} glazed",
             Self::ColdPressed => "rag paper \u{b7} tooth \u{b7} matte",
             Self::SunlitAlabaster => "translucent stone \u{b7} subsurface \u{b7} warm",
@@ -187,6 +270,19 @@ impl Material {
             Self::DarkCeramic => [0x1617_20ff, 0x1011_16ff, 0x0b0b_0eff],
             Self::CarbonSurface => [0x1516_1bff, 0x0f10_14ff, 0x0a0a_0dff],
             Self::SmokedGlass => [0x1214_1aff, 0x0d0f_13ff, 0x0809_0cff],
+            Self::ObsidianPaper => [0x1613_0fff, 0x100e_0cff, 0x0a09_08ff],
+            Self::SoftOled => [0x0505_07ff, 0x0505_07ff, 0x0505_07ff],
+            Self::VolcanicStone => [0x1514_1aff, 0x100f_13ff, 0x0a0a_0cff],
+            Self::GraphiteFabric => [0x1414_1aff, 0x1010_14ff, 0x0b0b_0eff],
+            Self::LiquidGraphite => [0x1515_1bff, 0x0f0f_13ff, 0x0909_0cff],
+            Self::SoftTouchPolymer => [0x1714_0fff, 0x110f_0dff, 0x0a09_08ff],
+            Self::MeteoriteSteel => [0x1416_1aff, 0x0e10_13ff, 0x0809_0bff],
+            Self::UrushiNightfall => [0x1a12_13ff, 0x110b_0cff, 0x0806_06ff],
+            Self::CharredOak => [0x1612_11ff, 0x0f0c_0bff, 0x0907_06ff],
+            Self::NocturneVelvet => [0x1513_1aff, 0x0e0d_12ff, 0x0808_0aff],
+            Self::DeepField => [0x0506_0aff, 0x0506_0aff, 0x0506_0aff],
+            Self::SlateVellum => [0x1314_18ff, 0x0d0e_11ff, 0x0809_0bff],
+            Self::ForgedCarbon => [0x1416_1bff, 0x0d0e_12ff, 0x0708_0aff],
             Self::BoneChina => [0xfdfa_f5ff, 0xf5f0_e8ff, 0xe9e2_d7ff],
             Self::ColdPressed => [0xfdfd_fbff, 0xf6f6_f3ff, 0xeae9_e5ff],
             Self::SunlitAlabaster => [0xfffb_f2ff, 0xf8f1_e3ff, 0xebe0_cdff],
@@ -207,10 +303,23 @@ impl Material {
             Self::DarkCeramic => [0.30, -0.08, 1.40, 1.20, 0.46],
             Self::CarbonSurface => [0.62, -0.12, 1.28, 1.16, 0.46],
             Self::SmokedGlass => [0.56, -0.14, 1.34, 1.20, 0.48],
+            Self::ObsidianPaper => [0.50, -0.14, 1.32, 1.12, 0.48],
+            Self::SoftOled => [0.50, 0.00, 1.00, 1.00, 0.50],
+            Self::VolcanicStone => [0.38, -0.16, 1.26, 1.18, 0.44],
+            Self::GraphiteFabric => [0.48, -0.12, 1.30, 1.16, 0.46],
+            Self::LiquidGraphite => [0.44, -0.14, 1.30, 1.18, 0.46],
+            Self::SoftTouchPolymer => [0.40, 1.08, 1.28, 1.16, 0.42],
+            Self::MeteoriteSteel => [0.58, -0.14, 1.30, 1.18, 0.46],
+            Self::UrushiNightfall => [0.40, -0.12, 1.38, 1.20, 0.44],
+            Self::CharredOak => [0.44, -0.12, 1.26, 1.16, 0.46],
+            Self::NocturneVelvet => [0.50, 1.18, 1.24, 1.18, 0.44],
+            Self::DeepField => [0.50, 0.00, 1.00, 1.00, 0.50],
+            Self::SlateVellum => [0.36, -0.10, 1.28, 1.18, 0.46],
+            Self::ForgedCarbon => [0.46, -0.12, 1.32, 1.18, 0.46],
             Self::BoneChina => [0.46, -0.12, 1.30, 1.16, 0.48],
             Self::ColdPressed => [0.40, -0.10, 1.28, 1.18, 0.48],
             Self::SunlitAlabaster => [0.22, -0.08, 1.24, 1.12, 0.42],
-            Self::BrushedAluminium => [176.0, 0.0, 0.0, 0.0, 0.46],
+            Self::BrushedAluminium => [176.00, 0.00, 0.00, 0.00, 0.46],
         }
     }
 
@@ -226,6 +335,19 @@ impl Material {
             Self::DarkCeramic => [0.40, 0.44, 1.20, 1.00, 0.48, 0.50],
             Self::CarbonSurface => [0.52, 0.46, 1.20, 1.00, 0.46, 0.56],
             Self::SmokedGlass => [0.56, 0.46, 1.26, 1.06, 0.46, 0.50],
+            Self::ObsidianPaper => [0.50, 0.44, 1.16, 0.96, 0.50, 0.52],
+            Self::SoftOled => [0.50, 0.40, 1.18, 1.00, 0.42, 0.62],
+            Self::VolcanicStone => [0.44, 0.48, 1.22, 1.02, 0.44, 0.58],
+            Self::GraphiteFabric => [0.50, 0.48, 1.24, 1.04, 0.42, 0.60],
+            Self::LiquidGraphite => [0.44, 0.46, 1.22, 1.02, 0.44, 0.58],
+            Self::SoftTouchPolymer => [0.40, 0.42, 1.20, 1.00, 0.46, 0.54],
+            Self::MeteoriteSteel => [0.56, 0.46, 1.22, 1.02, 0.46, 0.58],
+            Self::UrushiNightfall => [0.40, 0.44, 1.20, 1.00, 0.44, 0.58],
+            Self::CharredOak => [0.46, 0.44, 1.18, 1.00, 0.46, 0.56],
+            Self::NocturneVelvet => [0.50, 0.62, 1.26, 1.06, 0.40, 0.62],
+            Self::DeepField => [0.52, 0.42, 1.16, 0.98, 0.40, 0.70],
+            Self::SlateVellum => [0.40, 0.44, 1.20, 1.00, 0.46, 0.58],
+            Self::ForgedCarbon => [0.46, 0.44, 1.20, 1.00, 0.44, 0.60],
             Self::BoneChina => [0.46, 0.44, 1.22, 1.00, 0.52, 0.17],
             Self::ColdPressed => [0.42, 0.44, 1.20, 1.00, 0.54, 0.15],
             Self::SunlitAlabaster => [0.40, 0.46, 1.24, 1.04, 0.46, 0.21],
@@ -279,274 +401,6 @@ pub fn lstar_of(rgba: u32) -> f64 {
 /// distinction the surrounding sentence says the transplant preserves. Rotate the hue by
 /// the delta instead of replacing it.
 const _SECTION_9_NOT_IMPLEMENTED: () = ();
-
-/// A card-sized preview of a material, RGBA8, row-major, `w * h * 4` bytes.
-///
-/// The design asks the settings swatch to be "the same shader… not a screenshot".
-/// This is the same *numbers* — one source of truth for the base radial, the lighting
-/// sheets, the signature glow and the corner occlusion — evaluated on the CPU instead of
-/// through a second `CAMetalLayer` per card inside a scrolling document. Four extra
-/// drawables in an `NSScrollView` would be four more surfaces the window server
-/// composites, for a 160-point preview.
-///
-/// What it leaves out, and why that is honest at this size: slots 2–5, the noise. The
-/// tiles live in `mt-gpu` (they are baked into that binary), and §12's own acceptance
-/// criterion is that no layer exceeds 2 % luminance over the base within a text row — on
-/// a card a few points tall that is well under one step of 8-bit. What a card has to
-/// show truthfully is the body colour, the studio lighting and the corner falloff, and
-/// those are all here.
-pub fn preview(material: Material, accent: u32, w: usize, h: usize, out: &mut [u8]) {
-    let stops = material.base_stops();
-    let unpack = |c: u32| {
-        [
-            f64::from((c >> 24) & 0xff) / 255.0,
-            f64::from((c >> 16) & 0xff) / 255.0,
-            f64::from((c >> 8) & 0xff) / 255.0,
-        ]
-    };
-    let (c0, c1, c2) = (unpack(stops[0]), unpack(stops[1]), unpack(stops[2]));
-    let geometry = material.base_geometry();
-    let ao = material.ao();
-    let ao_tint = material.ao_tint().map(unpack);
-    let accent = unpack(accent);
-    let (sw, sh) = (w as f64, h as f64);
-
-    // The same gradient geometry as §2.2, in the card's own box.
-    let grad_t = |p: [f64; 2], degrees: f64| {
-        let th = degrees.to_radians();
-        let d = [th.sin(), -th.cos()];
-        let len = (sw * th.sin()).abs() + (sh * th.cos()).abs();
-        0.5 + ((p[0] - 0.5 * sw) * d[0] + (p[1] - 0.5 * sh) * d[1]) / len.max(1e-4)
-    };
-    let over = |c: [f64; 3], s: [f64; 3], a: f64| {
-        let a = a.clamp(0.0, 1.0);
-        [
-            c[0] + (s[0] - c[0]) * a,
-            c[1] + (s[1] - c[1]) * a,
-            c[2] + (s[2] - c[2]) * a,
-        ]
-    };
-    let white = |v: f64| [v, v, v];
-
-    for y in 0..h {
-        for x in 0..w {
-            let p = [x as f64 + 0.5, y as f64 + 0.5];
-
-            let tb = match material.base_kind() {
-                Base::Radial => {
-                    (((p[0] - f64::from(geometry[0]) * sw) / (f64::from(geometry[2]) * sw)).powi(2)
-                        + ((p[1] - f64::from(geometry[1]) * sh) / (f64::from(geometry[3]) * sh))
-                            .powi(2))
-                    .sqrt()
-                    .clamp(0.0, 1.0)
-                }
-                Base::Linear => grad_t(p, f64::from(geometry[0])).clamp(0.0, 1.0),
-            };
-            let mid = f64::from(geometry[4]);
-            let mut c = if tb < mid {
-                let t = tb / mid;
-                [
-                    c0[0] + (c1[0] - c0[0]) * t,
-                    c0[1] + (c1[1] - c0[1]) * t,
-                    c0[2] + (c1[2] - c0[2]) * t,
-                ]
-            } else {
-                let t = (tb - mid) / (1.0 - mid);
-                [
-                    c1[0] + (c2[0] - c1[0]) * t,
-                    c1[1] + (c2[1] - c1[1]) * t,
-                    c1[2] + (c2[2] - c1[2]) * t,
-                ]
-            };
-
-            match material {
-                Material::AnodisedObsidian => {
-                    let t = grad_t(p, 118.0);
-                    c = over(c, white(0.94), 0.032 * (1.0 - (t / 0.40).clamp(0.0, 1.0)));
-                    // The signature: warm ambient at the prompt corner, 14 % / 96 %.
-                    let g = [0.14 * sw, 0.96 * sh];
-                    let tg = (((p[0] - g[0]) / (0.58 * sw)).powi(2)
-                        + ((p[1] - g[1]) / (0.42 * sh)).powi(2))
-                    .sqrt();
-                    let ga = if tg <= 0.46 {
-                        0.055 + (0.012 - 0.055) * (tg / 0.46)
-                    } else if tg <= 0.74 {
-                        0.012 * (1.0 - (tg - 0.46) / 0.28)
-                    } else {
-                        0.0
-                    };
-                    c = over(c, accent, ga);
-                }
-                Material::DarkCeramic => {
-                    // The 112° softbox, and the warm bounce off the bottom edge.
-                    let t = grad_t(p, 112.0);
-                    let a = if t <= 0.06 {
-                        0.0
-                    } else if t <= 0.26 {
-                        0.05 * (t - 0.06) / 0.20
-                    } else if t <= 0.44 {
-                        0.05 + (0.012 - 0.05) * (t - 0.26) / 0.18
-                    } else if t <= 0.62 {
-                        0.012 * (1.0 - (t - 0.44) / 0.18)
-                    } else {
-                        0.0
-                    };
-                    c = over(c, [0.93, 0.95, 1.0], a);
-                    let t2 = 1.0 - p[1] / sh;
-                    c = over(
-                        c,
-                        [0.89, 0.85, 0.79],
-                        0.028 * (1.0 - (t2 / 0.26).clamp(0.0, 1.0)),
-                    );
-                }
-                Material::CarbonSurface => {
-                    // Two 122° sheets, with the empty band held open between them.
-                    let t = grad_t(p, 122.0);
-                    let a = 0.030 * (1.0 - (t / 0.34).clamp(0.0, 1.0))
-                        + 0.016 * ((t - 0.70) / 0.30).clamp(0.0, 1.0);
-                    c = over(c, [0.886, 0.925, 1.0], a);
-                }
-                Material::SmokedGlass => {
-                    let t1 = grad_t(p, 128.0);
-                    let a = if t1 <= 0.22 {
-                        0.055 + (0.012 - 0.055) * (t1 / 0.22)
-                    } else if t1 <= 0.40 {
-                        0.012 * (1.0 - (t1 - 0.22) / 0.18)
-                    } else {
-                        0.0
-                    };
-                    c = over(c, [0.808, 0.878, 1.0], a);
-                    let t2 = grad_t(p, 300.0);
-                    c = over(
-                        c,
-                        [0.886, 0.847, 0.788],
-                        0.030 * (1.0 - (t2 / 0.26).clamp(0.0, 1.0)),
-                    );
-                    // The glass edge catching light, top and bottom.
-                    if p[1] < 1.0 {
-                        c = over(c, white(1.0), 0.07);
-                    }
-                    if p[1] > sh - 1.0 {
-                        c = over(c, white(1.0), 0.03);
-                    }
-                }
-                // ---- the light four (`MATERIALS_LIGHT.md` §6) ------------------------
-                //
-                // Same three things a dark card shows — body, lighting, falloff — with
-                // §1's inversions applied: the sheets are narrow and strong instead of
-                // wide and faint, and the depth cue is a coat edge rather than a defocus.
-                Material::BoneChina => {
-                    // One 158° window reflection, 72 % at the corner and dead by 48 %.
-                    let t = grad_t(p, 158.0);
-                    let a = if t <= 0.26 {
-                        0.72 + (0.14 - 0.72) * (t / 0.26)
-                    } else if t <= 0.48 {
-                        0.14 * (1.0 - (t - 0.26) / 0.22)
-                    } else {
-                        0.0
-                    };
-                    c = over(c, white(1.0), a);
-                    // §1's fourth inversion: with no deeper black to fall into, coat
-                    // thickness is the only z-cue left. A lit top edge, and an inner
-                    // bottom shadow in the glaze's own warm hue.
-                    //
-                    // **Half of §6.1's `.20`, and 7.25 % of the height rather than a
-                    // third of it.** The CSS is `inset 0 -34px 44px -34px`, and both
-                    // numbers come out of taking the blur seriously: a 44 pt blur puts
-                    // roughly half the nominal alpha at the border it is convolved
-                    // across, and 34 pt of offset plus half the blur is a 56 pt reach —
-                    // 7.25 % of the 772 pt window the reference is drawn at. Read
-                    // literally as a linear ramp at full alpha it is a 262 pt band that
-                    // takes `d` to 2.87 : 1 over the status bar, which is darker than any
-                    // of the twenty materials puts its own ink.
-                    if p[1] < 1.0 {
-                        c = over(c, white(1.0), 0.90);
-                    }
-                    let t = ((sh - p[1]) / (0.0725 * sh).max(1.0)).clamp(0.0, 1.0);
-                    c = over(
-                        c,
-                        [120.0 / 255.0, 100.0 / 255.0, 78.0 / 255.0],
-                        0.10 * (1.0 - t),
-                    );
-                }
-                Material::ColdPressed => {
-                    // One 150° sheet at 50 %, dead by 40 %. No depth layer at all: §6.2
-                    // says this material is one plane, and that is the whole of it.
-                    let t = grad_t(p, 150.0);
-                    c = over(c, white(1.0), 0.50 * (1.0 - (t / 0.40).clamp(0.0, 1.0)));
-                }
-                Material::SunlitAlabaster => {
-                    // Subsurface glow at 16 % / 4 %, warm, with no specular anywhere.
-                    let tg = (((p[0] - 0.16 * sw) / (0.74 * sw)).powi(2)
-                        + ((p[1] - 0.04 * sh) / (0.62 * sh)).powi(2))
-                    .sqrt();
-                    let a = if tg <= 0.44 {
-                        0.55 + (0.16 - 0.55) * (tg / 0.44)
-                    } else if tg <= 0.68 {
-                        0.16 * (1.0 - (tg - 0.44) / 0.24)
-                    } else {
-                        0.0
-                    };
-                    // Two stops, warm and warmer — the glow is a light *inside* the
-                    // stone, so it carries the body's hue rather than white's.
-                    let glow = if tg <= 0.44 {
-                        [1.0, 222.0 / 255.0, 160.0 / 255.0]
-                    } else {
-                        [1.0, 230.0 / 255.0, 180.0 / 255.0]
-                    };
-                    c = over(c, glow, a);
-                }
-                Material::BrushedAluminium => {
-                    // Two sweeps, 96° in and 276° out: real metal returns light twice,
-                    // and one sweep reads as a gradient rather than as a surface.
-                    let t = grad_t(p, 96.0);
-                    let a = if t <= 0.04 {
-                        0.80
-                    } else if t <= 0.26 {
-                        0.80 + (0.10 - 0.80) * (t - 0.04) / 0.22
-                    } else if t <= 0.48 {
-                        0.10 * (1.0 - (t - 0.26) / 0.22)
-                    } else if t <= 0.64 {
-                        0.0
-                    } else {
-                        // Clamped at the last stop, as the shader's `rampStops5` holds
-                        // `a4` past `t = 0.96`. Left to keep climbing it reaches 0.47 in
-                        // the corner and the card is brighter there than the window.
-                        0.42 * ((t - 0.64) / 0.32).min(1.0)
-                    };
-                    c = over(c, white(1.0), a);
-                    // A panel, not a stack: one lit edge and one dark one, both 1 pt.
-                    if p[1] < 1.0 {
-                        c = over(c, white(1.0), 0.95);
-                    }
-                    if p[1] > sh - 1.0 {
-                        c = over(c, [74.0 / 255.0, 86.0 / 255.0, 100.0 / 255.0], 0.12);
-                    }
-                }
-            }
-
-            let ta = (((p[0] - f64::from(ao[0]) * sw) / (f64::from(ao[2]) * sw)).powi(2)
-                + ((p[1] - f64::from(ao[1]) * sh) / (f64::from(ao[3]) * sh)).powi(2))
-            .sqrt();
-            let ramp = ((ta - f64::from(ao[4])) / (1.0 - f64::from(ao[4]))).clamp(0.0, 1.0);
-            let c = match ao_tint {
-                // Light: mix toward the material's own hue. See `Material::ao_tint`.
-                Some(tint) => over(c, tint, f64::from(ao[5]) * ramp),
-                // Dark: scale down. On a near-black body this and the mix agree.
-                None => {
-                    let occlusion = 1.0 - f64::from(ao[5]) * ramp;
-                    [c[0] * occlusion, c[1] * occlusion, c[2] * occlusion]
-                }
-            };
-
-            let i = (y * w + x) * 4;
-            for channel in 0..3 {
-                out[i + channel] = (c[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-            out[i + 3] = 255;
-        }
-    }
-}
 
 /// Unpacked gamma-space triples, for the shader's uniform block and the card preview.
 #[must_use]
@@ -635,7 +489,15 @@ mod tests {
         }
     }
 
-    /// Both design tables, and the default the dark one names.
+    /// Every material the design specifies, in grid order, and the split the shader
+    /// branches on.
+    ///
+    /// **All twenty-one of the reference's surfaces**, which is the whole set: the four
+    /// `MATERIALS.md` approves keep the places they shipped in, then
+    /// `MATERIALS_ARCHIVE.md`'s six (01, 03, 04, 06, 08, 09), `MATERIALS_SHELVED.md`'s
+    /// six (11–16), `MATERIALS.md` §14's one (21), and last light mode's four. Nothing is
+    /// missing and nothing is invented — every entry has a layer stack in
+    /// `Metalterm Materials.dc.html` and a specification in one of the four documents.
     #[test]
     fn the_materials_are_the_approved_ones() {
         let keys: Vec<&str> = Material::ALL.iter().map(|m| m.key()).collect();
@@ -646,6 +508,19 @@ mod tests {
                 "dark-ceramic",
                 "carbon-surface",
                 "smoked-glass",
+                "obsidian-paper",
+                "soft-oled",
+                "volcanic-stone",
+                "graphite-fabric",
+                "liquid-graphite",
+                "soft-touch-polymer",
+                "meteorite-steel",
+                "urushi-nightfall",
+                "charred-oak",
+                "nocturne-velvet",
+                "deep-field",
+                "slate-vellum",
+                "forged-carbon",
                 "bone-china",
                 "cold-pressed",
                 "sunlit-alabaster",
@@ -654,10 +529,27 @@ mod tests {
         );
         assert_eq!(DEFAULT, Material::AnodisedObsidian);
         // The split the shader branches on. It is a `>=` on the discriminant, so the
-        // four light ones have to be contiguous *and* last.
-        assert!(Material::ALL[..4].iter().all(|m| !m.is_light()));
-        assert!(Material::ALL[4..].iter().all(|m| m.is_light()));
-        assert_eq!(LIGHT_FIRST, 4);
+        // four light ones have to be contiguous *and* last — which is why the thirteen
+        // added darks were inserted at 4–16 rather than appended after them. See
+        // [`LIGHT_FIRST`].
+        assert!(Material::ALL[..17].iter().all(|m| !m.is_light()));
+        assert!(Material::ALL[17..].iter().all(|m| m.is_light()));
+        assert_eq!(LIGHT_FIRST, 17);
+        // The shader's own copy of that number, so the two cannot drift apart silently.
+        const SOURCE: &str = include_str!("../../../shaders/substrate.metal");
+        assert!(
+            SOURCE.contains("u.material >= 17"),
+            "the shader's light branch no longer agrees with LIGHT_FIRST"
+        );
+        // And that every discriminant has an arm. A missing `case` falls through to the
+        // default, which renders Anodised Obsidian under another material's name.
+        for m in Material::ALL {
+            let n = m as u32;
+            assert!(
+                n == 0 || SOURCE.contains(&format!("case {n}:")),
+                "{m:?} (discriminant {n}) has no arm in the substrate switch"
+            );
+        }
     }
 
     /// Light mode's own rules, as numbers: `MATERIALS_LIGHT.md` §1's occlusion inversion
@@ -683,10 +575,21 @@ mod tests {
                 );
             } else {
                 assert!(m.ao_tint().is_none(), "{m:?} is dark and carries an AO hue");
-                assert!(
-                    (0.50..=0.60).contains(&amount),
-                    "{m:?} occludes at {amount}"
+                // Three materials sit outside the 50–60 % band, all three because their
+                // own section states the figure and all three for the same reason: they
+                // have little or no lighting layer for the corner to fall away *from*, so
+                // the occlusion is carrying the depth alone. Deep Field is 70 %
+                // (`MATERIALS_SHELVED.md` §6.1 — slot 6 is empty and §6 wants the frame
+                // edge to "genuinely disappear" on OLED), Soft OLED 62 %
+                // (`MATERIALS_ARCHIVE.md` §3.1, one dome over a 2 % base) and Nocturne
+                // Velvet 62 % (§5.1, and its centre is pushed to 62 % as well because the
+                // material is lit from below). The band binds on the other fourteen.
+                let deep = matches!(
+                    m,
+                    Material::DeepField | Material::SoftOled | Material::NocturneVelvet
                 );
+                let band = if deep { 0.50..=0.70 } else { 0.50..=0.60 };
+                assert!(band.contains(&amount), "{m:?} occludes at {amount}");
             }
         }
     }
@@ -709,10 +612,24 @@ mod tests {
     fn every_base_ladder_runs_light_to_dark() {
         for m in Material::ALL {
             let l: Vec<f64> = m.base_stops().iter().map(|s| lstar_of(*s)).collect();
-            assert!(
-                l[0] > l[1] && l[1] > l[2],
-                "{m:?}'s ladder is {l:?}, which is not monotonic"
-            );
+            // Two materials have no ladder to run, and both say so: Deep Field's base is
+            // a flat `#05060a` (`MATERIALS_SHELVED.md` §6.1 — "the darkest base in the
+            // set, flat, pure emissive model") and Soft OLED's is a flat `#050507`
+            // (`MATERIALS_ARCHIVE.md` §3.1 — "flat, no gradient", with `0.019` hard-coded
+            // in its own Metal sketch because "there is no base gradient to evaluate").
+            // For those two the assertion is that the base is *not* a gradient, rather
+            // than which way it runs.
+            if matches!(m, Material::DeepField | Material::SoftOled) {
+                assert!(
+                    l[0] == l[1] && l[1] == l[2],
+                    "{m:?}'s base is no longer flat: {l:?}"
+                );
+            } else {
+                assert!(
+                    l[0] > l[1] && l[1] > l[2],
+                    "{m:?}'s ladder is {l:?}, which is not monotonic"
+                );
+            }
             // The two sets do not meet in the middle: §1's inversions all assume the
             // body is unambiguously on one side.
             let body = lstar_of(m.base_stops()[1]);
@@ -777,17 +694,25 @@ mod tests {
                 worst_dark = worst_dark.min(worst);
             }
         }
-        // Measured: light 3.23–3.78, dark 3.33–3.83. One band, one floor, and the
-        // control is the second assertion — if the dark four ever cleared 4 : 1 while
-        // the light four did not, light mode *would* be introducing the problem and this
-        // test would say so instead of passing quietly.
+        // Measured over all twenty-one: light 3.15–3.64, dark 3.34–4.05. One band, one
+        // floor, and the control is the second assertion — if the dark set ever cleared
+        // 4 : 1 while the light four did not, light mode *would* be introducing the
+        // problem and this test would say so instead of passing quietly.
+        //
+        // The numbers moved when the set grew from eight to twenty-one and the band still
+        // holds: Dark Ceramic is still the dark floor at 3.34 and Bone China still the
+        // light one, 3.23 before and 3.15 now. **`worst_dark > worst_light` is the shape
+        // this test has always had and is not the thing being asserted** — the claim is
+        // that both sets dip below a floor stated against the flat `bg`, because a
+        // substrate that varies has extremes, and that is a property of materials rather
+        // than of light mode.
         assert!(
             worst_light > 3.0,
             "a light material takes `d` to {worst_light:.2}:1 somewhere on its substrate"
         );
         assert!(
             worst_dark < 4.0 && worst_dark > 3.0,
-            "the dark four bottom out at {worst_dark:.2}:1 — if that is now above 4:1, \
+            "the dark set bottoms out at {worst_dark:.2}:1 — if that is now above 4:1, \
              the light four's dip is no longer something they inherit"
         );
     }

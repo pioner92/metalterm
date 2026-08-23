@@ -192,12 +192,18 @@ impl SettingsDocument {
 
     /// Whether a group belongs on screen at all.
     ///
-    /// `SURFACE`'s two knobs reach the material substrate, which only eight of the
-    /// twenty-two palettes have. On the other fourteen the group is dropped rather than
+    /// `SURFACE`'s two knobs reach the material substrate, which only twenty-one of the
+    /// thirty-five palettes have. On the other fourteen the group is dropped rather than
     /// disabled — the design: "a greyed-out row is worse than an absent one",
     /// and a Grain slider that moves nothing is precisely that.
     fn group_applies(&self, group: &screen::Group) -> bool {
-        !group.needs_material || super::current_theme().material.is_some()
+        // **The tab, not the active theme.** Grain and Sheen belong to the material
+        // half of the picker: the design hides them whenever `Classic` is showing and
+        // shows them whenever `Material` is, whichever palette happens to be live. Gating
+        // on the active theme instead — which this did — meant the two sliders sat under
+        // fourteen flat cards that none of them affects, and vanished from the Material
+        // tab the moment you were on a flat palette and went looking for a surface.
+        !group.needs_material || super::palette_tab() == super::PaletteTab::Material
     }
 
     /// Rebuilds every palette under this document. A theme change moves all of them.
@@ -263,6 +269,7 @@ impl SettingsDocument {
         let mut index = 0usize;
         let mut y = sc(CONTENT_PAD_TOP);
 
+        let mut previous_was_cards = false;
         for (ordinal, group) in tab
             .groups
             .iter()
@@ -270,16 +277,36 @@ impl SettingsDocument {
             .enumerate()
         {
             if ordinal > 0 {
-                rules.push(y + sc(SECTION_GAP) / 2.0);
+                // **No hairline under the theme grid.** `SURFACE` is not a separate
+                // subject from the grid above it: Grain and Sheen exist only for the
+                // material half of that grid, and they are hidden outright when `Classic`
+                // is showing. A rule between the two would be drawing a boundary across a
+                // group and the control that belongs to it. Every other pair of groups
+                // still gets one.
+                if !previous_was_cards {
+                    rules.push(y + sc(SECTION_GAP) / 2.0);
+                }
                 y += sc(SECTION_GAP);
             }
             if !group.title.is_empty() {
                 heads.push(Head {
                     title: group.title,
-                    note: group.note,
+                    // The theme grid's note is the one that is not a constant: it says
+                    // what the showing tab holds, and the tab is view state.
+                    note: if group.cards {
+                        super::screen::palette_note()
+                    } else {
+                        group.note
+                    },
                     y,
                 });
-                y += sc(SECTION_HEAD_H);
+                // The theme grid's own heading sits closer to what follows it: what
+                // follows is a 28 pt control, not a 40 pt row. See `CardsView`.
+                y += if group.cards {
+                    sc(CardsView::head_height())
+                } else {
+                    sc(SECTION_HEAD_H)
+                };
             }
 
             if group.cards
@@ -290,8 +317,16 @@ impl SettingsDocument {
                     NSPoint::new(0.0, y),
                     NSSize::new(width, height),
                 ));
-                y += height + sc(ROW_GAP);
+                // **No `ROW_GAP`.** That is the gap *between rows of a group*, and the
+                // grid is the whole group — adding it here put 13 pt between the last card
+                // and whatever follows on top of the section gap that was already there,
+                // and the spacing under the grid came out twice the spacing above it. The
+                // grid's own bottom clearance comes off for the same reason: it exists so
+                // a selected card's 1.5 pt border is not clipped, not to space the group.
+                y += height - sc(CardsView::bottom_clearance());
             }
+
+            previous_was_cards = group.cards;
 
             // One column, always. The design lays every row out as a flex row — a fixed
             // 216 pt label column and its control beside it — and only the theme grid is a

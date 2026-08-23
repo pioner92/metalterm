@@ -105,18 +105,28 @@ impl ChromeBands {
     }
 }
 
-/// The nine baked tiles as GPU textures. One set per process.
+/// The fifteen baked tiles as GPU textures. One set per process.
 #[derive(Clone)]
 pub struct MaterialTiles {
-    textures: [Texture; 9],
+    textures: [Texture; 15],
 }
 
 impl MaterialTiles {
     /// Creates and fills the textures. Runs once, at `GpuContext::new`.
     ///
-    /// Shared storage and `replaceRegion` rather than private storage and a blit: 620 KiB
+    /// Shared storage and `replaceRegion` rather than private storage and a blit: 1.92 MiB
     /// that is written once and never again does not justify a staging buffer and a
     /// blit encoder, and on unified memory the copy would cost more than the residency.
+    ///
+    /// The six tiles the thirteen unapproved materials add are 1.29 MiB of that — twice
+    /// the approved eight, for thirteen more surfaces. They are allocated whatever the
+    /// current material is, because the set is per process and switching material must not
+    /// stall on an upload; the alternative, allocating a tile the first time a material
+    /// asks for it, would put a 450 KiB `replaceRegion` on the frame where the user clicks
+    /// a card.
+    ///
+    /// Per *window* this is unchanged: the set is a `Retained` clone of one owned by
+    /// `GpuContext`, so a second tab and a second window cost no texture memory at all.
     pub fn new(gpu: &Gpu) -> Result<Self, GpuError> {
         let mut made: Vec<Texture> = Vec::with_capacity(tiles::LAYOUT.len());
         for (index, entry) in tiles::LAYOUT.iter().enumerate() {
@@ -165,8 +175,8 @@ impl MaterialTiles {
             }
             made.push(texture);
         }
-        let textures: [Texture; 9] = made.try_into().map_err(|_| {
-            GpuError::PipelineCreate("material tiles", "the layout is not 9 tiles".into())
+        let textures: [Texture; 15] = made.try_into().map_err(|_| {
+            GpuError::PipelineCreate("material tiles", "the layout is not 15 tiles".into())
         })?;
         Ok(Self { textures })
     }
@@ -179,7 +189,7 @@ impl MaterialTiles {
 
     /// The dither tile alone, for callers outside the materials pass — the shape
     /// pipeline's `ANIM_SOFT_SHADOW` path is the one other consumer §2.6's trick has.
-    /// The other eight tiles stay behind [`Self::bind`], private to this pass.
+    /// The other fourteen tiles stay behind [`Self::bind`], private to this pass.
     pub fn blue_noise(&self) -> &Texture {
         &self.textures[tiles::BLUE_NOISE]
     }

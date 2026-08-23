@@ -15,7 +15,7 @@ pub(crate) mod palette;
 pub(crate) mod row;
 pub(crate) mod screen;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, sel};
@@ -60,9 +60,25 @@ pub(crate) const SIDEBAR_LABEL_X: f64 = SIDEBAR_DOT_X + SIDEBAR_DOT + 9.0;
 pub(crate) const CONTENT_PAD_X: f64 = 24.0;
 pub(crate) const CONTENT_PAD_TOP: f64 = 28.0;
 pub(crate) const CONTENT_PAD_BOTTOM: f64 = 34.0;
-pub(crate) const SECTION_GAP: f64 = 28.0;
-/// The eyebrow line, plus the 14 pt that separates it from the first row.
-pub(crate) const SECTION_HEAD_H: f64 = 30.0;
+/// The space between two groups, divided by the hairline drawn across its middle — so
+/// this is **twice** the gap either side of the rule. 24 puts 12 pt above the divider and
+/// 12 below it, which is the gap the design uses everywhere else in this screen.
+pub(crate) const SECTION_GAP: f64 = 24.0;
+/// What the document advances by after a group's eyebrow, so the first row's label lands
+/// 12 pt under it.
+///
+/// **10, and that is not "10 pt of gap".** This offset is measured from the eyebrow's box
+/// *top*, and two other paddings sit between that and the ink below it: the eyebrow's own
+/// descent, and the row's — a `RowView` centres its two-line label stack inside a 30 pt
+/// `ROW_H` box, so the label starts well below the row's frame. Measured on a 5x capture
+/// the relation is `visible gap = SECTION_HEAD_H + 2`: at 28 the gap between `SURFACE`
+/// and `Grain` came out 30 pt, which is why it looked like two gaps rather than one.
+///
+/// 14 rather than the 10 that arithmetic gives, because 12 pt measured between two pieces
+/// of ink and 12 pt of *apparent* space are not the same thing here — the eyebrow is a
+/// 8.5 pt all-caps run and the label under it an 11 pt one, and set at exactly 12 the
+/// heading read as attached to the row. Four points back.
+pub(crate) const SECTION_HEAD_H: f64 = 14.0;
 /// `flex-direction:column;gap:13px` between the rows of a group.
 pub(crate) const ROW_GAP: f64 = 13.0;
 /// §2's content grid: `repeat(auto-fit, minmax(300px, 1fr))`.
@@ -129,7 +145,79 @@ pub(crate) const PICKER_VISIBLE_ROWS: usize = 8;
 /// Between the search box and the list under it.
 pub(crate) const PICKER_GAP: f64 = 4.0;
 /// §2's theme grid. Height lives in `cards.rs`, next to the drawing it has to match.
-pub(crate) const CARD_W: f64 = 168.0;
+/// Which half of the palette grid the settings screen is showing.
+///
+/// Thirty-five cards in one grid was the layout when there were eight material surfaces.
+/// With twenty-one it is a wall, and the design answers it with a segmented control above
+/// the grid rather than with a scrollbar: `Material 21` / `Classic 14`.
+///
+/// **This is view state, not a setting.** It is deliberately not a `Field`: nothing about
+/// which half of a picker you last looked at belongs in `settings.toml`, and a `Field`
+/// would put it through the store, the TOML round-trip and every consumer that walks the
+/// enum. It resets on each open to whichever tab holds the active theme, which is also the
+/// only sensible starting tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PaletteTab {
+    Material,
+    Classic,
+}
+
+impl PaletteTab {
+    /// The tab a theme lives on.
+    pub(crate) fn of(theme: &mt_core::Theme) -> Self {
+        if theme.material.is_some() {
+            Self::Material
+        } else {
+            Self::Classic
+        }
+    }
+
+    pub(crate) const fn holds(self, theme: &mt_core::Theme) -> bool {
+        matches!(
+            (self, theme.material.is_some()),
+            (Self::Material, true) | (Self::Classic, false)
+        )
+    }
+}
+
+thread_local! {
+    static PALETTE_TAB: Cell<Option<PaletteTab>> = const { Cell::new(None) };
+}
+
+/// The showing tab: the user's choice if they have made one, otherwise the tab the
+/// active theme is on.
+///
+/// **The fallback is recomputed on every read rather than cached on the first one.**
+/// Caching it looks equivalent and is not: the first read happens during the first draw
+/// of the settings document, which can be before the store has handed back the persisted
+/// theme, and the value it froze then was wrong for the rest of the process. Nothing else
+/// would have noticed — the grid drew fourteen correct cards under a correct heading, on
+/// the wrong tab.
+pub(crate) fn palette_tab() -> PaletteTab {
+    PALETTE_TAB.with(|cell| cell.get().unwrap_or_else(|| PaletteTab::of(&current_theme())))
+}
+
+pub(crate) fn set_palette_tab(tab: PaletteTab) {
+    PALETTE_TAB.with(|cell| cell.set(Some(tab)));
+}
+
+/// Forgets the tab so the next open starts on the active theme's own half. Called from
+/// [`forget`], i.e. on window close — the only moment "next open" can begin.
+pub(crate) fn reset_palette_tab() {
+    PALETTE_TAB.with(|cell| cell.set(None));
+}
+
+/// The widest a theme card is allowed to grow.
+///
+/// **196, not the 168 it was.** The design's grid is `minmax(164px, 1fr)` — the cards
+/// stretch and this is only the cap — and 168 was set when the longest name on a card was
+/// "Brushed Aluminium" over a full-bleed surface with the swatch on its own row. The
+/// swatch has since moved onto the name row, which takes 38 pt and a gap out of the same
+/// line, and at 168 that truncated five of the twenty-one: "Anodised Obsidian" drew as
+/// "Anodised", which is not a shortened name but a different and entirely plausible one.
+/// 196 fits every name in the set with room to spare and still wraps to fewer columns on
+/// a narrow window, which is what the grid is for.
+pub(crate) const CARD_W: f64 = 196.0;
 pub(crate) const CARD_GAP: f64 = 10.0;
 
 /// `UI scale`, as a multiplier on every measurement this screen draws.
@@ -244,6 +332,34 @@ pub(crate) fn draw_text(text: &str, at: NSPoint, font: &NSFont, colour: &NSColor
 pub(crate) fn draw_text_clipped(text: &str, rect: NSRect, font: &NSFont, colour: &NSColor) {
     let string = NSString::from_str(text);
     let attrs = attributes(font, colour);
+    unsafe { string.drawInRect_withAttributes(rect, Some(&attrs)) };
+}
+
+/// The same, ending in an ellipsis when it does not fit.
+///
+/// A plain clip and a truncation look identical until the cut lands on a word boundary,
+/// and then they do not: a theme card whose name column was one character too narrow drew
+/// "Anodised" for **Anodised Obsidian** — not a truncated name, a different and entirely
+/// plausible one. The design says `text-overflow: ellipsis` on exactly these runs.
+pub(crate) fn draw_text_ellipsised(text: &str, rect: NSRect, font: &NSFont, colour: &NSColor) {
+    let style = objc2_app_kit::NSMutableParagraphStyle::new();
+    style.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+    let string = NSString::from_str(text);
+    let attrs = unsafe {
+        NSDictionary::from_slices(
+            &[
+                objc2_app_kit::NSFontAttributeName,
+                objc2_app_kit::NSForegroundColorAttributeName,
+                objc2_app_kit::NSParagraphStyleAttributeName,
+            ],
+            &[
+                &*(font as *const NSFont as *const objc2::runtime::AnyObject),
+                &*(colour as *const NSColor as *const objc2::runtime::AnyObject),
+                &*(&*style as *const objc2_app_kit::NSMutableParagraphStyle
+                    as *const objc2::runtime::AnyObject),
+            ],
+        )
+    };
     unsafe { string.drawInRect_withAttributes(rect, Some(&attrs)) };
 }
 
@@ -394,6 +510,8 @@ pub(crate) fn forget() {
     // (`installed_monospace_families`'s own contract) — a font installed or removed
     // between sessions must not survive as a stale answer in the next one.
     MONOSPACE_FAMILIES.with_borrow_mut(|slot| *slot = None);
+    // The tab is per open, not per process — see `PaletteTab`.
+    reset_palette_tab();
 }
 
 /// Whether the settings window is open, so a theme change can repaint it.

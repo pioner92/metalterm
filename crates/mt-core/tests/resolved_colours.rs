@@ -126,7 +126,7 @@ fn the_dark_material_palettes_resolve_to_the_same_ladder() {
         check(theme, want);
         seen += 1;
     }
-    assert_eq!(seen, 4, "the dark material set changed size");
+    assert_eq!(seen, 17, "the dark material set changed size");
 }
 
 /// §11 check 1: `mix()` is Oklab. An sRGB implementation returns `#1e1d1d` here, and
@@ -165,12 +165,14 @@ fn the_values_section_zero_calls_out_resolve_correctly() {
     assert_eq!(rgb(t.ok), 0x8fa896, "the footer branch");
 }
 
-/// The four dark material palettes resolve the same sixteen ANSI colours as Metalterm.
+/// The seventeen dark material palettes resolve the same sixteen ANSI colours as Metalterm.
 ///
 /// They carry its ink, so the design lists one row for all of them.
-/// This is the test that would have caught the yellow `ls`: the four were missing from
-/// `shell_hues`' per-palette table and fell through to a derived fallback, so BSD `ls`'s
-/// bold-cyan directories came out `#f4d200` instead of `#7fc4bd`.
+/// This is the test that would have caught the yellow `ls`: the first four were missing
+/// from `shell_hues`' per-palette table and fell through to a derived fallback, so BSD
+/// `ls`'s bold-cyan directories came out `#f4d200` instead of `#7fc4bd`. It is also the
+/// test that catches the next thirteen the same way — the fallback arm is silent, and adding
+/// a material palette without adding its key is the whole of the mistake.
 #[test]
 fn the_dark_material_palettes_share_metalterms_ansi_table() {
     let reference = mt_core::theme::by_key("metalterm")

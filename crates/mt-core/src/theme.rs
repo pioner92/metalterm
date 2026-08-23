@@ -421,8 +421,8 @@ mod light {
     pub const OK: u32 = 0x3b7652;
 }
 
-/// The twenty-two palettes: the eight material surfaces, then the design's fourteen flat
-/// ones.
+/// The thirty-five palettes: the twenty-one material surfaces, then the design's
+/// fourteen flat ones.
 ///
 /// **This order is the settings grid's order and the command palette's**, both of which
 /// walk this array as it stands. The materials lead because a surface is the thing a
@@ -431,31 +431,45 @@ mod light {
 /// scrolling past a wall of cards to find the one that changes what the window is *made
 /// of*. `DEFAULT_THEME_KEY` is unaffected: it is a key, not an index, and it is still
 /// Metalterm.
-pub const THEMES: [Theme; 22] = [
-    // ---- the four dark material surfaces, as palettes ---------------------------
+pub const THEMES: [Theme; 35] = [
+    // ---- the seventeen dark material surfaces, as palettes -----------------------
     //
-    // These four differ from the fourteen below in exactly one way: they name a material,
-    // so the window is drawn on a procedural substrate instead of a flat fill. Everything
+    // These differ from the fourteen below in exactly one way: they name a material, so
+    // the window is drawn on a procedural substrate instead of a flat fill. Everything
     // else is an ordinary theme — eight roles, the same derived chrome ladder, the same
     // card, the same palette entry, the same `Live` apply.
     //
-    // **The eight roles are Metalterm's, verbatim, on all four.** That is not a shortcut:
-    // it is what the design does. `Metalterm Materials.dc.html` renders all four material
-    // previews and `Material Frame.dc.html` is the UI inside every one of them; between
-    // them they use one ink — `#e2d8c9`, `#75726b`, `#ffb46e`, `#ffd0a2`, `#8fa896` — over
-    // one `--bg` of `#0b0b0f`, with Metalterm's derived ladder (`#101013`, `#08080b`,
-    // `#1c1b1e`, `#2a292b`, `#221c1a`) throughout. The design says the same thing in
-    // words: switching material leaves "the eight theme roles and every derived token:
-    // identical", and the only pixels allowed to differ are the background, the four
-    // chrome rows, and material 10's accent glow.
+    // **The eight roles are Metalterm's, verbatim, on all of them.** That is not a
+    // shortcut: it is what the design does. `Metalterm Materials.dc.html` renders every
+    // one of the twenty-one previews and `Material Frame.dc.html` is the UI inside each;
+    // between them they use one ink — `#e2d8c9`, `#75726b`, `#ffb46e`, `#ffd0a2`,
+    // `#8fa896` — over one `--bg` of `#0b0b0f`, with Metalterm's derived ladder
+    // (`#101013`, `#08080b`, `#1c1b1e`, `#2a292b`, `#221c1a`) throughout. The design says
+    // the same thing in words: switching material leaves "the eight theme roles and every
+    // derived token: identical", and the only pixels allowed to differ are the
+    // background, the four chrome rows, and material 10's accent glow.
     //
-    // So the surface is the whole of what distinguishes these four from each other and
-    // from Metalterm. Giving them invented palettes would make them four themes that
-    // merely happen to have textures, which is the thing §0 says a material is not.
+    // So the surface is the whole of what distinguishes them from each other and from
+    // Metalterm. Giving them invented palettes would make them themes that merely happen
+    // to have textures, which is the thing §0 says a material is not.
     //
     // The base gradient's own three stops are **not** here: they live on the material
     // (`Material::base_stops`) because they belong to the substrate rather than to the
     // palette, and `bg` stays `#0b0b0f` so every derived surface matches the reference.
+    //
+    // **The order is `Material::ALL`'s**, and a test pins that: the four `MATERIALS.md`
+    // approves keep the places they shipped in, then the archive's six, the shelved six
+    // and §14's one, then light mode's four. It is the settings grid's order and the
+    // command palette's — both walk this array as it stands.
+    //
+    // Thirteen of the seventeen are materials the design specifies but does not approve:
+    // `MATERIALS_ARCHIVE.md` (01, 03, 04, 06, 08, 09), `MATERIALS_SHELVED.md` (11–16) and
+    // `MATERIALS.md` §14 (21). Each of those three files states a reason its own entries
+    // are not in v1, and several of the reasons are about a picker this build does not
+    // have — `MATERIALS_LIGHT.md` §8's Appearance switch over two grids of four. Here a
+    // material *is* a palette: one grid, thirty-five cards, and the fifth needs no new
+    // row rule because the fifteenth already existed. What does not dissolve that way is
+    // recorded on the shader function for each material.
     theme!(
         "anodised-obsidian",
         "Anodised Obsidian",
@@ -513,6 +527,191 @@ pub const THEMES: [Theme; 22] = [
         0xd4826f,
         0x8fa896,
         crate::material::Material::SmokedGlass
+    ),
+    theme!(
+        "obsidian-paper",
+        "Obsidian Paper",
+        "uncoated stock, matte",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::ObsidianPaper
+    ),
+    theme!(
+        "soft-oled",
+        "Soft OLED",
+        "one dome, panel off",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::SoftOled
+    ),
+    theme!(
+        "volcanic-stone",
+        "Volcanic Stone",
+        "honed basalt, flecks",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::VolcanicStone
+    ),
+    theme!(
+        "graphite-fabric",
+        "Graphite Fabric",
+        "acoustic cloth, woven",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::GraphiteFabric
+    ),
+    theme!(
+        "liquid-graphite",
+        "Liquid Graphite",
+        "frozen flow, aniso sheen",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::LiquidGraphite
+    ),
+    theme!(
+        "soft-touch-polymer",
+        "Soft Touch Polymer",
+        "rubberised, desk bounce",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::SoftTouchPolymer
+    ),
+    theme!(
+        "meteorite-steel",
+        "Meteorite Steel",
+        "etched bands, defocused",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::MeteoriteSteel
+    ),
+    theme!(
+        "urushi-nightfall",
+        "Urushi Nightfall",
+        "lacquer over gold dust",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        // §3.3: the dust is tinted from `--a`, so this accent is load-bearing on this
+        // palette the way it is on Anodised Obsidian - it is the colour of the flakes,
+        // not only of the prompt.
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::UrushiNightfall
+    ),
+    theme!(
+        "charred-oak",
+        "Charred Oak",
+        "burnt cedar, zero gloss",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::CharredOak
+    ),
+    theme!(
+        "nocturne-velvet",
+        "Nocturne Velvet",
+        "suede, lit from below",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::NocturneVelvet
+    ),
+    theme!(
+        "deep-field",
+        "Deep Field",
+        "void, two dust planes",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::DeepField
+    ),
+    theme!(
+        "slate-vellum",
+        "Slate & Vellum",
+        "vellum sheen on slate",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::SlateVellum
+    ),
+    theme!(
+        "forged-carbon",
+        "Forged Carbon",
+        "marbled tow, wet clearcoat",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::ForgedCarbon
     ),
     // ---- the four light material surfaces ---------------------------------------
     //
@@ -901,13 +1100,20 @@ impl Theme {
             "repo" => [0x7fb3f2, 0xac93ee, 0x7fc8d8],
             "palenight" => [0x8fa8f0, 0xc79ceb, 0x8ad4f0],
             "cappuccino" => [0x90b8f0, 0xf0aecb, 0x90c8d0],
-            // The four material palettes carry Metalterm's ink (see `THEMES`), so they
-            // carry its hue table too — the design lists one row for all
+            // The seventeen dark material palettes carry Metalterm's ink (see `THEMES`), so
+            // they carry its hue table too — the design lists one row for all
             // of them. Without these they fell to the arm below, whose derived cyan is
             // what BSD `ls` paints directories with.
-            "anodised-obsidian" | "dark-ceramic" | "carbon-surface" | "smoked-glass" => {
-                [0x8fb5e8, 0xcf9ad4, 0x7fc4bd]
-            }
+            //
+            // **This arm is the one a new material palette forgets.** Nothing about
+            // adding a `theme!` entry makes it fail to compile, the eight roles all
+            // resolve, the substrate draws, and the only symptom is that `ls` colours
+            // are wrong in a way nobody attributes to the material picker.
+            "anodised-obsidian" | "dark-ceramic" | "carbon-surface" | "smoked-glass"
+            | "obsidian-paper" | "soft-oled" | "volcanic-stone" | "graphite-fabric"
+            | "liquid-graphite" | "soft-touch-polymer" | "meteorite-steel"
+            | "urushi-nightfall" | "charred-oak" | "nocturne-velvet" | "deep-field"
+            | "slate-vellum" | "forged-carbon" => [0x8fb5e8, 0xcf9ad4, 0x7fc4bd],
             // The four light materials, likewise sharing one row — but not Metalterm's.
             // Its blue, magenta and cyan are authored to sit on `#0b0b0f` and measure
             // 1.68–1.92 : 1 on paper, so `ls`, `git status` and every TUI that colours by
