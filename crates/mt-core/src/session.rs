@@ -920,6 +920,12 @@ impl Session {
         self.pty.expects_edit_line()
     }
 
+    /// Whether sparse primary-screen rows retain Metalterm's bottom feed anchor.
+    #[must_use]
+    pub fn feed_bottom_anchor(&self) -> bool {
+        self.pty.feed_bottom_anchor()
+    }
+
     pub fn cwd(&self) -> Option<&str> {
         self.term.state.cwd.as_deref()
     }

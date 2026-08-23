@@ -301,8 +301,11 @@ pub struct Uniforms {
     pub underline_y: f32,
     pub strike_y: f32,
     pub rule_thickness: f32,
-    /// Explicit padding for MSL's 8-byte `float2` alignment.
-    pub _motion_pad: u32,
+    /// Vertical origin for New line `Slide`: `1` enters from below for the dock layout,
+    /// `-1` enters from above for a plain top-to-bottom terminal. This occupies the word
+    /// that used to be explicit padding before `commit_from`, so the uniform upload and
+    /// every later ABI offset stay unchanged.
+    pub new_line_slide_direction: f32,
 
     /// The commit variant. Appended rather than inserted so every offset above
     /// stays where the shader's struct already puts it.
@@ -932,6 +935,7 @@ impl GridLayout {
             new_line_variant: crate::variants::NewLine::default().code(),
             keypress_variant: crate::variants::Keypress::default().code(),
             duration_scale: 1.0,
+            new_line_slide_direction: 1.0,
             underline_y: self.underline_y as f32,
             strike_y: self.strike_y as f32,
             rule_thickness: self.rule_thickness as f32,

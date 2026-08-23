@@ -25,9 +25,16 @@ pub struct Pty {
     /// Known at spawn, which is the whole point: `edit_line` stays `None` for the first
     /// tens of milliseconds of *every* session, and a consumer that reads "no report yet"
     /// as "no report ever" changes the window's geometry the moment the first one lands.
-    /// Only zsh reports — bash and fish have no per-keystroke hook to report from — so
-    /// this is exactly `zsh_integration.is_some()`, recorded rather than re-derived.
+    /// Only a zsh session with `shell.input_dock` enabled reports — bash and fish have no
+    /// per-keystroke hook, and dockless zsh deliberately installs none — so this is
+    /// recorded at spawn rather than re-derived from the first report.
     expects_edit_line: bool,
+    /// Whether a sparse primary screen sits against the bottom chrome.
+    ///
+    /// This is deliberately separate from `expects_edit_line`: bash and fish do not
+    /// report their line editor, but retaining their existing feed geometry is unrelated
+    /// to whether dockless zsh asked for a plain top-to-bottom terminal grid.
+    feed_bottom_anchor: bool,
 }
 
 /// Grid geometry the child needs, including pixel dimensions — the inline-graphics
@@ -49,6 +56,12 @@ impl Pty {
     #[must_use]
     pub fn expects_edit_line(&self) -> bool {
         self.expects_edit_line
+    }
+
+    /// Whether sparse primary-screen content is bottom-anchored for this shell.
+    #[must_use]
+    pub fn feed_bottom_anchor(&self) -> bool {
+        self.feed_bottom_anchor
     }
 
     /// Spawns the user's `$SHELL` as a **login shell** in its own session, with the pty
@@ -196,6 +209,7 @@ impl Pty {
                     theme_file: exec.theme_file,
                     reaped: false,
                     expects_edit_line: exec.expects_edit_line,
+                    feed_bottom_anchor: exec.feed_bottom_anchor,
                 };
                 // FD_CLOEXEC stops a later spawn in *this* process (opening another
                 // tab) from inheriting it into the new child's fd table. A failure
@@ -507,6 +521,7 @@ struct ShellExec {
     rcfile: Option<PathBuf>,
     theme_file: Option<PathBuf>,
     expects_edit_line: bool,
+    feed_bottom_anchor: bool,
 }
 
 /// The program a new session starts when the config names none: `$SHELL` when it names an
@@ -572,6 +587,17 @@ fn configured_startup_command() -> Option<String> {
     let value = spawn_settings().get(crate::settings::Field::ShellStartupCommand);
     let command = value.as_text().unwrap_or_default().trim();
     (!command.is_empty()).then(|| command.to_string())
+}
+
+/// Whether a new zsh session replaces its prompt with Metalterm's pinned input dock.
+///
+/// Read at the fork, like the other `shell.*` settings: an existing shell has already
+/// installed its prompt and ZLE hooks, so changing this row applies to new sessions.
+fn configured_input_dock() -> bool {
+    spawn_settings()
+        .get(crate::settings::Field::InputDock)
+        .as_bool()
+        .unwrap_or(true)
 }
 
 fn configured_shell() -> OsString {
@@ -726,7 +752,11 @@ impl ShellExec {
             .then(prepare_zsh_integration)
             .transpose()?;
         // Recorded before the fork, like everything else here.
-        let zsh_reports = zsh_integration.is_some();
+        let input_dock = zsh_integration.is_some() && configured_input_dock();
+        let zsh_reports = input_dock;
+        // `shell.input_dock` changes zsh only. Bash, fish and unsupported shells retain
+        // the bottom-anchor policy they had before the setting existed.
+        let feed_bottom_anchor = feed_bottom_anchor_for(integration, input_dock);
         // bash and fish each get their integration by a route the shell already offers,
         // rather than by editing anything of the user's: bash through an rcfile that
         // sources theirs first, fish through the vendor `conf.d` it reads from
@@ -769,8 +799,9 @@ impl ShellExec {
                             | b"METALTERM_USER_ZDOTDIR"
                             | b"METALTERM_ZDOTDIR"
                             | b"METALTERM_ZDOTDIR_WAS_UNSET"
-                            | b"POWERLEVEL9K_INSTANT_PROMPT"
+                            | b"METALTERM_INPUT_DOCK"
                     )
+                || input_dock && key == b"POWERLEVEL9K_INSTANT_PROMPT"
                 || fish_data_dir.is_some() && key == b"XDG_DATA_DIRS"
         };
 
@@ -802,6 +833,11 @@ impl ShellExec {
         if let Some(integration) = zsh_integration {
             push_env(
                 &mut env,
+                "METALTERM_INPUT_DOCK",
+                if input_dock { b"1" } else { b"0" },
+            )?;
+            push_env(
+                &mut env,
                 "ZDOTDIR",
                 integration.wrapper.as_os_str().as_bytes(),
             )?;
@@ -829,7 +865,9 @@ impl ShellExec {
             // real prompt that would normally erase them either — so the segments simply
             // stay. Measured: the row survives with instant prompt on, and the session is
             // byte-for-byte clean with it off.
-            push_env(&mut env, "POWERLEVEL9K_INSTANT_PROMPT", b"off")?;
+            if input_dock {
+                push_env(&mut env, "POWERLEVEL9K_INSTANT_PROMPT", b"off")?;
+            }
             let path = unique_theme_file(&integration.wrapper);
             write_theme_file(&path, theme)?;
             push_env(
@@ -879,6 +917,7 @@ impl ShellExec {
             rcfile: bash_rcfile,
             theme_file,
             expects_edit_line: zsh_reports,
+            feed_bottom_anchor,
         })
     }
 }
@@ -1124,6 +1163,13 @@ impl Integration {
     }
 }
 
+/// Only dockless zsh opts into the ordinary top-to-bottom feed. Other shells keep the
+/// geometry they had before `shell.input_dock` existed, independently of whether they can
+/// report an edit line.
+fn feed_bottom_anchor_for(integration: Option<Integration>, input_dock: bool) -> bool {
+    integration != Some(Integration::Zsh) || input_dock
+}
+
 struct ZshIntegration {
     wrapper: PathBuf,
     user_zdotdir: Option<PathBuf>,
@@ -1180,15 +1226,34 @@ fn prepare_terminfo() -> &'static str {
 /// upgrade would masquerade as a content change and force one spurious (harmless)
 /// recompile. FNV-1a is ~5 lines, has no dependency (this workspace has no hashing
 /// crate — checked `Cargo.toml`), and its output never changes.
-const fn fnv1a(bytes: &[u8]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-    let mut hash = FNV_OFFSET_BASIS;
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+const fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     let mut i = 0;
     while i < bytes.len() {
         hash ^= bytes[i] as u64;
         hash = hash.wrapping_mul(FNV_PRIME);
         i += 1;
+    }
+    hash
+}
+
+const fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_extend(FNV_OFFSET_BASIS, bytes)
+}
+
+/// A stable cache key for a set of generated zsh startup files.
+///
+/// File names and separators are part of the stream so moving the same bytes between
+/// startup phases cannot collide with keeping them where zsh originally read them.
+fn zsh_wrapper_hash(files: &[(&str, &[u8])]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for (name, contents) in files {
+        hash = fnv1a_extend(hash, name.as_bytes());
+        hash = fnv1a_extend(hash, &[0]);
+        hash = fnv1a_extend(hash, contents);
+        hash = fnv1a_extend(hash, &[0xff]);
     }
     hash
 }
@@ -1425,10 +1490,26 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
     // configs are written for that — `${ZDOTDIR:-$HOME}` is the usual idiom, and it
     // resolves to the wrong directory if ours is left there.
     let (user_zdotdir, user_set_zdotdir) = user_startup_dir();
-    // macOS gives each user a private TMPDIR. The uid and app version keep the path
-    // isolated and make integration updates atomic from the shell's point of view.
+    let integration = include_bytes!("shell_integration.zsh");
+    let phase_files = [
+        (".zshenv", zsh_phase_wrapper(".zshenv")),
+        (".zprofile", zsh_phase_wrapper(".zprofile")),
+        (".zlogin", zsh_phase_wrapper(".zlogin")),
+    ];
+    let interactive = zsh_interactive_wrapper();
+    let cache_files = [
+        ("metalterm-integration.zsh", integration.as_slice()),
+        (phase_files[0].0, phase_files[0].1.as_bytes()),
+        (phase_files[1].0, phase_files[1].1.as_bytes()),
+        (phase_files[2].0, phase_files[2].1.as_bytes()),
+        (".zshrc", interactive.as_bytes()),
+    ];
+    let content_hash = zsh_wrapper_hash(&cache_files);
+    // macOS gives each user a private TMPDIR. The uid isolates users; the content hash
+    // isolates dev builds that share a package version, so an older running binary cannot
+    // overwrite the wrapper a newer worktree is about to source.
     let wrapper = std::env::temp_dir().join(format!(
-        "metalterm-zsh-{}-{}",
+        "metalterm-zsh-{}-{}-{content_hash:016x}",
         // SAFETY: getuid has no preconditions and does not allocate.
         unsafe { libc::getuid() },
         env!("CARGO_PKG_VERSION")
@@ -1436,22 +1517,16 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
     fs::create_dir_all(&wrapper)?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
 
-    write_integration_file(
-        &wrapper.join("metalterm-integration.zsh"),
-        include_bytes!("shell_integration.zsh"),
-    )?;
+    write_integration_file(&wrapper.join("metalterm-integration.zsh"), integration)?;
     // One wrapper file per startup phase, each sourcing the user's own file for that
     // phase. `ZDOTDIR` points here, and zsh reads these in its own order, so the user's
     // files run exactly where zsh would have run them. Sourcing all four from a single
     // wrapper would not: that runs `.zshenv` *after* `/etc/zshrc`, which is the wrong way
     // round and breaks anything that expects the native order.
-    for phase in [".zshenv", ".zprofile", ".zlogin"] {
-        write_integration_file(&wrapper.join(phase), zsh_phase_wrapper(phase).as_bytes())?;
+    for (phase, contents) in &phase_files {
+        write_integration_file(&wrapper.join(phase), contents.as_bytes())?;
     }
-    write_integration_file(
-        &wrapper.join(".zshrc"),
-        zsh_interactive_wrapper().as_bytes(),
-    )?;
+    write_integration_file(&wrapper.join(".zshrc"), interactive.as_bytes())?;
 
     Ok(ZshIntegration {
         wrapper,
@@ -1492,7 +1567,11 @@ fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// that declares its globals that way.
 fn zsh_phase_wrapper(phase: &str) -> String {
     format!(
-        "METALTERM_PHASE_DIR=${{METALTERM_USER_ZDOTDIR:-$HOME}}\n\
+        "if [[ -z ${{_metalterm_input_dock_mode+x}} ]]; then\n  \
+             typeset -gr _metalterm_input_dock_mode=${{METALTERM_INPUT_DOCK:-1}}\n\
+         fi\n\
+         unset METALTERM_INPUT_DOCK\n\
+         METALTERM_PHASE_DIR=${{METALTERM_USER_ZDOTDIR:-$HOME}}\n\
          if [[ -r \"$METALTERM_PHASE_DIR/{phase}\" ]]; then\n  \
              ZDOTDIR=$METALTERM_PHASE_DIR\n  \
              source \"$METALTERM_PHASE_DIR/{phase}\"\n  \
@@ -1509,12 +1588,13 @@ fn zsh_phase_wrapper(phase: &str) -> String {
 /// The interactive startup file the shell is given, in place of the user's — which it
 /// sources, rather than replaces.
 ///
-/// The terminal owns the input surface: the prompt, what is typed, and the caret are all
-/// drawn by the dock, from the buffer the shell reports. For that to be true the shell has
-/// to paint no prompt of its own. It does **not** follow that the user's `.zshrc` has to
-/// go unread, which is what this file used to assume: their aliases, functions, `PATH`,
-/// completions and plugins have nothing to do with painting a prompt, and a terminal that
-/// drops them is a terminal their tools do not work in.
+/// With `shell.input_dock` enabled, the terminal owns the input surface: the prompt, what
+/// is typed, and the caret are drawn by the dock from the buffer the shell reports. For
+/// that to be true the shell has to paint no prompt of its own. With the setting disabled,
+/// the same wrapper keeps semantic integration but skips the prompt replacement and ZLE
+/// reporting, so the user's prompt stays on the ordinary terminal grid. In both modes the
+/// user's `.zshrc` is read: their aliases, functions, `PATH`, completions and plugins are
+/// part of the shell, not something the terminal may discard.
 ///
 /// Measured against a real oh-my-zsh + powerlevel10k config, inside a git repository so
 /// `gitstatusd` actually runs: assigning `PROMPT` *after* the user's `.zshrc` leaves the
@@ -1561,21 +1641,30 @@ fn zsh_interactive_wrapper() -> String {
     rc.push_str("source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n");
     rc.push_str("[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]");
     rc.push_str(" && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n");
-    rc.push_str("_metalterm_setup_line_editor\n");
-    rc.push_str("_metalterm_apply_shell_colors\n");
-    rc.push_str("PROMPT='\u{276f} '\n");
-    rc.push_str("RPROMPT=''\n");
+    rc.push_str("(( _metalterm_input_dock_mode )) && _metalterm_apply_shell_colors\n");
+    // The wrapper is cached by uid, version and contents, so the choice must still come
+    // from this session's environment rather than from that shared file: on and off
+    // sessions use the same build and therefore the same wrapper.
+    // With the dock off zsh keeps the prompt and right prompt its own config installed,
+    // and no ZLE buffer-reporting hooks are added.
+    rc.push_str("if (( _metalterm_input_dock_mode )); then\n");
+    rc.push_str("  _metalterm_setup_line_editor\n");
+    rc.push_str("  PROMPT='\u{276f} '\n");
+    rc.push_str("  RPROMPT=''\n");
+    rc.push_str("fi\n");
     // Last, so `shell.startup_command` can override anything above it — including
     // `PROMPT`. A user who asks for a command to run at start has asked for it to win.
-    // The value travels in the per-spawn environment, so this wrapper being cached per
-    // `(uid, version)` does not make the command shared between sessions: the file is
-    // the same, what it evaluates is not.
+    // The value travels in the per-spawn environment, so sharing this content-addressed
+    // wrapper does not make the command shared between sessions: the file is the same,
+    // what it evaluates is not.
     rc.push_str("[[ -n \"$METALTERM_STARTUP\" ]] && eval \"$METALTERM_STARTUP\"\n");
     // Whatever the prompt ended up as — ours, or the startup command's — is what the
     // per-prompt re-assertion restores. Captured rather than hardcoded so that override
     // keeps working against a theme that rebuilds `PROMPT` every time.
-    rc.push_str("typeset -g _metalterm_prompt=$PROMPT\n");
-    rc.push_str("typeset -g _metalterm_rprompt=$RPROMPT\n");
+    rc.push_str("if (( _metalterm_input_dock_mode )); then\n");
+    rc.push_str("  typeset -g _metalterm_prompt=$PROMPT\n");
+    rc.push_str("  typeset -g _metalterm_rprompt=$RPROMPT\n");
+    rc.push_str("fi\n");
     // Last of all, hand `ZDOTDIR` back. Every startup file has been read by now, so
     // nothing else needs it pointing here — and leaving ours there is a divergence from a
     // plain zsh that outlives startup: a function defined in the user's `.zshrc` that

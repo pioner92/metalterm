@@ -738,6 +738,7 @@ fn uniform_offsets_match_metal_alignment_rules() {
     assert_eq!(offset_of!(Uniforms, underline_y), 104);
     assert_eq!(offset_of!(Uniforms, strike_y), 108);
     assert_eq!(offset_of!(Uniforms, rule_thickness), 112);
+    assert_eq!(offset_of!(Uniforms, new_line_slide_direction), 116);
     // §3's commit fields were appended, so nothing above them moved.
     assert_eq!(offset_of!(Uniforms, commit_from), 120);
     assert_eq!(offset_of!(Uniforms, commit_variant), 128);

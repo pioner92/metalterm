@@ -53,7 +53,9 @@ struct Uniforms {
     float  underlineY;
     float  strikeY;
     float  ruleThickness;
-    uint   motionPad;
+    // 1 enters from below for the pinned dock; -1 enters from above for a plain prompt.
+    // Reuses the old alignment word before `commitFrom`, so no later ABI offset moves.
+    float  newLineSlideDirection;
 
     // The commit variant. Appended, so every offset above keeps its place.
     float2 commitFrom;      // measured card → committed row displacement, device px
@@ -389,7 +391,8 @@ static inline Entrance newLineEntrance(constant Uniforms& U, float age, uint col
             float p = smoother(saturate(age / (NL_SLIDE_DURATION * s * reveal)));
             e.alpha = p;
             // Clamped to the cell height so a large font does not slide a whole row.
-            e.offset.y = (1.0 - p) * min(NL_SLIDE_RISE, U.cellH);
+            e.offset.y = U.newLineSlideDirection
+                       * (1.0 - p) * min(NL_SLIDE_RISE, U.cellH);
             break;
         }
         case NL_STAGGER: {
