@@ -109,10 +109,16 @@ fn full_scissor(layout: &GridLayout) -> MTLScissorRect {
     vertical_scissor(layout.viewport, 0.0, layout.viewport[1])
 }
 
-/// The active caret is the theme accent in the final blueprint. When a modal surface
-/// owns keyboard focus, the session caret parks at `--d3` until that surface closes.
-fn cursor_colour(theme: &Theme, parked: bool) -> u32 {
-    if parked { theme.d3() } else { theme.accent }
+/// The active grid caret follows OSC 12 when a child asked for one; otherwise it uses
+/// the theme accent. A parked caret remains a terminal-owned focus cue, so `--d3` wins
+/// while a modal or another pane owns input. Callers for terminal-owned surfaces such
+/// as the input dock pass `None`.
+fn cursor_colour(theme: &Theme, requested: Option<u32>, parked: bool) -> u32 {
+    if parked {
+        theme.d3()
+    } else {
+        requested.unwrap_or(theme.accent)
+    }
 }
 
 /// Splits a packed `0xRRGGBBAA` into sRGB bytes.

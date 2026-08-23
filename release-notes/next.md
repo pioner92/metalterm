@@ -7,5 +7,6 @@
 
 ## Fixed
 
+- Improved tmux integration by preserving pane hyperlinks and working directories and by rendering application-requested cursor colours.
 - Removed the empty terminal row between command output and the pinned input dock.
 - Kept the prompt and animated cursor above the status bar during resize and scroll motion.

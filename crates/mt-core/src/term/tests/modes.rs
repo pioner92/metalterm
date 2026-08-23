@@ -547,6 +547,48 @@ fn a_soft_reset_clears_insert_focus_and_synchronized_output() {
     );
 }
 
+/// Herdr 0.8's outer-terminal setup as one parser contract, rather than a collection of
+/// individually-green mode tests. Unsupported 1015 is intentionally harmless because
+/// crossterm enables SGR 1006 after it. The Kitty assertion deliberately covers only
+/// Metalterm's supported subset: Herdr requests flags 1, 2 and 4, while Metalterm accepts
+/// flag 1 and does not claim key-release or alternate-key support it cannot emit.
+#[test]
+fn herdr_outer_terminal_setup_enables_supported_modes_without_overclaiming_kitty_flags() {
+    let mut t = term(80, 24);
+    feed(
+        &mut t,
+        "\x1b[?1049h\x1b[?1000;1002;1003;1015;1006h\x1b[?2004h\x1b[?1004h\
+         \x1b[?2031h\x1b[>7u\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?2026h",
+    );
+
+    assert!(t.state.mouse.buttons);
+    assert!(t.state.mouse.drag);
+    assert!(t.state.mouse.any_motion);
+    assert!(t.state.mouse.sgr, "1006 must win over ignored 1015");
+    assert!(t.state.bracketed_paste);
+    assert_eq!(t.state.focus_report(true), Some(&b"\x1b[I"[..]));
+    assert_eq!(t.state.color_scheme_report(), Some(&b"\x1b[?997;1n"[..]));
+    assert!(t.state.synchronized_output());
+    assert_eq!(
+        t.state.keyboard_protocol().kitty_flags(),
+        1,
+        "unsupported event-type and alternate-key flags must not be falsely accepted"
+    );
+    let replies = String::from_utf8_lossy(&t.state.reply);
+    assert!(
+        replies.contains("\x1b]10;rgb:"),
+        "no foreground reply: {replies:?}"
+    );
+    assert!(
+        replies.contains("\x1b]11;rgb:"),
+        "no background reply: {replies:?}"
+    );
+    assert!(
+        replies.contains("\x1b[?997;1n"),
+        "no theme reply: {replies:?}"
+    );
+}
+
 /// Defect Q2-a: DECSTR used to clear LNM, which the specification does not list among
 /// its effects. RIS still clears it — `ris_clears_insert_focus_and_newline_mode` below is
 /// the guard for that half, and the pair is the point.

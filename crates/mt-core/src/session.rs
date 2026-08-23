@@ -381,6 +381,7 @@ impl Session {
 
         let cursor_before = self.term.cursor();
         let cursor_visible_before = self.term.state.cursor_visible;
+        let cursor_colour_before = self.term.state.cursor_colour;
         let started = Instant::now();
         let mut parsed = false;
         // Fixed from the first observed depth. Re-reading as we drain would shrink the
@@ -461,7 +462,8 @@ impl Session {
             changed: died
                 || self.term.state.screen.has_dirty_rows()
                 || self.term.cursor() != cursor_before
-                || self.term.state.cursor_visible != cursor_visible_before,
+                || self.term.state.cursor_visible != cursor_visible_before
+                || self.term.state.cursor_colour != cursor_colour_before,
             repainted,
             title_changed,
             semantic_changed,
@@ -906,6 +908,11 @@ impl Session {
     /// DECSCUSR's blink bit, `None` for the same reason.
     pub fn cursor_blink(&self) -> Option<bool> {
         self.term.state.cursor_blink
+    }
+
+    /// OSC 12. `None` leaves the renderer's user/theme colour in control.
+    pub fn cursor_colour(&self) -> Option<u32> {
+        self.term.state.cursor_colour
     }
 
     /// Working directory last reported by OSC 7.

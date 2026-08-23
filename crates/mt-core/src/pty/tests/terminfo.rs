@@ -443,7 +443,7 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     for capability in [
         "E3", "Setulc", "Setulc1", "Smulx", "Su", "Sync", "Tc", //
         "smxx", "rmxx", "hs", "tsl", "fsl", "dsl", "XM", "xm", "BE", "BD", "PS", "PE", "fe", "fd",
-        "kxIN", "kxOUT", "oc", "fullkbd",
+        "kxIN", "kxOUT", "oc", "fullkbd", "Cr", "Cs", "Hls", "Swd",
     ] {
         assert!(
             tokens.contains(capability),
@@ -481,8 +481,8 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     // query without a pattern that matches leaves a prober waiting out a timeout for
     // an answer it was handed and could not read.
     for capability in [
-        "Cr", "Cs", "RV", "XR", "ccc", "flash", "initc", "mc0", "mc4", "mc5", "mc5i", "meml",
-        "memu", "ol", "rep", "rmm", "smm",
+        "RV", "XR", "ccc", "flash", "initc", "mc0", "mc4", "mc5", "mc5i", "meml", "memu", "ol",
+        "rep", "rmm", "smm",
     ] {
         assert!(
             !tokens.contains(capability),
@@ -548,6 +548,35 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
         assert_eq!(
             expanded.stdout, expected,
             "{capability} {parameter} expanded to something the parser does not read"
+        );
+    }
+    // tmux consumes these exact extended capabilities. Pin both the declaration and
+    // its expansion: an OSC parser test alone cannot catch a malformed terminfo string
+    // that prevents tmux from ever emitting the sequence.
+    for (capability, parameters, expected) in [
+        ("Cs", &["#123456"][..], &b"\x1b]12;#123456\x07"[..]),
+        ("Cr", &[][..], &b"\x1b]112\x07"[..]),
+        ("Swd", &[][..], &b"\x1b]7;"[..]),
+        (
+            "Hls",
+            &["pane-7", "https://example.invalid/path"][..],
+            &b"\x1b]8;id=pane-7;https://example.invalid/path\x1b\\"[..],
+        ),
+        ("Hls", &["", ""][..], &b"\x1b]8;;\x1b\\"[..]),
+    ] {
+        let expanded = std::process::Command::new("tput")
+            .env("TERMINFO", &dir)
+            .args(["-T", TERM_NAME, capability])
+            .args(parameters)
+            .output()
+            .expect("tput");
+        assert!(
+            expanded.status.success(),
+            "tput could not expand {capability}"
+        );
+        assert_eq!(
+            expanded.stdout, expected,
+            "{capability} {parameters:?} expanded to the wrong outer-terminal sequence"
         );
     }
     // The same pinning for the capabilities that carry more than one parameter, which
