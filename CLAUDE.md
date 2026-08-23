@@ -23,6 +23,14 @@ and the three finish lines. It moved out of `REMEDIATION.md` §3 on 2026-08-18 i
 there is exactly one list and one place statuses are written. The operator maintains it; no
 session reads it.
 
+The separate `libghostty-vt` compatibility program lives under
+`audit/libghostty-vt-parity/`. Its curator reads that folder's `README.md`, `CURATOR.md`,
+`CURATOR-HANDOFF.md`, and `CURRENT-WAVE.md`; workers read only their assigned session card and
+the documents it names. Always use the full `audit/libghostty-vt-parity/ROADMAP.md` path in
+prompts so it is not confused with the unrelated top-level `audit/ROADMAP.md`. The canonical
+curator checkout is `/Users/alex/Documents/metal-terminal-wt/integration-libghostty-parity`;
+the main checkout stays on `master`.
+
 `audit/BACKLOG-CLOSED.md` is a **verbatim archive and is never edited**. Rows move into it from
 `BACKLOG.md` when they close; they are not copied and not summarised, and their ids never change
 because open rows cite them.

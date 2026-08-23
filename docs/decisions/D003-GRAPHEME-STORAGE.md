@@ -10,7 +10,7 @@ Status: PROPOSED
 
 ## Design gate
 
-S061 до реализации документирует варианты (inline + arena/table, interned
+S059 документирует варианты (inline + arena/table, interned
 cluster, owned spill), стоимость clone/reflow/scrollback, lifetime и snapshot
-representation. Куратор переводит решение в `ACCEPTED` до изменения общего
-cell layout.
+representation. Куратор переводит решение в `ACCEPTED` до claim S061 и до
+изменения общего cell layout.

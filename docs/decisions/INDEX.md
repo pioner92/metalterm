@@ -6,6 +6,8 @@
 | [D002](D002-RIS-RESET.md) | PROPOSED | Strict RIS semantics |
 | [D003](D003-GRAPHEME-STORAGE.md) | PROPOSED | Lossless grapheme storage model |
 | [D004](D004-MODE-2027-DEFAULT.md) | PROPOSED | Library constructor default and product policy for mode 2027 |
+| [D005](D005-MOUSE-1005.md) | ACCEPTED | Defer UTF-8 mouse mode 1005 without a named consumer |
+| [D006](D006-MOUSE-1015.md) | PROPOSED | Required-profile decision for urxvt mouse mode 1015 |
 
 Новые решения создаются только для поведения, влияющего на несколько задач,
 публичную совместимость, безопасность либо архитектуру хранения.

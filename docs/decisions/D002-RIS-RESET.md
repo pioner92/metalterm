@@ -11,7 +11,7 @@ charset, title/CWD, links и ancillary side state. Dynamic color overrides мо�
 
 ## Required evidence
 
-До `ACCEPTED` задача S011 должна получить snapshots до/после RIS для каждого
+До `ACCEPTED` probe-задача S005 должна получить snapshots до/после RIS для каждого
 поля, проверить primary/alternate screen и подтвердить color behavior. Если
 standalone mt-core сознательно должен сохранять историю или metadata, это
 оформляется отдельным API/reset profile, а не скрытым расхождением.

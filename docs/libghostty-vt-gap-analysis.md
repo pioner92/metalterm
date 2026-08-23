@@ -26,10 +26,10 @@ The comparison baseline is the code actually linked by this repository's oracle 
 
 ### Source roots
 
-- `libghostty-vt` Rust API: `/Users/alex/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libghostty-vt-0.2.1/src`.
-- Compiled Ghostty engine: `crates/mt-oracle/target/debug/build/libghostty-vt-sys-*/out/ghostty-src/src` (the build hash is local and unstable; this root is abbreviated **`GVT/src`** below).
+- `libghostty-vt` Rust API: `~/.cargo/registry/src/<registry>/libghostty-vt-0.2.1/src/{terminal,key,mouse,paste,focus,osc}.rs`.
+- Pinned Ghostty Zig source copied by the sys-crate build: `crates/mt-oracle/target/debug/build/libghostty-vt-sys-*/out/ghostty-src` (the build hash is local and unstable; this root is abbreviated **`GVT`** below).
 - Ghostty terminal implementation: `GVT/src/terminal`, especially `Parser.zig`, `stream.zig`, `stream_terminal.zig`, `Terminal.zig`, `Screen.zig`, `modes.zig`, `sgr.zig`, `osc.zig`, `osc/parsers/`, `apc.zig`, `charsets.zig`, and `kitty/`.
-- Ghostty input encoders: `GVT/src/input/{key_encode,mouse_encode,paste}.zig`; focus encoding is `GVT/src/terminal/focus.zig`.
+- Ghostty input implementations: `GVT/src/input/{key_encode,mouse_encode,paste}.zig`; focus encoding is `GVT/src/terminal/focus.zig`. Oracle-facing Rust wrappers are the `libghostty-vt` `key.rs`, `mouse.rs`, `paste.rs`, and `focus.rs` files above.
 - `mt-core`: `crates/mt-core/src/term.rs`, `crates/mt-core/src/term/{model,state,api}.rs`, `crates/mt-core/src/screen.rs`, `crates/mt-core/src/width.rs`, `crates/mt-core/src/mouse.rs`, and tests under `crates/mt-core/src/term/` and `crates/mt-core/src/screen/`.
 - MetalTerm's host input encoder: `crates/mt-shell/src/keys.rs`; it is included where a terminal mode has no observable meaning without encoding an input event.
 - Parser dependency actually used by `mt-core`: vendored `vte` 0.14.1 under `vendor/vte/src`.
@@ -235,7 +235,7 @@ These were inspected and intentionally excluded from the missing-capability coun
 
 | Parsed surface | What the source actually does | `mt-core` comparison |
 | --- | --- | --- |
-| DCS XTGETTCAP and DECRQSS | `GVT/src/terminal/dcs.zig` parses and tests them, but `stream_terminal.zig::Handler.vt` discards `dcs_hook`, `dcs_put`, and `dcs_unhook`; `Terminal::vt_write` therefore sends no reply. | `mt-core` implements both in `term/state.rs::TermState::finish_dcs`, called by `term.rs::VteHandler::unhook`; MetalTerm exceeds this baseline. |
+| DCS XTGETTCAP and DECRQSS | `GVT/src/terminal/dcs.zig` parses and tests them, but `stream_terminal.zig::Handler.vt` discards `dcs_hook`, `dcs_put`, and `dcs_unhook`; `Terminal::vt_write` therefore sends no reply. | `mt-core` implements both in `term/state.rs::TermState::finish_dcs`, called by `term.rs::Performer::unhook`; MetalTerm exceeds this baseline. |
 | DCS tmux control / passthrough and sixel-like `q` | Parser types exist, but the terminal handler does not execute them. | `mt-core` consumes them and deliberately does not recurse or render sixel. |
 | OSC 9/777 notifications and progress | Ghostty's OSC parser recognizes notification/progress variants, but `stream_terminal.zig` lists `show_desktop_notification` and `progress_report` under “Have no terminal-modifying effect” with no public callback. OSC 9;9 is separate and is counted above because it becomes `report_pwd`. | `mt-core` actually surfaces notifications; no Ghostty-library gap for notification/progress. |
 | CSI 22/23t title push/pop | Stream actions exist, but `stream_terminal.zig` discards `title_push` and `title_pop`. | `mt-core` implements a bounded title stack; no gap. |
@@ -276,7 +276,7 @@ Anything absent from this list but not FULL is listed under partial or incompati
 - VS15/VS16 are stored but cannot change presentation width or repair wrapping.
 - Kitty keyboard supports flags 1 and 16 but not event types, alternates, or report-all.
 - Legacy keyboard support has modifyOtherKeys but not modes 67/1035/1036/1039.
-- Mouse tracking lacks formats 1005/1015/1016, extra buttons, pixel/out-of-bounds/dedup parity, and Ghostty's exclusive mode-selection semantics.
+- Mouse tracking lacks required SGR-pixel 1016, extra buttons, pixel/out-of-bounds/dedup parity, and Ghostty's exclusive mode-selection semantics. Legacy 1005 remains intentionally deferred by oracle verdict A5; 1015 requires a separate compatibility decision rather than automatic implementation.
 - RIS resets only part of Ghostty's ancillary state and leaves title/CWD/link/semantic data live.
 
 ## Different / incompatible behavior
@@ -373,7 +373,7 @@ The highest correctness risks are not the niche graphics protocols. They are sta
 2. Implement DECLRMM/DECSLRM as a real rectangular region and thread it through addressing, CR, tabs, erase, insert/delete, scroll and wide-cell repair.
 3. Implement full G0–G3 charset designation/invocation and save/restore state.
 4. Add reverse screen, reverse-wrap/extended-reverse-wrap and DECBKM.
-5. Complete Kitty keyboard flags/events and legacy modes 1035/1036/1039; extend mouse formats 1005/1015/1016 and make tracking selection semantics compatible.
+5. Complete Kitty keyboard flags/events and legacy modes 1035/1036/1039; add mouse 1016 and compatible tracking selection, probe/decide 1015 separately, and retain A5's 1005 deferral until a named real consumer appears.
 6. Replace the hand-built grapheme approximation with generated Unicode break/width properties; implement VS15/VS16 width mutation and remove or externalize the three-mark cap.
 7. Complete OSC 133, OSC 8 identity, OSC 52 target/binary/clear behavior, and align paste sanitization.
 8. Disable synchronized output on resize and add the Ghostty regression test.
