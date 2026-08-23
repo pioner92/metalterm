@@ -1276,9 +1276,6 @@ pub struct Renderer {
     /// produced a stack of twenty prompts. Real terminals reflow, which hides it; until
     /// reflow lands the fix is to ask the shell once, at the end.
     live_resizing: bool,
-    /// A keyboard divider step needs the final reflow but not the 420 ms transition from
-    /// its previous positions. Scoped by the shell's split-resize transaction.
-    split_resize_immediate: bool,
     pty_resize_pending: bool,
     /// The settle. The layout the last rewrap moved away from, and when it started.
     ///

@@ -81,7 +81,7 @@ impl Renderer {
         };
         let alternate = session.is_alternate_screen();
         let settle = session.take_settle();
-        if live_resizing || self.split_resize_immediate || !self.motion_enabled || alternate {
+        if live_resizing || !self.motion_enabled || alternate {
             // Under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
             // against a layout from several resizes ago.

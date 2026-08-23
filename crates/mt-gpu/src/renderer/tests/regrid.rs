@@ -675,11 +675,11 @@ fn a_drag_does_not_arm_the_settle_but_the_release_does() {
     );
 }
 
-/// A keyboard divider nudge is discrete for PTY correctness, but visually it should
-/// land like a drag sample: directly in the final grid, without 420 ms of rows travelling
-/// from their previous wrap positions.
+/// A discrete resize must update the PTY grid and preserve the visual settle. The shell's
+/// split transaction is deliberately compositor-only, so keyboard divider nudges follow
+/// this same renderer path without needing a second mode here.
 #[test]
-fn a_keyboard_split_resize_keeps_the_reflow_and_skips_only_its_settle() {
+fn a_discrete_resize_reflows_and_arms_the_settle() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
@@ -696,21 +696,10 @@ fn a_keyboard_split_resize_keeps_the_reflow_and_skips_only_its_settle() {
     }
     renderer.start_clock(0.0);
 
-    renderer.resize(900.0, 700.0, 2.0);
-    assert!(
-        renderer.settle_start.is_some(),
-        "test setup did not arm an ordinary discrete settle"
-    );
-
-    renderer.set_split_resize_immediate(true);
-    assert!(
-        renderer.settle_start.is_none(),
-        "entering the keyboard transaction left an old settle moving"
-    );
     renderer.resize(600.0, 700.0, 2.0);
     assert!(
-        renderer.settle_start.is_none(),
-        "the keyboard divider step armed a reflow settle"
+        renderer.settle_start.is_some(),
+        "the discrete resize did not arm its reflow settle"
     );
     assert_eq!(
         renderer
@@ -718,14 +707,7 @@ fn a_keyboard_split_resize_keeps_the_reflow_and_skips_only_its_settle() {
             .as_ref()
             .map(|session| (session.cols(), session.rows())),
         Some((renderer.layout.cols, renderer.layout.rows)),
-        "suppressing the transition also suppressed the required PTY reflow"
-    );
-
-    renderer.set_split_resize_immediate(false);
-    renderer.resize(500.0, 700.0, 2.0);
-    assert!(
-        renderer.settle_start.is_some(),
-        "the scoped keyboard mode leaked into an ordinary resize"
+        "arming the transition suppressed the required PTY reflow"
     );
 }
 

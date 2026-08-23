@@ -126,7 +126,6 @@ impl Renderer {
             repaints: 0,
             batches: 0,
             live_resizing: false,
-            split_resize_immediate: false,
             pty_resize_pending: true,
             settle: Settle::default(),
             settle_start: None,

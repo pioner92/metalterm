@@ -12,13 +12,10 @@ impl TerminalView {
     }
 
     /// Couples the next drawable presentation to the Core Animation transaction that
-    /// changes this pane's bounds. The normal asynchronous path remains the steady state.
+    /// changes this pane's bounds. This affects presentation only: the renderer keeps its
+    /// ordinary discrete-resize reflow settle. The asynchronous path remains steady state.
     pub(super) fn set_split_resize_transactional(&self, transactional: bool) {
         self.ivars().layer.setPresentsWithTransaction(transactional);
-        self.ivars()
-            .renderer
-            .borrow_mut()
-            .set_split_resize_immediate(transactional);
     }
 
     /// Presents one already-resized frame while the display link is suspended.
