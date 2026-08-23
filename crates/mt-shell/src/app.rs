@@ -172,6 +172,22 @@ pub(crate) fn broadcast_settings() {
     }
 }
 
+/// Starts a replacement app process, then ends this one.
+///
+/// A shell integration choice such as `Input dock` is installed while a session starts, so
+/// a process restart is the only honest way to apply it everywhere. The successor receives an
+/// internal activation argument, which brings its window to the front instead of leaving it
+/// behind the process that initiated the restart. Spawning succeeds before `terminate:` is
+/// sent; a failure therefore leaves this app and its sessions alive.
+pub(crate) fn restart(mtm: MainThreadMarker) -> std::io::Result<()> {
+    let executable = std::env::current_exe()?;
+    std::process::Command::new(executable)
+        .arg("--mt-restart-activate")
+        .spawn()?;
+    NSApplication::sharedApplication(mtm).terminate(None);
+    Ok(())
+}
+
 /// Tells every open terminal whether Sparkle has found an installable update.
 pub(crate) fn broadcast_update_available(available: bool) {
     let views = LIVE_VIEWS.with_borrow(|views| views.clone());
@@ -314,9 +330,10 @@ pub fn run() {
         window.center();
     }
     window.makeKeyAndOrderFront(None);
-    if std::env::var_os("MT_FORCE_ACTIVE").is_some() {
-        // Bring-up runs are launched from another foreground app. Keep their test
-        // window visible so macOS does not throttle its display link as occluded.
+    let activate_after_restart = std::env::args_os().any(|arg| arg == "--mt-restart-activate");
+    if std::env::var_os("MT_FORCE_ACTIVE").is_some() || activate_after_restart {
+        // Test bring-ups and a replacement after Input dock changes both need to come to the
+        // front. An occluded test window is throttled, and an occluded replacement looks lost.
         window.orderFrontRegardless();
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);

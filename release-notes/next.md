@@ -6,6 +6,8 @@
 
 ## Changed
 
+- Adjusted the settings layout so controls stay usable at minimum width, deferred-apply hints are clearer and centred, and Input dock offers restart, later, and cancel choices.
+
 ## Fixed
 
 - Kept full-screen terminal content below the native tab bar without moving header controls.

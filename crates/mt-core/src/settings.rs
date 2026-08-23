@@ -367,7 +367,8 @@ impl Field {
     }
 
     /// The dim tag a row draws beside its label when its change does not land where the
-    /// user is looking.
+    /// user is looking. `InputDock` is called out separately because its shell integration
+    /// is installed when the app starts and therefore needs an app restart.
     ///
     /// This is what `Apply` is *for*, and until 2026-08-18 nothing drew it: three
     /// `Respawn` rows shipped that day and each of them silently did nothing to the open
@@ -375,10 +376,13 @@ impl Field {
     /// a tag on all twenty-seven would say nothing about any of them.
     #[must_use]
     pub const fn apply_hint(self) -> Option<&'static str> {
-        match self.apply() {
-            Apply::Live => None,
-            Apply::Regrid => Some("resizes the grid"),
-            Apply::Respawn => Some("new tabs"),
+        match self {
+            Self::InputDock => Some("restart required"),
+            _ => match self.apply() {
+                Apply::Live => None,
+                Apply::Regrid => Some("resizes the grid"),
+                Apply::Respawn => Some("applies to new tabs"),
+            },
         }
     }
 

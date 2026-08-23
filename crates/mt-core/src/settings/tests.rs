@@ -153,7 +153,7 @@ fn input_dock_is_a_new_session_toggle_that_defaults_on() {
     assert_eq!(Field::InputDock.default_value(), Value::Bool(true));
     assert_eq!(Field::InputDock.section(), Section::Shell);
     assert_eq!(Field::InputDock.apply(), Apply::Respawn);
-    assert_eq!(Field::InputDock.apply_hint(), Some("new tabs"));
+    assert_eq!(Field::InputDock.apply_hint(), Some("restart required"));
     assert_eq!(control_of(Field::InputDock), Control::Toggle);
 
     let mut settings = Settings {
@@ -803,10 +803,10 @@ fn every_row_that_defers_its_change_carries_a_tag_saying_so() {
         vec![
             (Field::UiZoom, "resizes the grid"),
             (Field::FontSize, "resizes the grid"),
-            (Field::ShellCommand, "new tabs"),
-            (Field::InputDock, "new tabs"),
-            (Field::ShellWorkingDirectory, "new tabs"),
-            (Field::ShellStartupCommand, "new tabs"),
+            (Field::ShellCommand, "applies to new tabs"),
+            (Field::InputDock, "restart required"),
+            (Field::ShellWorkingDirectory, "applies to new tabs"),
+            (Field::ShellStartupCommand, "applies to new tabs"),
         ],
         "the rows whose change does not land where the user is looking"
     );
