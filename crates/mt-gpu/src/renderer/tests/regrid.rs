@@ -190,6 +190,15 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
     let history = renderer.scrollback_lines();
     let bottom = tail(&renderer);
     let rows_before = renderer.layout.rows;
+    let anchor_before = renderer.anchor_gap();
+    let prompt_before = renderer
+        .session
+        .as_ref()
+        .map_or(0, trailing_live_prompt_rows);
+    let offset_before = renderer
+        .session
+        .as_ref()
+        .map_or(0, mt_core::Session::view_offset);
 
     // **Nothing is polled between here and the assertions, and that is load-bearing.**
     // The regrid is synchronous — `set_font_size` reshapes the model and signals the
@@ -219,12 +228,22 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
     // unreproducible here for want of exactly these numbers.
     let context = format!(
         "shell {:?}, scrollback {:.0} → {:.0}, rows {rows_before} → {}, cols \
-         {cols_before} → {}",
+         {cols_before} → {}, prompt {prompt_before} → {}, anchor {anchor_before:?} → {:?}, \
+         offset {offset_before} → {}",
         std::env::var("SHELL").unwrap_or_default(),
         history,
         renderer.scrollback_lines(),
         renderer.layout.rows,
         renderer.layout.cols,
+        renderer
+            .session
+            .as_ref()
+            .map_or(0, trailing_live_prompt_rows),
+        renderer.anchor_gap(),
+        renderer
+            .session
+            .as_ref()
+            .map_or(0, mt_core::Session::view_offset),
     );
     assert_eq!(
         tail(&renderer),

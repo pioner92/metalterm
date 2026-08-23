@@ -111,6 +111,44 @@ fn pin_input_card_hides_the_live_row_instead_of_moving_it() {
     }
 }
 
+/// The hidden shell row is model state, not visible feed content. At the live bottom the
+/// sparse anchor must place the last output row against the dock's band and carry the
+/// prompt beyond the feed clip; leaving the prompt on the last grid row is the visible
+/// one-line gap this regression covers.
+#[test]
+fn a_trailing_prompt_occupies_no_visible_feed_row() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(
+        b"last output\r\n\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07\x1b]7784;buf;0;\x07",
+        0,
+    );
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+
+    let (_, feed_bottom) = renderer.layout.feed_clip_band();
+    let output_bottom = f64::from(renderer.rows[0].y) + renderer.layout.cell_h;
+    assert!(
+        (output_bottom - feed_bottom).abs() < 1.0,
+        "the output ended at {output_bottom}, leaving a gap before the dock at {feed_bottom}"
+    );
+    assert!(
+        f64::from(renderer.rows[1].y) >= feed_bottom,
+        "the hidden prompt still occupies a visible feed row"
+    );
+}
+
 /// The rows the shell's own echo occupies are pinned into the row buffer, and a
 /// completion list moves them behind every trigger `poll_session` used to watch: ZLE
 /// prints its candidates, the screen scrolls, and it redraws the editor some rows
@@ -252,13 +290,16 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
         buffer(&renderer)
     );
 
-    let (first, last) = live(&renderer).expect("the live prompt went away");
+    let expected_hidden = live(&renderer)
+        .map(|(first, last)| (first..=last).collect::<Vec<_>>())
+        // A trailing prompt may be outside the model viewport because the feed anchor
+        // filled its former row from history. There is then no grid row left to hide.
+        .unwrap_or_default();
     let hidden: Vec<u16> = (0..renderer.layout.rows)
         .filter(|&row| renderer.row_is_hidden(row))
         .collect();
     assert_eq!(
-        hidden,
-        (first..=last).collect::<Vec<_>>(),
+        hidden, expected_hidden,
         "the row buffer still hides the input's old rows: the redrawn input draws \
          over the feed and a candidate row went blank"
     );

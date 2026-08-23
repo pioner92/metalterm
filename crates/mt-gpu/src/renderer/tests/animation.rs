@@ -614,6 +614,70 @@ fn live_prompt_rows_span_a_multi_line_prompt() {
     );
 }
 
+/// The dock replaces the shell's prompt, so a prompt at the live screen's content edge
+/// is not feed content. Counting it kept one transparent terminal row between the last
+/// output row and the dock; a multi-line theme kept every prompt row as empty space.
+#[test]
+fn a_trailing_live_prompt_does_not_count_toward_the_feed_height() {
+    let Ok(mut session) = mt_core::Session::spawn(WinSize {
+        cols: 40,
+        rows: 8,
+        width_px: 320,
+        height_px: 128,
+    }) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(
+        b"output\r\n\x1b]133;A\x07user@host ~/src\r\n> \x1b]133;B\x07\x1b]7784;buf;0;\x07",
+        100,
+    );
+
+    assert_eq!(
+        feed_used_rows(&session),
+        3,
+        "the model still owns all three rows"
+    );
+    assert_eq!(trailing_live_prompt_rows(&session), 2);
+    assert_eq!(
+        feed_anchor_rows(&session),
+        Some(1),
+        "only the output row belongs to the visible feed"
+    );
+}
+
+/// `anchor_gap` may hold history in the model's viewport while the visual scroll
+/// animator remains at its bottom stop. Prompt suffix detection must therefore use live
+/// screen coordinates, not the currently visible viewport, or the fill turns the prompt
+/// off-screen and makes the next calculation put it back in an endless one-row toggle.
+#[test]
+fn trailing_prompt_detection_is_independent_of_the_view_offset() {
+    let Ok(mut session) = mt_core::Session::spawn(WinSize {
+        cols: 40,
+        rows: 4,
+        width_px: 320,
+        height_px: 64,
+    }) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(
+        b"one\r\ntwo\r\nthree\r\nfour\r\noutput\r\n\x1b]133;A\x07> \x1b]133;B\x07\x1b]7784;buf;0;\x07",
+        100,
+    );
+    let before = feed_anchor_rows(&session);
+    assert_eq!(trailing_live_prompt_rows(&session), 1);
+    assert!(
+        session.scrollback_len() > 0,
+        "the setup produced no history"
+    );
+
+    session.scroll_view(1);
+
+    assert_eq!(trailing_live_prompt_rows(&session), 1);
+    assert_eq!(feed_anchor_rows(&session), before);
+}
+
 /// ZLE completion writes candidate rows without starting a new semantic command
 /// block. If they scroll, the old prompt anchor leaves the viewport before ZLE
 /// redraws the editor. The redraw's cursor row must still be hidden, while the
@@ -671,11 +735,12 @@ fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
         eprintln!("no shell; skipping");
         return;
     };
-    session
-        .term_mut()
-        .advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
+    session.term_mut().advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]7784;buf;2;ls\x07ls",
+        100,
+    );
     let anchor_before = feed_anchor_rows(&session);
-    assert_eq!(anchor_before, Some(1));
+    assert_eq!(anchor_before, Some(0));
     session.term_mut().advance(
         b"\r\nls  lsbom  lsm  lsof\r\nlsappinfo  lskg  lsmp\x1b[2A\r$ ls",
         110,
@@ -688,6 +753,11 @@ fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
     );
     assert_eq!(session.content_rows(), 3);
     assert_eq!(feed_used_rows(&session), 3);
+    assert_eq!(
+        trailing_live_prompt_rows(&session),
+        0,
+        "a prompt with completion rows below it is not a removable suffix"
+    );
     assert_ne!(feed_anchor_rows(&session), anchor_before);
 
     // Once ZLE removes the menu, the cached height contracts as well; otherwise

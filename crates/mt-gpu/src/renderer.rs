@@ -547,6 +547,41 @@ fn live_prompt_rows(session: &Session, phase: SemanticPhase) -> Option<(u16, u16
     Some((first, last))
 }
 
+/// The inclusive live-screen row span occupied by the shell prompt the dock replaces.
+///
+/// Unlike [`live_prompt_rows`], this is deliberately independent of `view_offset`.
+/// The sparse-feed anchor may pull history into the model viewport while the visual
+/// scroll position remains at its bottom stop. Deriving the prompt span from that view
+/// would make the fill hide the prompt from this calculation, collapse the anchor on the
+/// next pass, and alternate forever between the two geometries.
+fn live_prompt_screen_rows(session: &Session, phase: SemanticPhase) -> Option<(u16, u16)> {
+    if phase == SemanticPhase::Output {
+        return None;
+    }
+    let block = session.command_blocks().next_back()?;
+    if block.is_complete() || block.output_start.is_some() {
+        return None;
+    }
+
+    let last = session.cursor().1;
+    // `line_at_row(0)` names the top of the current *view*. Adding its offset recovers
+    // live row zero without reaching through Session into the terminal model.
+    let live_top = session
+        .line_at_row(0)
+        .saturating_add(session.view_offset() as u64);
+    let first = block
+        .prompt_start
+        .line
+        .checked_sub(live_top)
+        .and_then(|row| u16::try_from(row).ok())
+        .filter(|&first| first <= last)
+        // A completion menu can scroll the A marker away before ZLE redraws the edit
+        // line. The cursor remains authoritative in exactly the same case as the visual
+        // prompt hider above.
+        .unwrap_or(last);
+    Some((first, last))
+}
+
 /// Whether the input dock is the terminal's input surface right now.
 ///
 /// The one test everything about the dock hangs off: whether it is drawn, whether the
@@ -603,6 +638,37 @@ fn feed_used_rows(session: &Session) -> u16 {
         .max(session.cursor().1.saturating_add(1))
 }
 
+/// Rows at the live content edge which belong to the dock rather than the feed.
+///
+/// Only a suffix may be removed. ZLE completion can leave candidate rows below the
+/// restored cursor; treating that interior prompt as a suffix would discard candidates
+/// from the bottom of the viewport. In that shape [`pin_input_card`](Renderer::pin_input_card)
+/// keeps doing the conservative thing and hides only the prompt glyphs in place.
+fn trailing_live_prompt_rows(session: &Session) -> u16 {
+    let phase = session.semantic_phase();
+    if !dock_owns_input(session, phase) {
+        return 0;
+    }
+    let used = feed_used_rows(session);
+    let Some((first, last)) = live_prompt_screen_rows(session, phase) else {
+        return 0;
+    };
+    if last.saturating_add(1) != used {
+        return 0;
+    }
+    last.saturating_sub(first).saturating_add(1)
+}
+
+/// Height of the content the feed actually draws.
+///
+/// The terminal still owns the shell prompt row(s); only their visual replacement lives
+/// in the dock. Removing a trailing prompt here lets the existing sparse anchor either
+/// place it beyond the feed clip or fill its former row from history, without changing
+/// PTY dimensions or inventing a second row-coordinate mapping.
+fn visible_feed_used_rows(session: &Session) -> u16 {
+    feed_used_rows(session).saturating_sub(trailing_live_prompt_rows(session))
+}
+
 /// The geometry key for bottom-anchoring a sparse primary screen.
 ///
 /// `None` means anchoring is disabled, so content changes on a full/scrolled/alternate
@@ -618,7 +684,7 @@ fn feed_used_rows(session: &Session) -> u16 {
 /// screen needs no exception here — `feed_anchor_shift` is already zero when the rows
 /// are all used.
 fn feed_anchor_rows(session: &Session) -> Option<u16> {
-    (session.screen_mode() == mt_core::ScreenMode::Primary).then(|| feed_used_rows(session))
+    (session.screen_mode() == mt_core::ScreenMode::Primary).then(|| visible_feed_used_rows(session))
 }
 
 /// Recolours the matched cells' foreground.

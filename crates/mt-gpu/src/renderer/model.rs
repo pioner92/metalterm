@@ -268,6 +268,23 @@ impl Renderer {
             .as_ref()
             .and_then(|session| feed_anchor_rows(session));
         let feed_anchor_changed = feed_anchor_now != feed_anchor_before;
+        if feed_anchor_changed && !alternate_now && self.scroll.is_at_bottom() {
+            // `anchor_gap` can spend newly freed feed rows in two ways: a pixel shift
+            // when there is no connected history, or whole model view lines when there
+            // is. Rebuilding RowInfo is enough for the first and does nothing for the
+            // second. Push the animator's unchanged visual position through the new
+            // fill now, so a trailing prompt does not remain in the viewport for one
+            // state and disappear only after a resize or the first wheel event.
+            //
+            // A scrolled-back viewport remains model-owned until the synchronization
+            // below adopts the absolute line it is holding; applying the live-bottom
+            // fill there would move the page being read.
+            //
+            // The reverse transition matters just as much: Return turns the hidden
+            // prompt into committed feed content. Applying the smaller fill brings that
+            // row back before `begin_commit` measures its destination.
+            self.apply_scroll(now);
+        }
         let live_rows_changed = self
             .session
             .as_ref()

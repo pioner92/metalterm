@@ -383,7 +383,12 @@ impl FeedProbe {
     /// Somewhere scrolled back, this is the wrong question to ask.
     fn assert_on_the_dock(&self, what: &str) {
         let rows = f64::from(self.renderer.layout.rows);
-        let used = f64::from(self.renderer.session.as_ref().map_or(0, feed_used_rows));
+        let used = f64::from(
+            self.renderer
+                .session
+                .as_ref()
+                .map_or(0, visible_feed_used_rows),
+        );
         let gap = f64::from(self.renderer.feed_anchor_shift()) / self.renderer.layout.cell_h;
         assert!(
             (gap - (rows - used)).abs() < 0.01,
