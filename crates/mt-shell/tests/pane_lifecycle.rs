@@ -254,8 +254,8 @@ fn main() {
         .iter()
         .map(|snapshot| snapshot.display_ticks)
         .collect();
-    let reflow_landed = immediate.iter().all(|snapshot| !snapshot.reflow_settling);
-    pump(0.3);
+    let reflow_settling = immediate.iter().any(|snapshot| snapshot.reflow_settling);
+    pump(0.5);
     let after_resize = divider_position(&split).expect("the resized split lost its divider");
     expect(
         "⌃⌘→ moves the real divider by ten points",
@@ -274,8 +274,8 @@ fn main() {
         ),
     );
     expect(
-        "keyboard divider resize lands without a reflow settle",
-        reflow_landed,
+        "keyboard divider resize preserves the reflow settle",
+        reflow_settling,
         format!(
             "reflow_settling={:?}",
             immediate
@@ -309,9 +309,9 @@ fn main() {
         .iter()
         .zip(&submitted_before_equalize)
         .all(|(after, before)| after.submitted_frames > *before);
-    let equalize_landed = immediate_equalize
+    let equalize_settling = immediate_equalize
         .iter()
-        .all(|snapshot| !snapshot.reflow_settling);
+        .any(|snapshot| snapshot.reflow_settling);
     let equalize_sizes_match = immediate_equalize.iter().all(|snapshot| {
         (snapshot.drawable_pixels[0] - snapshot.bounds_points[0] * snapshot.backing_scale).abs()
             < 0.5
@@ -319,25 +319,26 @@ fn main() {
                 .abs()
                 < 0.5
     });
-    pump(0.3);
+    pump(0.5);
     let after_equalize = divider_position(&split).expect("the equalized split lost its divider");
     expect(
-        "⌃⌘= equalizes without an intermediate scale or reflow settle",
+        "⌃⌘= equalizes without scaling and preserves the reflow settle",
         equalized
             && (after_equalize - before_resize).abs() < 0.5
             && equalize_presented
-            && equalize_landed
+            && equalize_settling
             && equalize_sizes_match,
         format!(
             "claimed={equalized}, {after_equalize:.1} vs even {before_resize:.1}, \
-             presented={equalize_presented}, no settle={equalize_landed}, \
+             presented={equalize_presented}, settling={equalize_settling}, \
              sizes_match={equalize_sizes_match}"
         ),
     );
 
     // Restoring a maximized pane changes every split before the requested divider can
-    // move. The restore and nudge must still be one immediate transaction; otherwise the
-    // old scale/reflow flash survives only in this easy-to-miss state transition.
+    // move. The restore and nudge must still be one compositor transaction; otherwise the
+    // old scaling flash survives only in this easy-to-miss state transition. The renderer
+    // must remain free to animate the resulting text reflow.
     let first_pane = panes(&window)
         .into_iter()
         .next()
@@ -350,7 +351,7 @@ fn main() {
         36,
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
-    pump(0.3);
+    pump(0.5);
     let maximized_position = divider_position(&split).expect("maximize lost the divider");
     let no_axis_resize = send_menu_chord(&app, &window, "\u{f700}", 126, both);
     let after_no_axis = divider_position(&split).expect("no-axis resize lost the divider");
@@ -378,7 +379,7 @@ fn main() {
         .iter()
         .zip(&submitted_before_restore)
         .all(|(after, before)| after.submitted_frames > *before);
-    let restored_landed = restored.iter().all(|snapshot| !snapshot.reflow_settling);
+    let restored_settling = restored.iter().any(|snapshot| snapshot.reflow_settling);
     let restored_sizes_match = restored.iter().all(|snapshot| {
         (snapshot.drawable_pixels[0] - snapshot.bounds_points[0] * snapshot.backing_scale).abs()
             < 0.5
@@ -393,12 +394,12 @@ fn main() {
             && resized_from_maximized
             && (restored_position - before_resize - 10.0).abs() < 0.5
             && restored_presented
-            && restored_landed
+            && restored_settling
             && restored_sizes_match,
         format!(
             "maximized={maximized}, resized={resized_from_maximized}, \
              position={restored_position:.1}, presented={restored_presented}, \
-             no settle={restored_landed}, sizes_match={restored_sizes_match}"
+             settling={restored_settling}, sizes_match={restored_sizes_match}"
         ),
     );
     let _ = send_menu_chord(&app, &window, "=", 24, both);
@@ -465,7 +466,9 @@ fn main() {
         .iter()
         .map(|pane| pane.resize_snapshot().submitted_frames)
         .collect();
-    let resized_down = send_menu_chord(&app, &window, "\u{f701}", 125, both);
+    // Three ten-point steps guarantee at least one row boundary is crossed regardless of
+    // the initial fractional divider position and current font metrics.
+    let resized_down = (0..3).all(|_| send_menu_chord(&app, &window, "\u{f701}", 125, both));
     let after_vertical_nudge = panes(&window)
         .iter()
         .map(|pane| pane.resize_snapshot())
@@ -482,15 +485,15 @@ fn main() {
                 .abs()
                 < 0.5
     });
-    let vertical_reflow_landed = after_vertical_nudge
+    let vertical_reflow_settling = after_vertical_nudge
         .iter()
-        .all(|snapshot| !snapshot.reflow_settling);
+        .any(|snapshot| snapshot.reflow_settling);
     expect(
-        "⌃⌘↓ transactionally presents a horizontal split without a reflow settle",
-        resized_down && newly_presented == 2 && vertical_sizes_match && vertical_reflow_landed,
+        "⌃⌘↓ presents a horizontal split without scaling and preserves reflow",
+        resized_down && newly_presented == 2 && vertical_sizes_match && vertical_reflow_settling,
         format!(
             "claimed={resized_down}, newly presented {newly_presented}, \
-             sizes_match={vertical_sizes_match}, no settle={vertical_reflow_landed}"
+             sizes_match={vertical_sizes_match}, settling={vertical_reflow_settling}"
         ),
     );
     pump(0.3);

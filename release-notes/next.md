@@ -1,6 +1,6 @@
 ## What's new
 
-- Added horizontal pane splitting with `Shift+Command+D`, a unified window header, compact lower panes, Ghostty-compatible navigation, keyboard resizing without scaling or reflow animations, and softly faded accent feedback while dragging dividers.
+- Added horizontal pane splitting with `Shift+Command+D`, a unified window header, compact lower panes, Ghostty-compatible navigation, keyboard resizing without scaling artifacts while preserving smooth text reflow, and softly faded accent feedback while dragging dividers.
 - Launched a new Metalterm website with verified product details, performance measurements, and clearer installation options.
 
 ## Changed
