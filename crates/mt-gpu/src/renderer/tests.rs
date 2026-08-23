@@ -729,6 +729,28 @@ fn header_controls_are_independent_from_the_reserved_header_band() {
     );
 }
 
+#[test]
+fn native_tab_inset_does_not_move_the_settings_gear_down() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize_with_header_controls_inset(1200.0, 700.0, 2.0, true, true, 68.0);
+    assert_eq!(renderer.layout.chrome_top, 136.0);
+    assert!(
+        renderer.settings_button_hit_test([1163.0, 33.6]),
+        "the gear must stay centred in the app-owned top strip"
+    );
+    assert!(
+        !renderer.settings_button_hit_test([1163.0, 68.0]),
+        "the native tab strip must not become the gear's new vertical position"
+    );
+}
+
 /// The wash travels rather than snapping, and it stops costing anything the moment
 /// it arrives.
 ///

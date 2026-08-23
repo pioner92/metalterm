@@ -1163,6 +1163,9 @@ pub struct Renderer {
     /// Stored because font, UI-scale, dock, and alternate-screen changes all rebuild the
     /// layout independently of AppKit geometry callbacks.
     header_visible: bool,
+    /// Titlebar area AppKit places over the full-size content view, in window points.
+    /// Native tabs enlarge it after the renderer has already been constructed.
+    system_top_inset: f64,
     /// Whether this pane owns controls in the window-wide header. Top-row split panes
     /// still reserve the band, but only the rightmost one draws and hit-tests Settings.
     header_controls_visible: bool,

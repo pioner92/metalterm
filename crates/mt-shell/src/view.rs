@@ -3,9 +3,10 @@
 //! Not `MTKView` — we need manual control over drawable acquisition and present timing.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
@@ -33,6 +34,14 @@ use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
 
 use crate::keys::{self, Modifiers};
 use crate::pasteboard::{self, PromptPaste};
+
+/// Identity token for the one KVO registration a terminal view owns. It is never
+/// dereferenced; KVO only round-trips it to distinguish observations.
+static CONTENT_LAYOUT_CONTEXT: u8 = 0;
+
+fn content_layout_context() -> *mut c_void {
+    std::ptr::addr_of!(CONTENT_LAYOUT_CONTEXT).cast_mut().cast()
+}
 
 /// Posts a desktop notification a program asked for with `OSC 9` or `OSC 777` (J9).
 ///
@@ -389,6 +398,13 @@ pub struct Ivars {
     /// Last rate asked of the display link, so a move between screens is reported once
     /// rather than on every focus and occlusion change.
     last_refresh: Cell<f32>,
+    /// The window whose `contentLayoutRect` this pane observes. Weak because the window
+    /// already retains its content view; a strong edge back would keep both alive.
+    observed_layout_window: RefCell<Option<Weak<NSWindow>>>,
+    /// Last inset applied to the renderer. `contentLayoutRect` also changes during an
+    /// ordinary window resize, where `setFrameSize:` already did the work; comparing the
+    /// derived inset keeps that KVO traffic off the drawable-resize path.
+    system_top_inset: Cell<f64>,
     /// The composition in progress, if an input method has one open. The renderer shows
     /// it as a transient overlay at the same caret used by the candidate window.
     marked_text: RefCell<String>,
@@ -1269,6 +1285,34 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
                 self.resize_drawable();
             });
+        }
+
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value_for_key_path(
+            &self,
+            key_path: Option<&NSString>,
+            object: Option<&AnyObject>,
+            change: Option<&AnyObject>,
+            context: *mut c_void,
+        ) {
+            if context == content_layout_context() {
+                guard("contentLayoutRect KVO", || {
+                    let inset = self.current_system_top_inset();
+                    if (inset - self.ivars().system_top_inset.get()).abs() > 1e-6 {
+                        self.resize_drawable();
+                    }
+                });
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![
+                    super(self),
+                    observeValueForKeyPath: key_path,
+                    ofObject: object,
+                    change: change,
+                    context: context
+                ];
+            }
         }
 
         #[unsafe(method(setFrameSize:))]
