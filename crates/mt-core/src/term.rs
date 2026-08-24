@@ -169,12 +169,15 @@ pub struct TermState {
     /// Where the cursor stood when [`Self::open_cluster`] was last written. A continuation
     /// only extends a cell the cursor has not moved off.
     open_cluster_at: Option<(u16, u16)>,
-    /// `?2027`, grapheme clustering. **Default set**, which is rio's default
-    /// (`crosswords/mod.rs:522`, `grapheme_clustering_default: true`) and, by rio's own
-    /// note, ghostty's and contour's — so parity is the mode being *on* unless a program
-    /// turns it off, not the reverse. On the terminal rather than the grid, so it is
-    /// shared by the primary and alternate screens; `RIS` restores it to the default.
+    /// `?2027`, grapheme clustering. On the terminal rather than the grid, so it is
+    /// shared by the primary and alternate screens; `RIS` restores it from
+    /// [`Self::grapheme_clustering_default`].
     grapheme_clustering: bool,
+    /// The profile-owned reset target for mode 2027. A standalone terminal and a shipped
+    /// MetalTerm session deliberately have different policy; keeping the target beside
+    /// the live bit lets explicit `h`/`l` remain program-owned while RIS returns to the
+    /// constructor/profile choice.
+    grapheme_clustering_default: bool,
     pub cursor_visible: bool,
     /// Which pointer events the child has asked to see. Inactive almost always, and
     /// that is what leaves selection and wheel-scrolling to the terminal.
