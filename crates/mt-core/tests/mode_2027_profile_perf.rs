@@ -68,8 +68,6 @@ fn construct_profiled(count: usize) {
     ignore = "release-only mode-2027 product-profile measurement"
 )]
 fn mode_2027_product_profile_release_performance_and_ram_contract() {
-    assert!(!cfg!(debug_assertions), "profile timings require --release");
-
     construct_profiled(100);
 
     let mut term = Term::new(80, 24);

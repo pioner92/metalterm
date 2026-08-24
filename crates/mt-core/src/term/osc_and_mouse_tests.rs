@@ -273,6 +273,7 @@ fn copying_a_cluster_yields_every_scalar_live_and_from_history() {
 fn a_cluster_reaches_the_render_seam_whole() {
     let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
     let mut t = Term::new(20, 4);
+    t.apply_metalterm_profile();
     feed(&mut t, &format!("{family}M"));
 
     let lead = crate::source::GridSource::cell(&t, 0, 0).expect("the family's lead cell");

@@ -283,6 +283,23 @@ fn s010_modes_1048_and_1049_have_verified_lifecycles() {
     }
 }
 
+#[test]
+fn s013_mode_2027_has_the_verified_ghostty_library_lifecycle() {
+    let row = MODE_INVENTORY
+        .iter()
+        .find(|row| row.namespace == ModeNamespace::DecPrivate && row.value == 2027)
+        .expect("S013 mode row must exist");
+    assert_eq!(row.owner, "S013");
+    assert_eq!(row.disposition, ModeDisposition::Supported);
+    assert_eq!(row.divergence, None);
+    assert_eq!(row.ghostty_default, ReportStatus::Reset);
+    assert!(
+        Axis::ALL
+            .into_iter()
+            .all(|axis| axis.check(row).status == LifecycleStatus::Verified)
+    );
+}
+
 fn reset_reused_term(term: &mut Term) {
     term.advance(b"\x1bc", 0);
     term.state.reply.clear();

@@ -291,6 +291,44 @@ fn zwj_emoji_sequence_agrees_with_rio() {
 /// the shape a `gh` review comment actually prints.
 #[test]
 fn the_emoji_families_agree_with_rio_cell_for_cell() {
+    let product_grids_match = |bytes: &[u8], cols: u16, rows: u16| {
+        let mut ours_term = Term::new(cols, rows);
+        ours_term.apply_metalterm_profile();
+        ours_term.advance(bytes, 0);
+
+        let size = Size {
+            cols: cols as usize,
+            rows: rows as usize,
+        };
+        let mut theirs_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut theirs_term, bytes);
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let a = ours(&ours_term, col, row);
+                let b = theirs(&theirs_term, col as usize, i32::from(row));
+                if a != b {
+                    return Err(Mismatch {
+                        row,
+                        col,
+                        ours: a,
+                        theirs: b,
+                    }
+                    .describe());
+                }
+            }
+        }
+        Ok(())
+    };
+
     for (name, text) in [
         ("family", "👨\u{200D}👩\u{200D}👧\u{200D}👦"),
         ("skin tone", "👍\u{1F3FD}"),
@@ -312,7 +350,7 @@ fn the_emoji_families_agree_with_rio_cell_for_cell() {
             "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸",
         ),
     ] {
-        if let Err(diff) = grids_match(text.as_bytes(), 20, 6) {
+        if let Err(diff) = product_grids_match(text.as_bytes(), 20, 6) {
             panic!("{name}: {diff}");
         }
     }
