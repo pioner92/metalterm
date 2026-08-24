@@ -8,6 +8,8 @@
 | [D004](D004-MODE-2027-DEFAULT.md) | PROPOSED | Library constructor default and product policy for mode 2027 |
 | [D005](D005-MOUSE-1005.md) | ACCEPTED | Defer UTF-8 mouse mode 1005 without a named consumer |
 | [D006](D006-MOUSE-1015.md) | PROPOSED | Required-profile decision for urxvt mouse mode 1015 |
+| [D007](D007-LR-MARGINS.md) | ACCEPTED | Defer DECLRMM/DECSLRM without a named consumer |
+| [D008](D008-PROTECTED-CELLS.md) | ACCEPTED | Defer DEC protected cells without a named consumer |
 
 Новые решения создаются только для поведения, влияющего на несколько задач,
 публичную совместимость, безопасность либо архитектуру хранения.
