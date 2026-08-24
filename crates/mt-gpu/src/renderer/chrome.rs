@@ -587,8 +587,22 @@ impl Renderer {
         )
         .with_device_scale(self.layout.scale)
         .with_zoom(self.layout.ui_scale);
+        let motion = crate::elements::statusbar::StatusMotion {
+            enabled: self.motion_enabled,
+            path: self.motion.status_path,
+            counters: self.motion.status_counters,
+            reflow: self.motion.status_reflow,
+            scale: self.motion.scale,
+            now_ms: self.clock.time_ms(),
+        };
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        crate::elements::statusbar::draw(&mut kit, rect, &model, &mut self.status_bar_cache);
+        crate::elements::statusbar::draw(
+            &mut kit,
+            rect,
+            &model,
+            &mut self.status_bar_cache,
+            motion,
+        );
     }
 
     /// `R9h-01`'s `visual` bell: one quad, stroked, around the whole window.

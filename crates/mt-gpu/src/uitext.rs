@@ -12,8 +12,8 @@
 use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::char_width;
 
-/// One UI glyph. **16 bytes** — a quarter of what carrying its own geometry would cost,
-/// because the quad still comes from the shared glyph table.
+/// One UI glyph. **24 bytes** — compact because the quad still comes from the shared
+/// glyph table rather than carrying its own geometry.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiGlyphInstance {
@@ -23,7 +23,7 @@ pub struct UiGlyphInstance {
     pub glyph: u32,
     /// RGBA8, sRGB.
     pub color: u32,
-    /// When this instance was built, for [`ui_anim::ECHO`]. Ignored otherwise.
+    /// When this instance was built, for timed [`ui_anim`] variants. Ignored otherwise.
     pub birth_ms: u32,
     /// [`ui_anim`]. Zero for ordinary text, which is almost every glyph in the window.
     pub anim: u32,
@@ -31,6 +31,10 @@ pub struct UiGlyphInstance {
 
 /// What a UI glyph can do besides sit still.
 pub mod ui_anim {
+    const KIND_BITS: u32 = 4;
+    const PHASE_BITS: u32 = 2;
+    const MODE_BITS: u32 = 2;
+
     /// Ordinary chrome text.
     pub const NONE: u32 = 0;
     /// The keypress echo: a warm duplicate of the glyph that just landed,
@@ -43,6 +47,39 @@ pub mod ui_anim {
     /// The Keypress variant's other nine, on the character that just landed. The
     /// variant comes from the uniforms, so one kind serves all of them.
     pub const KEYPRESS: u32 = 2;
+
+    pub const STATUS: u32 = 3;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum StatusPhase {
+        Stay = 0,
+        Enter = 1,
+        Exit = 2,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum StatusMode {
+        Reflow = 0,
+        Slide = 1,
+        Odometer = 2,
+        Drop = 3,
+    }
+
+    /// Status motion shares the existing `anim` word. The low byte names the UI
+    /// animator, phase and mode; the signed high 24 bits carry the old-to-new X delta
+    /// in sixteenths of a device pixel. Ordinary UI glyphs remain 24 bytes.
+    #[must_use]
+    pub fn status(phase: StatusPhase, mode: StatusMode, delta_x: f32) -> u32 {
+        const FIXED_SCALE: f32 = 16.0;
+        const MIN: i32 = -(1 << 23);
+        const MAX: i32 = (1 << 23) - 1;
+        let fixed = (delta_x * FIXED_SCALE).round() as i32;
+        let fixed = fixed.clamp(MIN, MAX) as u32 & 0x00ff_ffff;
+        (fixed << (KIND_BITS + PHASE_BITS + MODE_BITS))
+            | ((mode as u32) << (KIND_BITS + PHASE_BITS))
+            | ((phase as u32) << KIND_BITS)
+            | STATUS
+    }
 }
 
 /// What the UI text pass needs that the 144-byte grid `Uniforms` would otherwise have
@@ -69,6 +106,11 @@ pub struct UiTextUniforms {
     /// again at every font size; as a fraction of the row they are the same gesture
     /// everywhere.
     pub row_h: f32,
+    /// The status bar's own vertical band and line height. It shares this draw with the
+    /// input dock, whose `row_h` above is different, so neither can borrow the other's.
+    pub status_band: [f32; 2],
+    pub status_row_h: f32,
+    pub status_cell_w: f32,
 }
 
 impl UiTextUniforms {
@@ -81,6 +123,9 @@ impl UiTextUniforms {
             duration_scale: 1.0,
             cell_w: 0.0,
             row_h: 0.0,
+            status_band: [0.0, 0.0],
+            status_row_h: 0.0,
+            status_cell_w: 0.0,
         }
     }
 
@@ -97,6 +142,14 @@ impl UiTextUniforms {
         self.duration_scale = duration_scale;
         self.cell_w = cell_w as f32;
         self.row_h = row_h as f32;
+        self
+    }
+
+    #[must_use]
+    pub fn with_status(mut self, top: f64, height: f64, row_h: f64, cell_w: f64) -> Self {
+        self.status_band = [top as f32, (top + height) as f32];
+        self.status_row_h = row_h as f32;
+        self.status_cell_w = cell_w as f32;
         self
     }
 }
@@ -136,6 +189,38 @@ pub fn push_run_styled(
     style: Style,
     out: &mut Vec<UiGlyphInstance>,
 ) -> f32 {
+    push_run_styled_with(atlas, set, text, pen, color, style, out, |_| {})
+}
+
+/// As [`push_run`], while recording the Unicode scalar that produced each inked glyph.
+/// Status transitions use this CPU-only stream to distinguish a changed character from
+/// the same character rasterized into another subpixel bucket after reflow.
+#[allow(clippy::too_many_arguments)]
+pub fn push_run_keyed(
+    atlas: &mut Atlas,
+    set: u8,
+    text: &str,
+    pen: [f32; 2],
+    color: u32,
+    out: &mut Vec<UiGlyphInstance>,
+    sources: &mut Vec<u32>,
+) -> f32 {
+    push_run_styled_with(atlas, set, text, pen, color, Style::Regular, out, |c| {
+        sources.push(c as u32)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_run_styled_with(
+    atlas: &mut Atlas,
+    set: u8,
+    text: &str,
+    pen: [f32; 2],
+    color: u32,
+    style: Style,
+    out: &mut Vec<UiGlyphInstance>,
+    mut on_glyph: impl FnMut(char),
+) -> f32 {
     let cell = cell_width(atlas, set);
     let start = f64::from(pen[0]);
     let mut x = start;
@@ -163,6 +248,7 @@ pub fn push_run_styled(
                 glyph,
                 color,
             });
+            on_glyph(c);
         }
         x += advance;
     }
@@ -269,10 +355,24 @@ mod tests {
     fn layout_is_what_the_shader_expects() {
         assert_eq!(size_of::<UiGlyphInstance>(), 24);
         assert_eq!(align_of::<UiGlyphInstance>(), 4);
-        // 16 before §4's chip reached this pass, 32 with the variant, the duration
-        // scale and the surface's cell. Passed inline, so it never counts against the
+        // 16 before §4's chip reached this pass, 32 with the keypress surface, and 48
+        // with status clipping/geometry. Passed inline, so it never counts against the
         // per-frame upload budget.
-        assert_eq!(size_of::<UiTextUniforms>(), 32);
+        assert_eq!(size_of::<UiTextUniforms>(), 48);
         assert_eq!(align_of::<UiTextUniforms>(), 8);
+    }
+
+    #[test]
+    fn status_animation_packs_a_signed_reflow_delta_without_growing_the_instance() {
+        let packed = ui_anim::status(
+            ui_anim::StatusPhase::Stay,
+            ui_anim::StatusMode::Reflow,
+            -12.5,
+        );
+        assert_eq!(packed & 0x0f, ui_anim::STATUS);
+        assert_eq!((packed >> 4) & 0x03, ui_anim::StatusPhase::Stay as u32);
+        assert_eq!((packed >> 6) & 0x03, ui_anim::StatusMode::Reflow as u32);
+        assert_eq!((packed as i32) >> 8, -200);
+        assert_eq!(size_of::<UiGlyphInstance>(), 24);
     }
 }

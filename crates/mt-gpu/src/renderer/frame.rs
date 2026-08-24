@@ -204,12 +204,15 @@ impl Renderer {
                 0.0
             };
             let (cell_w, row_h) = self.dock_geometry.map_or((0.0, 0.0), |g| (g.cell, g.row_h));
+            let (status_top, status_height) = self.layout.status_bar_band();
+            let (status_cell_w, status_row_h) = self.status_bar_cache.text_geometry();
             let ui = UiTextUniforms::new(
                 self.layout.viewport,
                 uniforms.gamma_boost,
                 self.clock.time_ms(),
             )
-            .with_keypress(self.motion.keypress.code(), scale, cell_w, row_h);
+            .with_keypress(self.motion.keypress.code(), scale, cell_w, row_h)
+            .with_status(status_top, status_height, status_row_h, status_cell_w);
             draw_calls += self
                 .text
                 .encode_top_ui_text(&enc, slot, self.top.glyphs.len(), &ui);

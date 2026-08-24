@@ -5,6 +5,8 @@
 
 use crate::elements::kit::{Kit, Rect, Role, rule};
 use crate::shape::ShapeInstance;
+use crate::uitext::{UiGlyphInstance, ui_anim};
+use crate::variants;
 
 /// §7: "padding 0 / 16", "14 pt gaps", "everything 10 pt mono" — text bumped to 11 pt.
 const PAD_X_PT: f64 = 16.0;
@@ -37,18 +39,159 @@ pub struct SessionStatus<'a> {
 /// (branch, added, modified, untracked, ahead, sep_colour, ok, modified_colour, dim2).
 type CacheKey = (String, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 
+#[derive(Debug, Clone, Copy)]
+pub struct StatusMotion {
+    pub enabled: bool,
+    pub path: variants::StatusPath,
+    pub counters: variants::StatusCounters,
+    pub reflow: bool,
+    pub scale: f32,
+    pub now_ms: u32,
+}
+
+impl Default for StatusMotion {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: variants::StatusPath::default(),
+            counters: variants::StatusCounters::default(),
+            reflow: true,
+            scale: 1.0,
+            now_ms: 0,
+        }
+    }
+}
+
+impl StatusMotion {
+    fn duration_ms(self) -> u32 {
+        if !self.enabled || self.scale <= 0.0 {
+            return 0;
+        }
+        (self
+            .path
+            .longest_seconds()
+            .max(self.counters.longest_seconds())
+            * f64::from(self.scale)
+            * 1000.0)
+            .ceil() as u32
+    }
+}
+
+/// Wrapping animation clocks still move forward across `u32::MAX`, but the model pump
+/// can briefly observe wall time behind a display link's future presentation timestamp.
+/// Treat that small backwards step as "not elapsed" instead of a 49-day jump.
+fn elapsed_ms(now: u32, started: u32) -> Option<u32> {
+    const DISPLAY_LEAD_TOLERANCE_MS: u32 = 1_000;
+    (started.wrapping_sub(now) > DISPLAY_LEAD_TOLERANCE_MS)
+        .then(|| now.wrapping_sub(started))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlyphGroup {
+    Path,
+    Separator,
+    Branch,
+    Added,
+    Modified,
+    Untracked,
+    Ahead,
+    Stashes,
+}
+
+impl GlyphGroup {
+    const fn slot(self) -> usize {
+        self as usize
+    }
+
+    const fn is_counter(self) -> bool {
+        matches!(
+            self,
+            Self::Added | Self::Modified | Self::Untracked | Self::Ahead | Self::Stashes
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StatusRun {
+    text: String,
+    color: u32,
+    group: GlyphGroup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KeyedGlyph {
+    group: GlyphGroup,
+    index: u16,
+    source: u32,
+    glyph: UiGlyphInstance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedStatus {
+    path: String,
+    branch: String,
+    added: u32,
+    modified: u32,
+    untracked: u32,
+    ahead: u32,
+    stashes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    rect: [u64; 4],
+    metrics: [u64; 3],
+    colors: [u32; 7],
+    atlas_generation: u32,
+}
+
+impl OwnedStatus {
+    fn matches(&self, model: &SessionStatus<'_>) -> bool {
+        self.path == model.path
+            && self.branch == model.branch
+            && self.added == model.added
+            && self.modified == model.modified
+            && self.untracked == model.untracked
+            && self.ahead == model.ahead
+            && self.stashes == model.stashes
+    }
+
+    fn from_model(model: &SessionStatus<'_>) -> Self {
+        Self {
+            path: model.path.to_owned(),
+            branch: model.branch.to_owned(),
+            added: model.added,
+            modified: model.modified,
+            untracked: model.untracked,
+            ahead: model.ahead,
+            stashes: model.stashes,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct StatusBarCache {
     key: Option<CacheKey>,
-    run: Vec<(String, u32)>,
+    run: Vec<StatusRun>,
     /// Bumped only on an actual rebuild — `Vec::clear` reuses its allocation, so
     /// `run.as_ptr()` alone cannot tell a skipped rebuild from one that happened to
     /// reuse the same buffer. This is what the cache tests assert on instead.
     generation: u64,
+    snapshot: Option<OwnedStatus>,
+    settled: Vec<KeyedGlyph>,
+    transition_old: Vec<KeyedGlyph>,
+    next: Vec<KeyedGlyph>,
+    sources: Vec<u32>,
+    old_used: Vec<bool>,
+    transition_started_ms: Option<u32>,
+    transition_duration_ms: u32,
+    branch_changed: bool,
+    text_geometry: [f64; 2],
+    layout_key: Option<LayoutKey>,
 }
 
 impl StatusBarCache {
-    fn git_run(
+    fn update_git_run(
         &mut self,
         model: &SessionStatus,
         sep_colour: u32,
@@ -56,7 +199,7 @@ impl StatusBarCache {
         modified_colour: u32,
         dim2: u32,
         dirty_colour: u32,
-    ) -> &[(String, u32)] {
+    ) {
         // Compared field-by-field against the *stored* key first, so the common
         // "nothing changed" path never pays for `model.branch.to_string()` — building a
         // fresh `CacheKey` up front to compare against would allocate on every call,
@@ -77,21 +220,33 @@ impl StatusBarCache {
         if !unchanged {
             self.run.clear();
             if !model.branch.is_empty() {
-                self.run.push(("\u{2502}".to_owned(), sep_colour));
-                self.run.push((model.branch.to_owned(), ok));
-                for (count, prefix, colour) in [
-                    (model.added, '+', ok),
-                    (model.modified, '~', modified_colour),
-                    (model.untracked, '?', dim2),
-                    (model.ahead, '\u{2191}', dim2),
+                self.run.push(StatusRun {
+                    text: "\u{2502}".to_owned(),
+                    color: sep_colour,
+                    group: GlyphGroup::Separator,
+                });
+                self.run.push(StatusRun {
+                    text: model.branch.to_owned(),
+                    color: ok,
+                    group: GlyphGroup::Branch,
+                });
+                for (count, prefix, colour, group) in [
+                    (model.added, '+', ok, GlyphGroup::Added),
+                    (model.modified, '~', modified_colour, GlyphGroup::Modified),
+                    (model.untracked, '?', dim2, GlyphGroup::Untracked),
+                    (model.ahead, '\u{2191}', dim2, GlyphGroup::Ahead),
                     // By design the `*` count is `w`, not a
                     // dim tier. It is the only mark in the footer that means "there is
                     // uncommitted work here", and reading as chrome is what got it onto
                     // the list of ten values a build gets wrong.
-                    (model.stashes, '*', dirty_colour),
+                    (model.stashes, '*', dirty_colour, GlyphGroup::Stashes),
                 ] {
                     if count > 0 {
-                        self.run.push((format!("{prefix}{count}"), colour));
+                        self.run.push(StatusRun {
+                            text: format!("{prefix}{count}"),
+                            color: colour,
+                            group,
+                        });
                     }
                 }
             }
@@ -111,14 +266,216 @@ impl StatusBarCache {
             self.key = Some(key);
             self.generation += 1;
         }
-        &self.run
+    }
+
+    pub fn cancel_motion(&mut self) {
+        self.transition_started_ms = None;
+        self.transition_duration_ms = 0;
+        self.transition_old.clear();
+    }
+
+    /// Drops the CPU/GPU transition payload once its last visible frame has landed.
+    /// The caller rebuilds chrome once; without that cleanup, expired exit glyphs would
+    /// remain in the shared top draw and be rejected by the shader forever.
+    pub fn expire_motion(&mut self, now_ms: u32) -> bool {
+        let Some(started) = self.transition_started_ms else {
+            return false;
+        };
+        if elapsed_ms(now_ms, started).is_none_or(|age| age < self.transition_duration_ms) {
+            return false;
+        }
+        self.cancel_motion();
+        true
+    }
+
+    pub fn text_geometry(&self) -> (f64, f64) {
+        (self.text_geometry[0], self.text_geometry[1])
+    }
+}
+
+struct KeyedText<'a> {
+    group_indices: &'a mut [u16; 8],
+    out: &'a mut Vec<KeyedGlyph>,
+    sources: &'a mut Vec<u32>,
+    tracked: bool,
+}
+
+impl KeyedText<'_> {
+    fn draw(
+        &mut self,
+        kit: &mut Kit,
+        text: &str,
+        pen: [f64; 2],
+        color: u32,
+        group: GlyphGroup,
+    ) -> f64 {
+        if !self.tracked {
+            return kit.text(text, pen, TEXT_PT, TEXT_WEIGHT, color);
+        }
+        let start = kit.glyph_len();
+        let source_start = self.sources.len();
+        let advance = kit.text_keyed(text, pen, TEXT_PT, TEXT_WEIGHT, color, self.sources);
+        for (glyph, source) in kit
+            .glyphs_from(start)
+            .iter()
+            .zip(&self.sources[source_start..])
+        {
+            let index = self.group_indices[group.slot()];
+            self.group_indices[group.slot()] = index.saturating_add(1);
+            self.out.push(KeyedGlyph {
+                group,
+                index,
+                source: *source,
+                glyph: *glyph,
+            });
+        }
+        advance
+    }
+}
+
+fn same_layout(a: &[KeyedGlyph], b: &[KeyedGlyph]) -> bool {
+    a == b
+}
+
+fn transition_mode(group: GlyphGroup, motion: StatusMotion) -> Option<ui_anim::StatusMode> {
+    if group.is_counter() {
+        return match motion.counters {
+            variants::StatusCounters::Off => None,
+            variants::StatusCounters::Odometer => Some(ui_anim::StatusMode::Odometer),
+            variants::StatusCounters::Drop => Some(ui_anim::StatusMode::Drop),
+        };
+    }
+    match motion.path {
+        variants::StatusPath::Off => None,
+        variants::StatusPath::Slide => Some(ui_anim::StatusMode::Slide),
+    }
+}
+
+impl StatusBarCache {
+    fn finish_layout(
+        &mut self,
+        kit: &mut Kit,
+        status_start: usize,
+        model: &SessionStatus<'_>,
+        motion: StatusMotion,
+        tracked: bool,
+    ) {
+        if !tracked {
+            return;
+        }
+        let changed = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|snapshot| !snapshot.matches(model));
+
+        if changed {
+            self.branch_changed = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|old| old.branch != model.branch);
+            let had_snapshot = self.snapshot.is_some();
+            self.transition_old.clear();
+            self.transition_old.extend_from_slice(&self.settled);
+            self.snapshot = Some(OwnedStatus::from_model(model));
+            self.transition_duration_ms = motion.duration_ms();
+            self.transition_started_ms = (had_snapshot
+                && !self.transition_old.is_empty()
+                && self.transition_duration_ms > 0)
+                .then_some(motion.now_ms);
+        } else if !same_layout(&self.settled, &self.next) {
+            // Geometry and palette changes are not status events. Snap to the newly laid
+            // out bar so a resize or theme switch cannot replay stale coordinates/ink.
+            self.cancel_motion();
+        }
+
+        self.settled.clear();
+        self.settled.extend_from_slice(&self.next);
+
+        let Some(started) = self.transition_started_ms else {
+            return;
+        };
+        if self.transition_duration_ms == 0
+            || elapsed_ms(motion.now_ms, started)
+                .is_some_and(|age| age >= self.transition_duration_ms)
+        {
+            self.cancel_motion();
+            return;
+        }
+
+        self.old_used.clear();
+        self.old_used.resize(self.transition_old.len(), false);
+        let mut old_start = [usize::MAX; 8];
+        let mut old_len = [0usize; 8];
+        for (old_index, old) in self.transition_old.iter().enumerate() {
+            let slot = old.group.slot();
+            old_start[slot] = old_start[slot].min(old_index);
+            old_len[slot] += 1;
+        }
+        let current = kit.glyphs_from_mut(status_start);
+        debug_assert_eq!(current.len(), self.next.len());
+
+        for (new_index, new) in self.next.iter().enumerate() {
+            let slot = new.group.slot();
+            let offset = usize::from(new.index);
+            let old_index =
+                (offset < old_len[slot]).then(|| old_start[slot].saturating_add(offset));
+            let whole_group_changed = match new.group {
+                GlyphGroup::Separator | GlyphGroup::Branch => self.branch_changed,
+                _ => false,
+            };
+            let mode = transition_mode(new.group, motion);
+
+            if let Some(old_index) = old_index {
+                let old = self.transition_old[old_index];
+                if !whole_group_changed && old.source == new.source {
+                    self.old_used[old_index] = true;
+                    let delta = old.glyph.origin[0] - new.glyph.origin[0];
+                    if motion.reflow && delta.abs() >= 0.0625 {
+                        current[new_index].birth_ms = started;
+                        current[new_index].anim = ui_anim::status(
+                            ui_anim::StatusPhase::Stay,
+                            ui_anim::StatusMode::Reflow,
+                            delta,
+                        );
+                    }
+                    continue;
+                }
+                if mode.is_none() {
+                    self.old_used[old_index] = true;
+                }
+            }
+
+            if let Some(mode) = mode {
+                current[new_index].birth_ms = started;
+                current[new_index].anim = ui_anim::status(ui_anim::StatusPhase::Enter, mode, 0.0);
+            }
+        }
+
+        for (old_index, old) in self.transition_old.iter().enumerate() {
+            if self.old_used[old_index] {
+                continue;
+            }
+            let Some(mode) = transition_mode(old.group, motion) else {
+                continue;
+            };
+            let mut glyph = old.glyph;
+            glyph.birth_ms = started;
+            glyph.anim = ui_anim::status(ui_anim::StatusPhase::Exit, mode, 0.0);
+            kit.push_glyph(glyph);
+        }
     }
 }
 
 /// Draws the bar. §7: `path (--f4, leaf --f2) · │ --d5 · branch --ok · +n --ok ~n --l
 /// ?n --d2 · ↑n --d2`. No pills — the anatomy diagram shows plain text runs separated by
 /// two spaces, unlike `Status`/`Shell`'s pill segments.
-pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut StatusBarCache) {
+pub fn draw(
+    kit: &mut Kit,
+    rect: Rect,
+    model: &SessionStatus,
+    cache: &mut StatusBarCache,
+    motion: StatusMotion,
+) {
     let m = kit.metrics();
     let scale = m.scale;
     let pad = PAD_X_PT * scale;
@@ -164,6 +521,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     // 12 pt mono (spec called for 10), centred in the 28 pt band — not the grid's own size,
     // which is what `Kit::body` draws and what made this bar read a size and a half too large.
     let (baseline, line_h) = kit.text_metrics(TEXT_PT, TEXT_WEIGHT);
+    cache.text_geometry = [kit.text_width("0", TEXT_PT, TEXT_WEIGHT), line_h];
     let y = rect.y + ((rect.h - line_h) * 0.5).max(0.0) + baseline;
     let left = rect.x + pad;
     let right = rect.right() - pad;
@@ -179,15 +537,59 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     let modified_colour = Role::Link.color(&theme); // §7's --l
     let dirty_colour = Role::Warn.color(&theme); // §4's `*177 dirty` -> `w`
 
+    let layout_key = LayoutKey {
+        rect: [
+            rect.x.to_bits(),
+            rect.y.to_bits(),
+            rect.w.to_bits(),
+            rect.h.to_bits(),
+        ],
+        metrics: [
+            m.device_scale.to_bits(),
+            m.scale.to_bits(),
+            m.zoom.to_bits(),
+        ],
+        colors: [
+            leaf_colour,
+            path_colour,
+            sep_colour,
+            dim2,
+            ok,
+            modified_colour,
+            dirty_colour,
+        ],
+        atlas_generation: kit.atlas_generation(),
+    };
+    let model_changed = cache
+        .snapshot
+        .as_ref()
+        .is_none_or(|snapshot| !snapshot.matches(model));
+    let tracked = model_changed
+        || cache.transition_started_ms.is_some()
+        || cache.layout_key != Some(layout_key);
+    cache.layout_key = Some(layout_key);
+
     let text_w = |kit: &mut Kit, s: &str| kit.text_width(s, TEXT_PT, TEXT_WEIGHT);
-    let draw_text =
-        |kit: &mut Kit, s: &str, x: f64, c: u32| kit.text(s, [x, y], TEXT_PT, TEXT_WEIGHT, c);
+    let status_start = kit.glyph_len();
+    cache.next.clear();
+    cache.sources.clear();
+    let mut group_indices = [0u16; 8];
 
     // §7 reads left to right as one run — `path │ branch +3 ~1 ?9 ↑2` — so it is laid out
     // that way. The path is the only variable-width part, and it is measured first so the
     // run behind it starts at a known pen rather than being right-aligned away from it.
-    let git = cache.git_run(model, sep_colour, ok, modified_colour, dim2, dirty_colour);
-    let git_width: f64 = git.iter().map(|(s, _)| text_w(kit, s) + gap).sum();
+    cache.update_git_run(model, sep_colour, ok, modified_colour, dim2, dirty_colour);
+    let git_width: f64 = cache
+        .run
+        .iter()
+        .map(|run| text_w(kit, &run.text) + gap)
+        .sum();
+    let mut keyed = KeyedText {
+        group_indices: &mut group_indices,
+        out: &mut cache.next,
+        sources: &mut cache.sources,
+        tracked,
+    };
 
     // The path loses its head first — the leaf identifies the location, the head does
     // not — and the leaf is a tier brighter than the rest of it (§7).
@@ -202,13 +604,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     let budget = (right - left - git_width - tilde_w).max(0.0);
     let mut x = left;
     if tilde {
-        x += draw_text(kit, "~", x, path_colour);
+        x += keyed.draw(kit, "~", [x, y], path_colour, GlyphGroup::Path);
     }
     let head_w = text_w(kit, head);
     let leaf_w = text_w(kit, leaf);
     if head_w + leaf_w <= budget {
-        x += draw_text(kit, head, x, path_colour);
-        x += draw_text(kit, leaf, x, leaf_colour);
+        x += keyed.draw(kit, head, [x, y], path_colour, GlyphGroup::Path);
+        x += keyed.draw(kit, leaf, [x, y], leaf_colour, GlyphGroup::Path);
     } else {
         // Drop whole characters off the front of the head until what is left fits behind
         // an ellipsis. The leaf is never cut: losing it would leave a path that names no
@@ -219,15 +621,21 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
         while start < head.len() && mark + text_w(kit, &head[start..]) + leaf_w > budget {
             start += head[start..].chars().next().map_or(1, char::len_utf8);
         }
-        x += draw_text(kit, ELLIPSIS, x, path_colour);
-        x += draw_text(kit, &head[start..], x, path_colour);
-        x += draw_text(kit, leaf, x, leaf_colour);
+        for (text, colour) in [
+            (ELLIPSIS, path_colour),
+            (&head[start..], path_colour),
+            (leaf, leaf_colour),
+        ] {
+            x += keyed.draw(kit, text, [x, y], colour, GlyphGroup::Path);
+        }
     }
 
-    for (text, colour) in git {
+    for run in &cache.run {
         x += gap;
-        x += draw_text(kit, text, x, *colour);
+        x += keyed.draw(kit, &run.text, [x, y], run.color, run.group);
     }
+
+    cache.finish_layout(kit, status_start, model, motion, tracked);
 }
 
 /// A path split into everything before its last component and the component itself.
@@ -314,6 +722,7 @@ mod tests {
                 },
                 model,
                 &mut cache,
+                StatusMotion::default(),
             );
         }
         (list, theme)
@@ -329,6 +738,270 @@ mod tests {
             ahead: 2,
             stashes: 4,
         }
+    }
+
+    fn draw_cached(
+        atlas: &mut Atlas,
+        faces: &mut UiFaces,
+        cache: &mut StatusBarCache,
+        model: &SessionStatus<'_>,
+        motion: StatusMotion,
+    ) -> DrawList {
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 6.0 * SCALE, 16.0 * SCALE);
+        let mut kit = Kit::new(atlas, faces, &mut list, &theme, m);
+        draw(
+            &mut kit,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1600.0,
+                h: 28.0 * SCALE,
+            },
+            model,
+            cache,
+            motion,
+        );
+        list
+    }
+
+    fn has_status_anim(list: &DrawList, phase: u32, mode: u32) -> bool {
+        list.glyphs.iter().any(|glyph| {
+            glyph.anim & 0x0f == ui_anim::STATUS
+                && (glyph.anim >> 4) & 0x03 == phase
+                && (glyph.anim >> 6) & 0x03 == mode
+        })
+    }
+
+    #[test]
+    fn a_counter_change_rolls_changed_digits_and_reflows_the_following_run() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let before = SessionStatus {
+            added: 9,
+            modified: 1,
+            ..model()
+        };
+        let after = SessionStatus {
+            added: 10,
+            ..before
+        };
+        let motion = StatusMotion {
+            enabled: true,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &before, motion);
+        let list = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &after,
+            StatusMotion {
+                now_ms: 200,
+                ..motion
+            },
+        );
+
+        assert!(has_status_anim(
+            &list,
+            ui_anim::StatusPhase::Enter as u32,
+            ui_anim::StatusMode::Odometer as u32
+        ));
+        assert!(has_status_anim(
+            &list,
+            ui_anim::StatusPhase::Exit as u32,
+            ui_anim::StatusMode::Odometer as u32
+        ));
+        assert!(has_status_anim(
+            &list,
+            ui_anim::StatusPhase::Stay as u32,
+            ui_anim::StatusMode::Reflow as u32
+        ));
+    }
+
+    #[test]
+    fn entering_and_leaving_a_child_directory_moves_only_the_suffix() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let parent = SessionStatus {
+            path: "~/WebstormProjects/sample-mobile",
+            ..model()
+        };
+        let child = SessionStatus {
+            path: "~/WebstormProjects/sample-mobile/ios",
+            ..parent
+        };
+        let motion = StatusMotion {
+            enabled: true,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &parent, motion);
+        let entering = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &child,
+            StatusMotion {
+                now_ms: 200,
+                ..motion
+            },
+        );
+        let count = |list: &DrawList, phase: ui_anim::StatusPhase| {
+            list.glyphs
+                .iter()
+                .filter(|glyph| {
+                    glyph.anim & 0x0f == ui_anim::STATUS
+                        && (glyph.anim >> 4) & 0x03 == phase as u32
+                        && (glyph.anim >> 6) & 0x03 == ui_anim::StatusMode::Slide as u32
+                })
+                .count()
+        };
+        let path_sources = |glyphs: &[KeyedGlyph]| {
+            glyphs
+                .iter()
+                .filter(|glyph| glyph.group == GlyphGroup::Path)
+                .filter_map(|glyph| char::from_u32(glyph.source))
+                .collect::<String>()
+        };
+        assert_eq!(path_sources(&cache.transition_old), parent.path);
+        assert_eq!(path_sources(&cache.next), child.path);
+
+        // Only `/ios` is new. The common prefix remains a settled run while the Git
+        // groups to its right use reflow rather than replaying their own entrance.
+        assert_eq!(count(&entering, ui_anim::StatusPhase::Enter), 4);
+        assert_eq!(count(&entering, ui_anim::StatusPhase::Exit), 0);
+
+        let leaving = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &parent,
+            StatusMotion {
+                now_ms: 600,
+                ..motion
+            },
+        );
+        assert_eq!(count(&leaving, ui_anim::StatusPhase::Enter), 0);
+        assert_eq!(count(&leaving, ui_anim::StatusPhase::Exit), 4);
+    }
+
+    #[test]
+    fn an_expired_transition_rebuilds_to_a_static_instance_list() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let parent = SessionStatus {
+            path: "~/WebstormProjects/sample-mobile",
+            ..model()
+        };
+        let child = SessionStatus {
+            path: "~/WebstormProjects/sample-mobile/ios",
+            ..parent
+        };
+        let motion = StatusMotion {
+            enabled: true,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &parent, motion);
+        let animated = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &child,
+            StatusMotion {
+                now_ms: 200,
+                ..motion
+            },
+        );
+        assert!(
+            animated
+                .glyphs
+                .iter()
+                .any(|glyph| glyph.anim & 0x0f == ui_anim::STATUS)
+        );
+
+        assert!(
+            !cache.expire_motion(190),
+            "a model-pump timestamp behind the future presentation timestamp expired motion"
+        );
+        assert!(cache.expire_motion(580));
+        assert!(!cache.expire_motion(580));
+        let static_list = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &child,
+            StatusMotion {
+                now_ms: 580,
+                ..motion
+            },
+        );
+        assert!(static_list.glyphs.iter().all(|glyph| glyph.anim == 0));
+        assert_eq!(static_list.glyphs.len(), cache.settled.len());
+        assert!(
+            cache.next.is_empty(),
+            "unchanged hot path must not build diff metadata"
+        );
+    }
+
+    #[test]
+    fn drop_is_an_alternative_counter_mode_and_off_emits_no_transition_instances() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let before = SessionStatus {
+            added: 1,
+            ..model()
+        };
+        let after = SessionStatus { added: 2, ..before };
+        let drop = StatusMotion {
+            enabled: true,
+            counters: variants::StatusCounters::Drop,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &before, drop);
+        let list = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &after,
+            StatusMotion {
+                now_ms: 200,
+                ..drop
+            },
+        );
+        assert!(has_status_anim(
+            &list,
+            ui_anim::StatusPhase::Enter as u32,
+            ui_anim::StatusMode::Drop as u32
+        ));
+
+        cache.cancel_motion();
+        let off = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &SessionStatus { added: 3, ..after },
+            StatusMotion {
+                enabled: true,
+                counters: variants::StatusCounters::Off,
+                reflow: false,
+                now_ms: 300,
+                ..StatusMotion::default()
+            },
+        );
+        assert!(
+            off.glyphs
+                .iter()
+                .all(|glyph| glyph.anim & 0x0f != ui_anim::STATUS)
+        );
     }
 
     #[test]
@@ -467,14 +1140,14 @@ mod tests {
             ..Default::default()
         };
         let (sep, ok, modified, dim2, dirty) = COLOURS;
-        cache.git_run(&model, sep, ok, modified, dim2, dirty);
+        cache.update_git_run(&model, sep, ok, modified, dim2, dirty);
         let first_ptr = cache.run.as_ptr();
         let generation_before = cache.generation;
         // Same model, same colours: the second call must be a cache hit — not merely a
         // rebuild that happens to land on the same allocation. `Vec::clear` reuses its
         // buffer, so the pointer alone cannot tell the two apart; `generation` can, since
         // it is only bumped on an actual rebuild.
-        cache.git_run(&model, sep, ok, modified, dim2, dirty);
+        cache.update_git_run(&model, sep, ok, modified, dim2, dirty);
         assert_eq!(
             cache.generation, generation_before,
             "unchanged model must not rebuild"
@@ -498,9 +1171,9 @@ mod tests {
             branch: "feature",
             ..Default::default()
         };
-        cache.git_run(&a, sep, ok, modified, dim2, dirty);
-        let run = cache.git_run(&b, sep, ok, modified, dim2, dirty);
-        assert!(run.iter().any(|(s, _)| s.contains("feature")));
+        cache.update_git_run(&a, sep, ok, modified, dim2, dirty);
+        cache.update_git_run(&b, sep, ok, modified, dim2, dirty);
+        assert!(cache.run.iter().any(|run| run.text.contains("feature")));
     }
 
     #[test]
@@ -512,11 +1185,13 @@ mod tests {
             branch: "main",
             ..Default::default()
         };
-        cache.git_run(&model, 1, 2, 3, 4, 5);
-        let run = cache.git_run(&model, 10, 20, 30, 40, 50);
+        cache.update_git_run(&model, 1, 2, 3, 4, 5);
+        cache.update_git_run(&model, 10, 20, 30, 40, 50);
         assert!(
-            run.iter()
-                .any(|(s, colour)| s.contains("main") && *colour == 20),
+            cache
+                .run
+                .iter()
+                .any(|run| run.text.contains("main") && run.color == 20),
             "the branch kept the stale colour after the palette changed"
         );
     }
@@ -544,13 +1219,13 @@ mod tests {
         let mut cold = DrawList::default();
         {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut cold, &theme, m);
-            draw(&mut kit, rect, &model, &mut cache);
+            draw(&mut kit, rect, &model, &mut cache, StatusMotion::default());
         }
         let mut warm = DrawList::default();
         {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut warm, &theme, m);
             // Same cache as above, same model: this call is the cache hit.
-            draw(&mut kit, rect, &model, &mut cache);
+            draw(&mut kit, rect, &model, &mut cache, StatusMotion::default());
         }
         assert_eq!(
             cold.glyphs, warm.glyphs,

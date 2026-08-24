@@ -100,6 +100,9 @@ pub enum Field {
     NewLine,
     Commit,
     Keypress,
+    StatusPath,
+    StatusCounters,
+    StatusReflow,
     CursorMotion,
     DecayMode,
     Duration,
@@ -190,7 +193,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 36] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -204,6 +207,9 @@ impl Field {
         Self::NewLine,
         Self::Commit,
         Self::Keypress,
+        Self::StatusPath,
+        Self::StatusCounters,
+        Self::StatusReflow,
         Self::CursorMotion,
         Self::DecayMode,
         Self::Duration,
@@ -250,6 +256,9 @@ impl Field {
             Self::NewLine => ("motion", "new_line"),
             Self::Commit => ("motion", "commit"),
             Self::Keypress => ("motion", "keypress"),
+            Self::StatusPath => ("motion", "status_path"),
+            Self::StatusCounters => ("motion", "status_counters"),
+            Self::StatusReflow => ("motion", "status_reflow"),
             Self::CursorMotion => ("motion", "cursor_motion"),
             Self::DecayMode => ("motion", "delete_mode"),
             Self::Duration => ("motion", "duration"),
@@ -306,6 +315,9 @@ impl Field {
             | Self::NewLine
             | Self::Commit
             | Self::Keypress
+            | Self::StatusPath
+            | Self::StatusCounters
+            | Self::StatusReflow
             | Self::CursorMotion
             | Self::DecayMode
             | Self::Duration
@@ -403,12 +415,15 @@ impl Field {
             // The design: "never a Metalterm-only opinion" — the shipped value follows the
             // system, and the screen offers on/off as an override.
             Self::ReduceMotion => Value::Text(String::from("system")),
-            // The design's six Motion rows each name one default; new line, keypress and erase
-            // ship a different one here.
+            // The Motion rows each name one default; new line, keypress and erase ship a
+            // different one here.
             Self::BlockFold => Value::Text(String::from("height")),
             Self::NewLine => Value::Text(String::from("slide")),
             Self::Commit => Value::Text(String::from("carry")),
             Self::Keypress => Value::Text(String::from("rise")),
+            Self::StatusPath => Value::Text(String::from("slide")),
+            Self::StatusCounters => Value::Text(String::from("odometer")),
+            Self::StatusReflow => Value::Text(String::from("on")),
             Self::CursorMotion => Value::Text(String::from("ease")),
             Self::DecayMode => Value::Text(String::from("shatter")),
             // §9's ceiling is ~320 ms, above which it reads slow at 120 Hz; ships at 240,
@@ -516,6 +531,9 @@ impl Field {
             Self::NewLine => "New line",
             Self::Commit => "Commit",
             Self::Keypress => "Keypress",
+            Self::StatusPath => "Status path",
+            Self::StatusCounters => "Status counters",
+            Self::StatusReflow => "Status reflow",
             Self::CursorMotion => "Cursor motion",
             Self::DecayMode => "Erase",
             Self::Duration => "Speed",
@@ -561,6 +579,9 @@ impl Field {
             Self::NewLine => "how output arrives",
             Self::Commit => "input \u{2192} committed row",
             Self::Keypress => "per-glyph arrival while you type",
+            Self::StatusPath => "working directory changes",
+            Self::StatusCounters => "git counts in the footer",
+            Self::StatusReflow => "width changes in the footer",
             Self::CursorMotion => "caret between cells",
             // Not "clearing a line" any more: the row lists the character-scale modes,
             // and a line leaving the buffer is the application's removal, not the user's.
@@ -1010,6 +1031,9 @@ pub fn control_of(field: Field) -> Control {
         | Field::NewLine
         | Field::Commit
         | Field::Keypress
+        | Field::StatusPath
+        | Field::StatusCounters
+        | Field::StatusReflow
         | Field::CursorMotion
         | Field::DecayMode
         | Field::ReduceMotion
@@ -1043,7 +1067,7 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             ("macOS", Value::Text(String::from("native"))),
             ("Esc+", Value::Text(String::from("esc"))),
         ],
-        // The design's six Motion rows. Ship the settings names, not the exploration ids.
+        // The Motion rows. Ship the settings names, not the exploration ids.
         Field::BlockFold => vec![
             text("off"),
             text("height"),
@@ -1085,6 +1109,9 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("ink"),
             text("squeeze"),
         ],
+        Field::StatusPath => vec![text("off"), text("slide")],
+        Field::StatusCounters => vec![text("off"), text("odometer"), text("drop")],
+        Field::StatusReflow => vec![text("off"), text("on")],
         // §5: this row does not start with `off` — a caret that does not move is `snap`,
         // and that is the honest name for it.
         Field::CursorMotion => vec![

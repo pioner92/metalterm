@@ -8,7 +8,7 @@ use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::Theme;
 
 use crate::shape::{ShapeInstance, shape_anim};
-use crate::uitext::{UiGlyphInstance, push_run, run_width};
+use crate::uitext::{UiGlyphInstance, push_run, push_run_keyed, run_width};
 
 /// CoreText normalized weight for the blueprint's 500-weight labels and keycaps.
 /// UI never uses 600; the dock prompt is the sole 700-weight exception.
@@ -331,6 +331,29 @@ impl<'a> Kit<'a> {
         self.theme
     }
 
+    /// Number of UI glyphs emitted so far. Status transitions use this to attach
+    /// semantic keys to the glyphs produced by [`Self::text`] without duplicating the
+    /// atlas/layout path.
+    pub(crate) fn glyph_len(&self) -> usize {
+        self.list.glyphs.len()
+    }
+
+    pub(crate) fn atlas_generation(&self) -> u32 {
+        self.atlas.generation()
+    }
+
+    pub(crate) fn glyphs_from(&self, start: usize) -> &[UiGlyphInstance] {
+        &self.list.glyphs[start..]
+    }
+
+    pub(crate) fn glyphs_from_mut(&mut self, start: usize) -> &mut [UiGlyphInstance] {
+        &mut self.list.glyphs[start..]
+    }
+
+    pub(crate) fn push_glyph(&mut self, glyph: UiGlyphInstance) {
+        self.list.glyphs.push(glyph);
+    }
+
     /// A rule snapped to whole device pixels, from one corner to another.
     ///
     /// Snapping is what makes a column of these seamless where a column of `│` glyphs is
@@ -416,6 +439,30 @@ impl<'a> Kit<'a> {
             [pen[0] as f32, pen[1] as f32],
             color,
             &mut self.list.glyphs,
+        ))
+    }
+
+    /// Status-bar text plus the Unicode scalar behind every emitted glyph. Kept beside
+    /// [`Self::text`] so both paths share the same atlas lookup and pen arithmetic.
+    pub(crate) fn text_keyed(
+        &mut self,
+        text: &str,
+        pen: [f64; 2],
+        size: f64,
+        weight: f64,
+        color: u32,
+        sources: &mut Vec<u32>,
+    ) -> f64 {
+        let size = size * self.m.zoom;
+        let set = self.faces.get_or_open(self.atlas, size, weight);
+        f64::from(push_run_keyed(
+            self.atlas,
+            set,
+            text,
+            [pen[0] as f32, pen[1] as f32],
+            color,
+            &mut self.list.glyphs,
+            sources,
         ))
     }
 

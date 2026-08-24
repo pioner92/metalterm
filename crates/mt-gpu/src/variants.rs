@@ -87,6 +87,38 @@ variant!(Keypress, Extrude, {
     "squeeze" => Squeeze,
 });
 
+variant!(StatusPath, Slide, {
+    "off" => Off,
+    "slide" => Slide,
+});
+
+impl StatusPath {
+    #[must_use]
+    pub const fn longest_seconds(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Slide => 0.320,
+        }
+    }
+}
+
+variant!(StatusCounters, Odometer, {
+    "off" => Off,
+    "odometer" => Odometer,
+    "drop" => Drop,
+});
+
+impl StatusCounters {
+    #[must_use]
+    pub const fn longest_seconds(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Odometer => 0.380,
+            Self::Drop => 0.360,
+        }
+    }
+}
+
 variant!(CursorMotion, Ease, {
     "snap" => Snap,
     "ease" => Ease,
