@@ -1,4 +1,4 @@
-//! The shape pipeline: rounded rectangles, strokes, gradients.
+//! The shape pipeline: rounded rectangles and strokes.
 //!
 //! Plan: `docs/superpowers/plans/2026-08-09-output-elements.md` §P1.1.
 
@@ -43,43 +43,27 @@ pub mod shape_anim {
     pub const NONE: u32 = 0;
     /// Caret pulse: `alpha ×= 0.3 + 0.65·|sin(t / 620 ms)|` (§6, `shell`).
     pub const PULSE: u32 = 1;
-    /// Specular sweep across a determinate fill (§6, `progress`). Fragment-stage, so it
-    /// costs no extra instance and no upload.
-    pub const SWEEP: u32 = 2;
-    /// Indeterminate traverse: the segment slides `param` device pixels on a smoothstep
-    /// over 1800 ms (§6, `progress`). Vertex-stage — §3.2's "the fill width is a vertex
-    /// attribute".
-    pub const INDETERMINATE: u32 = 3;
-
-    /// Line spinner: one turn per 620 ms about the shape's own centre (§6,
-    /// `activity`). A vertex transform, so a spinner costs no upload.
-    pub const SPIN: u32 = 4;
-    /// Orbiting dot `k` of four, period 780 ms, phase offset 0.42 rad (§6, `activity`).
-    /// Param is `radius_px << 4 | k`.
-    pub const ORBIT: u32 = 5;
     /// Braille dot `k` of eight (§6, `activity`): alpha only, no movement.
     /// Param is `k`.
     pub const BRAILLE: u32 = 6;
 
-    // 11 was the agent status light, removed with the feature. The kind is a wire format
-    // shared with `shape.metal`, so the number stays retired rather than being reused.
-
-    /// The dock's input caret: a hard `steps(1)` blink **and** a 110 ms slide
-    /// between characters. Param is the travel still to go at birth, device pixels,
-    /// signed and biased exactly as [`SLIDE`] packs it.
-    ///
-    /// One kind rather than two because `anim` carries one kind per instance. A caret
-    /// that could only do one of the two would be either a caret that does not blink or
-    /// a caret that jumps between characters, and §6 asks for both.
-    pub const CARET: u32 = 12;
-
-    /// Packs [`CARET`] with the distance the caret still has to travel.
-    #[inline]
-    #[must_use]
-    pub fn caret(travel_px: f64) -> u32 {
-        let biased = (travel_px.round() as i64 + 32768).clamp(0, 65535) as u32;
-        CARET | (biased << 8)
-    }
+    // Every kind but 0, 1, 6, 10 and 13 is retired, all on 2026-08-24 bar the last:
+    //
+    // 2 `SWEEP` and 3 `INDETERMINATE` — the determinate and indeterminate bars. Their
+    //   only constructor was `Kit::track`, which no element called.
+    // 4 `SPIN`, 5 `ORBIT`, 7 `ARC`, 9 `ROTATE` — the whole rotation story. Nothing
+    //   constructed them, so `animAngle` returned zero for every vertex of every shape
+    //   while the vertex stage still paid a `cos`, a `sin` and a 2x2 multiply for it.
+    // 8 `SPAN` — the diagnostic span bar, which no element drew.
+    // 11 — the agent status light, removed with its feature.
+    // 12 `CARET` — the dock's blink-and-slide caret. Superseded, not lost: the dock
+    //   draws no caret of its own (`elements/dock.rs`, "No caret here"), because the
+    //   terminal's `CursorQuad` travels to it and brings its own easing and blink.
+    //
+    // Kinds are a wire format shared with `shape.metal`, so the numbers stay retired
+    // rather than being reused. So does the top bit of the kind byte, which was the
+    // `VERTICAL` gradient flag — `kind()` still masks it off and the shader still
+    // matches, which keeps kinds in 0…127 with no edit on either side.
 
     /// An analytic soft shadow: no hard edge, a `blur_px`-wide smoothstep over the SDF
     /// distance instead of the usual 1px AA ramp (`shape.metal`'s `ANIM_SOFT_SHADOW`).
@@ -99,27 +83,6 @@ pub mod shape_anim {
     #[inline]
     pub fn soft_shadow_blur(anim: u32) -> f64 {
         f64::from(param(anim)) / 16.0
-    }
-
-    /// Static rotation about the shape's own centre, for a polyline's segments (§6,
-    /// `chart`). Param is the angle in **milliradians**, 0…6283.
-    ///
-    /// Distinct from [`SPIN`], which is a function of the clock: this one holds still.
-    pub const ROTATE: u32 = 9;
-
-    /// Turns the gradient vertical — `fill` at the top edge, `grad_to` at the bottom.
-    ///
-    /// A **flag**, not a kind: it is orthogonal to whether the shape animates, so it
-    /// takes the top bit of the kind byte and leaves 0…127 for kinds. §6's `chart` needs
-    /// a fill that fades downward from its line, and the struct has no spare field.
-    pub const VERTICAL: u32 = 0x80;
-
-    /// Packs [`ROTATE`] with a fixed angle in radians.
-    #[inline]
-    pub fn rotate(radians: f64) -> u32 {
-        let wrapped = radians.rem_euclid(std::f64::consts::TAU);
-        let milli = (wrapped * 1000.0).round() as u32 & 0x00ff_ffff;
-        ROTATE | (milli << 8)
     }
 
     /// §7.2's eased selection band: the shape is emitted at its **target** and displaced
@@ -147,45 +110,10 @@ pub mod shape_anim {
         f64::from((anim >> 8) & 0xffff) - 32768.0
     }
 
-    /// Diagnostic span bar: `alpha ×= 0.55 + 0.35·sin(t / 420 ms)` (§6, `diag`).
-    ///
-    /// Not [`PULSE`]: a caret is `0.3 + 0.65·|sin(t / 620)|` — different period,
-    /// different depth, and no absolute value, so this one never reaches zero. A span
-    /// that blinked out would stop pointing at the error.
-    pub const SPAN: u32 = 8;
-
-    /// Rotating arc: the shape draws as a **ring segment** rather than a rounded box,
-    /// turning once per 620 ms (§6, `steps`).
-    ///
-    /// The ring radius comes from the shape's own box and `stroke_w` is its thickness,
-    /// so an arc needs no field the struct does not already have. The 1.45π sweep is
-    /// the spec's single value and lives in the shader.
-    pub const ARC: u32 = 7;
-
-    /// Packs [`ORBIT`] with the dot's index and its orbit radius in device pixels.
-    ///
-    /// 4 bits of index and 20 of radius: four dots, and a million pixels of orbit is
-    /// more than any display will ask for.
-    #[inline]
-    pub fn orbit(index: u8, radius_px: f64) -> u32 {
-        let radius = (radius_px.max(0.0).round() as u32) & 0x000f_ffff;
-        ORBIT | ((u32::from(index) & 0xf) << 8) | (radius << 12)
-    }
-
     /// Packs [`BRAILLE`] with the dot's index in the ring order.
     #[inline]
     pub const fn braille(index: u8) -> u32 {
         BRAILLE | ((index as u32 & 0xff) << 8)
-    }
-
-    /// Packs [`INDETERMINATE`] with its travel distance in device pixels.
-    ///
-    /// The distance is rounded to whole pixels: 24 bits is 16 million of them, and a
-    /// traverse has no use for sub-pixel travel.
-    #[inline]
-    pub fn indeterminate(travel_px: f64) -> u32 {
-        let travel = (travel_px.max(0.0).round() as u32) & 0x00ff_ffff;
-        INDETERMINATE | (travel << 8)
     }
 
     /// The 24-bit parameter of an `anim`.
@@ -194,21 +122,12 @@ pub mod shape_anim {
         anim >> 8
     }
 
-    /// The animation kind, with the [`VERTICAL`] flag masked off.
+    /// The animation kind. The top bit of the byte stays masked off: it carried the
+    /// retired `VERTICAL` gradient flag, and holding kinds to 0…127 keeps this in step
+    /// with `shape.metal`'s own `& 0x7fu` for free.
     #[inline]
     pub const fn kind(anim: u32) -> u32 {
         anim & 0x7f
-    }
-
-    /// Whether this shape's gradient runs top-to-bottom rather than left-to-right.
-    #[inline]
-    pub const fn is_vertical(anim: u32) -> bool {
-        anim & VERTICAL != 0
-    }
-
-    #[inline]
-    pub const fn pulse() -> u32 {
-        PULSE
     }
 }
 
@@ -227,7 +146,11 @@ pub mod corners {
 ///
 /// `#[repr(C, align(8))]` is load-bearing: MSL gives a struct containing a `float2` an
 /// 8-byte alignment, and the Rust struct has to match it or the shader strides past the
-/// end of the buffer. The fields come to 48 exactly.
+/// end of the buffer. The fields come to 44 and both languages round that to 48, so the
+/// last four bytes are tail padding. A `u32` appended here would be free of charge on
+/// the Rust side — and that is a trap, not an invitation: see
+/// [`tests::layout_is_what_the_shader_expects`] for which guard catches such a field and
+/// which one no longer does.
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeInstance {
@@ -243,11 +166,6 @@ pub struct ShapeInstance {
     pub fill: u32,
     /// RGBA8, sRGB.
     pub stroke_col: u32,
-    /// Second stop of the gradient. **Zero** means a flat `fill`; the same colour at
-    /// alpha 0 means a fade *to transparent*, which is a different thing.
-    ///
-    /// The axis is horizontal unless [`shape_anim::VERTICAL`] is set.
-    pub grad_to: u32,
     /// Milliseconds since the renderer epoch, for the continuous curves in `anim`.
     pub birth_ms: u32,
     /// Kind in bits 0..8, kind-specific parameter in bits 8..32.
@@ -255,8 +173,9 @@ pub struct ShapeInstance {
     /// Corners drawn square whatever `radius` says, as a bitmask — see [`corners`].
     /// Zero rounds all four, so a caller that wants one radius passes zero.
     ///
-    /// Free: the fields before it came to 44 bytes and `align(8)` was already rounding
-    /// them up to 48, so this lands in padding the buffer was paying for anyway.
+    /// It was free when it landed — the fields before it came to 44 and `align(8)` was
+    /// rounding them to 48 anyway. Retiring `grad_to` moved it down to offset 40 and
+    /// handed the spare four bytes back to the padding.
     pub square_corners: u32,
 }
 
@@ -305,17 +224,27 @@ mod tests {
     /// The MSL struct must match byte for byte or every field after `origin` is read
     /// from the wrong offset — the same failure mode `CellInstance` is pinned against.
     ///
-    /// 48 bytes: 6 f32 + 6 u32, which is now exact rather than padded.
+    /// 48 bytes: 6 f32 + 5 u32 come to 44, and `align(8)` rounds both languages to 48.
     ///
-    /// The offset is pinned as well as the size, and that is the half that matters:
-    /// adding a field to the Rust struct alone keeps the size at 48 and leaves this
-    /// test green while the shader reads a field the buffer never carried.
+    /// The offset is pinned as well as the size, and that is the half that matters — it
+    /// is the half that caught the `grad_to` removal. The size alone would not have:
+    /// dropping a `u32` took the fields from 48 to 44 and the padding put the stride
+    /// straight back to 48, so a size-only test stays green while every field after the
+    /// hole is read from four bytes too far along.
+    ///
+    /// What this test does **not** catch, since `grad_to` left four bytes of tail
+    /// padding: a field *appended* after `square_corners`. Measured — the current field
+    /// list and the same list plus one `u32` both give size 48, align 8 and
+    /// `square_corners` at 40, so every assertion below still passes. The guard there is
+    /// the compiler: `ShapeInstance` derives no `Default`, so a new field is a missing
+    /// field at all 39 struct literals. Which means a field added to `shape.metal` alone
+    /// is caught by nothing at all — that direction has always been on the author.
     #[test]
     fn layout_is_what_the_shader_expects() {
         assert_eq!(size_of::<ShapeInstance>(), 48);
         assert_eq!(align_of::<ShapeInstance>(), 8);
         assert_eq!(size_of::<ShapeInstance>() % 8, 0);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, square_corners), 44);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, square_corners), 40);
     }
 
     /// `float2` aligns to 8 in MSL and to 4 in Rust, so the vector offsets are pinned

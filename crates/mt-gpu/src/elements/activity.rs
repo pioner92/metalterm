@@ -53,7 +53,6 @@ pub fn braille(kit: &mut Kit, cx: f64, cy: f64, color: u32) {
             stroke_w: 0.0,
             fill: color,
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: shape_anim::braille(index as u8),
             square_corners: 0,

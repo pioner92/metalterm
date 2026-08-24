@@ -7,9 +7,8 @@
 use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::Theme;
 
-use crate::motion::{CellMetrics, CursorShape};
 use crate::shape::{ShapeInstance, shape_anim};
-use crate::uitext::{UiGlyphInstance, push_run, push_run_styled, run_width};
+use crate::uitext::{UiGlyphInstance, push_run, run_width};
 
 /// CoreText normalized weight for the blueprint's 500-weight labels and keycaps.
 /// UI never uses 600; the dock prompt is the sole 700-weight exception.
@@ -162,29 +161,6 @@ impl Rect {
     pub fn bottom(&self) -> f64 {
         self.y + self.h
     }
-}
-
-/// What a [`Kit::track`] fill looks like.
-///
-/// A parameter rather than a second primitive: §3.2 defines one track, and §6's
-/// `progress` only adds a gradient and a sweep to its fill. Letting an element reach in
-/// and rewrite the shape afterwards is exactly the hand-rolled variant §8 forbids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackStyle {
-    /// Flat `role @ 0.78`. Secondary bars, meters, `transfer`.
-    Plain,
-    /// §6 `progress`: a left→right gradient `role 0.55 → 0.95`, carrying the specular
-    /// sweep.
-    Progress,
-}
-
-/// Which end of a string is dropped when it will not fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Truncate {
-    /// Drop the front. For paths — the leaf identifies a directory, the root does not.
-    Head,
-    /// Drop the tail. For commands and labels, which read from the start.
-    Tail,
 }
 
 /// How a [`Kit::row_in`] rect is painted.
@@ -355,77 +331,6 @@ impl<'a> Kit<'a> {
         self.theme
     }
 
-    /// How many glyphs the list holds. For tests that need to tell two runs apart.
-    pub fn list_len(&self) -> usize {
-        self.list.glyphs.len()
-    }
-
-    /// A caret, in one of the DECSCUSR shapes — or `hollow`, which is the
-    /// **unfocused-window** shape rather than a fifth mode (§6, `cursor`).
-    ///
-    /// Geometry comes from [`CursorShape::rect`], the same call the live caret makes,
-    /// so the specimen card and the real thing cannot drift apart. Blinking is the
-    /// shader's `PULSE` curve, so a caret costs no upload per frame.
-    /// `thickness_pt` is the caller's, because the handoff gives three different
-    /// answers: the caret spec says `max(1.5, cellWidth · 0.14)`, the live caret uses
-    /// [`CURSOR_THICKNESS_POINTS`] = 2.0, and the elements spec says 2.5 for this
-    /// card. Passing it keeps the specimen honest to its spec without silently
-    /// restyling the caret the user actually types against — that is decision D5, and
-    /// it is not settled.
-    // Eight arguments, deliberately: a caret is a shape, a box, a set of metrics, a
-    // colour, a weight and two flags. Bundling them into a struct would move the same
-    // fields one level down without making a call site any clearer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn caret(
-        &mut self,
-        shape: CursorShape,
-        cell: [f64; 4],
-        metrics: CellMetrics,
-        color: u32,
-        thickness_pt: f64,
-        hollow: bool,
-        blink: bool,
-    ) {
-        let thickness = (thickness_pt * self.m.scale).round().max(1.0);
-        let anim = if blink {
-            shape_anim::PULSE
-        } else {
-            shape_anim::NONE
-        };
-
-        if hollow {
-            // §6: a 1.25 pt outline against the bar's 2.5 — half the weight.
-            let stroke = (thickness * 0.5).max(1.0);
-            self.list.shapes.push(ShapeInstance {
-                origin: [cell[0] as f32, cell[1] as f32],
-                size: [cell[2] as f32, cell[3] as f32],
-                radius: 0.0,
-                stroke_w: stroke as f32,
-                fill: 0,
-                stroke_col: color,
-                grad_to: 0,
-                birth_ms: 0,
-                anim,
-                square_corners: 0,
-            });
-            return;
-        }
-
-        let (offset, size) = shape.rect(metrics, thickness);
-        self.list.shapes.push(ShapeInstance {
-            origin: [(cell[0] + offset[0]) as f32, (cell[1] + offset[1]) as f32],
-            size: [size[0] as f32, size[1] as f32],
-            radius: 0.0,
-            stroke_w: 0.0,
-            fill: color,
-            stroke_col: 0,
-            grad_to: 0,
-            birth_ms: 0,
-            anim,
-            square_corners: 0,
-        });
-    }
-
     /// A rule snapped to whole device pixels, from one corner to another.
     ///
     /// Snapping is what makes a column of these seamless where a column of `│` glyphs is
@@ -446,7 +351,6 @@ impl<'a> Kit<'a> {
             stroke_w: 0.0,
             fill: color,
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -467,7 +371,6 @@ impl<'a> Kit<'a> {
             stroke_w: stroke_w as f32,
             fill,
             stroke_col: stroke,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -490,7 +393,6 @@ impl<'a> Kit<'a> {
             stroke_w: 0.0,
             fill: color,
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: shape_anim::soft_shadow(blur_px),
             square_corners: 0,
@@ -598,47 +500,10 @@ impl<'a> Kit<'a> {
             stroke_w: (weight_pt * self.m.scale).max(1.0) as f32,
             fill: 0,
             stroke_col: color,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
         });
-    }
-
-    /// A title **cut into** a border line: the stroke behind the text is erased, so the
-    /// title sits *in* the line rather than on a bar above it (§6, `panes` and
-    /// `alt-screen`).
-    ///
-    /// Call after [`Self::frame`] — the patch has to land on top of the stroke. Returns
-    /// the width it took, or 0 if it did not fit `budget` and was dropped whole.
-    ///
-    /// Promoted from `panes`; `alt-screen` is the second caller.
-    pub fn inset_title(&mut self, title: &str, x: f64, edge_y: f64, ink: u32, budget: f64) -> f64 {
-        let width = self.body_width(title);
-        if width + self.m.cell_w * 2.0 > budget {
-            return 0.0;
-        }
-        let baseline = self.body_baseline();
-        let m = self.m;
-        // The element's own background, so the stroke disappears under the text.
-        let bg = self.theme.bg;
-        self.list.shapes.push(ShapeInstance {
-            origin: [
-                (x - m.cell_w * 0.5) as f32,
-                (edge_y - m.cell_h * 0.5) as f32,
-            ],
-            size: [(width + m.cell_w) as f32, m.cell_h as f32],
-            radius: 0.0,
-            stroke_w: 0.0,
-            fill: bg,
-            stroke_col: 0,
-            grad_to: 0,
-            birth_ms: 0,
-            anim: 0,
-            square_corners: 0,
-        });
-        self.body(title, [x, edge_y - m.cell_h * 0.5 + baseline], ink);
-        width
     }
 
     /// A grid glyph's ink extent in device pixels: top relative to the baseline
@@ -690,59 +555,6 @@ impl<'a> Kit<'a> {
     #[inline]
     pub fn push_shape(&mut self, shape: ShapeInstance) {
         self.list.shapes.push(shape);
-    }
-
-    /// §3.2. Any determinate bar.
-    ///
-    /// The fill width is a **vertex attribute** — advancing the bar rewrites one float,
-    /// and never re-rasterises text.
-    #[allow(clippy::too_many_arguments)]
-    pub fn track(
-        &mut self,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        progress: f32,
-        role: Role,
-        style: TrackStyle,
-    ) {
-        let radius = (h / 2.0) as f32;
-        self.list.shapes.push(ShapeInstance {
-            origin: [x as f32, y as f32],
-            size: [w as f32, h as f32],
-            radius,
-            stroke_w: 0.0,
-            fill: Role::Fg.at(self.theme, 0.08),
-            stroke_col: 0,
-            grad_to: 0,
-            birth_ms: 0,
-            anim: 0,
-            square_corners: 0,
-        });
-        // `max(h, …)`: at zero the fill is still one round cap, so a bar that has not
-        // started reads as a bar rather than as nothing.
-        let filled = (w * f64::from(progress.clamp(0.0, 1.0))).max(h).min(w);
-        let (fill, grad_to, anim) = match style {
-            TrackStyle::Plain => (role.at(self.theme, 0.78), 0, shape_anim::NONE),
-            TrackStyle::Progress => (
-                role.at(self.theme, 0.55),
-                role.at(self.theme, 0.95),
-                shape_anim::SWEEP,
-            ),
-        };
-        self.list.shapes.push(ShapeInstance {
-            origin: [x as f32, y as f32],
-            size: [filled as f32, h as f32],
-            radius,
-            stroke_w: 0.0,
-            fill,
-            stroke_col: 0,
-            grad_to,
-            birth_ms: 0,
-            anim,
-            square_corners: 0,
-        });
     }
 }
 

@@ -34,7 +34,6 @@ impl<'a> Kit<'a> {
             stroke_w: self.m.hairline as f32,
             fill: role.at(self.theme, 0.13),
             stroke_col: role.at(self.theme, 0.30),
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -54,13 +53,6 @@ impl<'a> Kit<'a> {
             &mut self.list.glyphs,
         );
         width
-    }
-
-    /// What [`Self::pill`] would return, without drawing it — for callers that must
-    /// budget space before committing to a layout.
-    pub fn pill_width(&mut self, label: &str, size: f64) -> f64 {
-        let set = self.faces.get_or_open(self.atlas, size, WEIGHT_SEMIBOLD);
-        run_width(self.atlas, set, label) + PAD_PT * self.m.scale
     }
 
     /// §3.4. Keycap chip. Keys are **always** chips — never inverted text, never a bare
@@ -85,7 +77,6 @@ impl<'a> Kit<'a> {
             stroke_w: self.m.hairline as f32,
             fill: Role::Fg.at(self.theme, 0.07),
             stroke_col: Role::Fg.at(self.theme, 0.18),
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -104,14 +95,6 @@ impl<'a> Kit<'a> {
             &mut self.list.glyphs,
         );
         width + 7.0 * scale
-    }
-
-    /// What [`Self::kbd`] would return, without drawing it — for callers that must know
-    /// whether a binding fits a row before they commit to one.
-    pub fn kbd_advance(&mut self, label: &str) -> f64 {
-        const SIZE_PT: f64 = 9.5;
-        let set = self.faces.get_or_open(self.atlas, SIZE_PT, WEIGHT_SEMIBOLD);
-        run_width(self.atlas, set, label) + 14.0 * self.m.scale + 7.0 * self.m.scale
     }
 
     /// §3.3. List-row background. **Every** selected row in the product is this shape —
@@ -170,7 +153,6 @@ impl<'a> Kit<'a> {
             stroke_w: stroke_w as f32,
             fill,
             stroke_col,
-            grad_to: 0,
             birth_ms: match style {
                 RowStyle::Band { birth_ms, .. } => birth_ms,
                 _ => 0,
@@ -196,7 +178,6 @@ impl<'a> Kit<'a> {
             stroke_w: 0.0,
             fill: Role::Fg.at(self.theme, 0.05),
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -214,22 +195,6 @@ impl<'a> Kit<'a> {
             text,
             [pen[0] as f32, pen[1] as f32],
             color,
-            &mut self.list.glyphs,
-        ))
-    }
-
-    /// Element body text in one of the family's cuts — bold, italic, or both.
-    ///
-    /// The cut changes the picture, not the pen, so a styled run occupies exactly the
-    /// columns an unstyled one would.
-    pub fn body_styled(&mut self, text: &str, pen: [f64; 2], color: u32, style: Style) -> f64 {
-        f64::from(push_run_styled(
-            self.atlas,
-            0,
-            text,
-            [pen[0] as f32, pen[1] as f32],
-            color,
-            style,
             &mut self.list.glyphs,
         ))
     }
@@ -318,59 +283,6 @@ impl<'a> Kit<'a> {
     /// Width of `text` in the body face, device px.
     pub fn body_width(&self, text: &str) -> f64 {
         run_width(self.atlas, 0, text)
-    }
-
-    /// Body text clipped to `budget`, dropping the end [`Truncate`] names and marking
-    /// the cut with an ellipsis. Returns the width drawn.
-    ///
-    /// Exists once, because overprinting is the failure mode every element shares: the
-    /// design language drops content rather than drawing through it (§6, `alt-screen`).
-    /// The count of characters that fit is arithmetic, not a search — the face is
-    /// monospaced.
-    pub fn body_truncated(
-        &mut self,
-        text: &str,
-        pen: [f64; 2],
-        color: u32,
-        budget: f64,
-        end: Truncate,
-    ) -> f64 {
-        if budget <= 0.0 {
-            return 0.0;
-        }
-        if self.body_width(text) <= budget {
-            return self.body(text, pen, color);
-        }
-        const ELLIPSIS: &str = "\u{2026}";
-        let mark = self.body_width(ELLIPSIS);
-        let room = budget - mark;
-        if room <= 0.0 {
-            return 0.0;
-        }
-        let fits = (room / self.m.cell_w).floor().max(0.0) as usize;
-        let total = text.chars().count();
-
-        match end {
-            Truncate::Head => {
-                let skip = total.saturating_sub(fits);
-                let byte = text
-                    .char_indices()
-                    .nth(skip)
-                    .map_or(text.len(), |(offset, _)| offset);
-                let mut drawn = self.body(ELLIPSIS, pen, color);
-                drawn += self.body(&text[byte..], [pen[0] + drawn, pen[1]], color);
-                drawn
-            }
-            Truncate::Tail => {
-                let byte = text
-                    .char_indices()
-                    .nth(fits)
-                    .map_or(text.len(), |(offset, _)| offset);
-                let mut drawn = self.body(&text[..byte], pen, color);
-                drawn += self.body(ELLIPSIS, [pen[0] + drawn, pen[1]], color);
-                drawn
-            }
-        }
     }
 
     /// Body text with its matched cells recoloured, clipped to `budget`.
@@ -563,7 +475,6 @@ impl<'a> Kit<'a> {
                 stroke_w: 0.0,
                 fill: role.at(self.theme, base as f32),
                 stroke_col: 0,
-                grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,
@@ -580,7 +491,6 @@ impl<'a> Kit<'a> {
                 stroke_w: 0.0,
                 fill: role.at(self.theme, alpha),
                 stroke_col: 0,
-                grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,

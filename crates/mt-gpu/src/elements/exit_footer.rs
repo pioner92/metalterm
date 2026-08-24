@@ -86,7 +86,6 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &ExitFooter) {
         stroke_w: 0.0,
         fill: crate::elements::kit::rule(kit.theme(), 1.0),
         stroke_col: 0,
-        grad_to: 0,
         birth_ms: 0,
         anim: 0,
         square_corners: 0,

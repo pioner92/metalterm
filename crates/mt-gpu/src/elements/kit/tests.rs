@@ -162,7 +162,6 @@ fn a_pill_is_the_geometry_the_spec_states() {
     assert_eq!(p.fill, Role::Dim.at(&theme, 0.13));
     assert_eq!(p.stroke_col, Role::Dim.at(&theme, 0.30));
     assert_eq!(p.stroke_w, (0.75 * SCALE) as f32);
-    assert_eq!(p.grad_to, 0, "a pill is flat");
     assert_eq!(list.glyphs.len(), 6, "one instance per inked glyph");
 }
 
@@ -283,31 +282,6 @@ fn a_row_is_inset_to_the_element_gutter() {
         (element_width - 2.0 * m.pad + 16.0 * SCALE) as f32
     );
     assert_eq!(r.radius, m.row_radius as f32);
-}
-
-/// §3.2. The fill is a vertex attribute — the bar advances by changing one float,
-/// never by re-rasterising text.
-#[test]
-fn a_track_clamps_its_fill_and_never_disappears() {
-    let (mut atlas, mut faces, mut list) = fixture();
-    let theme = default_theme();
-    let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
-    let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-
-    let h = 8.0 * SCALE;
-    kit.track(20.0, 40.0, 400.0, h, 0.0, Role::Accent, TrackStyle::Plain);
-    let (groove, fill) = (list.shapes[0], list.shapes[1]);
-    assert_eq!(groove.fill, Role::Fg.at(&theme, 0.08));
-    assert_eq!(groove.radius, (h / 2.0) as f32);
-    assert_eq!(
-        fill.size[0], h as f32,
-        "at 0 the fill is still one cap wide, so the bar never vanishes"
-    );
-
-    list.clear();
-    let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-    kit.track(20.0, 40.0, 400.0, h, 1.5, Role::Accent, TrackStyle::Plain);
-    assert_eq!(list.shapes[1].size[0], 400.0, "progress clamps at 1");
 }
 
 /// The kit must not allocate on a rebuild: an element redrawing every frame that
