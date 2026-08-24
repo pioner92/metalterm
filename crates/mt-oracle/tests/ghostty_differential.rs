@@ -1,0 +1,423 @@
+#![cfg(feature = "ghostty")]
+
+#[path = "engines/ghostty_snapshot.rs"]
+mod ghostty_snapshot;
+
+use std::cell::RefCell;
+
+use ghostty_snapshot::GhosttySnapshotReader;
+use mt_core::{GridSource, Term};
+use mt_oracle::{
+    ComparisonPhase, DivergenceRegistry, EngineSpec, HostEvent, InputLayout, Observation,
+    ObservedMismatch, RegistryAudit, ResetKind, Scenario, ScenarioEngine, ScenarioFixture,
+    ScenarioRunner, ScreenKind, is_local_minimum, minimize_scenario,
+};
+use serde::Serialize;
+use serde_json::Value;
+
+const REGISTRY_JSON: &str = include_str!("corpus/divergences/registry.json");
+const B2_JSON: &str = include_str!("corpus/divergences/d-combine-cap.json");
+const B3_JSON: &str = include_str!("corpus/divergences/b3-deferred-wrap-el.json");
+const ZWJ_JSON: &str = include_str!("corpus/divergences/d-grapheme-zwj.json");
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct DifferentialSnapshot {
+    viewport: Vec<DifferentialRow>,
+    cursor: DifferentialCursor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct DifferentialRow {
+    cells: Vec<DifferentialCell>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct DifferentialCell {
+    grapheme: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct DifferentialCursor {
+    row: u32,
+    column: u32,
+}
+
+struct MtEngine {
+    terminal: Term,
+    columns: u16,
+    rows: u16,
+}
+
+impl MtEngine {
+    fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            terminal: Term::new(columns, rows),
+            columns,
+            rows,
+        }
+    }
+}
+
+impl ScenarioEngine for MtEngine {
+    type Snapshot = DifferentialSnapshot;
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.terminal.advance(bytes, 0);
+        Ok(())
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        self.terminal.resize(cols, rows);
+        self.columns = cols;
+        self.rows = rows;
+        Ok(())
+    }
+
+    fn reset(&mut self, kind: ResetKind) -> Result<(), String> {
+        self.terminal.advance(
+            match kind {
+                ResetKind::Soft => b"\x1b[!p",
+                ResetKind::Full => b"\x1bc",
+            },
+            0,
+        );
+        Ok(())
+    }
+
+    fn host_event(&mut self, event: &HostEvent) -> Result<(), String> {
+        Err(format!(
+            "mt-core fixture adapter does not support host event {}",
+            event.name()
+        ))
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, String> {
+        let viewport = (0..self.rows)
+            .map(|row| DifferentialRow {
+                cells: (0..self.columns)
+                    .map(|column| {
+                        let grapheme = self
+                            .terminal
+                            .cell(column, row)
+                            .map(|cell| {
+                                let cluster = GridSource::cluster(&self.terminal, cell.cluster);
+                                if !cluster.is_empty() {
+                                    cluster.iter().collect()
+                                } else if cell.ch == '\0' || cell.is_wide_trail() {
+                                    String::new()
+                                } else {
+                                    let mut text = String::from(cell.ch);
+                                    text.extend(
+                                        cell.marks.into_iter().filter(|mark| *mark != '\0'),
+                                    );
+                                    text
+                                }
+                            })
+                            .unwrap_or_default();
+                        DifferentialCell { grapheme }
+                    })
+                    .collect(),
+            })
+            .collect();
+        let (column, row) = self.terminal.cursor();
+        Ok(DifferentialSnapshot {
+            viewport,
+            cursor: DifferentialCursor {
+                row: u32::from(row),
+                column: u32::from(column),
+            },
+        })
+    }
+}
+
+struct GhosttyEngine {
+    reader: GhosttySnapshotReader,
+}
+
+impl GhosttyEngine {
+    fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            reader: GhosttySnapshotReader::constructor_default(columns, rows, 1 << 20)
+                .expect("construct pinned Ghostty reader"),
+        }
+    }
+}
+
+impl ScenarioEngine for GhosttyEngine {
+    type Snapshot = DifferentialSnapshot;
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.reader.write(bytes);
+        Ok(())
+    }
+
+    fn resize(&mut self, _cols: u16, _rows: u16) -> Result<(), String> {
+        Err(
+            "the S003 corpus contains no resize until the public Ghostty adapter exposes it"
+                .to_string(),
+        )
+    }
+
+    fn reset(&mut self, kind: ResetKind) -> Result<(), String> {
+        self.reader.write(match kind {
+            ResetKind::Soft => b"\x1b[!p",
+            ResetKind::Full => b"\x1bc",
+        });
+        Ok(())
+    }
+
+    fn host_event(&mut self, event: &HostEvent) -> Result<(), String> {
+        Err(format!(
+            "Ghostty fixture adapter does not support host event {}",
+            event.name()
+        ))
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, String> {
+        let snapshot = self.reader.snapshot_now();
+        let buffer = match snapshot.screens.active {
+            Observation::Observed(ScreenKind::Primary) => snapshot.screens.primary,
+            Observation::Observed(ScreenKind::Alternate) => snapshot.screens.alternate,
+            other => {
+                return Err(format!(
+                    "Ghostty active screen is not observable: {other:?}"
+                ));
+            }
+        };
+        let rows = observed(buffer.viewport, "Ghostty active viewport")?;
+        let viewport = rows
+            .into_iter()
+            .map(|row| {
+                observed(row.cells, "Ghostty row cells").and_then(|cells| {
+                    cells
+                        .into_iter()
+                        .map(|cell| {
+                            observed(cell.grapheme, "Ghostty cell grapheme")
+                                .map(|grapheme| DifferentialCell { grapheme })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|cells| DifferentialRow { cells })
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let position = observed(snapshot.cursor.position, "Ghostty cursor position")?;
+        Ok(DifferentialSnapshot {
+            viewport,
+            cursor: DifferentialCursor {
+                row: position.row,
+                column: position.column,
+            },
+        })
+    }
+}
+
+fn observed<T: std::fmt::Debug>(observation: Observation<T>, label: &str) -> Result<T, String> {
+    match observation {
+        Observation::Observed(value) => Ok(value),
+        other => Err(format!("{label} is not observed: {other:?}")),
+    }
+}
+
+fn engines(columns: u16, rows: u16) -> Vec<EngineSpec<'static, DifferentialSnapshot>> {
+    vec![
+        EngineSpec::new("mt-core", move || MtEngine::new(columns, rows)),
+        EngineSpec::new("libghostty-vt", move || GhosttyEngine::new(columns, rows)),
+    ]
+}
+
+fn json_differences(left: &DifferentialSnapshot, right: &DifferentialSnapshot) -> Vec<JsonDiff> {
+    let left = serde_json::to_value(left).expect("serialize mt snapshot");
+    let right = serde_json::to_value(right).expect("serialize Ghostty snapshot");
+    let mut differences = Vec::new();
+    walk_json("$", &left, &right, &mut differences);
+    differences
+}
+
+#[derive(Debug)]
+struct JsonDiff {
+    path: String,
+    left: Value,
+    right: Value,
+}
+
+fn walk_json(path: &str, left: &Value, right: &Value, differences: &mut Vec<JsonDiff>) {
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) => {
+            let keys = left
+                .keys()
+                .chain(right.keys())
+                .collect::<std::collections::BTreeSet<_>>();
+            for key in keys {
+                let child = format!("{path}.{key}");
+                match (left.get(key), right.get(key)) {
+                    (Some(left), Some(right)) => walk_json(&child, left, right, differences),
+                    _ => differences.push(JsonDiff {
+                        path: child,
+                        left: left.get(key).cloned().unwrap_or(Value::Null),
+                        right: right.get(key).cloned().unwrap_or(Value::Null),
+                    }),
+                }
+            }
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            for (index, (left, right)) in left.iter().zip(right).enumerate() {
+                walk_json(&format!("{path}[{index}]"), left, right, differences);
+            }
+            if left.len() != right.len() {
+                differences.push(JsonDiff {
+                    path: format!("{path}.length"),
+                    left: Value::from(left.len()),
+                    right: Value::from(right.len()),
+                });
+            }
+        }
+        _ if left != right => differences.push(JsonDiff {
+            path: path.to_string(),
+            left: left.clone(),
+            right: right.clone(),
+        }),
+        _ => {}
+    }
+}
+
+fn fixture(input: &str) -> ScenarioFixture {
+    ScenarioFixture::from_json(input).expect("valid S003 fixture")
+}
+
+fn exact_compare(
+    _phase: &ComparisonPhase,
+    left: &DifferentialSnapshot,
+    right: &DifferentialSnapshot,
+) -> Result<(), String> {
+    let differences = json_differences(left, right);
+    if differences.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "unexpected differential mismatches: {differences:#?}"
+        ))
+    }
+}
+
+fn run_accepted(scenario: &Scenario, fixture: &ScenarioFixture, checkpoint: &str) -> bool {
+    let registry = DivergenceRegistry::from_json(REGISTRY_JSON).unwrap();
+    let audit = RefCell::new(RegistryAudit::for_scenario(&registry, scenario.name()));
+    let run = ScenarioRunner::new([0x5eed]).run(
+        scenario,
+        &engines(fixture.columns, fixture.rows),
+        |phase, left, right| {
+            let differences = json_differences(left, right);
+            match phase {
+                ComparisonPhase::LayoutInvariance { .. } => {
+                    if differences.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(format!("layout changed snapshot: {differences:#?}"))
+                    }
+                }
+                ComparisonPhase::CrossEngine {
+                    baseline_engine,
+                    candidate_engine,
+                    layout: InputLayout::Whole,
+                } => {
+                    for difference in differences {
+                        audit
+                            .borrow_mut()
+                            .observe(&ObservedMismatch {
+                                scenario: scenario.name().to_string(),
+                                checkpoint: checkpoint.to_string(),
+                                left_engine: baseline_engine.clone(),
+                                right_engine: candidate_engine.clone(),
+                                snapshot_path: difference.path,
+                                left: difference.left,
+                                right: difference.right,
+                            })
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                }
+                ComparisonPhase::CrossEngine { layout, .. } => Err(format!(
+                    "cross-engine comparison used unexpected layout {layout}"
+                )),
+            }
+        },
+    );
+    run.is_ok() && audit.into_inner().finish().is_ok()
+}
+
+#[test]
+fn s002_runs_real_mt_core_and_s001_ghostty_with_a_fail_closed_allowlist() {
+    let b2 = fixture(B2_JSON);
+    let scenario = b2.scenario().unwrap();
+    assert!(run_accepted(&scenario, &b2, "after-fourth-mark"));
+
+    let minimized = minimize_scenario(&scenario, |candidate| {
+        run_accepted(candidate, &b2, "after-fourth-mark")
+    })
+    .expect("B2 mismatch reproduces");
+    assert_eq!(
+        minimized.actions(),
+        scenario.actions(),
+        "checked-in B2 corpus must already be event-local-minimal"
+    );
+    assert!(is_local_minimum(&minimized, |candidate| {
+        run_accepted(candidate, &b2, "after-fourth-mark")
+    }));
+}
+
+#[test]
+fn accepted_b3_mismatch_is_exact_and_event_local_minimal() {
+    let b3 = fixture(B3_JSON);
+    let scenario = b3.scenario().unwrap();
+    assert!(run_accepted(&scenario, &b3, "after-el"));
+    let minimized = minimize_scenario(&scenario, |candidate| {
+        run_accepted(candidate, &b3, "after-el")
+    })
+    .expect("B3 mismatch reproduces");
+    assert_eq!(minimized.actions(), scenario.actions());
+    assert!(is_local_minimum(&minimized, |candidate| {
+        run_accepted(candidate, &b3, "after-el")
+    }));
+}
+
+#[test]
+fn rio_uax29_zwj_decision_is_a_protected_invariant() {
+    let registry = DivergenceRegistry::from_json(REGISTRY_JSON).unwrap();
+    let case = fixture(ZWJ_JSON);
+    let scenario = case.scenario().unwrap();
+    let report = ScenarioRunner::new([0x5eed])
+        .run(&scenario, &engines(case.columns, case.rows), exact_compare)
+        .unwrap_or_else(|error| panic!("D-GRAPHEME: {error}"));
+    let invariant = registry.invariant("D-GRAPHEME").expect("seeded invariant");
+    for run in report.runs() {
+        let checkpoint = &run.checkpoints()[0];
+        assert_eq!(checkpoint.label(), invariant.checkpoint);
+        let value = value_at_path(checkpoint.snapshot(), &invariant.snapshot_path)
+            .unwrap_or_else(|| panic!("D-GRAPHEME missing {}", invariant.snapshot_path));
+        assert_eq!(
+            &value,
+            &invariant.expected_value,
+            "D-GRAPHEME on {}",
+            run.engine()
+        );
+    }
+}
+
+fn value_at_path(snapshot: &DifferentialSnapshot, path: &str) -> Option<Value> {
+    let value = serde_json::to_value(snapshot).ok()?;
+    let mut current = &value;
+    for segment in path.strip_prefix("$.")?.split('.') {
+        let (key, index) = match segment.split_once('[') {
+            Some((key, tail)) => {
+                let index = tail.strip_suffix(']')?.parse::<usize>().ok()?;
+                (key, Some(index))
+            }
+            None => (segment, None),
+        };
+        current = current.get(key)?;
+        if let Some(index) = index {
+            current = current.get(index)?;
+        }
+    }
+    Some(current.clone())
+}

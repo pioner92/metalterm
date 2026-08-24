@@ -27,8 +27,12 @@
 //! integrations remain in `tests/`: they are exercised by comparisons and never linked by
 //! the product.
 
+mod divergence;
+mod minimizer;
 mod scenario;
 mod snapshot;
 
+pub use divergence::*;
+pub use minimizer::*;
 pub use scenario::*;
 pub use snapshot::*;

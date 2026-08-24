@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "divergence_id": "B3",
+  "session": "S003",
+  "name": "b3-deferred-wrap-el",
+  "profile": "explicit",
+  "columns": 20,
+  "rows": 6,
+  "actions": [
+    { "type": "bytes", "hex": "d0b0d0b1d0b2d0b3d0b4" },
+    { "type": "bytes", "hex": "d0b0d0b1d0b2d0b3d0b4" },
+    { "type": "bytes", "hex": "d0b0d0b1d0b2d0b3d0b4" },
+    { "type": "bytes", "hex": "d0b0d0b1d0b2d0b3d0b4" },
+    { "type": "bytes", "hex": "1b5b4b" },
+    { "type": "checkpoint", "label": "after-el" }
+  ]
+}

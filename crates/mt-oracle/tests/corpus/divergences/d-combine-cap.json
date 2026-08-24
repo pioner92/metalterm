@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "divergence_id": "D-COMBINE-CAP",
+  "session": "S003",
+  "name": "b2-combining-storage-cap",
+  "profile": "explicit",
+  "columns": 20,
+  "rows": 6,
+  "actions": [
+    { "type": "bytes", "hex": "65" },
+    { "type": "bytes", "hex": "cc80" },
+    { "type": "bytes", "hex": "cc81" },
+    { "type": "bytes", "hex": "cc82" },
+    { "type": "bytes", "hex": "cc83" },
+    { "type": "checkpoint", "label": "after-fourth-mark" }
+  ]
+}
