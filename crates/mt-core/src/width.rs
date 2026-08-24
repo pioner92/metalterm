@@ -278,6 +278,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "width/unicode_tables_tests.rs"]
+mod unicode_tables_tests;
+
+#[cfg(test)]
 mod cluster_tests {
     use super::*;
 
