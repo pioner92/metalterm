@@ -29,6 +29,7 @@
 
 mod divergence;
 mod minimizer;
+pub mod mode_inventory;
 mod scenario;
 mod snapshot;
 
