@@ -21,8 +21,8 @@ struct UiGlyphInstance {
     float2 origin;   // device px: pen, x at the left edge, y on the baseline
     uint   glyph;    // bits 0..24 table index, 24..32 atlas slice
     uint   color;    // RGBA8 sRGB
-    uint   birthMs;  // when this instance was made, for the echo
-    uint   anim;     // 0 for ordinary text; 1 is the dock's keypress echo
+    uint   birthMs;  // when this instance was made, for timed motion
+    uint   anim;     // packed animation kind and optional status payload
 };
 
 struct UiTextUniforms {
@@ -37,6 +37,9 @@ struct UiTextUniforms {
     float  cellW;
     /// Its row height, for the vertical variants — see `UiTextUniforms::row_h`.
     float  rowH;
+    float2 statusBand;
+    float  statusRowH;
+    float  statusCellW;
 };
 
 /// `Keypress (Echo)`: a warm duplicate of the glyph that just landed
@@ -48,6 +51,16 @@ struct UiTextUniforms {
 constant uint UI_ANIM_ECHO     = 1u;
 /// The Keypress variant's other nine, with the variant in `anim`'s upper bits.
 constant uint UI_ANIM_KEYPRESS = 2u;
+constant uint UI_ANIM_STATUS   = 3u;
+
+constant uint STATUS_STAY  = 0u;
+constant uint STATUS_ENTER = 1u;
+constant uint STATUS_EXIT  = 2u;
+
+constant uint STATUS_REFLOW   = 0u;
+constant uint STATUS_SLIDE    = 1u;
+constant uint STATUS_ODOMETER = 2u;
+constant uint STATUS_DROP     = 3u;
 
 struct UiTextOut {
     float4 position [[position]];
@@ -58,6 +71,7 @@ struct UiTextOut {
     /// the colour page's coordinates, which is not a silhouette but noise.
     float  colour;
     float4 color;
+    float2 clipY [[flat]];
 };
 
 // 2.4 is the sRGB exponent, and it has to be the same one `cell.metal` uses: UI text
@@ -82,7 +96,20 @@ static inline UiTextOut offscreen() {
     out.uv = float2(0.0);
     out.colour = 0.0;
     out.color = float4(0.0);
+    out.clipY = float2(0.0);
     return out;
+}
+
+static inline float easeOutCubic(float p) {
+    const float q = 1.0 - p;
+    return 1.0 - q * q * q;
+}
+
+static inline float easeOutBack(float p) {
+    const float c1 = 1.70158;
+    const float c3 = c1 + 1.0;
+    const float q = p - 1.0;
+    return 1.0 + c3 * q * q * q + c1 * q * q;
 }
 
 vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_id]],
@@ -103,8 +130,10 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
     float2 p = g.origin + e.offset + corner * e.size;
     float alpha = 1.0;
     float warm = 0.0;
+    float2 clipY = float2(0.0, U.viewport.y);
+    const uint animKind = g.anim & 0xFu;
 
-    if (g.anim == UI_ANIM_KEYPRESS) {
+    if (animKind == UI_ANIM_KEYPRESS) {
         const float s = max(U.durationScale, 0.0);
         const float age = float(U.timeMs - g.birthMs) / 1000.0;
         if (s > 0.0) {
@@ -116,7 +145,7 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
             alpha = k.alpha;
             warm = k.warm;
         }
-    } else if (g.anim == UI_ANIM_ECHO) {
+    } else if (animKind == UI_ANIM_ECHO) {
         // Echo is a Keypress variant too: it must obey the selected chip, the shared
         // Duration and Reduce Motion. The real glyph is already underneath, so at zero
         // duration the correct static result is simply no duplicate.
@@ -134,6 +163,63 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
         const float2 centre = g.origin + e.offset + e.size * 0.5;
         p = centre + (p - centre) * scale;
         alpha = KP_ECHO_ALPHA * (1.0 - e1);
+    } else if (animKind == UI_ANIM_STATUS) {
+        const uint phase = (g.anim >> 4u) & 0x3u;
+        const uint mode = (g.anim >> 6u) & 0x3u;
+        if (U.durationScale <= 0.0) {
+            if (phase == STATUS_EXIT) {
+                return offscreen();
+            }
+        } else {
+            const int deltaFixed = int(g.anim) >> 8;
+            const float deltaX = float(deltaFixed) / 16.0;
+            const float baseMs = mode == STATUS_SLIDE    ? 320.0
+                               : mode == STATUS_DROP     ? 360.0
+                               :                           380.0;
+            const float ageMs = float(U.timeMs - g.birthMs);
+            const float progress = ageMs / (baseMs * U.durationScale);
+            if (progress >= 1.0) {
+                if (phase == STATUS_EXIT) {
+                    return offscreen();
+                }
+            } else {
+                const float all = clamp(progress, 0.0, 1.0);
+                const float leaving = easeOutCubic(clamp(all / 0.52, 0.0, 1.0));
+                const float arriving = easeOutBack(clamp((all - 0.28) / 0.72, 0.0, 1.0));
+
+                if (mode == STATUS_REFLOW && phase == STATUS_STAY) {
+                    p.x += deltaX * (1.0 - easeOutBack(all));
+                } else if (mode == STATUS_SLIDE) {
+                    clipY = U.statusBand;
+                    if (phase == STATUS_EXIT) {
+                        p.x -= leaving * U.statusCellW;
+                        alpha = 1.0 - leaving;
+                    } else if (phase == STATUS_ENTER) {
+                        p.x += (1.0 - arriving) * U.statusCellW;
+                        alpha = clamp((all - 0.18) / 0.52, 0.0, 1.0);
+                    }
+                } else if (mode == STATUS_ODOMETER) {
+                    // The roll stays opaque; the tight per-glyph row clip prevents the old
+                    // and new digits from leaking into adjacent chrome.
+                    clipY = float2(g.origin.y - U.statusRowH * 0.82,
+                                   g.origin.y + U.statusRowH * 0.20);
+                    if (phase == STATUS_EXIT) {
+                        p.y -= leaving * U.statusRowH;
+                    } else if (phase == STATUS_ENTER) {
+                        p.y += (1.0 - arriving) * U.statusRowH;
+                    }
+                } else if (mode == STATUS_DROP) {
+                    clipY = U.statusBand;
+                    if (phase == STATUS_EXIT) {
+                        p.y += leaving * leaving * U.statusRowH * 1.08;
+                        alpha = 1.0 - leaving * leaving;
+                    } else if (phase == STATUS_ENTER) {
+                        p.y -= (1.0 - arriving) * U.statusRowH * 0.92;
+                        alpha = clamp((all - 0.18) / 0.42, 0.0, 1.0);
+                    }
+                }
+            }
+        }
     }
 
     UiTextOut out;
@@ -148,6 +234,7 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
     }
     out.color.a *= alpha;
     out.colour = (g.glyph & 0x01000000u) ? 1.0 : 0.0;
+    out.clipY = clipY;
     return out;
 }
 
@@ -156,6 +243,9 @@ fragment float4 ui_text_fragment(UiTextOut in                [[stage_in]],
                                  texture2d<float> atlas      [[texture(0)]],
                                  texture2d<float> colour     [[texture(1)]])
 {
+    if (in.position.y < in.clipY.x || in.position.y >= in.clipY.y) {
+        return float4(0.0);
+    }
     constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
     // R9k, and the same branch the cell pass takes: no gamma boost, because a colour
     // glyph carries finished pixels rather than coverage to correct.

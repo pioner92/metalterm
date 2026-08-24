@@ -1096,6 +1096,9 @@ struct MotionVariants {
     new_line: variants::NewLine,
     commit: variants::Commit,
     keypress: variants::Keypress,
+    status_path: variants::StatusPath,
+    status_counters: variants::StatusCounters,
+    status_reflow: bool,
     cursor: variants::CursorMotion,
     decay: variants::Decay,
     /// §0.1's `s`. 1.0 at the shipped 260 ms; 0.0 means every row is `off`.
@@ -1109,11 +1112,25 @@ impl Default for MotionVariants {
             new_line: variants::NewLine::default(),
             commit: variants::Commit::default(),
             keypress: variants::Keypress::default(),
+            status_path: variants::StatusPath::default(),
+            status_counters: variants::StatusCounters::default(),
+            status_reflow: true,
             cursor: variants::CursorMotion::default(),
             decay: variants::Decay::default(),
             scale: 1.0,
         }
     }
+}
+
+fn status_animation_duration(motion_enabled: bool, motion: MotionVariants) -> f64 {
+    if !motion_enabled || motion.scale <= 0.0 {
+        return 0.0;
+    }
+    motion
+        .status_path
+        .longest_seconds()
+        .max(motion.status_counters.longest_seconds())
+        * f64::from(motion.scale)
 }
 
 fn keypress_animation_duration(motion_enabled: bool, motion: MotionVariants) -> f64 {

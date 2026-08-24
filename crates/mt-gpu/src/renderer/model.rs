@@ -22,6 +22,13 @@ impl Renderer {
     /// backpressure instead of accumulating an 8 MiB queue.
     pub fn poll_session(&mut self, now: f64) {
         self.clock.tick(now);
+        if self.status_bar_cache.expire_motion(self.clock.time_ms()) {
+            // One final rebuild removes expired exit instances and clears status anim
+            // tags from the shared top draw. A zero-length animation marks the frame
+            // dirty without extending the 400 ms activity window.
+            self.chrome_dirty = true;
+            self.pacer.note_animation(now, 0.0);
+        }
         self.advance_settings_button_hover_fade(now);
         self.poll_settings_file(now);
         // The dock can only hand off the block it owned before this parser pump. Keep
@@ -163,11 +170,13 @@ impl Renderer {
         self.cursor_source_ready |= content_changed || self.dock_is_input();
 
         let mut dock_changed = false;
+        let mut status_changed = false;
         if let Some(session) = &self.session {
             let cwd = session.cwd().unwrap_or("");
             if cwd != self.status_bar_cwd {
                 self.status_bar_cwd = cwd.to_string();
                 self.chrome_dirty = true;
+                status_changed = true;
             }
             if !cwd.is_empty()
                 && let Some(watcher) = &mut self.git_watcher
@@ -321,6 +330,17 @@ impl Renderer {
             if status != self.git_status {
                 self.git_status = status;
                 self.chrome_dirty = true;
+                status_changed = true;
+            }
+        }
+        if status_changed {
+            // The watcher is allowed to update while this pane is not key. Treat the
+            // footer as visible content so it earns one throttled background frame, then
+            // keep key windows ticking only for the selected transition's exact span.
+            self.pacer.note_content_activity(now);
+            let duration = status_animation_duration(self.motion_enabled, self.motion);
+            if duration > 0.0 {
+                self.pacer.note_animation(now, duration);
             }
         }
         // A shell that reports nothing has its input read back off the cells this batch
