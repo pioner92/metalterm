@@ -1076,7 +1076,8 @@ impl Renderer {
     /// renderer's ordinary settle animation.
     #[doc(hidden)]
     pub fn reflow_settling(&self) -> bool {
-        self.settle_start.is_some()
+        self.settle_start
+            .is_some_and(|start| self.clock.now() - start < SETTLE_SECONDS)
     }
 
     pub fn note_keystroke(&mut self, now: f64) {
