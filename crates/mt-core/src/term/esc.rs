@@ -91,13 +91,12 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             // what `reset` is for: a program that died holding the protocol has left
             // every keystroke encoded in a form the shell does not speak.
             t.keyboard = KeyboardProtocol::default();
-            // Back to the *default*, not to false — the same shape `alternate_scroll`
-            // above takes, and rio does exactly this on its own full reset
+            // Back to the active host profile's default, not blindly to either boolean.
+            // This is the same shape rio's full reset takes
             // (`crosswords/mod.rs:3350`, `set(GRAPHEME_CLUSTER, grapheme_clustering_default)`).
-            // A reset that cleared it would leave every program started afterwards
-            // measuring emoji per codepoint. **DECSTR deliberately does not touch it**:
-            // the soft reset's list is DEC's, and rio's soft path leaves it alone too.
-            t.grapheme_clustering = true;
+            // **DECSTR deliberately does not touch it**: pinned Ghostty keeps an explicit
+            // set across DECSTR, while RIS restores the library/application reset target.
+            t.grapheme_clustering = t.grapheme_clustering_default;
             t.reset_tab_stops();
             t.cursor_shape = None;
             t.cursor_blink = None;

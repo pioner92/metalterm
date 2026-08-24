@@ -202,7 +202,7 @@ impl Session {
     /// what happens when that directory has since gone.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
         let pty = Pty::spawn_in(size, theme, cwd)?;
-        let term = Term::with_theme(size.cols, size.rows, theme);
+        let term = product_term(size, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let write_queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -741,7 +741,8 @@ impl Session {
     /// the caller's scroll state, which the model cannot read off its own offset.
     pub fn resize_model(&mut self, size: WinSize, bounded: bool, anchor: ViewAnchor) {
         let window = bounded.then(|| Term::bounded_window(size.rows));
-        self.term.resize_anchored(size.cols, size.rows, window, anchor);
+        self.term
+            .resize_anchored(size.cols, size.rows, window, anchor);
     }
 
     /// Sends the settled grid and pixel geometry to the foreground process.
@@ -1125,6 +1126,15 @@ impl Session {
     pub fn take_dirty_rows_into(&mut self, rows: &mut Vec<u16>) {
         self.term.state.screen.take_dirty_rows_into(rows);
     }
+}
+
+/// The one terminal-construction path used by every shipped `Session::spawn*` entry.
+/// The profile lands before either PTY thread exists, so no reader or user byte can be
+/// parsed under the reusable library constructor's policy.
+fn product_term(size: WinSize, theme: Theme) -> Term {
+    let mut term = Term::with_theme(size.cols, size.rows, theme);
+    term.apply_metalterm_profile();
+    term
 }
 
 impl Drop for Session {

@@ -43,7 +43,8 @@ impl TermState {
             last_printed: None,
             open_cluster: Vec::new(),
             open_cluster_at: None,
-            grapheme_clustering: true,
+            grapheme_clustering: false,
+            grapheme_clustering_default: false,
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
@@ -83,6 +84,14 @@ impl TermState {
 
     pub fn cursor(&self) -> (u16, u16) {
         (self.col, self.row)
+    }
+
+    /// Applies MetalTerm's host profile without feeding a synthetic escape sequence.
+    /// Both stores are O(1), allocate nothing, and preserve explicit program `h`/`l`
+    /// until RIS asks for this profile-owned reset target again.
+    pub(super) fn apply_metalterm_profile(&mut self) {
+        self.grapheme_clustering_default = true;
+        self.grapheme_clustering = true;
     }
 
     /// Recolours every place a default foreground can be parked, not only the active

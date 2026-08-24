@@ -925,6 +925,30 @@ fn session_reports_terminal_modes_without_exposing_the_term() {
 }
 
 #[test]
+fn shipped_session_profile_is_set_before_the_first_pty_byte_is_processed() {
+    let mut session = Session::spawn(size()).expect("could not spawn a session");
+    session.term.advance(b"\x1b[?2027$p", 0);
+    assert_eq!(
+        session.term.state.reply, b"\x1b[?2027;1$y",
+        "Session::spawn -> spawn_with_theme -> spawn_in must apply the product profile \
+         before pump can process the reader queue"
+    );
+}
+
+#[test]
+fn the_shared_session_constructor_keeps_clustering_across_product_ris() {
+    let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+    let mut term = product_term(size(), default_theme());
+    term.advance(b"\x1b[?2027l\x1bc", 0);
+    term.advance(family.as_bytes(), 0);
+    assert_eq!(
+        term.cursor().0,
+        2,
+        "RIS must restore the shipped profile rather than the standalone default"
+    );
+}
+
+#[test]
 fn session_reports_cursor_appearance_and_cwd() {
     let mut session = Session::spawn(size()).expect("could not spawn a session");
     // Untouched by the child, so the user's own setting still stands.

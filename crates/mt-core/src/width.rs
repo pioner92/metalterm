@@ -449,6 +449,7 @@ mod b5_gap_tests {
     /// where the cursor ends up.
     fn columns_consumed(text: &str) -> u16 {
         let mut t = Term::new(80, 4);
+        t.apply_metalterm_profile();
         t.advance(text.as_bytes(), 1000);
         t.cursor().0
     }
@@ -500,6 +501,7 @@ mod b5_gap_tests {
     #[test]
     fn a_flag_is_one_cell_of_two_columns() {
         let mut t = Term::new(80, 4);
+        t.apply_metalterm_profile();
         t.advance("🇺🇸".as_bytes(), 1000);
         assert_eq!(
             t.cursor().0,

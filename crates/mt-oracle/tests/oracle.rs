@@ -174,6 +174,47 @@ fn grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
     }
 }
 
+/// Product-profile counterpart to `grids_match`. Standalone `Term::new` deliberately
+/// remains mode-2027 reset for Ghostty library parity; shipped MetalTerm sessions apply
+/// this explicit profile before their first PTY byte.
+fn product_grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
+    let mut ours_term = Term::new(cols, rows);
+    ours_term.apply_metalterm_profile();
+    ours_term.advance(bytes, 0);
+
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
+    let mut theirs_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs_term, bytes);
+
+    for row in 0..rows {
+        for col in 0..cols {
+            let a = ours(&ours_term, col, row);
+            let b = theirs(&theirs_term, col as usize, i32::from(row));
+            if a != b {
+                return Err(Mismatch {
+                    row,
+                    col,
+                    ours: a,
+                    theirs: b,
+                }
+                .describe());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn plain_text_and_sgr_agree() {
     let cases: &[&[u8]] = &[
@@ -253,30 +294,16 @@ fn three_marks_now_agree_with_both_witnesses() {
     assert_eq!(wez[0][0], want, "wezterm's reader lost a mark");
 }
 
-/// Finding 2: rio defaults `Mode::GRAPHEME_CLUSTER` on (`crosswords/mod.rs:521` in 0.5.24);
-/// mt-core has no clustering, only per-codepoint width (`width.rs`). Ruling: do not disable
-/// rio's clustering to make this agree — two engines segmenting Unicode differently is a
-/// real difference the migration has to account for, so this test characterises it instead.
-///
-/// mt-core treats each emoji as its own wide cell and glues a following ZWJ onto it as a
-/// mark; rio folds the whole 4-emoji/3-ZWJ family sequence into one grapheme cluster at a
-/// single cell. Divergence starts at cell 0 itself, not where the emoji "should" continue:
-/// rio's cell 0 carries the entire cluster's text via `Extras::zerowidth`, ours carries only
-/// the first emoji plus its one attached mark.
-///
-/// Coordinate moved from the review's own proof (row 0 col 2, on the pre-fix base-char-only
-/// comparison) to col 0 here: under `.ch`/`c()` alone, col 0 happened to agree — both engines'
-/// base char there is the same first emoji — so the old comparison's first visible mismatch
-/// was col 2, where our second emoji and rio's blank cell differ by base char alone. Comparing
-/// full text catches the real divergence one cell earlier, at the cluster itself. Not a
-/// regression; a more complete comparison finding an earlier disagreement.
-///
-/// Verdict: design difference — rio clusters graphemes, mt-core does not. Recorded in
-/// `docs/superpowers/plans/oracle-divergences.md`.
+/// Rio defaults its product-like grapheme clustering on. MetalTerm's reusable standalone
+/// constructor deliberately stays reset for Ghostty library parity, while every shipped
+/// session explicitly applies the MetalTerm product profile before processing PTY input.
+/// This fixture therefore compares Rio with that shipped product profile, not with the
+/// standalone constructor policy.
 #[test]
 fn zwj_emoji_sequence_agrees_with_rio() {
     let bytes = "👨\u{200D}👩\u{200D}👧\u{200D}👦".as_bytes(); // family: man, woman, girl, boy
-    grids_match(bytes, 20, 6).expect("mt-core and rio must now fold the family into one cell");
+    product_grids_match(bytes, 20, 6)
+        .expect("MetalTerm's product profile and rio must fold the family into one cell");
 }
 
 /// The written corpus the inversion above needs, and it is written rather than seeded.
@@ -312,7 +339,7 @@ fn the_emoji_families_agree_with_rio_cell_for_cell() {
             "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸",
         ),
     ] {
-        if let Err(diff) = grids_match(text.as_bytes(), 20, 6) {
+        if let Err(diff) = product_grids_match(text.as_bytes(), 20, 6) {
             panic!("{name}: {diff}");
         }
     }
