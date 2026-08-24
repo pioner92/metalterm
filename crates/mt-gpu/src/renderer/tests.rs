@@ -93,6 +93,40 @@ fn the_alternate_screen_masks_the_gutter_without_touching_the_setting() {
 }
 
 #[test]
+fn a_status_path_change_reaches_the_shared_chrome_draw_as_animation() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(10.0);
+    renderer.motion_enabled = true;
+    renderer.motion.status_path = variants::StatusPath::Slide;
+    renderer.motion.scale = 1.0;
+    renderer.status_bar_cwd = "/Users/alex/WebstormProjects/sample-mobile".to_owned();
+    renderer.chrome_dirty = true;
+    renderer.rebuild_overlay_layer(10.0);
+
+    renderer.clock.tick(10.1);
+    renderer.status_bar_cwd.push_str("/ios");
+    renderer.chrome_dirty = true;
+    renderer.rebuild_overlay_layer(10.1);
+
+    assert!(
+        renderer
+            .top
+            .glyphs
+            .iter()
+            .any(|glyph| glyph.anim & 0xf == crate::uitext::ui_anim::STATUS),
+        "the renderer dropped the status transition before uploading chrome"
+    );
+}
+
+#[test]
 fn ime_preedit_is_a_reversible_visual_overlay() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");

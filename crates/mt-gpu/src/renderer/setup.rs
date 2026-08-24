@@ -562,7 +562,7 @@ impl Renderer {
                     &mut self.flags_mask,
                 );
             }
-            // The six variant rows. `chip` is the row's own default when the file holds
+            // The variant rows. `chip` is the row's own default when the file holds
             // a chip this build does not know.
             Field::BlockFold => {
                 self.motion.block_fold = variants::BlockFold::parse(chip(value));
@@ -575,6 +575,24 @@ impl Renderer {
                 }
             }
             Field::Keypress => self.motion.keypress = variants::Keypress::parse(chip(value)),
+            Field::StatusPath => {
+                self.motion.status_path = variants::StatusPath::parse(chip(value));
+                self.status_bar_cache.cancel_motion();
+                self.chrome_dirty = true;
+                self.pacer.note_activity(self.clock.now());
+            }
+            Field::StatusCounters => {
+                self.motion.status_counters = variants::StatusCounters::parse(chip(value));
+                self.status_bar_cache.cancel_motion();
+                self.chrome_dirty = true;
+                self.pacer.note_activity(self.clock.now());
+            }
+            Field::StatusReflow => {
+                self.motion.status_reflow = chip(value) != "off";
+                self.status_bar_cache.cancel_motion();
+                self.chrome_dirty = true;
+                self.pacer.note_activity(self.clock.now());
+            }
             Field::CursorMotion => {
                 self.motion.cursor = variants::CursorMotion::parse(chip(value));
             }
