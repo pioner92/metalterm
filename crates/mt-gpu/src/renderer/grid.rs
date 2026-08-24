@@ -27,7 +27,6 @@ impl Renderer {
             stroke_w: 0.0,
             fill: color,
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,

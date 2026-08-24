@@ -376,7 +376,6 @@ impl FindUi {
             stroke_w: 0.0,
             fill: controls::ink(kit, Role::Accent, 1.0, opacity),
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: time_ms,
             anim: shape_anim::PULSE,
             square_corners: 0,

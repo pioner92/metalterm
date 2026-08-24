@@ -2686,7 +2686,7 @@ fn block_depth_dims_only_the_text() {
 }
 
 // ---------------------------------------------------------------------------------
-// Shape pipeline (plan §P1.1). Rounded rects, strokes and gradients — the geometry the
+// Shape pipeline (plan §P1.1). Rounded rects and strokes — the geometry the
 // output-element kit is assembled from. Tier 1: pure geometry, no atlas, exact pixels.
 // ---------------------------------------------------------------------------------
 
@@ -2768,7 +2768,6 @@ fn a_square_cornered_shape_fills_like_a_plain_quad() {
                 stroke_w: 0.0,
                 fill: 0xffff_ffff,
                 stroke_col: 0,
-                grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,
@@ -2781,7 +2780,6 @@ fn a_square_cornered_shape_fills_like_a_plain_quad() {
                 stroke_w: 0.0,
                 fill: 0xff00_00ff,
                 stroke_col: 0,
-                grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: 0,
@@ -2829,7 +2827,6 @@ fn a_radius_cuts_the_corner_and_leaves_the_edges_full() {
             stroke_w: 0.0,
             fill: 0xffff_ffff,
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -2878,7 +2875,6 @@ fn a_masked_corner_is_square_while_its_neighbours_stay_round() {
             stroke_w: 0.0,
             fill: 0xffff_ffff,
             stroke_col: 0,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: corners::TOP_LEFT | corners::BOTTOM_LEFT,
@@ -2937,7 +2933,6 @@ fn a_two_row_band_has_no_seam_and_keeps_its_outer_corners() {
                 stroke_w: 0.0,
                 fill: wash,
                 stroke_col: 0,
-                grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: corners::BOTTOM_LEFT | corners::BOTTOM_RIGHT,
@@ -2949,7 +2944,6 @@ fn a_two_row_band_has_no_seam_and_keeps_its_outer_corners() {
                 stroke_w: 0.0,
                 fill: wash,
                 stroke_col: 0,
-                grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
                 square_corners: corners::TOP_RIGHT,
@@ -3008,7 +3002,6 @@ fn a_stroke_sits_inside_the_rect_and_leaves_the_interior_empty() {
             stroke_w: 2.0,
             fill: 0x0000_0000,
             stroke_col: 0xffff_ffff,
-            grad_to: 0,
             birth_ms: 0,
             anim: 0,
             square_corners: 0,
@@ -3044,90 +3037,6 @@ fn a_stroke_sits_inside_the_rect_and_leaves_the_interior_empty() {
         target.pixel(&pixels, 32, 47),
         white,
         "bottom edge, inner row"
-    );
-}
-
-/// `track()` fills and the `progress` bar want a left→right gradient (§3.2, §6). The
-/// interpolation happens in linear space, like the theme cross-fade, so the assertion is
-/// on monotonicity and endpoints rather than an exact midpoint — the sRGB encode on the
-/// way out is not linear in the parameter.
-#[test]
-fn a_gradient_runs_left_to_right_across_the_shape() {
-    let Some((gpu, target)) = harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let pixels = draw_shapes(
-        &gpu,
-        &target,
-        &[ShapeInstance {
-            origin: [8.0, 24.0],
-            size: [48.0, 16.0],
-            radius: 0.0,
-            stroke_w: 0.0,
-            fill: 0x0000_00ff,
-            stroke_col: 0,
-            grad_to: 0xffff_ffff,
-            birth_ms: 0,
-            anim: 0,
-            square_corners: 0,
-        }],
-    );
-
-    // Decoded back to linear, the ramp must be the interpolation parameter itself. This
-    // is the actual claim: a black→white ramp read straight off the sRGB target looks
-    // badly skewed (t = 0.03 encodes to byte 50), and asserting on the encoded bytes
-    // would either be vacuous or would pass only if the shader interpolated in the
-    // wrong space.
-    let mut previous = -1.0_f64;
-    for x in [9_usize, 20, 32, 44, 54] {
-        let t = (x as f64 + 0.5 - 8.0) / 48.0;
-        let got = srgb_to_linear(target.pixel(&pixels, x, 32).0);
-        assert!(
-            (got - t).abs() < 0.02,
-            "x={x}: ramp is not linear in the parameter, want {t:.3}, got {got:.3}"
-        );
-        assert!(got > previous, "x={x}: the ramp must be monotonic");
-        previous = got;
-    }
-}
-
-/// A zero-alpha `grad_to` means "flat", not "fade to transparent". Without this the
-/// whole kit would need a second colour on every call that does not want a ramp.
-#[test]
-fn a_transparent_gradient_stop_leaves_the_fill_flat() {
-    let Some((gpu, target)) = harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let pixels = draw_shapes(
-        &gpu,
-        &target,
-        &[ShapeInstance {
-            origin: [8.0, 24.0],
-            size: [48.0, 16.0],
-            radius: 0.0,
-            stroke_w: 0.0,
-            fill: 0xffff_ffff,
-            stroke_col: 0,
-            grad_to: 0x0000_0000,
-            birth_ms: 0,
-            anim: 0,
-            square_corners: 0,
-        }],
-    );
-
-    assert_eq!(
-        target.pixel(&pixels, 9, 32),
-        Rgba(255, 255, 255, 255),
-        "left end"
-    );
-    assert_eq!(
-        target.pixel(&pixels, 54, 32),
-        Rgba(255, 255, 255, 255),
-        "right end"
     );
 }
 
@@ -3350,7 +3259,6 @@ fn an_element_shape_draws_behind_the_glyph() {
         stroke_w: 0.0,
         fill: 0xffff_ffff,
         stroke_col: 0,
-        grad_to: 0,
         birth_ms: 0,
         anim: 0,
         square_corners: 0,
@@ -3432,7 +3340,6 @@ fn an_overlay_shape_draws_over_the_glyph() {
         stroke_w: 0.0,
         fill: 0xffff_ffff,
         stroke_col: 0,
-        grad_to: 0,
         birth_ms: 0,
         anim: 0,
         square_corners: 0,
@@ -3503,7 +3410,6 @@ fn a_sliding_shape_starts_displaced_and_settles_on_its_target() {
         stroke_w: 0.0,
         fill: 0xffff_ffff,
         stroke_col: 0,
-        grad_to: 0,
         birth_ms: 1_000,
         anim: mt_gpu::shape::shape_anim::slide(TRAVEL_PX),
         square_corners: 0,
@@ -3746,9 +3652,8 @@ fn a_pulsing_shape_animates_without_uploading_anything() {
         stroke_w: 0.0,
         fill: 0xffff_ffff,
         stroke_col: 0,
-        grad_to: 0,
         birth_ms: 0,
-        anim: shape_anim::pulse(),
+        anim: shape_anim::PULSE,
         square_corners: 0,
     };
 
@@ -3795,468 +3700,6 @@ impl TextHarness {
         });
         self.target.read_bgra8()
     }
-}
-
-/// §6 `progress`: the indeterminate bar is a `0.32·w` segment traversing on a
-/// smoothstep over 1800 ms. It moves in the **vertex** stage — §3.2's "the fill width is
-/// a vertex attribute. Never re-rasterise text to advance a bar" — so, like the caret,
-/// motion costs no upload.
-#[test]
-fn an_indeterminate_segment_traverses_without_uploading() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let travel = 200.0_f64;
-    let segment = ShapeInstance {
-        origin: [20.0, 30.0],
-        size: [64.0, 12.0],
-        radius: 6.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::indeterminate(travel),
-        square_corners: 0,
-    };
-
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[segment], 1).unwrap();
-    let uploaded = h.text.bytes_uploaded();
-
-    // Leftmost at the start of a cycle, rightmost at its end.
-    let start = h.draw_shapes_at(0);
-    let end = h.draw_shapes_at(1799);
-    let leftmost = |pixels: &[u8], h: &TextHarness| {
-        (0..TEXT_W)
-            .find(|&x| h.target.pixel(pixels, x, 36).0 > 8)
-            .unwrap_or(usize::MAX)
-    };
-
-    let a = leftmost(&start, &h);
-    let b = leftmost(&end, &h);
-    assert!(
-        a < TEXT_W && b < TEXT_W,
-        "the segment did not draw ({a}, {b})"
-    );
-    assert!(
-        b > a + 100,
-        "the segment did not traverse: started at {a}, ended at {b}"
-    );
-    assert_eq!(
-        h.text.bytes_uploaded(),
-        uploaded,
-        "traversing re-uploaded the segment"
-    );
-}
-
-/// §6 `progress`: a specular sweep crosses the fill and is **clipped to it**. It is a
-/// fragment-stage highlight, so it costs neither an upload nor an extra instance.
-#[test]
-fn a_specular_sweep_brightens_part_of_a_fill_and_stays_inside_it() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    // A mid-grey bar, so the sweep has room to brighten without clipping at white.
-    let bar = ShapeInstance {
-        origin: [20.0, 30.0],
-        size: [240.0, 12.0],
-        radius: 6.0,
-        stroke_w: 0.0,
-        fill: 0x8080_80ff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::SWEEP,
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[bar], 1).unwrap();
-
-    // One full cycle is 9 s; sample a quarter and three quarters of the way across.
-    let early = h.draw_shapes_at(2250);
-    let late = h.draw_shapes_at(6750);
-
-    let brightest = |pixels: &[u8], h: &TextHarness| {
-        (20..260)
-            .map(|x| (h.target.pixel(pixels, x, 36).0, x))
-            .max()
-            .unwrap()
-    };
-    let (early_v, early_x) = brightest(&early, &h);
-    let (late_v, late_x) = brightest(&late, &h);
-
-    assert!(early_v > 0x80, "the sweep did not brighten the fill");
-    assert!(
-        late_x > early_x + 40,
-        "the sweep did not move: {early_x} → {late_x}"
-    );
-    assert!(
-        (early_v as i32 - late_v as i32).abs() < 24,
-        "the sweep changed weight as it travelled"
-    );
-    // Clipped to the fill: nothing outside the bar.
-    assert_eq!(
-        h.target.pixel(&early, 10, 36),
-        Rgba(0, 0, 0, 255),
-        "the sweep leaked outside the bar"
-    );
-}
-
-/// §6 `activity`: the line spinner is "a 15 pt round-capped stroke, 2.2 pt wide,
-/// rotating once per 620 ms", and §7.1 forbids anything frame-stepped. A rotation is a
-/// vertex transform, so it costs no upload — and the capsule keeps its shape while it
-/// turns.
-#[test]
-fn a_spinning_capsule_turns_without_uploading() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    // A wide, thin capsule centred in the target: horizontal at t = 0, vertical a
-    // quarter turn later.
-    let capsule = ShapeInstance {
-        origin: [110.0, 40.0],
-        size: [60.0, 8.0],
-        radius: 4.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::SPIN,
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[capsule], 1).unwrap();
-    let uploaded = h.text.bytes_uploaded();
-
-    let flat = h.draw_shapes_at(0);
-    let upright = h.draw_shapes_at(155); // a quarter of 620 ms
-
-    // Horizontal: ink far to the left and right of centre, none far above or below.
-    assert!(
-        h.target.pixel(&flat, 115, 44).0 > 8,
-        "no ink at the left end"
-    );
-    assert!(
-        h.target.pixel(&flat, 165, 44).0 > 8,
-        "no ink at the right end"
-    );
-    assert_eq!(
-        h.target.pixel(&flat, 140, 18).0,
-        0,
-        "ink above a flat capsule"
-    );
-
-    // Upright: the opposite.
-    assert!(
-        h.target.pixel(&upright, 140, 18).0 > 8,
-        "the capsule did not turn"
-    );
-    assert_eq!(
-        h.target.pixel(&upright, 115, 44).0,
-        0,
-        "the capsule kept its horizontal ink after a quarter turn"
-    );
-    assert_eq!(
-        h.text.bytes_uploaded(),
-        uploaded,
-        "rotating re-uploaded the capsule"
-    );
-}
-
-/// §6 `activity`: "4 dots on a 7.5 pt orbit, period 780 ms". The orbit is a vertex
-/// offset, so the dots travel without a buffer write.
-#[test]
-fn an_orbiting_dot_travels_a_circle_without_uploading() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let radius = 30.0;
-    let dot = ShapeInstance {
-        origin: [150.0, 40.0],
-        size: [10.0, 10.0],
-        radius: 5.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::orbit(0, radius),
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[dot], 1).unwrap();
-    let uploaded = h.text.bytes_uploaded();
-
-    let centre_of_ink = |pixels: &[u8], h: &TextHarness| {
-        let (mut sx, mut sy, mut n) = (0usize, 0usize, 0usize);
-        for y in 0..TEXT_H {
-            for x in 0..TEXT_W {
-                if h.target.pixel(pixels, x, y).0 > 40 {
-                    sx += x;
-                    sy += y;
-                    n += 1;
-                }
-            }
-        }
-        assert!(n > 0, "the dot did not draw");
-        (sx as f64 / n as f64, sy as f64 / n as f64)
-    };
-
-    let start = centre_of_ink(&h.draw_shapes_at(0), &h);
-    let half = centre_of_ink(&h.draw_shapes_at(390), &h); // half of 780 ms
-    let quarter = centre_of_ink(&h.draw_shapes_at(195), &h);
-
-    // Half a period puts the dot diametrically opposite.
-    let dx = half.0 - start.0;
-    assert!(
-        dx.abs() > radius * 1.5,
-        "half a period did not cross the orbit: {start:?} → {half:?}"
-    );
-    // A quarter turn moves it off the horizontal.
-    assert!(
-        (quarter.1 - start.1).abs() > radius * 0.5,
-        "a quarter turn did not move the dot vertically: {start:?} → {quarter:?}"
-    );
-    assert_eq!(
-        h.text.bytes_uploaded(),
-        uploaded,
-        "orbiting re-uploaded the dot"
-    );
-}
-
-/// §6 `steps`: a running step is "a rotating arc (radius 5, 1.8 pt, 1.45π sweep,
-/// 620 ms)". An arc is not a capsule — it has a **gap**, and the gap is what turns.
-///
-/// The rotation reuses the spin transform, so the arc costs no upload either.
-#[test]
-fn a_rotating_arc_has_a_gap_that_travels() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    // A big arc so the ring and its gap are several pixels wide.
-    let arc = ShapeInstance {
-        origin: [120.0, 8.0],
-        size: [80.0, 80.0],
-        radius: 0.0,
-        stroke_w: 8.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::ARC,
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[arc], 1).unwrap();
-    let uploaded = h.text.bytes_uploaded();
-
-    // Sample the ring itself, at the four compass points around its centre (160, 48).
-    let ring = 32.0_f64;
-    let compass = |pixels: &[u8], h: &TextHarness| {
-        [0.0_f64, 0.25, 0.5, 0.75].map(|turn| {
-            let a = turn * std::f64::consts::TAU;
-            let x = (160.0 + ring * a.cos()).round() as usize;
-            let y = (48.0 + ring * a.sin()).round() as usize;
-            h.target.pixel(pixels, x, y).0 > 40
-        })
-    };
-
-    let at_zero = compass(&h.draw_shapes_at(0), &h);
-    let at_third = compass(&h.draw_shapes_at(207), &h); // a third of 620 ms
-
-    let lit_zero = at_zero.iter().filter(|&&on| on).count();
-    assert!(
-        (1..4).contains(&lit_zero),
-        "a 1.45π arc should light some compass points and not all: {at_zero:?}"
-    );
-    assert_ne!(
-        at_zero, at_third,
-        "the gap did not move — the arc is not rotating"
-    );
-    assert_eq!(
-        h.text.bytes_uploaded(),
-        uploaded,
-        "rotating the arc re-uploaded it"
-    );
-}
-
-/// §6 `diag`: the span bar breathes at `0.55 + 0.35·sin(t / 420 ms)` — and unlike the
-/// caret it **never reaches zero**, because a span that blinked out would stop pointing
-/// at the error it marks.
-#[test]
-fn the_diagnostic_span_breathes_without_ever_going_dark() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let bar = ShapeInstance {
-        origin: [40.0, 30.0],
-        size: [120.0, 10.0],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::SPAN,
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[bar], 1).unwrap();
-    let uploaded = h.text.bytes_uploaded();
-
-    // sin peaks a quarter period in and troughs three quarters in: 420·π/2 ≈ 660 ms.
-    let sample = |h: &mut TextHarness, t: u32| {
-        let pixels = h.draw_shapes_at(t);
-        srgb_to_linear(h.target.pixel(&pixels, 100, 35).0)
-    };
-    let peak = sample(&mut h, 660);
-    let trough = sample(&mut h, 1979); // 3π/2 · 420
-
-    assert!(
-        (peak - 0.90).abs() < 0.03,
-        "the peak should be 0.90, got {peak:.3}"
-    );
-    assert!(
-        (trough - 0.20).abs() < 0.03,
-        "the trough should be 0.20, got {trough:.3}"
-    );
-    assert!(trough > 0.0, "the span went dark");
-    assert_eq!(
-        h.text.bytes_uploaded(),
-        uploaded,
-        "breathing re-uploaded the bar"
-    );
-}
-
-/// §6 `chart` needs a fill that fades **downward** from its line, and a polyline needs
-/// segments at arbitrary angles. Both come from the same 48-byte instance: a flag in the
-/// top bit of the kind byte, and a fixed-angle rotate kind.
-#[test]
-fn a_vertical_gradient_fades_down_and_a_rotate_holds_its_angle() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let column = ShapeInstance {
-        origin: [40.0, 16.0],
-        size: [40.0, 64.0],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0x2020_20ff,
-        birth_ms: 0,
-        anim: shape_anim::VERTICAL,
-        square_corners: 0,
-    };
-    // A capsule turned a quarter turn: horizontal by construction, upright on screen.
-    let bar = ShapeInstance {
-        origin: [150.0, 40.0],
-        size: [60.0, 8.0],
-        radius: 4.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::rotate(std::f64::consts::FRAC_PI_2),
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[column, bar], 1).unwrap();
-
-    // The gradient runs top to bottom, and does so at every time — it is not animated.
-    for time in [0_u32, 1234] {
-        let pixels = h.draw_shapes_at(time);
-        let top = srgb_to_linear(h.target.pixel(&pixels, 60, 20).0);
-        let bottom = srgb_to_linear(h.target.pixel(&pixels, 60, 76).0);
-        assert!(
-            top > bottom + 0.4,
-            "at t={time} the column does not fade downward: {top:.2} → {bottom:.2}"
-        );
-    }
-
-    // The rotated capsule stands upright, and stays there.
-    let a = h.draw_shapes_at(0);
-    let b = h.draw_shapes_at(310);
-    assert!(
-        h.target.pixel(&a, 180, 18).0 > 8,
-        "the capsule did not turn upright"
-    );
-    assert_eq!(
-        h.target.pixel(&a, 180, 18),
-        h.target.pixel(&b, 180, 18),
-        "a fixed rotation moved with the clock"
-    );
-}
-
-/// A zero `grad_to` means flat; the same colour at **alpha 0** means fade to
-/// transparent. Testing the alpha alone made the second case unrepresentable, which is
-/// what §6 `chart`'s `accent 0.22 → 0` needs.
-#[test]
-fn a_transparent_second_stop_fades_out_rather_than_reading_as_flat() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-
-    let fading = ShapeInstance {
-        origin: [20.0, 20.0],
-        size: [60.0, 56.0],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        // White, fully transparent — not the zero word.
-        grad_to: 0xffff_ff00,
-        birth_ms: 0,
-        anim: shape_anim::VERTICAL,
-        square_corners: 0,
-    };
-    let flat = ShapeInstance {
-        origin: [120.0, 20.0],
-        size: [60.0, 56.0],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: 0xffff_ffff,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::VERTICAL,
-        square_corners: 0,
-    };
-    h.text.begin_frame();
-    h.text.sync_shapes(&h.gpu, 0, &[fading, flat], 1).unwrap();
-    let pixels = h.draw_shapes_at(0);
-
-    let top = h.target.pixel(&pixels, 50, 24).0;
-    let bottom = h.target.pixel(&pixels, 50, 72).0;
-    assert!(
-        i32::from(top) - i32::from(bottom) > 120,
-        "the transparent stop read as flat: {top} → {bottom}"
-    );
-
-    let flat_top = h.target.pixel(&pixels, 150, 24).0;
-    let flat_bottom = h.target.pixel(&pixels, 150, 72).0;
-    assert_eq!(
-        flat_top, flat_bottom,
-        "a zero second stop should stay flat, got {flat_top} → {flat_bottom}"
-    );
 }
 
 /// Renders synthesised box drawing through the **cell** pass and dumps raw RGBA to

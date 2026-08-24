@@ -57,7 +57,7 @@ pub struct Pipelines {
     pub decay: Pipeline,
     /// Element labels, keycaps and captions. Same atlas, explicit pen.
     pub ui_text: Pipeline,
-    /// Rounded rects, strokes and gradients: the output-element kit's geometry.
+    /// Rounded rects and strokes: the output-element kit's geometry.
     pub shape: Pipeline,
 }
 

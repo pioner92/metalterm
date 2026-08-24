@@ -815,7 +815,7 @@ impl TextResources {
         2
     }
 
-    /// Element geometry — rounded rects, strokes, gradients — for the shapes uploaded
+    /// Element geometry — rounded rects and strokes — for the shapes uploaded
     /// into `slot`.
     pub fn encode_shapes(
         &self,
