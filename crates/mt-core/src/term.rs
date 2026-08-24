@@ -538,7 +538,17 @@ impl GridSource for Term {
         };
         let cursor = self.state.semantic_point();
         let end = block.finished_at.unwrap_or(cursor);
-        if line > end.line {
+        // `D` is emitted immediately before the next prompt. When it lands in column
+        // zero, the newline has already moved the cursor off the last command row: the
+        // marker's row is the separator, not part of the block. A command whose final
+        // output has no newline leaves `D` at a non-zero column and keeps that row.
+        let last_line = if block.is_complete() && end.col == 0 && end.line > block.prompt_start.line
+        {
+            end.line - 1
+        } else {
+            end.line
+        };
+        if line > last_line {
             return idle;
         }
         // `B` is emitted immediately after the prompt, before the user has entered

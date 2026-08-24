@@ -486,6 +486,47 @@ fn error_and_success_are_distinguishable_in_every_palette() {
     }
 }
 
+/// `palettes.resolved.json` §7: the complete command-gutter state table for the
+/// fourteen flat themes. These are derived tokens, not fourteen renderer overrides.
+#[test]
+fn every_flat_palette_resolves_the_command_gutter_states() {
+    let expected = [
+        ("metalterm", [0x615d5b, 0x58665e, 0x955d52]),
+        ("graphite", [0x696767, 0x606964, 0xa06561]),
+        ("ember", [0x6e655b, 0x716b45, 0xab5c4d]),
+        ("abyss", [0x5d6a74, 0x457e6e, 0xa8626e]),
+        ("orchid", [0x6a6274, 0x5c7a76, 0xb55d72]),
+        ("phosphor", [0x566d61, 0x42775b, 0x9d6865]),
+        ("nocturne", [0x676e79, 0x5d826f, 0xa86a75]),
+        ("slate", [0x666b73, 0x638060, 0xa7686f]),
+        ("solstice", [0x62706e, 0x677e4b, 0xa16b5a]),
+        ("dune", [0x72685a, 0x707545, 0xae6051]),
+        ("grape", [0x706c7c, 0x608d74, 0xb8676d]),
+        ("repo", [0x606871, 0x518263, 0xaa656c]),
+        ("palenight", [0x696c7f, 0x778e68, 0xae6674]),
+        ("cappuccino", [0x6f6b7c, 0x6b8c7c, 0xaf6a79]),
+    ];
+
+    let flat: Vec<_> = THEMES
+        .iter()
+        .filter(|theme| theme.material.is_none())
+        .collect();
+    assert_eq!(flat.len(), expected.len(), "the flat palette set changed");
+    for (theme, (key, states)) in flat.into_iter().zip(expected) {
+        assert_eq!(theme.key, key, "the resolved table is out of theme order");
+        assert_eq!(
+            [
+                theme.gutter_running() >> 8,
+                theme.gutter_success() >> 8,
+                theme.gutter_error() >> 8,
+            ],
+            states,
+            "{} command-gutter states drifted from the resolved palette",
+            theme.key
+        );
+    }
+}
+
 /// The design's generated tables, which it makes "the generated truth" over
 /// the hand-copied row an earlier draft published.
 ///

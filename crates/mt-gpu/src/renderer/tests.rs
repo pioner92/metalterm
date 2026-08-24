@@ -93,6 +93,25 @@ fn the_alternate_screen_masks_the_gutter_without_touching_the_setting() {
 }
 
 #[test]
+fn renderer_uploads_the_active_themes_resolved_gutter_states() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    let theme = mt_core::theme::by_key("palenight").expect("missing test palette");
+    renderer.theme = theme;
+
+    let uniforms = renderer.uniforms();
+    assert_eq!(uniforms.gutter_running, theme.gutter_running());
+    assert_eq!(uniforms.gutter_success, theme.gutter_success());
+    assert_eq!(uniforms.gutter_error, theme.gutter_error());
+}
+
+#[test]
 fn ime_preedit_is_a_reversible_visual_overlay() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
