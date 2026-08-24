@@ -511,7 +511,7 @@ fn a_resize_changes_the_shape_and_never_invents_a_character() {
             };
             // **Viewport *and* history, and the first version of this read only the viewport.**
             // A widening resize pulls rows back out of scrollback, so the viewport legitimately
-            // gains characters it did not hold — seed 0 op 30 gains `['i','u','а','б','в','г']`
+            // gains characters it did not hold — seed 0 op 30 gains a six-character payload.
             // that way. Over the whole buffer the property is the real one: nothing is invented.
             let before = whole_buffer(&mut t);
             step(&mut t, op);

@@ -2,7 +2,8 @@
 //! a neighbouring tab by itself?
 //!
 //! W2-24 makes `exit` close the terminal, and for a window's last pane that means closing
-//! the window. The owner reported the tab case — "таб закрылся и перешло на таб слева" —
+//! the window. The owner reported the tab case — "the tab closed and focus moved to the tab on
+//! the left" —
 //! so the second half of it is measured here rather than assumed.
 //!
 //! Throwaway, and the same shape as `divider_probe`: `Prohibited` activation policy, so

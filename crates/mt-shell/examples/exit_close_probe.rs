@@ -146,7 +146,7 @@ fn main() {
         status_of("exit\\n")
     );
 
-    // Death by a signal closes the terminal too — "да, делаем как Ghostty". `$$` is the
+    // Death by a signal closes the terminal too — "yes, do it like Ghostty." `$$` is the
     // shell's own pid, so this is a `SIGKILL` nobody could have caught.
     let (closed, visible) = run_case(mtm, ctx, "kill -9 $$\\n", 0.5);
     println!(

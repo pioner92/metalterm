@@ -4550,7 +4550,7 @@ fn dump_rules() {
 /// rounding hard-edged glyphs **up**, so a bitmap can only ever overlap its neighbour;
 /// flip that to a round-down, make the stroke thickness fractional, or stop the stroke one
 /// pixel short of the cell edge, and the joins open into the dotted line the report called
-/// "штрих-пунктир". Walking the brightest row of the rule catches phase, thickness and
+/// "dashed line". Walking the brightest row of the rule catches phase, thickness and
 /// off-by-one in a single pass.
 ///
 /// A/B, both sides run: as written, **0** background pixels along a 248 px rule, dimmest

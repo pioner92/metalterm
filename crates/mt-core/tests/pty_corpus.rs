@@ -499,7 +499,7 @@ fn a_line_wider_than_the_grid_joins_back_into_one_line() {
 /// the *same list of logical lines*, because it is the same output. No recorded grid is
 /// consulted: the three fixtures witness each other.
 ///
-/// This is the corpus's answer to "ядро само себе эталон" in miniature — three widths, one
+/// This is the corpus's answer to "the core is its own reference" in miniature — three widths, one
 /// text, and the model is the only thing that could make them disagree.
 ///
 /// **Injected and observed.** `Term::resize`'s parked-primary branch given a rewrap window

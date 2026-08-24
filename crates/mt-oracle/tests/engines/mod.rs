@@ -374,7 +374,8 @@ pub fn text_of(rows: &[Row]) -> String {
 // **Why this is not `oracle.rs`'s `random_ops`, and the reason is not convenience.** An
 // invariant is a property that holds over *all* operations, so its test is a sweep — and the
 // sweep has to reach the operations the invariants are about. `random_ops` reaches ten arms:
-// CRLF, `SGR 0..37`, `CUP`, `EL`, an ASCII letter, `абвгд`, the four editing primitives
+// CRLF, `SGR 0..37`, `CUP`, `EL`, an ASCII letter, a five-character Cyrillic sample, and the
+// four editing primitives
 // (`CSI P/@/M/L`), `DECSTBM`, an East-Asian wide character, and OSC 8/OSC 0 with both
 // terminators. **It reaches no resize at all** — a resize is not a byte — and no alt screen, no
 // tab stop, no mouse mode, no `RIS`/`DECSTR`, no `DECAWM` toggle. Every one of those is an

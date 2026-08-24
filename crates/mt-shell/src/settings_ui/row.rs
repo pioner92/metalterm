@@ -1186,7 +1186,7 @@ impl RowView {
     ///
     /// The list is drawn by a `RootView`-owned sibling of the scroll view rather than
     /// inside this row, so opening it moves nothing in the document (the owner's first
-    /// finding — an inline list "двигает весь layout, а не как drop down"). While it is
+    /// finding — an inline list "moves the entire layout instead of acting like a drop-down"). While it is
     /// up the document refuses to scroll (`SettingsDocument::scrollWheel:`), which is
     /// what keeps the list attached to its row without re-anchoring it on every frame.
     fn show_picker_list(&self) {
@@ -1850,8 +1850,8 @@ impl RowView {
         {
             if commit {
                 // A picker's box is one target, not two: clicking anywhere in it opens
-                // the search list — which is the owner's stated behaviour ("при клике
-                // открывается список и становится инпут пустым"). `focus_text` would
+                // the search list — which is the owner's stated behaviour ("clicking opens
+                // the list and leaves the input empty"). `focus_text` would
                 // place a caret in a draft that `begin_editing` has just emptied, so it
                 // is skipped; taking focus is what opens the list.
                 if self.is_picker() {

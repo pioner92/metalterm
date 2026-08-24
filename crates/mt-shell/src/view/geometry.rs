@@ -668,7 +668,7 @@ pub(super) const STARTUP_GRACE_SECONDS: f64 = 3.0;
 /// and focus lands on a neighbour, instead of a window sitting there with a footer in it.
 ///
 /// **Any** end counts — `exit`, a non-zero exit, and death by a signal alike. A signalled
-/// child keeping its window was offered as a deviation and turned down ("да, делаем как
+/// child keeping its window was offered as a deviation and turned down ("yes, do it like
 /// Ghostty"), so `Exited` and `Signalled` share this arm deliberately: the two are one
 /// answer, not an arm nobody got round to writing.
 ///
