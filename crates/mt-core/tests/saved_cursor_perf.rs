@@ -64,6 +64,10 @@ fn measured_allocations(term: &mut Term, count: usize) -> (usize, usize) {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release-only saved-cursor performance measurement"
+)]
 fn saved_cursor_release_performance_and_ram_contract() {
     assert!(
         !cfg!(debug_assertions),
