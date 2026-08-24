@@ -78,18 +78,17 @@ pub struct TermState {
     inactive_alternate: Option<Screen>,
     col: u16,
     row: u16,
-    saved_cursor: (u16, u16),
-    /// Cursor restored when leaving the alternate screen. Kept separate from DECSC /
-    /// DECRC: an application may use ESC 7/8 while the alternate screen is active.
+    saved_cursor: SavedCursor,
+    /// The DECSC slot belonging to the screen that is not active. Ghostty keeps one slot
+    /// per primary/alternate screen even when `1047`/`1049` clears the alternate grid.
+    inactive_saved_cursor: SavedCursor,
+    /// DECRQM-visible lifecycle of DEC private mode 1048. ESC 7/8 and CSI s/u share the
+    /// same saved slot but do not toggle this mode bit.
+    mode_1048: bool,
+    /// Parked primary cursor followed through reflow while the alternate screen is active.
+    /// The actual 1049 restoration comes from the primary screen's complete DECSC slot.
     alternate_cursor: Option<(u16, u16)>,
-    /// Active rendition saved by `?1049`; bare `47`/`1047` switch buffers without the
-    /// DECSC save/restore half.
-    alternate_pen: Option<Pen>,
-    /// DECSC/DECRC state belonging to the primary screen while the alternate one has
-    /// its own save slot.
-    primary_dec_saved: Option<((u16, u16), Pen)>,
     pen: Pen,
-    saved_pen: Pen,
     /// DECSTBM scroll region, inclusive.
     scroll_top: u16,
     scroll_bottom: u16,
@@ -98,12 +97,9 @@ pub struct TermState {
     /// [`Self::row_origin`] and [`Self::row_limit`], which every addressing arm reads
     /// instead of `0` and `rows() - 1`.
     ///
-    /// Deliberately *not* part of the DECSC/DECRC save slot, which real DEC hardware
-    /// and xterm both include it in: the slot here holds an absolute position, so a
-    /// restore is coherent without it, and threading the bit through
-    /// `primary_dec_saved` would reshape the alternate-screen swap for a case nothing
-    /// exercises. [`Self::restore_cursor`] still clamps into the region, which is the
-    /// half of the interaction that can actually put the cursor somewhere illegal.
+    /// Part of the DECSC/DECRC save slot. The position itself remains absolute: Ghostty
+    /// restores an old row even when margins changed and that row is outside the new
+    /// origin region.
     origin_mode: bool,
     /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
     /// character arrives, which is what stops a full-width line from scrolling early.

@@ -97,8 +97,8 @@ pub(super) struct Pen {
     /// the foreground" — SGR 59, and the state every pen starts in.
     ///
     /// On the pen rather than in a side structure, which is what makes DECSC/DECRC, the
-    /// alternate-screen swap and `SGR 0` correct for free: `saved_pen`, `alternate_pen` and
-    /// `primary_dec_saved` all copy a whole `Pen`, and `SGR 0` replaces it with `Pen::new`.
+    /// alternate-screen swap and `SGR 0` correct for free: both per-screen
+    /// [`SavedCursor`] slots copy a whole `Pen`, and `SGR 0` replaces it with `Pen::new`.
     /// A field added here is saved, restored and reset by that machinery without a line of
     /// new code — and one added anywhere else would have had to be threaded through all
     /// three, which is the shape of bug that goes unnoticed until a program restores its
@@ -202,6 +202,106 @@ impl Pen {
             (bg, self.fg)
         } else {
             (self.fg, self.bg)
+        }
+    }
+}
+
+const SAVED_ORIGIN: u8 = 1 << 0;
+const SAVED_PENDING_WRAP: u8 = 1 << 1;
+const SAVED_G0_DEC_GRAPHICS: u8 = 1 << 2;
+const SAVED_G1_DEC_GRAPHICS: u8 = 1 << 3;
+const SAVED_SHIFTED_OUT: u8 = 1 << 4;
+
+/// The complete DECSC slot for one screen.
+///
+/// Ghostty's pinned slot is per primary/alternate screen and saves position, rendition,
+/// pending wrap, origin mode and charset state. MetalTerm supports G0/G1 designation plus
+/// GL invocation, so those are the charset leaves represented here. Cursor shape,
+/// visibility and DECAWM deliberately stay out: post-restore Ghostty probes show all three
+/// retain the value set after the save.
+///
+/// Fixed-size and `Copy` by construction: save/restore is a handful of register copies,
+/// with no allocation or lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedCursor {
+    pub(super) pen: Pen,
+    pub(super) col: u16,
+    pub(super) row: u16,
+    flags: u8,
+}
+
+impl SavedCursor {
+    #[inline(always)]
+    pub(super) fn new(theme: &Theme) -> Self {
+        Self {
+            pen: Pen::new(theme),
+            col: 0,
+            row: 0,
+            flags: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn origin_mode(self) -> bool {
+        self.flags & SAVED_ORIGIN != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn pending_wrap(self) -> bool {
+        self.flags & SAVED_PENDING_WRAP != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn g0_is_dec_graphics(self) -> bool {
+        self.flags & SAVED_G0_DEC_GRAPHICS != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn g1_is_dec_graphics(self) -> bool {
+        self.flags & SAVED_G1_DEC_GRAPHICS != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn shifted_out(self) -> bool {
+        self.flags & SAVED_SHIFTED_OUT != 0
+    }
+
+    pub(super) fn set_pending_wrap(&mut self, pending: bool) {
+        if pending {
+            self.flags |= SAVED_PENDING_WRAP;
+        } else {
+            self.flags &= !SAVED_PENDING_WRAP;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn capture(state: &TermState) -> Self {
+        let flags = if state.origin_mode { SAVED_ORIGIN } else { 0 }
+            | if state.wrap_pending {
+                SAVED_PENDING_WRAP
+            } else {
+                0
+            }
+            | if state.g0_is_dec_graphics {
+                SAVED_G0_DEC_GRAPHICS
+            } else {
+                0
+            }
+            | if state.g1_is_dec_graphics {
+                SAVED_G1_DEC_GRAPHICS
+            } else {
+                0
+            }
+            | if state.shifted_out {
+                SAVED_SHIFTED_OUT
+            } else {
+                0
+            };
+        Self {
+            pen: state.pen,
+            col: state.col,
+            row: state.row,
+            flags,
         }
     }
 }

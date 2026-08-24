@@ -265,6 +265,24 @@ fn lifecycle_reports_match_the_inventory() {
     }
 }
 
+#[test]
+fn s010_modes_1048_and_1049_have_verified_lifecycles() {
+    for value in [1048, 1049] {
+        let row = MODE_INVENTORY
+            .iter()
+            .find(|row| row.namespace == ModeNamespace::DecPrivate && row.value == value)
+            .expect("S010 mode row must exist");
+        assert_eq!(row.owner, "S010");
+        assert_eq!(row.disposition, ModeDisposition::Supported);
+        assert_eq!(row.divergence, None);
+        assert!(
+            Axis::ALL
+                .into_iter()
+                .all(|axis| axis.check(row).status == LifecycleStatus::Verified)
+        );
+    }
+}
+
 fn reset_reused_term(term: &mut Term) {
     term.advance(b"\x1bc", 0);
     term.state.reply.clear();

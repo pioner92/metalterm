@@ -60,6 +60,7 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.bracketed_paste = false;
             t.mouse = Tracking::default();
             t.application_cursor = false;
+            t.mode_1048 = false;
             t.insert_mode = false;
             t.newline_mode = false;
             t.focus_events = false;
@@ -129,8 +130,8 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             // DECSC/DECRC state resets to match — a fresh terminal has nothing
             // saved yet, and leaving the pre-reset cursor/pen in place would let a
             // later `ESC 8` resurrect exactly the stuck state RIS just cleared.
-            t.saved_cursor = (0, 0);
-            t.saved_pen = t.pen;
+            t.saved_cursor = SavedCursor::new(&t.theme);
+            t.inactive_saved_cursor = SavedCursor::new(&t.theme);
             let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.blank(&t.theme));
             for r in 0..rows {
                 t.screen.erase_screen_cells(r, 0, cols, bg);
