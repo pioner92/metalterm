@@ -1,0 +1,9 @@
+# Invalid lead, continuation and interrupted/truncated sequences stay raw bytes.
+isolated-continuation: 80 |
+overlong-two-byte: c0 af |
+overlong-three-byte: e0 80 af |
+surrogate: ed a0 80 |
+above-unicode: f4 90 80 80 |
+invalid-lead: ff |
+ascii-inside-multibyte: e2 28 a1 |
+escape-inside-multibyte: f0 9f 1b 5b 6d |

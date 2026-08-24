@@ -1,0 +1,25 @@
+# One case ending in each reachable ECMA-48 parser/string family.
+ground: 41 |
+escape: 1b |
+escape-intermediate: 1b 28 |
+csi-entry: 1b 5b |
+csi-parameter: 1b 5b 31 3b |
+csi-intermediate: 1b 5b 31 20 |
+csi-ignore-overflow: 1b 5b 31 3b 32 3b 33 3b 34 3b 35 3b 36 3b 37 3b 38 3b 39 3b 31 30 3b 31 31 3b 31 32 3b 31 33 3b 31 34 3b 31 35 3b 31 36 3b 31 37 3b 31 38 |
+osc-string: 1b 5d 30 3b 75 6e 74 65 72 6d 69 6e 61 74 65 64 |
+osc-before-st: 1b 5d 30 3b 74 69 74 6c 65 1b |
+dcs-entry: 1b 50 |
+dcs-parameter: 1b 50 31 3b |
+dcs-intermediate: 1b 50 31 20 |
+dcs-passthrough: 1b 50 71 70 61 79 6c 6f 61 64 |
+dcs-before-st: 1b 50 71 70 61 79 6c 6f 61 64 1b |
+dcs-ignore: 1b 50 3a |
+sos-string: 1b 58 75 6e 74 65 72 6d 69 6e 61 74 65 64 |
+pm-string: 1b 5e 75 6e 74 65 72 6d 69 6e 61 74 65 64 |
+apc-string: 1b 5f 75 6e 74 65 72 6d 69 6e 61 74 65 64 |
+utf8-await-one: c2 |
+utf8-await-two: e2 |
+utf8-await-one-of-three: e2 82 |
+utf8-await-three: f0 |
+utf8-await-two-of-four: f0 9f |
+utf8-await-one-of-four: f0 9f 92 |
