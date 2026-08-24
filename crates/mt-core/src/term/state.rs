@@ -22,12 +22,11 @@ impl TermState {
             inactive_alternate: None,
             col: 0,
             row: 0,
-            saved_cursor: (0, 0),
+            saved_cursor: SavedCursor::new(&theme),
+            inactive_saved_cursor: SavedCursor::new(&theme),
+            mode_1048: false,
             alternate_cursor: None,
-            alternate_pen: None,
-            primary_dec_saved: None,
             pen: Pen::new(&theme),
-            saved_pen: Pen::new(&theme),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             origin_mode: false,
@@ -94,13 +93,8 @@ impl TermState {
         let retint_pen = |pen: &mut Pen| pen.retint_default_fg(colour);
 
         retint_pen(&mut self.pen);
-        retint_pen(&mut self.saved_pen);
-        if let Some(pen) = self.alternate_pen.as_mut() {
-            retint_pen(pen);
-        }
-        if let Some((_, pen)) = self.primary_dec_saved.as_mut() {
-            retint_pen(pen);
-        }
+        retint_pen(&mut self.saved_cursor.pen);
+        retint_pen(&mut self.inactive_saved_cursor.pen);
 
         self.screen.retint_default_fg(colour);
         if let Some(primary) = self.saved_primary.as_mut() {
@@ -174,19 +168,26 @@ impl TermState {
     /// DECSC's save slot. Shared by `ESC 7`, SCOSC (`CSI s`) and `?1048`, the way
     /// xterm shares one: a program may save with one spelling and restore with another,
     /// and two slots would hand it back a cursor it never saved.
+    #[inline(always)]
     pub(super) fn save_cursor(&mut self) {
-        self.saved_cursor = (self.col, self.row);
-        self.saved_pen = self.pen;
+        self.saved_cursor = SavedCursor::capture(self);
     }
 
-    /// The other half. The saved position is absolute, so under DECOM it can name a row
-    /// outside the region — the cage applies to the restore too, or a save taken before
-    /// the region was set would smuggle the cursor out of it.
+    /// The other half. The saved position is absolute and is clamped only to the screen.
+    /// Restoring DECOM does not retroactively reinterpret the coordinate through the
+    /// current margins; Ghostty can therefore restore a row outside a region changed
+    /// after the save.
+    #[inline(always)]
     pub(super) fn restore_cursor(&mut self) {
-        (self.col, self.row) = self.saved_cursor;
-        self.pen = self.saved_pen;
-        self.col = self.col.min(self.cols().saturating_sub(1));
-        self.row = self.row.clamp(self.row_origin(), self.row_limit());
+        let saved = self.saved_cursor;
+        self.pen = saved.pen;
+        self.origin_mode = saved.origin_mode();
+        self.wrap_pending = saved.pending_wrap();
+        self.g0_is_dec_graphics = saved.g0_is_dec_graphics();
+        self.g1_is_dec_graphics = saved.g1_is_dec_graphics();
+        self.shifted_out = saved.shifted_out();
+        self.col = saved.col.min(self.cols().saturating_sub(1));
+        self.row = saved.row.min(self.rows().saturating_sub(1));
     }
 
     /// Moves every absolute-line watermark to where the rewrap put it.
@@ -214,6 +215,55 @@ impl TermState {
         let ahead = self.high_line.saturating_sub(old_cursor_line);
         self.high_line = new_cursor_line.saturating_add(ahead);
         self.objects_trimmed_to = map.point(self.objects_trimmed_to, 0).0;
+    }
+
+    /// Follows Ghostty's tracked saved-cursor pin through a primary-screen reflow. A
+    /// pending wrap denotes the insertion point after the saved last-column cell; when
+    /// reflow gives that cell room, the flag clears and the cursor advances once.
+    fn remap_saved_cursor(
+        saved: &mut SavedCursor,
+        map: &crate::ReflowMap,
+        viewport_lines: (u64, u64),
+        cursors: ((u16, u16), (u16, u16)),
+        dimensions: (u16, u16),
+    ) {
+        let (old_viewport_line, new_viewport_line) = viewport_lines;
+        let (old_cursor, new_cursor) = cursors;
+        let (cols, rows) = dimensions;
+        if (saved.col, saved.row) == old_cursor {
+            // `Screen::reflow` has exact cursor-only handling for cleared screens and a
+            // cursor below the last content row. Its map deliberately covers emitted
+            // cells only, so reuse that exact result when both tracked pins coincide.
+            (saved.col, saved.row) = new_cursor;
+        } else {
+            let (line, col) = map.point(
+                old_viewport_line.saturating_add(u64::from(saved.row)),
+                saved.col,
+            );
+            saved.row = line
+                .saturating_sub(new_viewport_line)
+                .min(u64::from(rows.saturating_sub(1))) as u16;
+            saved.col = col.min(cols.saturating_sub(1));
+        }
+        if saved.pending_wrap() && saved.col != cols.saturating_sub(1) {
+            saved.set_pending_wrap(false);
+            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
+        }
+    }
+
+    /// Tracks a saved slot through a canvas resize, where rows are dropped from the top
+    /// and no reflow map exists. The pending-wrap adjustment is the same one Ghostty
+    /// applies after both reflowing and non-reflowing resizes.
+    fn resize_saved_cursor_dropping(saved: &mut SavedCursor, cols: u16, rows: u16, drop_top: u16) {
+        saved.row = saved
+            .row
+            .saturating_sub(drop_top)
+            .min(rows.saturating_sub(1));
+        saved.col = saved.col.min(cols.saturating_sub(1));
+        if saved.pending_wrap() && saved.col != cols.saturating_sub(1) {
+            saved.set_pending_wrap(false);
+            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
+        }
     }
 
     pub fn resize(
@@ -253,6 +303,7 @@ impl TermState {
             // MetalTerm a live drag makes that frame continuously visible rather than a flash.
             let drop_top = self.screen.rows().saturating_sub(rows);
             self.screen.resize_dropping(cols, rows, drop_top);
+            Self::resize_saved_cursor_dropping(&mut self.saved_cursor, cols, rows, drop_top);
             self.col = self.col.min(cols - 1);
             // The cursor's row moved up with the content it is sitting on.
             self.row = self.row.saturating_sub(drop_top).min(rows - 1);
@@ -272,11 +323,19 @@ impl TermState {
             // advances, so both still describe the parked primary — whose cursor is the
             // one saved on the way in, not the one on screen.
             let old_cursor_line = self.viewport_line + u64::from(cursor.1);
+            let old_viewport_line = self.viewport_line;
             let out = saved.reflow(cols, rows, cursor, window, first_line, anchor);
             self.saved_primary = Some(saved);
             self.viewport_line = out.viewport_line;
             self.alternate_cursor = Some(out.cursor);
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
+            Self::remap_saved_cursor(
+                &mut self.inactive_saved_cursor,
+                &out.map,
+                (old_viewport_line, out.viewport_line),
+                (cursor, out.cursor),
+                (cols, rows),
+            );
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             // This map describes a screen nobody can see. Leaving the previous one in
             // place would hand a caller a map of a *different* rewrap to move its
@@ -287,21 +346,39 @@ impl TermState {
             // The same rule for the alternate screen nobody is looking at: it is the same buffer
             // and it will be on display again. Applying D-01 to only the visible one would put
             // the inconsistency between two paths that R2x-02 was made of back into the tree.
+            let inactive_drop_top = self
+                .inactive_alternate
+                .as_ref()
+                .map_or_else(|| self.rows(), Screen::rows)
+                .saturating_sub(rows);
             if let Some(alternate) = self.inactive_alternate.as_mut() {
-                let drop_top = alternate.rows().saturating_sub(rows);
-                alternate.resize_dropping(cols, rows, drop_top);
+                alternate.resize_dropping(cols, rows, inactive_drop_top);
             }
+            Self::resize_saved_cursor_dropping(
+                &mut self.inactive_saved_cursor,
+                cols,
+                rows,
+                inactive_drop_top,
+            );
             // The oldest history row's absolute line — the one thing `Screen` cannot
             // work out for itself.
             let first_line = self
                 .viewport_line
                 .saturating_sub(self.screen.scrollback_len() as u64);
             let old_cursor_line = self.viewport_line + u64::from(self.row);
-            let out = self
-                .screen
-                .reflow(cols, rows, (self.col, self.row), window, first_line, anchor);
+            let old_viewport_line = self.viewport_line;
+            let out =
+                self.screen
+                    .reflow(cols, rows, (self.col, self.row), window, first_line, anchor);
             self.viewport_line = out.viewport_line;
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
+            Self::remap_saved_cursor(
+                &mut self.saved_cursor,
+                &out.map,
+                (old_viewport_line, out.viewport_line),
+                ((self.col, self.row), out.cursor),
+                (cols, rows),
+            );
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             (self.col, self.row) = out.cursor;
             // Only the screen on display is worth animating. The parked
@@ -1116,7 +1193,18 @@ impl TermState {
 
     pub(super) fn enter_alternate(&mut self, mode: u16) {
         if self.saved_primary.is_some() {
+            // Ghostty/xterm's 1049 save is unconditional even when the alternate screen
+            // is already active. The screen switch below remains idempotent, but the
+            // active screen's own slot is still overwritten.
+            if mode == 1049 {
+                self.save_cursor();
+            }
             return;
+        }
+        if mode == 1049 {
+            // 1049 is literally the save-cursor half followed by the screen switch. This
+            // intentionally overwrites an earlier ESC 7/CSI s save on the primary screen.
+            self.save_cursor();
         }
         let mut alternate = if mode == 1049 {
             Screen::new(self.cols(), self.rows(), self.theme.fg)
@@ -1129,10 +1217,7 @@ impl TermState {
         alternate.set_mode(ScreenMode::Alternate);
         self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
         self.alternate_cursor = Some((self.col, self.row));
-        self.alternate_pen = (mode == 1049).then_some(self.pen);
-        self.primary_dec_saved = Some((self.saved_cursor, self.saved_pen));
-        self.saved_cursor = (0, 0);
-        self.saved_pen = self.pen;
+        std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
             self.col = 0;
             self.row = 0;
@@ -1152,22 +1237,16 @@ impl TermState {
         } else {
             self.inactive_alternate = None;
         }
-        let primary_cursor = self.alternate_cursor.take().unwrap_or((0, 0));
+        self.alternate_cursor = None;
+        std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
-            (self.col, self.row) = primary_cursor;
-            if let Some(pen) = self.alternate_pen.take() {
-                self.pen = pen;
-            }
-        } else {
-            self.alternate_pen = None;
-        }
-        if let Some((cursor, pen)) = self.primary_dec_saved.take() {
-            self.saved_cursor = cursor;
-            self.saved_pen = pen;
+            self.restore_cursor();
         }
         self.col = self.col.min(self.cols().saturating_sub(1));
         self.row = self.row.min(self.rows().saturating_sub(1));
-        self.wrap_pending = false;
+        if mode != 1049 {
+            self.wrap_pending = false;
+        }
     }
 
     pub(super) fn apply_sgr(&mut self, params: &Params) {

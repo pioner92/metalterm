@@ -236,6 +236,85 @@ fn csi_u_restores_the_pen_as_well_as_the_position() {
     );
 }
 
+#[test]
+fn saved_cursor_restores_every_supported_pen_field() {
+    let mut t = term(20, 5);
+    feed(
+        &mut t,
+        "\x1b[1;2;3;4:3;5;7;8;9;53;38;2;10;20;30;48;2;40;50;60;58;2;70;80;90m",
+    );
+    let expected = t.state.pen;
+    feed(&mut t, "\x1b7\x1b[0m\x1b8");
+    assert_eq!(t.state.pen, expected);
+}
+
+#[test]
+fn esc_and_csi_restore_origin_pending_wrap_and_charset_state() {
+    for (save, restore) in [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u")] {
+        let mut t = term(4, 6);
+        feed(
+            &mut t,
+            &format!(
+                "\x1b[2;5r\x1b[?6h\x1b(B\x1b)0\x0eabcd{save}\
+                 \x1b[?6l\x1b(B\x1b)B\x0f\x1b[H{restore}"
+            ),
+        );
+        assert!(t.state.origin_mode, "{save:?} lost DECOM");
+        assert!(t.state.wrap_pending, "{save:?} lost pending wrap");
+        assert!(!t.state.g0_is_dec_graphics, "{save:?} changed G0");
+        assert!(t.state.g1_is_dec_graphics, "{save:?} lost G1");
+        assert!(t.state.shifted_out, "{save:?} lost GL invocation");
+        assert_eq!(t.cursor(), (3, 1), "{save:?} lost the cursor");
+
+        feed(&mut t, "q");
+        assert_eq!(
+            t.cell(0, 2).unwrap().ch,
+            '\u{2500}',
+            "{save:?} did not apply restored wrap + G1"
+        );
+    }
+}
+
+#[test]
+fn saved_cursor_does_not_include_shape_visibility_or_autowrap_mode() {
+    let mut t = term(8, 4);
+    feed(
+        &mut t,
+        "\x1b[6 q\x1b[?25l\x1b[?7h\x1b7\x1b[1 q\x1b[?25h\x1b[?7l\x1b8",
+    );
+    assert_eq!(t.state.cursor_shape, Some(CursorShape::Block));
+    assert_eq!(t.state.cursor_blink, Some(true));
+    assert!(t.state.cursor_visible);
+    assert!(!t.state.autowrap);
+}
+
+#[test]
+fn restore_without_a_save_uses_the_constructor_default_slot() {
+    let mut t = term(4, 6);
+    feed(&mut t, "\x1b[31m\x1b[2;5r\x1b[?6h\x1b(0\x1b)0\x0eabcd\x1b8");
+    assert_eq!(t.cursor(), (0, 0));
+    assert!(!t.state.origin_mode);
+    assert!(!t.state.wrap_pending);
+    assert!(!t.state.g0_is_dec_graphics);
+    assert!(!t.state.g1_is_dec_graphics);
+    assert!(!t.state.shifted_out);
+    feed(&mut t, "q");
+    let cell = t.cell(0, 0).unwrap();
+    assert_eq!(cell.ch, 'q');
+    assert_eq!(cell.fg, t.state.theme.fg);
+}
+
+#[test]
+fn restore_keeps_the_saved_absolute_row_after_margins_change() {
+    let mut t = term(12, 6);
+    feed(
+        &mut t,
+        "\x1b[2;5r\x1b[?6h\x1b[2;3H\x1b7\x1b[?6l\x1b[4;6r\x1b8",
+    );
+    assert!(t.state.origin_mode);
+    assert_eq!(t.cursor(), (2, 2));
+}
+
 // --- `?1048`: save/restore the cursor as a private mode ---
 
 /// xterm splits the three: `1047` switches the screen, `1048` saves the cursor,
@@ -251,6 +330,32 @@ fn private_1048_saves_and_restores_the_cursor_without_switching_screens() {
         !t.state.alternate_active(),
         "1048 is the cursor half alone — it must not switch the screen"
     );
+}
+
+#[test]
+fn private_1048_has_truthful_decrqm_lifecycle() {
+    let mut t = term(20, 5);
+    feed(&mut t, "\x1b[?1048$p");
+    assert_eq!(reply(&mut t), "\x1b[?1048;2$y");
+    feed(&mut t, "\x1b[?1048h\x1b[?1048$p");
+    assert_eq!(reply(&mut t), "\x1b[?1048;1$y");
+    feed(&mut t, "\x1b[?1048l\x1b[?1048$p");
+    assert_eq!(reply(&mut t), "\x1b[?1048;2$y");
+
+    feed(&mut t, "\x1b7\x1b[s\x1b[?1048$p");
+    assert_eq!(
+        reply(&mut t),
+        "\x1b[?1048;2$y",
+        "generic cursor saves must not set the 1048 mode bit"
+    );
+    feed(&mut t, "\x1b[?1048h\x1b8\x1b[u\x1b[?1048$p");
+    assert_eq!(
+        reply(&mut t),
+        "\x1b[?1048;1$y",
+        "generic cursor restores must not reset the 1048 mode bit"
+    );
+    feed(&mut t, "\x1b[!p\x1b[?1048$p");
+    assert_eq!(reply(&mut t), "\x1b[?1048;2$y");
 }
 
 /// `1049` is "save the cursor *and* switch", and the cursor it restores on the way

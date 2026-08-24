@@ -745,7 +745,7 @@ fn save_and_restore_cursor_round_trips() {
 }
 
 #[test]
-fn alternate_screen_cursor_does_not_clobber_dec_saved_cursor() {
+fn mode_1049_replaces_the_primary_dec_save_but_alternate_saves_do_not() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[2;3H\x1b7");
     feed(&mut t, "\x1b[4;5H\x1b[?1049h\x1b[1;1H\x1b7\x1b[?1049l");
@@ -755,7 +755,11 @@ fn alternate_screen_cursor_does_not_clobber_dec_saved_cursor() {
         "alternate-screen cursor was not restored"
     );
     feed(&mut t, "\x1b8X");
-    assert_eq!(t.cell(2, 1).unwrap().ch, 'X', "DECRC save was overwritten");
+    assert_eq!(
+        t.cell(4, 3).unwrap().ch,
+        'X',
+        "1049 entry did not overwrite the primary DECSC slot"
+    );
 }
 
 /// The alternate screen must not leak into the primary one, and coming back must
@@ -1008,6 +1012,25 @@ fn ris_clears_the_saved_dec_cursor_too() {
         (0, 0),
         "ESC 8 after RIS restored a pre-reset cursor"
     );
+}
+
+#[test]
+fn decstr_preserves_the_saved_dec_cursor() {
+    let mut t = term(20, 5);
+    feed(&mut t, "\x1b[31m\x1b[3;3H\x1b7\x1b[0m\x1b[H\x1b[!p\x1b8X");
+    let cell = t.cell(2, 2).expect("DECSTR discarded the saved position");
+    assert_eq!(cell.ch, 'X');
+    assert_eq!(cell.fg, t.state.ansi[1]);
+}
+
+#[test]
+fn resize_remaps_a_parked_saved_cursor_with_the_primary_reflow() {
+    let mut t = term(2, 3);
+    feed(&mut t, "1A2B\x1b7\x1b[H");
+    t.resize(5, 3);
+    feed(&mut t, "\x1b8");
+    assert_eq!(t.cursor(), (4, 0));
+    assert!(!t.state.wrap_pending);
 }
 
 #[test]

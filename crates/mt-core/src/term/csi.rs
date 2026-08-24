@@ -545,6 +545,7 @@ pub(super) fn dispatch(
                     // round-trips, and it must be listed before the screen-switch
                     // arm below rather than folded into it.
                     1048 => {
+                        t.mode_1048 = set;
                         if set {
                             t.save_cursor();
                         } else {
@@ -553,14 +554,12 @@ pub(super) fn dispatch(
                     }
                     // `47`/`1047` are screen-buffer switches without the DECSC half.
                     //
-                    // `1049` is "save the cursor *and* switch", and it is: the
-                    // parked primary cursor goes into `alternate_cursor` for reflow;
-                    // only 1049 restores it and its active rendition on the way out.
-                    // That slot is deliberately not the DECSC one `1048` above
-                    // takes — xterm shares them, we keep them apart so an `ESC 7`
-                    // *inside* a full-screen program cannot clobber the shell's
-                    // saved cursor. See
-                    // `alternate_screen_cursor_does_not_clobber_dec_saved_cursor`.
+                    // `1049` is "save the cursor *and* switch": it overwrites the
+                    // primary screen's DECSC slot before entering, while the alternate
+                    // screen has its own persistent slot. An ESC 7 inside the full-screen
+                    // program therefore cannot clobber the primary save, but an ESC 8
+                    // after exit sees the state 1049 saved on entry — exactly Ghostty's
+                    // per-screen behavior.
                     code @ (1047 | 1049 | 47) => {
                         let was_alternate = t.alternate_active();
                         if set {
@@ -608,11 +607,9 @@ pub(super) fn dispatch(
         // owns, read back rather than kept as a second table that could drift
         // from it. `1` set / `2` reset / `0` not recognized, per the standard.
         //
-        // `1048` is the one code handled above that is missing here on purpose: it
-        // is an action, not a mode with a state to read back. The only thing xterm
-        // answers for it is whether anything has ever been saved, which would need
-        // a flag this model does not keep — and inventing set/reset for it would
-        // report a mode that does not exist.
+        // Ghostty reports 1048 as a real set/reset lifecycle even though its action is
+        // save/restore. ESC 7/8 and CSI s/u share the cursor slot but do not toggle this
+        // bit; only DECSET/DECRST 1048 do.
         'p' if intermediates == b"?$" => {
             let mode = arg(0, 0);
             let owned = match mode {
@@ -623,6 +620,7 @@ pub(super) fn dispatch(
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),
+                1048 => Some(t.mode_1048),
                 66 => Some(t.application_keypad),
                 1000 => Some(t.mouse.buttons),
                 1002 => Some(t.mouse.drag),
@@ -692,6 +690,7 @@ pub(super) fn dispatch(
             // `the_alt_screen_does_not_save_and_restore_mouse_tracking`.
             t.mouse = Tracking::default();
             t.application_cursor = false;
+            t.mode_1048 = false;
             // IRM back to replace is named explicitly in DECSTR's own list; the rest
             // are here for the reason the whole sequence exists — a program that died
             // holding a mode must not leave it on.
@@ -740,11 +739,9 @@ pub(super) fn dispatch(
             t.g0_is_dec_graphics = false;
             t.g1_is_dec_graphics = false;
             t.pen = Pen::new(&t.theme);
-            // DECSC/DECRC state resets too — otherwise a `\x1b8` after DECSTR could
-            // restore a cursor position or pen from before the reset, which is the
-            // exact kind of stuck state this sequence exists to clear.
-            t.saved_cursor = (t.col, t.row);
-            t.saved_pen = t.pen;
+            // Ghostty clears 1048's mode bit but deliberately preserves both saved
+            // cursor slots across DECSTR. A later DECRC therefore still restores the
+            // pre-soft-reset state.
         }
         // XTVERSION: `CSI > Ps q`. Answered as a DCS string per xterm's own format.
         // The request is a CSI, not a DCS — the reply is simply spelled as one — so
