@@ -19,6 +19,10 @@ const REJECTION_OPS: usize = 4_000_000;
 const SGR_OPS: usize = 1_000_000;
 const CYCLE_OPS: usize = 50_000;
 const ALLOCATION_OPS: usize = 10_000;
+const MAX_REGRESSION: f64 = 1.02;
+const BASELINE_REJECTION_NS: f64 = 1.644_572_75;
+const BASELINE_SGR_NS: f64 = 7.234_292;
+const BASELINE_CYCLE_NS: f64 = 985.750_82;
 const TRANSITION_QUERY_CYCLE: &[u8] = b"\x1b[?9;1000;1002;1003;1006h\
     \x1b[?9$p\x1b[?1000$p\x1b[?1002$p\x1b[?1003$p\x1b[?1006$p\
     \x1b[?1006;1003;1002;1000;9l\
@@ -132,8 +136,6 @@ fn median(samples: [f64; SAMPLE_COUNT]) -> f64 {
     ignore = "release-only mouse state performance measurement"
 )]
 fn mouse_state_release_performance_and_ram_contract() {
-    assert!(!cfg!(debug_assertions), "mouse timings require --release");
-
     let mut out = Vec::with_capacity(32);
     let mut term = Term::new(80, 24);
     reject_no_mouse(10_000, &mut out);
@@ -160,6 +162,37 @@ fn mouse_state_release_performance_and_ram_contract() {
     let rejection_median = median(rejection_samples);
     let sgr_median = median(sgr_samples);
     let cycle_median = median(cycle_samples);
+    assert_eq!(
+        rejection_allocations,
+        (0, 0),
+        "no-mouse rejection must allocate neither objects nor bytes"
+    );
+    assert_eq!(
+        sgr_allocations,
+        (0, 0),
+        "preallocated SGR encoding must allocate neither objects nor bytes"
+    );
+    assert_eq!(
+        cycle_allocations,
+        (0, 0),
+        "mouse set/reset/query cycles must allocate neither objects nor bytes"
+    );
+    assert!(
+        rejection_median <= BASELINE_REJECTION_NS * MAX_REGRESSION,
+        "no-mouse rejection regressed beyond 2%: {rejection_median:.6} ns"
+    );
+    assert!(
+        sgr_median <= BASELINE_SGR_NS * MAX_REGRESSION,
+        "SGR encoding regressed beyond 2%: {sgr_median:.6} ns"
+    );
+    assert!(
+        cycle_median <= BASELINE_CYCLE_NS * MAX_REGRESSION,
+        "transition/query cycle regressed beyond 2%: {cycle_median:.6} ns"
+    );
+    assert_eq!(size_of::<Tracking>(), 2, "compact mouse state grew");
+    assert_eq!(size_of::<TermState>(), 2744, "TermState grew from baseline");
+    assert_eq!(size_of::<Term>(), 4176, "Term grew from baseline");
+    assert_eq!(size_of::<Session>(), 4400, "Session grew from baseline");
     println!("mouse_no_tracking_samples_ns_per_op={rejection_samples:?}");
     println!("mouse_no_tracking_median_ns_per_op={rejection_median:.3}");
     println!(

@@ -284,6 +284,32 @@ fn s010_modes_1048_and_1049_have_verified_lifecycles() {
 }
 
 #[test]
+fn s080_mouse_rows_have_verified_or_accepted_lifecycles() {
+    for value in [1000, 1002, 1003, 1006, 1007] {
+        let row = MODE_INVENTORY
+            .iter()
+            .find(|row| row.namespace == ModeNamespace::DecPrivate && row.value == value)
+            .expect("S080 supported mouse row must exist");
+        assert_eq!(row.owner, "S080");
+        assert_eq!(row.disposition, ModeDisposition::Supported);
+        assert_eq!(row.divergence, None);
+        assert!(
+            Axis::ALL
+                .into_iter()
+                .all(|axis| axis.check(row).status == LifecycleStatus::Verified)
+        );
+    }
+
+    let utf8 = MODE_INVENTORY
+        .iter()
+        .find(|row| row.namespace == ModeNamespace::DecPrivate && row.value == 1005)
+        .expect("S080 accepted 1005 row must exist");
+    assert_eq!(utf8.owner, "S080");
+    assert_eq!(utf8.disposition, ModeDisposition::DeliberateDivergence);
+    assert_eq!(utf8.divergence, Some("D005"));
+}
+
+#[test]
 fn s013_mode_2027_has_the_verified_ghostty_library_lifecycle() {
     let row = MODE_INVENTORY
         .iter()

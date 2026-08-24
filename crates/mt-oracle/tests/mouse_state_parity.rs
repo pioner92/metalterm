@@ -6,6 +6,11 @@ use std::rc::Rc;
 use libghostty_vt::key::Mods;
 use libghostty_vt::mouse::{Action, Button, Encoder, EncoderSize, Event, Position, TrackingMode};
 use libghostty_vt::terminal::{Mode, ModeKind, Options, Terminal};
+use mt_core::Term;
+use mt_core::mouse::{
+    Button as MtButton, MouseEvent as MtEvent, MouseModifiers as MtModifiers,
+    Tracking as MtTracking, encode as mt_encode,
+};
 
 const CORPUS: &str = include_str!("corpus/mouse/state-lifecycle.tsv");
 const CHUNK_SEEDS: [u64; 2] = [0x5eed, 0x1bad_c0de];
@@ -218,6 +223,81 @@ fn expected_replies(bits: [bool; 6]) -> Vec<u8> {
     bytes
 }
 
+fn write_mt_layout(term: &mut Term, bytes: &[u8], layout: Layout) {
+    match layout {
+        Layout::Whole => term.advance(bytes, 0),
+        Layout::Byte => {
+            for byte in bytes {
+                term.advance(std::slice::from_ref(byte), 0);
+            }
+        }
+        Layout::Chunked(mut state) => {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let width = usize::try_from((state >> 32) % 8 + 1).expect("width is at most 8");
+                let end = (offset + width).min(bytes.len());
+                term.advance(&bytes[offset..end], 0);
+                offset = end;
+            }
+        }
+    }
+}
+
+fn mt_event_selector(tracking: MtTracking) -> &'static str {
+    if !tracking.active() {
+        "none"
+    } else if !tracking.wants(MtEvent::Release) {
+        "x10"
+    } else if tracking.wants(MtEvent::Motion) {
+        "any"
+    } else if tracking.wants(MtEvent::Drag) {
+        "button"
+    } else {
+        "normal"
+    }
+}
+
+fn mt_format_selector(mut tracking: MtTracking) -> (&'static str, Vec<u8>) {
+    assert!(tracking.set_mode(1003, true));
+    let mut bytes = Vec::with_capacity(32);
+    assert!(mt_encode(
+        tracking,
+        MtEvent::Press,
+        MtButton::Left,
+        95,
+        95,
+        MtModifiers::default(),
+        &mut bytes,
+    ));
+    let name = match bytes.as_slice() {
+        b"\x1b[M \x80\x80" => "x10",
+        b"\x1b[<0;96;96M" => "sgr",
+        other => panic!("unexpected mt-core format probe bytes: {other:?}"),
+    };
+    (name, bytes)
+}
+
+fn expected_mt_replies(bits: [bool; 6]) -> Vec<u8> {
+    let [x10, normal, button, any, _utf8, sgr] = bits;
+    let mut bytes = Vec::new();
+    for (mode, status) in [
+        (9, if x10 { 1 } else { 2 }),
+        (1000, if normal { 1 } else { 2 }),
+        (1001, 0),
+        (1002, if button { 1 } else { 2 }),
+        (1003, if any { 1 } else { 2 }),
+        (1005, 0),
+        (1006, if sgr { 1 } else { 2 }),
+        (1007, 1),
+    ] {
+        bytes.extend_from_slice(format!("\x1b[?{mode};{status}$y").as_bytes());
+    }
+    bytes
+}
+
 #[test]
 fn pinned_ghostty_tracking_bits_and_active_selectors_are_layout_invariant() {
     let modes = [
@@ -253,6 +333,50 @@ fn pinned_ghostty_tracking_bits_and_active_selectors_are_layout_invariant() {
             );
             let (format, _) = format_selector(&terminal);
             assert_eq!(format, case.format, "{context}: active format selector");
+
+            // D005 keeps 1005 unsupported in mt-core. DECSTR is also intentionally measured
+            // separately: Ghostty preserves mouse state while MetalTerm's established safety
+            // reset clears it. Every other lifecycle and exact query reply must agree.
+            let mut mt_bits = case.bits;
+            mt_bits[4] = false;
+            let mut mt_selector = case.selector;
+            let mut mt_format = if case.format == "utf8" {
+                "x10"
+            } else {
+                case.format
+            };
+            if case.name == "decstr" {
+                mt_bits = [false; 6];
+                mt_selector = "none";
+                mt_format = "x10";
+            }
+
+            let mut mt = Term::new(120, 50);
+            write_mt_layout(&mut mt, &stream, layout);
+            assert_eq!(
+                [9, 1000, 1002, 1003, 1005, 1006].map(|mode| mt
+                    .state
+                    .mouse
+                    .mode(mode)
+                    .unwrap_or(false)),
+                mt_bits,
+                "{context}: mt-core independent reported mode bits"
+            );
+            assert_eq!(
+                mt.state.reply,
+                expected_mt_replies(mt_bits),
+                "{context}: mt-core exact DECRQM replies"
+            );
+            assert_eq!(
+                mt_event_selector(mt.state.mouse),
+                mt_selector,
+                "{context}: mt-core active event selector"
+            );
+            assert_eq!(
+                mt_format_selector(mt.state.mouse).0,
+                mt_format,
+                "{context}: mt-core active format selector"
+            );
         }
     }
 }
@@ -301,5 +425,24 @@ fn sgr_1006_existing_wire_bytes_are_pinned() {
             b"\x1b[<35;3;5M",
             "no-button motion through {layout:?}"
         );
+
+        let mut tracking = MtTracking::default();
+        assert!(tracking.set_mode(1003, true));
+        assert!(tracking.set_mode(1006, true));
+        let mut bytes = Vec::with_capacity(32);
+        assert!(mt_encode(
+            tracking,
+            MtEvent::Press,
+            MtButton::Left,
+            2,
+            4,
+            MtModifiers {
+                shift: true,
+                control: true,
+                alt: false,
+            },
+            &mut bytes,
+        ));
+        assert_eq!(bytes, b"\x1b[<20;3;5M", "mt-core press through {layout:?}");
     }
 }
