@@ -389,6 +389,12 @@ pub struct Uniforms {
     /// Appended, like every field above it, so no offset the shader's struct already knows
     /// moves.
     pub ul_colours: u32,
+
+    /// Opaque command-gutter state colours, pre-resolved against the theme background.
+    /// Appended so every existing Metal uniform offset remains unchanged.
+    pub gutter_running: u32,
+    pub gutter_success: u32,
+    pub gutter_error: u32,
 }
 
 /// Inspector pass toggles — by design each live pass has one, default on.

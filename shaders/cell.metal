@@ -89,6 +89,10 @@ struct Uniforms {
     // thing that makes `buffer(4)` worth reading. Zero for every frame of every session
     // that never met one, and then the buffer bound there is a four-byte stub.
     uint   ulColours;
+    // Opaque `themes.*.states` colours, resolved against themeBg on the CPU.
+    uint   gutterRunning;
+    uint   gutterSuccess;
+    uint   gutterError;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -632,20 +636,22 @@ vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id
         return out;
     }
 
-    uint packed = U.themeAccent;
+    uint packed = U.gutterRunning;
     float alpha = 0.72;
     if (flags & RF_FAILED) {
-        packed = U.themeError;
-        alpha = 0.92;
+        packed = U.gutterError;
+        alpha = 1.0;
     } else if (flags & RF_RUNNING) {
         float pulse = 0.5 + 0.5 * sin(float(U.timeMs) * 0.0065);
-        alpha = mix(0.58, 0.96, pulse);
+        alpha = mix(0.58, 1.0, pulse);
     } else if (flags & RF_COMPLETE) {
-        packed = U.themeDim;
-        alpha = 0.48;
+        packed = U.gutterSuccess;
+        alpha = 1.0;
     }
 
-    float width = U.gutterWidth + ((flags & RF_PROMPT) ? U.gutterWidth * 0.55 : 0.0);
+    // A command block is one continuous rule. The prompt row used to add a short
+    // horizontal bulge, which made the rule look kinked at every command echo.
+    float width = U.gutterWidth;
     if (flags & RF_FOCUSED) {
         width += U.gutterWidth;
         alpha = 1.0;

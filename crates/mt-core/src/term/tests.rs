@@ -830,6 +830,34 @@ fn an_active_command_block_stops_at_the_cursor_line() {
 }
 
 #[test]
+fn a_completed_command_block_stops_before_the_empty_marker_row() {
+    let mut t = term(20, 4);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n", 100);
+    t.advance(b"\x1b]133;C\x07result\r\n\x1b]133;D;0\x07", 200);
+
+    assert_ne!(t.row_semantic(0).block, 0, "the command row was lost");
+    assert_ne!(t.row_semantic(1).block, 0, "the result row was lost");
+    assert_eq!(
+        t.row_semantic(2),
+        RowSemantic::default(),
+        "the empty row after the result still belongs to the command block"
+    );
+}
+
+#[test]
+fn a_completed_command_block_keeps_unterminated_output() {
+    let mut t = term(20, 3);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n", 100);
+    t.advance(b"\x1b]133;C\x07result\x1b]133;D;0\x07", 200);
+
+    assert_ne!(
+        t.row_semantic(1).block,
+        0,
+        "a result without a trailing newline lost its final row"
+    );
+}
+
+#[test]
 fn prompt_semantics_keep_the_exact_marker_column() {
     let mut t = term(20, 3);
     t.advance(b"log \x1b]133;A\x07> \x1b]133;B\x07run\r\n", 100);

@@ -196,6 +196,24 @@ impl Theme {
         mix_oklab(self.warn, self.bg, share::WASH_WARN)
     }
 
+    /// Command-gutter states from `palettes.resolved.json` §7.
+    ///
+    /// These are already composited against this palette's own background. Keeping the
+    /// derivation here means every palette, including a newly-added one, gets the three
+    /// states without a renderer-side colour table.
+    #[must_use]
+    pub fn gutter_running(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::GUTTER_RUNNING)
+    }
+    #[must_use]
+    pub fn gutter_success(&self) -> u32 {
+        mix_oklab(self.ok, self.bg, share::GUTTER_SUCCESS)
+    }
+    #[must_use]
+    pub fn gutter_error(&self) -> u32 {
+        mix_oklab(self.err, self.bg, share::GUTTER_ERROR)
+    }
+
     /// The dock placeholder, `mix(d 30 %, bg)` (§4).
     #[must_use]
     pub fn placeholder(&self) -> u32 {
@@ -336,6 +354,9 @@ mod share {
     pub const WASH_ERR: f32 = 0.12;
     pub const WASH_WARN: f32 = 0.50;
     pub const TOGGLE_ON: f32 = 0.30;
+    pub const GUTTER_RUNNING: f32 = 0.45;
+    pub const GUTTER_SUCCESS: f32 = 0.62;
+    pub const GUTTER_ERROR: f32 = 0.72;
 }
 
 macro_rules! theme {

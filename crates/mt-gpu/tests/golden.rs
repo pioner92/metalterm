@@ -601,6 +601,10 @@ impl TextHarness {
         u.commit_from = from;
         u.semantic_block = 1;
         u.commit_block = 1;
+        let theme = mt_core::theme::by_key("metalterm").expect("missing test palette");
+        u.gutter_running = theme.gutter_running();
+        u.gutter_success = theme.gutter_success();
+        u.gutter_error = theme.gutter_error();
         u.duration_scale = 1.0;
         u.new_line_variant = self.new_line.code();
         let count = cells.len();
@@ -1236,6 +1240,98 @@ fn completed_commands_colour_only_their_prompt_glyph() {
     assert!(
         success_text[1] < success[1] && failure_text[0] < failure[0],
         "status colour leaked from the marker into command text"
+    );
+}
+
+/// A block is one straight rule. Prompt metadata selects the semantic glyph colour,
+/// but must not change the gutter geometry on the command's own row.
+#[test]
+fn command_gutter_has_the_same_width_on_prompt_and_output_rows() {
+    let Some(mut h) = text_harness_at(6.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    assert!(h.layout.rows >= 2, "the harness needs two gutter rows");
+
+    let cells = vec![mt_gpu::CellInstance::blank(); h.layout.cell_count()];
+    let mut rows = h.layout.row_infos();
+    rows[0].block = 1;
+    rows[0].packed |= u32::from(mt_core::row_flags::PROMPT | mt_core::row_flags::COMPLETE);
+    rows[1].block = 1;
+    rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT | mt_core::row_flags::COMPLETE);
+    h.commit = Commit::Off;
+    let pixels = h.draw_commit_cells(&cells, &rows, SETTLED_MS);
+
+    let lit_x = |row: u16| {
+        let y = (h.layout.row_y(row) + h.layout.cell_h * 0.5) as usize;
+        (0..TEXT_W)
+            .filter(|&x| {
+                let p = h.target.pixel(&pixels, x, y);
+                p.0 != 0 || p.1 != 0 || p.2 != 0
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lit_x(0),
+        lit_x(1),
+        "the command row made the gutter wider than its output rows"
+    );
+}
+
+/// The shader consumes the three resolved state uniforms instead of reusing the prompt,
+/// dim and error roles. Sample the interior of the rule, away from rasterized edges.
+#[test]
+fn command_gutter_draws_the_resolved_running_success_and_error_colours() {
+    let Some(mut h) = text_harness_at(6.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    assert!(h.layout.rows >= 2, "the harness needs a gutter row");
+
+    let cells = vec![mt_gpu::CellInstance::blank(); h.layout.cell_count()];
+    let mut rows = h.layout.row_infos();
+    rows[1].block = 1;
+    h.commit = Commit::Off;
+    let u = h.layout.uniforms();
+    let x = (u.gutter_x + u.gutter_width * 0.5).floor() as usize;
+    let y = (h.layout.row_y(1) + h.layout.cell_h * 0.5) as usize;
+    let theme = mt_core::theme::by_key("metalterm").expect("missing test palette");
+    let assert_colour = |label: &str, pixel: mt_gpu::offscreen::Rgba, expected: u32| {
+        let want = [
+            (expected >> 24) as u8,
+            (expected >> 16) as u8,
+            (expected >> 8) as u8,
+        ];
+        let got = [pixel.0, pixel.1, pixel.2];
+        assert!(
+            got.into_iter()
+                .zip(want)
+                .all(|(got, want)| got.abs_diff(want) <= 1),
+            "{label} gutter is {got:?}, expected {want:?}"
+        );
+    };
+
+    rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT | mt_core::row_flags::COMPLETE);
+    let success = h.draw_commit_cells(&cells, &rows, SETTLED_MS);
+    assert_colour(
+        "success",
+        h.target.pixel(&success, x, y),
+        theme.gutter_success(),
+    );
+
+    rows[1].packed |= u32::from(mt_core::row_flags::FAILED);
+    let error = h.draw_commit_cells(&cells, &rows, SETTLED_MS);
+    assert_colour("error", h.target.pixel(&error, x, y), theme.gutter_error());
+
+    rows[1].packed &= !u32::from(mt_core::row_flags::COMPLETE | mt_core::row_flags::FAILED);
+    rows[1].packed |= u32::from(mt_core::row_flags::RUNNING);
+    // `sin(time * .0065)` is at its crest here, so the running breath exposes the
+    // authored state colour at full opacity.
+    let running = h.draw_commit_cells_at(&cells, &rows, 0, 242);
+    assert_colour(
+        "running",
+        h.target.pixel(&running, x, y),
+        theme.gutter_running(),
     );
 }
 

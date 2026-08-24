@@ -758,8 +758,9 @@ fn uniform_offsets_match_metal_alignment_rules() {
     use std::mem::offset_of;
     // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
     // and a shorter Rust struct would leave the shader reading past the binding.
-    // Removing the disabled glyph-morph strip cut the upload from 224 to 184 bytes.
-    assert_eq!(size_of::<Uniforms>(), 184);
+    // The three resolved gutter states bring the upload from 184 to 200 bytes, still
+    // below the fixed budget without moving any pre-existing field.
+    assert_eq!(size_of::<Uniforms>(), 200);
     assert!(
         size_of::<Uniforms>() <= 256,
         "the per-frame upload outgrew its budget"
@@ -810,6 +811,9 @@ fn uniform_offsets_match_metal_alignment_rules() {
     // SGR 58's gate, appended after the bleed for the same reason everything above it
     // was appended: nothing the shader already reads moves.
     assert_eq!(offset_of!(Uniforms, ul_colours), 180);
+    assert_eq!(offset_of!(Uniforms, gutter_running), 184);
+    assert_eq!(offset_of!(Uniforms, gutter_success), 188);
+    assert_eq!(offset_of!(Uniforms, gutter_error), 192);
     assert!(
         size_of::<Uniforms>() <= 256,
         "§4's budget for the per-frame upload"

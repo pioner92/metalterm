@@ -164,6 +164,9 @@ impl Renderer {
         u.theme_accent = self.theme.accent;
         u.theme_error = self.theme.err;
         u.theme_success = self.theme.ok;
+        u.gutter_running = self.theme.gutter_running();
+        u.gutter_success = self.theme.gutter_success();
+        u.gutter_error = self.theme.gutter_error();
         u.semantic_event_ms = self.semantic_event_ms;
         u.semantic_block = self.semantic_event_block;
         u.semantic_phase = match self.semantic_event_phase {
