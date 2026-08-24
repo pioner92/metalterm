@@ -29,7 +29,7 @@ fn a_rewrap_settles_every_cell_and_keeps_the_arrays_in_step() {
     );
 
     // Narrower, so the grid it rebuilds is a different size from the one it left.
-    s.reflow(5, 4, (0, 1), None, 0);
+    s.reflow(5, 4, (0, 1), None, 0, ViewAnchor::TopLine);
 
     assert_eq!(
         s.birth.len(),
@@ -67,7 +67,7 @@ fn narrowing_splits_a_line_instead_of_cutting_it() {
     s.write_row(0, "abcdefghij", 100);
     s.set_wrapped(0, true);
     s.write_row(1, "klm", 100);
-    s.reflow(5, 4, (0, 1), None, 0);
+    s.reflow(5, 4, (0, 1), None, 0, ViewAnchor::TopLine);
     assert_eq!(line(&s, 0), "abcde");
     assert_eq!(
         line(&s, 1),
@@ -81,8 +81,8 @@ fn narrowing_splits_a_line_instead_of_cutting_it() {
 fn widening_rejoins_what_narrowing_split() {
     let mut s = Screen::new(10, 4, FG);
     s.write_row(0, "abcdefghij", 100);
-    s.reflow(5, 4, (0, 1), None, 0);
-    s.reflow(10, 4, (0, 2), None, 0);
+    s.reflow(5, 4, (0, 1), None, 0, ViewAnchor::TopLine);
+    s.reflow(10, 4, (0, 2), None, 0, ViewAnchor::TopLine);
     assert_eq!(line(&s, 0), "abcdefghij");
     assert_eq!(line(&s, 1), "");
 }
@@ -93,7 +93,7 @@ fn an_explicit_break_is_not_joined_by_widening() {
     s.write_row(0, "abcde", 100);
     s.write_row(1, "fghij", 100);
     // Neither row is flagged, so these are two logical lines that happen to be full.
-    s.reflow(10, 4, (0, 2), None, 0);
+    s.reflow(10, 4, (0, 2), None, 0, ViewAnchor::TopLine);
     assert_eq!(line(&s, 0), "abcde");
     assert_eq!(line(&s, 1), "fghij");
 }
@@ -102,7 +102,7 @@ fn an_explicit_break_is_not_joined_by_widening() {
 fn history_rewraps_with_the_live_screen() {
     let mut s = wrapped_history();
     assert_eq!(s.scrollback_len(), 3);
-    s.reflow(15, 2, (0, 0), None, 0);
+    s.reflow(15, 2, (0, 0), None, 0, ViewAnchor::TopLine);
     // One 15-cell logical line at 15 columns is exactly one row.
     assert_eq!(s.scrollback_len() + usize::from(s.content_rows()), 1);
 }
@@ -114,7 +114,7 @@ fn the_cursor_keeps_the_text_it_was_sitting_on() {
     s.write_row(1, "second", 100);
     // The cursor was on the 'c' of "second"; at 5 columns that row splits, so the
     // meaningful assertion is the character, not the row's text.
-    let out = s.reflow(5, 4, (2, 1), None, 0);
+    let out = s.reflow(5, 4, (2, 1), None, 0, ViewAnchor::TopLine);
     assert_eq!(s.cell(out.cursor.0, out.cursor.1).unwrap().ch, 'c');
 }
 
@@ -123,7 +123,7 @@ fn a_cursor_below_the_content_keeps_its_distance_from_it() {
     let mut s = Screen::new(10, 6, FG);
     s.write_row(0, "abcdefghij", 100);
     // Content ends on row 0; the cursor is three rows below it.
-    let out = s.reflow(5, 6, (0, 3), None, 0);
+    let out = s.reflow(5, 6, (0, 3), None, 0, ViewAnchor::TopLine);
     // At 5 columns the content ends on row 1, so three below that is row 4.
     assert_eq!(out.cursor.1, 4);
 }
@@ -131,7 +131,7 @@ fn a_cursor_below_the_content_keeps_its_distance_from_it() {
 #[test]
 fn a_cursor_on_a_blank_screen_keeps_its_row() {
     let mut s = Screen::new(10, 6, FG);
-    let out = s.reflow(5, 6, (3, 2), None, 0);
+    let out = s.reflow(5, 6, (3, 2), None, 0, ViewAnchor::TopLine);
     assert_eq!(out.cursor, (3, 2));
 }
 
@@ -139,7 +139,7 @@ fn a_cursor_on_a_blank_screen_keeps_its_row() {
 fn the_reported_viewport_line_counts_the_rewrapped_history() {
     let mut s = wrapped_history();
     // Oldest history row is absolute line 700; the buffer is three rows.
-    let out = s.reflow(5, 2, (0, 0), None, 700);
+    let out = s.reflow(5, 2, (0, 0), None, 700, ViewAnchor::TopLine);
     // Still three rows at the same width, and the live screen holds the last two —
     // so one row stays behind in history and live row 0 is 701.
     assert_eq!(s.scrollback_len(), 1);
@@ -151,7 +151,7 @@ fn the_reported_viewport_line_counts_the_rewrapped_history() {
 #[test]
 fn widening_pulls_history_back_onto_the_live_screen() {
     let mut s = wrapped_history();
-    let out = s.reflow(15, 2, (0, 0), None, 700);
+    let out = s.reflow(15, 2, (0, 0), None, 700, ViewAnchor::TopLine);
     assert_eq!(s.scrollback_len(), 0, "one row of content needs no history");
     assert_eq!(out.viewport_line, 700);
     assert_eq!(line(&s, 0), "abcdefghijklmno");
@@ -166,7 +166,7 @@ fn the_view_anchor_survives_a_rewrap() {
     }
     s.scroll_view(3);
     let anchored = line(&s, 0);
-    s.reflow(10, 2, (0, 0), None, 0);
+    s.reflow(10, 2, (0, 0), None, 0, ViewAnchor::TopLine);
     assert_eq!(line(&s, 0), anchored, "the view jumped instead of holding");
 }
 
@@ -176,7 +176,7 @@ fn the_settle_says_where_a_split_line_came_from() {
     let mut s = Screen::new(10, 4, FG);
     s.write_row(0, "abcdefghij", 100);
     s.set_wrapped(0, true);
-    let out = s.reflow(5, 4, (0, 1), None, 0);
+    let out = s.reflow(5, 4, (0, 1), None, 0, ViewAnchor::TopLine);
 
     // 'a' did not move: old row 0 column 0.
     assert_eq!(out.settle.prev_col[0], 0);
@@ -196,7 +196,7 @@ fn the_settle_says_where_a_split_line_came_from() {
 #[test]
 fn the_settle_leaves_cells_that_came_from_history_alone() {
     let mut s = wrapped_history();
-    let out = s.reflow(15, 2, (0, 0), None, 0);
+    let out = s.reflow(15, 2, (0, 0), None, 0, ViewAnchor::TopLine);
     assert!(
         out.settle.prev_col.iter().all(|&c| c == NO_PREV),
         "a cell that was in history was given a previous on-screen position"
@@ -211,10 +211,10 @@ fn the_settle_leaves_cells_that_came_from_history_alone() {
 fn a_bounded_pass_starts_on_a_line_start() {
     let mut bounded = wrapped_history();
     // A window of one line opens on "klmno" — the middle of the logical line.
-    bounded.reflow(15, 2, (0, 0), Some(1), 0);
+    bounded.reflow(15, 2, (0, 0), Some(1), 0, ViewAnchor::TopLine);
 
     let mut full = wrapped_history();
-    full.reflow(15, 2, (0, 0), None, 0);
+    full.reflow(15, 2, (0, 0), None, 0, ViewAnchor::TopLine);
 
     assert_eq!(bounded.scrollback_len(), full.scrollback_len());
     assert_eq!(line(&bounded, 0), line(&full, 0));
@@ -236,11 +236,51 @@ fn a_bounded_pass_does_not_cut_a_long_logical_line() {
     let mut bounded = build();
     let mut full = build();
 
-    bounded.reflow(10, 2, (0, 0), Some(1), 0);
-    full.reflow(10, 2, (0, 0), None, 0);
+    bounded.reflow(10, 2, (0, 0), Some(1), 0, ViewAnchor::TopLine);
+    full.reflow(10, 2, (0, 0), None, 0, ViewAnchor::TopLine);
 
     assert_eq!(bounded.scrollback_len(), full.scrollback_len());
     for row in 0..bounded.rows() {
         assert_eq!(line(&bounded, row), line(&full, row), "row {row} diverged");
     }
+}
+
+/// The one `if` the horizontal-divider fix rests on, without a Metal device or a shell.
+///
+/// A full screen over history with `view_offset = 1` is what the renderer's §5 fill
+/// produces at the live bottom of a dock-owning prompt. Losing a row with `LiveBottom`
+/// must leave the offset at zero for the caller to fill again; with `TopLine` the same
+/// resize keeps the line at the top of the view, so the offset grows by the row lost.
+#[test]
+fn live_bottom_clears_the_offset_where_top_line_keeps_the_line() {
+    fn full_screen_over_history() -> Screen {
+        let mut s = Screen::new(10, 4, FG);
+        for i in 0..12 {
+            s.write_row(3, &format!("line-{i}"), 100);
+            s.scroll_up(0, 3, 1, Blank::NONE);
+        }
+        s.write_row(3, "prompt", 100);
+        s.set_view_lines(1);
+        assert_eq!(s.view_offset(), 1, "the setup's fill did not take");
+        s
+    }
+
+    let mut bottom = full_screen_over_history();
+    bottom.reflow(10, 3, (6, 3), Some(6), 0, ViewAnchor::LiveBottom);
+    assert_eq!(
+        bottom.view_offset(),
+        0,
+        "LiveBottom left the fill in the offset, where the next fill adds to it"
+    );
+    assert_eq!(line(&bottom, 2), "prompt", "the view did not follow the live bottom");
+
+    let mut pinned = full_screen_over_history();
+    let watched = line(&pinned, 0);
+    pinned.reflow(10, 3, (6, 3), Some(6), 0, ViewAnchor::TopLine);
+    assert_eq!(
+        pinned.view_offset(),
+        2,
+        "TopLine did not grow the offset by the row lost"
+    );
+    assert_eq!(line(&pinned, 0), watched, "TopLine let go of the line at the top");
 }

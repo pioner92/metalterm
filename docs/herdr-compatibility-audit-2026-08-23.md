@@ -4,6 +4,7 @@ Date: 2026-08-23
 Installed target: Herdr 0.7.5 from Homebrew on macOS  
 Current upstream comparison: Herdr 0.8.2  
 Metalterm target: the current worktree
+Local remediation: Herdr feature commit `c9d7d90`, merged into local `master` as `54aa302`
 
 Scope: Metalterm as the terminal *outside* Herdr. Herdr separately emulates the terminal
 presented to programs inside its panes with `libghostty-vt`.
@@ -28,10 +29,27 @@ it is not fully compatible.
   `17`, so printable key lifecycle cannot be forwarded faithfully to Kitty-aware pane apps.
 - Herdr's experimental Kitty graphics and SGR-pixel mouse path are not supported by Metalterm.
   Both are disabled by default, so they do not block ordinary text use.
-- `ui.toast.delivery = "terminal"` does not work because Herdr does not recognize
-  `TERM_PROGRAM=metalterm`, even though Metalterm already implements the OSC 9 sequence Herdr
-  would use. This is a Herdr integration/identification gap rather than a missing Metalterm
-  notification primitive.
+- The terminal-notification integration gap is closed in the remediated Herdr `master`: exact
+  `TERM_PROGRAM=metalterm` detection selects the existing OSC 9 backend. The installed 0.7.5 and
+  the audited 0.8.2 tag predate that patch and still require another delivery backend.
+
+## Remediation update
+
+The following audit findings are closed and must not be rescanned without new evidence:
+
+- Herdr now recognizes exact `TERM_PROGRAM=metalterm` and emits its established OSC 9
+  notification sequence. A focused unit test pins both backend selection and emitted bytes;
+  tmux passthrough coverage remains green.
+- Metalterm already answers OSC 4 queries for every index from 0 through 255. The earlier
+  0-15-only finding confused palette mutation with palette queries. Mutation intentionally
+  remains limited to ANSI slots 0-15, while a regression test now probes all 256 query replies,
+  their ST terminators, and rejection of index 256.
+- A Metalterm parser-contract test covers Herdr's outer-terminal setup as a unit: alternate
+  screen, mouse fallback to SGR 1006, bracketed paste, focus, colour-scheme reports,
+  synchronized output, foreground/background queries, and the supported Kitty flag subset.
+
+Still open are the Kitty keyboard flags and native event model, a real Herdr end-to-end fixture,
+pixel mouse mode 1016, and Kitty graphics. Those items remain in the remediation order below.
 
 ## Pinned sources and measurements
 
@@ -65,6 +83,15 @@ cargo test -p mt-shell --lib keys 58 passed
 These tests prove the component implementations and, importantly, pin the keyboard flags
 Metalterm refuses. They are not a Herdr end-to-end fixture; the repository currently has no
 Herdr PTY/native-input compatibility test.
+
+Post-remediation validation passed on the merged Metalterm `master`, and the isolated Herdr
+notification module compiled independently against the remediated Herdr `master`:
+
+```text
+cargo test -p mt-core        711 passed, 11 ignored
+cargo test -p mt-gpu --lib   601 passed, 10 ignored
+terminal_notify tests        6 passed
+```
 
 ## What Herdr asks from the outer terminal
 
@@ -120,12 +147,12 @@ BEL                                   pane bell forwarding
 | Kitty report-all (0.8.2) | flag `8` | Absent | Plain text is still delivered by AppKit's text-input route, not as a CSI-u event. Herdr's command modes and nested apps therefore cannot receive report-all printable releases. |
 | Kitty associated text | flag `16` | Full on reachable keys | Metalterm supports associated text for CSI-u keys, but this does not compensate for the missing report-all route or event lifecycle. |
 | Host theme | OSC 10/11 queries, `?996n`, mode `2031` and `?997` reports | Full | Metalterm answers colours and light/dark state and sends change reports when requested. |
-| Host palette (0.8.2) | OSC 4 queries for indices 0-255 | Partial | Metalterm answers its mutable ANSI palette 0-15 and is silent for 16-255. Herdr flushes partial replies after a short idle timeout and retains its standard fallback cube, so startup does not hang; full host-palette inheritance is still not available. |
+| Host palette (0.8.2) | OSC 4 queries for indices 0-255 | Full for queries | Metalterm answers all 256 query indices and preserves BEL/ST reply framing. OSC 4 mutation intentionally remains limited to ANSI slots 0-15; Herdr's read-only host-palette probe is fully covered. |
 | Window title (0.8.2) | OSC 0/2 | Full | Metalterm consumes and presents terminal titles. |
 | Hyperlinks | OSC 8 | Full | Herdr's detected and explicit pane links remain clickable in Metalterm. |
 | Clipboard text | OSC 52 set | Full | Herdr selection/copy writes reach the macOS pasteboard under Metalterm's default write policy. OSC 52 reads are not required by this Herdr path. |
 | Bell (0.8.2) | BEL | Full | Metalterm already maps BEL to its configured audible/visual bell behavior. |
-| Terminal notifications | OSC 9 selected from terminal identity | Integration gap | Metalterm implements OSC 9, but Herdr recognizes only Ghostty, iTerm2, Kitty, and WezTerm and returns `false` for `TERM_PROGRAM=metalterm`. Default delivery is off in 0.7.5. |
+| Terminal notifications | OSC 9 selected from terminal identity | Fixed in remediated Herdr master | Exact `TERM_PROGRAM=metalterm` detection selects OSC 9, with backend and byte-level tests. Released 0.7.5 and the audited 0.8.2 tag predate the patch. |
 | Kitty graphics | Kitty APC graphics protocol | Absent | Images are not decoded, stored, placed, acknowledged, or deleted. Herdr labels this experimental and defaults it off. |
 | Remote attach | Herdr client/server wire protocol over SSH | Full for the outer-terminal contract | The local client renders into Metalterm; the server does not need `xterm-metalterm` terminfo. SSH-first Herdr also gives its own panes standard `xterm-256color`. |
 
@@ -190,11 +217,6 @@ Metalterm-to-Herdr link, not of the server location.
 
 1. Add a Herdr PTY/output fixture covering startup, redraw, mouse click/drag/wheel, focus,
    bracketed paste, OSC 8, OSC 52 set, theme queries/reports, window title, and clean restoration.
-2. Add Metalterm recognition to Herdr's terminal-notification backend (or replace the product
-   allow-list with capability detection). No new Metalterm OSC implementation is required for
-   Herdr's OSC 9 backend.
-3. Answer OSC 4 queries for the standard 16-255 colour cube if exact Herdr 0.8.2 host palette
-   inheritance is a product requirement. Mutation can remain limited to 0-15.
 
 ### P2 — optional media parity
 
@@ -206,7 +228,14 @@ Metalterm-to-Herdr link, not of the server location.
 
 ## Immediate user configuration
 
-For the current Metalterm build:
+For a remediated Herdr build containing `c9d7d90`, terminal delivery is supported directly:
+
+```toml
+[ui.toast]
+delivery = "terminal"
+```
+
+For the installed Herdr 0.7.5 and the audited 0.8.2 tag, which predate that patch:
 
 ```toml
 [experimental]

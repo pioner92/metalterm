@@ -300,7 +300,8 @@ impl Line {
     ///
     /// Its own method because three mouse gestures need it and every one of them is handed
     /// a byte offset derived from a *pixel*: deleting or slicing on a byte that is not a
-    /// boundary panics `String`, and a click can land in the middle of a `Ю` (`R9h-05`).
+    /// boundary panics `String`, and a click can land in the middle of a two-byte Cyrillic
+    /// character (`R9h-05`).
     fn boundary_at(&self, index: usize) -> usize {
         let mut index = index.min(self.text.len());
         while index > 0 && !self.text.is_char_boundary(index) {
@@ -445,7 +446,8 @@ mod tests {
     /// this row is the one that introduced three new ways to hand it one.
     #[test]
     fn a_click_inside_a_multibyte_character_lands_on_its_boundary() {
-        // `Ю` is two bytes, `世` is three: offsets 1, 3 and 4 are all mid-character.
+        // A two-byte Cyrillic character precedes a three-byte CJK character, so offsets 1, 3,
+        // and 4 are all mid-character.
         let mut line = Line::new(String::from("Ю世x"));
         assert_eq!(line.text().len(), 6);
         for index in [1usize, 3, 4] {

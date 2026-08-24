@@ -52,8 +52,13 @@ impl Term {
     }
 
     /// Reshapes the terminal, rewrapping the whole buffer.
+    ///
+    /// A scrolled-back view keeps the line at its top. This is the model's own reading
+    /// of `view_offset`; a caller that shows history through that offset without the
+    /// user having scrolled — the renderer's sparse-feed fill — uses
+    /// [`Self::resize_anchored`] and says so.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.state.resize(cols, rows, None);
+        self.resize_anchored(cols, rows, None, crate::screen::ViewAnchor::TopLine);
     }
 
     /// As [`Self::resize`], but rewraps only enough history to fill the screen.
@@ -63,8 +68,33 @@ impl Term {
     /// keeps its old wrapping until the unbounded pass reaches it, which renders
     /// correctly because a history line is variable-length already.
     pub fn resize_bounded(&mut self, cols: u16, rows: u16) {
-        let window = usize::from(rows).saturating_mul(2);
-        self.state.resize(cols, rows, Some(window));
+        self.resize_anchored(
+            cols,
+            rows,
+            Some(Self::bounded_window(rows)),
+            crate::screen::ViewAnchor::TopLine,
+        );
+    }
+
+    /// The history a bounded pass rewraps: enough to fill the screen twice over.
+    #[must_use]
+    pub fn bounded_window(rows: u16) -> usize {
+        usize::from(rows).saturating_mul(2)
+    }
+
+    /// Reshapes the terminal with the caller deciding where the viewport lands.
+    ///
+    /// `window` bounds the history rewrapped, as [`Self::resize_bounded`] does; `None`
+    /// is the whole buffer. `anchor` is the whole reason this exists — see
+    /// [`ViewAnchor`](crate::screen::ViewAnchor).
+    pub fn resize_anchored(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        window: Option<usize>,
+        anchor: crate::screen::ViewAnchor,
+    ) {
+        self.state.resize(cols, rows, window, anchor);
     }
 
     pub fn cursor(&self) -> (u16, u16) {

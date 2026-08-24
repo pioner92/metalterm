@@ -435,7 +435,7 @@ fn a_replayed_pager_shows_the_lines_the_file_actually_holds() {
 /// **Injected and observed.** `Screen::erase_cells_inner` losing its last column puts a
 /// stray letter in the blank tail of the last row of the run, and the joined line comes
 /// out 300 characters instead of 248. `Term::resize`'s parked-primary branch with
-/// `saved.reflow(cols, rows, cursor, Some(0), first_line)` — a rewrap window of nothing —
+/// `saved.reflow(cols, rows, cursor, Some(0), first_line, anchor)` — a rewrap window of nothing —
 /// leaves `vim-resize`'s hidden scrollback wrapped for the grid it no longer has.
 #[test]
 fn a_line_wider_than_the_grid_joins_back_into_one_line() {
@@ -499,11 +499,11 @@ fn a_line_wider_than_the_grid_joins_back_into_one_line() {
 /// the *same list of logical lines*, because it is the same output. No recorded grid is
 /// consulted: the three fixtures witness each other.
 ///
-/// This is the corpus's answer to "ядро само себе эталон" in miniature — three widths, one
+/// This is the corpus's answer to "the core is its own reference" in miniature — three widths, one
 /// text, and the model is the only thing that could make them disagree.
 ///
 /// **Injected and observed.** `Term::resize`'s parked-primary branch given a rewrap window
-/// of nothing (`saved.reflow(cols, rows, cursor, Some(0), first_line)`): `vim-resize` comes
+/// of nothing (`saved.reflow(cols, rows, cursor, Some(0), first_line, anchor)`): `vim-resize` comes
 /// back with **54** logical lines against the other two fixtures' 36, because the hidden
 /// scrollback kept the wrapping of a grid it no longer has. `erase_cells` losing its last
 /// column: `pager-over-history` diverges from `git-diff` on the wide lines.

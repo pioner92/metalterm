@@ -76,12 +76,12 @@ fn main() {
     bake_tiles(&out);
 }
 
-/// The design's fourteen turbulence tiles plus its blue-noise dither tile,
+/// The design's sixteen turbulence tiles plus its blue-noise dither tile,
 /// concatenated in that order. `crate::tiles::LAYOUT` carries the offsets — the blob has
 /// no header, because a header would be runtime parsing of something the compiler
 /// already knows.
 fn bake_tiles(out: &std::path::Path) {
-    let mut blob: Vec<u8> = Vec::with_capacity(1970 * 1024);
+    let mut blob: Vec<u8> = Vec::with_capacity(2_761_202);
     for spec in &mt_noise::SPECS {
         blob.extend_from_slice(&mt_noise::bake(spec));
     }

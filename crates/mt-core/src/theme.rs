@@ -702,7 +702,7 @@ pub const THEMES: [Theme; 35] = [
     theme!(
         "forged-carbon",
         "Forged Carbon",
-        "marbled tow, wet clearcoat",
+        "quantised platelets, soft-touch clearcoat",
         0x0b0b0f,
         0xe2d8c9,
         0x75726b,

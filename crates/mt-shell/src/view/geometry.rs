@@ -32,7 +32,12 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     //
     // Only the horizontal axis is covered, because `⌘D` changes width alone. Left is
     // certain either way — the text is left-aligned, so the crop happens on the far side
-    // from the ink. The vertical corner is still a choice nothing here has measured.
+    // from the ink. The vertical corner is still a choice nothing here has measured: a
+    // horizontal divider drag never shows a stale texture at all, because `NSSplitView`
+    // raises `inLiveResize` on its panes for the drag (measured 2026-08-23 with a
+    // stand-alone probe, nested containers included), so every `setFrameSize:` of the
+    // drag draws its frame synchronously into the same transaction as the bounds change
+    // (`resize_drawable`, `presentsWithTransaction`).
     layer.setContentsGravity(unsafe { kCAGravityTopLeft });
 
     // CAMetalDisplayLink owns drawable acquisition and hands each update its drawable;
@@ -663,7 +668,7 @@ pub(super) const STARTUP_GRACE_SECONDS: f64 = 3.0;
 /// and focus lands on a neighbour, instead of a window sitting there with a footer in it.
 ///
 /// **Any** end counts — `exit`, a non-zero exit, and death by a signal alike. A signalled
-/// child keeping its window was offered as a deviation and turned down ("да, делаем как
+/// child keeping its window was offered as a deviation and turned down ("yes, do it like
 /// Ghostty"), so `Exited` and `Signalled` share this arm deliberately: the two are one
 /// answer, not an arm nobody got round to writing.
 ///

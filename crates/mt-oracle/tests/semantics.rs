@@ -6856,7 +6856,7 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
 ///
 /// Session R3e then closed our own print/erase asymmetry **on the preserving side**, which put
 /// us alone against 3 of 3 on the erase axis, and filed the cost as `R3e-02` rather than
-/// hiding it. The owner read that row and reversed it: «делаем как большинство движков» — the
+/// hiding it. The owner read that row and reversed it: "follow the majority of engines" — the
 /// erase path drops the flag again. The asymmetry is therefore **reopened deliberately**, and
 /// it is the majority's own: ghostty, the engine that shares our row-borne storage, has the
 /// same split, and rio and wezterm cannot have it because any write to their last cell takes
@@ -6894,7 +6894,7 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     );
     // **Inverted again by `R3e-02`, and this is the second flip of the same three bits.** R3e
     // read `erased.mt[0]` — we alone kept the flag over an erase — and the owner decided on
-    // 2026-08-18 to follow the majority: «делаем как большинство движков». The assertion is
+    // 2026-08-18 to follow the majority: "follow the majority of engines." The assertion is
     // therefore back to unanimity, and unanimity *including us* is what it now pins. Note the
     // bytes: `\e[1;20H\e[X` is an `ECH` of **one column**, not a row erase — a row erase ends
     // the line on every engine including ours either way

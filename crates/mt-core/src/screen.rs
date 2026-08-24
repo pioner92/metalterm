@@ -521,6 +521,30 @@ pub enum ScreenMode {
     Alternate,
 }
 
+/// Where a rewrap leaves the viewport.
+///
+/// `Screen::view_offset` alone cannot decide this. The renderer's §5 anchor shows history
+/// through the same offset — one line pulled down to fill the gap the dock's hidden
+/// prompt row leaves — so at the live bottom of a dock-owning prompt the offset reads
+/// `1`, exactly as it would one line into a scroll. A rewrap that pinned the view's top
+/// line whenever the offset was positive therefore walked the view away from the prompt
+/// by one row for every row a horizontal split lost, and a widening snapped it back:
+/// the same content, shifting at every divider step, only with the dock on. The caller
+/// that owns the scroll animator is the one that knows which of the two the offset is,
+/// so it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewAnchor {
+    /// The view follows the live bottom, as an unscrolled terminal does: the rewrap
+    /// leaves `view_offset` at zero, and the caller puts its own fill back on top of the
+    /// rewrapped screen. Keeping the old offset instead would be wrong by exactly the
+    /// history the rewrap pulls back onto a sparse screen — those lines were what the
+    /// fill was showing, and they are live rows now.
+    LiveBottom,
+    /// The user scrolled back to read the line at the top of the view; that line keeps
+    /// its place and the offset is recomputed around it.
+    TopLine,
+}
+
 /// Fraction of the grid which, rewritten inside a single update, marks that update a
 /// **repaint** rather than a change.
 ///

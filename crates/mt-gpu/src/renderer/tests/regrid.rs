@@ -726,11 +726,9 @@ fn a_drag_does_not_arm_the_settle_but_the_release_does() {
     );
 }
 
-/// A discrete resize must update the PTY grid and preserve the visual settle. The shell's
-/// split transaction is deliberately compositor-only, so keyboard divider nudges follow
-/// this same renderer path without needing a second mode here.
+/// A discrete width resize must update the PTY grid and preserve the visual settle.
 #[test]
-fn a_discrete_resize_reflows_and_arms_the_settle() {
+fn a_discrete_width_resize_reflows_and_arms_the_settle() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
@@ -759,6 +757,72 @@ fn a_discrete_resize_reflows_and_arms_the_settle() {
             .map(|session| (session.cols(), session.rows())),
         Some((renderer.layout.cols, renderer.layout.rows)),
         "arming the transition suppressed the required PTY reflow"
+    );
+}
+
+/// Moving a horizontal split changes usable rows, not columns. The model and child still
+/// need the new grid, but animating the surviving rows from their previous y coordinates
+/// makes unchanged text look as though it reflowed.
+#[test]
+fn a_rows_only_resize_updates_the_grid_without_arming_a_settle() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    renderer.start_clock(0.0);
+    let before = (renderer.layout.cols, renderer.layout.rows);
+
+    renderer.resize(1200.0, 500.0, 2.0);
+
+    assert_eq!(renderer.layout.cols, before.0, "the test changed columns");
+    assert_ne!(
+        renderer.layout.rows, before.1,
+        "the test did not change rows"
+    );
+    assert!(
+        renderer.settle_start.is_none(),
+        "a rows-only resize armed a reflow settle"
+    );
+    assert_eq!(
+        renderer
+            .session
+            .as_ref()
+            .map(|session| (session.cols(), session.rows())),
+        Some((renderer.layout.cols, renderer.layout.rows)),
+        "suppressing the animation also suppressed the required PTY resize"
+    );
+
+    // AppKit can wrap a divider drag in live-resize callbacks. Its mouse-up pass is
+    // unbounded just like a window drag, but matching columns mean it must still land
+    // directly instead of manufacturing a width reflow on release.
+    renderer.set_live_resizing(true);
+    renderer.resize(1200.0, 400.0, 2.0);
+    assert!(
+        renderer.settle_start.is_none(),
+        "a live rows-only resize armed a reflow settle"
+    );
+    renderer.set_live_resizing(false);
+    assert!(
+        renderer.settle_start.is_none(),
+        "a live rows-only resize armed a reflow settle on release"
+    );
+    assert_eq!(
+        renderer
+            .session
+            .as_ref()
+            .map(|session| (session.cols(), session.rows())),
+        Some((renderer.layout.cols, renderer.layout.rows)),
+        "the rows-only mouse-up pass did not finish the PTY resize"
     );
 }
 
@@ -873,5 +937,189 @@ fn the_old_layout_reaches_the_row_and_cell_buffers() {
         renderer.uniforms().reflow_p,
         0.0,
         "the settle starts at the old layout"
+    );
+}
+
+/// §5's fill is not a scroll. With the dock owning input on a full screen, the hidden
+/// prompt row's gap is filled by one line of history, so the model's `view_offset` is 1
+/// while the animator is at the live bottom. `Screen::reflow` reads a positive offset as
+/// "the user is reading this line" and pins the view's top line — which on a rows-only
+/// shrink walks the view away from the prompt by one row per row lost, and on a widening
+/// snaps it back: the horizontal-divider jitter, present only with the dock on. The view
+/// has to keep following the live bottom, exactly as it does with the dock off.
+#[test]
+fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    // A full screen with history, then a prompt the dock owns.
+    let mut setup = String::new();
+    for line in 0..120 {
+        setup.push_str(&format!("line {line}\r\n"));
+    }
+    setup.push_str("\x1b]133;A\x07\u{276f} \x1b]133;B\x07\x1b]7784;buf;0;\x07");
+    session.term_mut().advance(setup.as_bytes(), 0);
+    renderer.session = Some(session);
+    // The band the dock reserves, so the layout under test is the one the app draws.
+    renderer.sync_chrome();
+    renderer.apply_scroll(0.0);
+    renderer.refresh_row_infos();
+
+    let fill = renderer.anchor_gap().1;
+    assert_eq!(fill, 1, "the hidden prompt row should be filled by one history line");
+    let session = renderer.session.as_ref().unwrap();
+    assert_eq!(session.view_offset(), fill, "the fill is the whole offset");
+    assert!(renderer.scroll.is_at_bottom(), "the animator is at the live bottom");
+    let rows_before = renderer.layout.rows;
+    let top_before = session.line_at_row(0);
+    let cell_h = renderer.layout.cell_h;
+
+    // Each resize is followed by the frame that draws it, and the picture has to agree
+    // with the model the frame left behind — the model alone can be right while the
+    // instances still hold a view that moved under them.
+    let drawn_matches = |renderer: &mut Renderer, what: &str| {
+        renderer.prepare_frame_unpaced(1.0, 0.016);
+        let stale = rows_drawn_from_a_stale_view(renderer);
+        assert!(stale.is_empty(), "{what}: rows {stale:?} were drawn from a stale view");
+    };
+
+    // One row fewer: the top pane of a horizontal split shrinking by a cell.
+    renderer.resize(1200.0, 700.0 - cell_h, 2.0);
+    drawn_matches(&mut renderer, "after the shrink");
+    let session = renderer.session.as_ref().unwrap();
+    assert_eq!(renderer.layout.rows, rows_before - 1, "the test did not lose a row");
+    assert_eq!(
+        session.view_offset(),
+        fill,
+        "the rows-only shrink walked the view away from the live bottom"
+    );
+    assert_eq!(
+        session.line_at_row(0),
+        top_before + 1,
+        "the view did not follow the live bottom down by the row it lost"
+    );
+    assert!(renderer.scroll.is_at_bottom(), "the shrink scrolled the animator back");
+    assert!(view_holds_only_the_fill(&renderer), "the prompt left the live bottom");
+
+    // And back: the view returns to where it was, with nothing left over.
+    renderer.resize(1200.0, 700.0, 2.0);
+    drawn_matches(&mut renderer, "after the regrowth");
+    let session = renderer.session.as_ref().unwrap();
+    assert_eq!(session.view_offset(), fill, "the regrowth left a stray offset");
+    assert_eq!(session.line_at_row(0), top_before, "the regrowth did not restore the view");
+
+    // Width is the same bug: a narrowing wraps lines into more rows, and a pinned top
+    // line leaves the prompt further below the view with every column lost.
+    renderer.resize(900.0, 700.0, 2.0);
+    drawn_matches(&mut renderer, "after the narrowing");
+    let session = renderer.session.as_ref().unwrap();
+    assert_eq!(
+        session.view_offset(),
+        renderer.anchor_gap().1,
+        "the width reflow pinned the view's top line instead of the live bottom"
+    );
+    assert!(renderer.scroll.is_at_bottom(), "the width reflow scrolled the animator back");
+    assert!(view_holds_only_the_fill(&renderer), "the width reflow left the prompt behind");
+}
+
+/// The view is at the live bottom when the model's offset is §5's fill and nothing
+/// more: every line above the fill is a line the view has walked away from the prompt.
+fn view_holds_only_the_fill(renderer: &Renderer) -> bool {
+    renderer
+        .session
+        .as_ref()
+        .is_some_and(|session| session.view_offset() == renderer.anchor_gap().1)
+}
+
+/// The same rewrap runs behind a full-screen program — the chrome flip on the way in,
+/// every divider step while it is up, the flip on the way out — against a primary whose
+/// animator has been parked at zero for the alternate screen.
+///
+/// What this pins is that `LiveBottom` *clears* the offset on the parked path rather
+/// than keeping it: a rewrap of a sparse screen over contiguous history pulls that
+/// history back onto the screen, so an offset kept as it was becomes real scrollback and
+/// quitting the program lands the view rows above the prompt. It cannot tell the parked
+/// anchor from the live animator's reading — both say "bottom" here — and a pinned
+/// `TopLine` happens to saturate to the same answer; the `TopLine` half of
+/// `ParkedPrimary`'s lifecycle is held by
+/// `sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset`.
+///
+/// A full screen cannot show this: its fill is one row, and the band the alternate screen
+/// hands back grows the parked grid by more than that, which zeroes the offset before any
+/// drag. A *sparse* screen over deep history can — zsh erasing a completion list leaves
+/// exactly that, and §5 fills the whole gap from history.
+#[test]
+fn a_resize_behind_a_full_screen_program_keeps_the_parked_primary_at_its_bottom() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 1400.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    // The band first: a rewrap of a sparse screen over contiguous history pulls that
+    // history back onto the screen, so the geometry has to be final before the content
+    // that is meant to stay sparse is written.
+    session.term_mut().advance(b"\x1b]7784;buf;0;\x07", 0);
+    renderer.session = Some(session);
+    renderer.sync_chrome();
+    let mut setup = String::new();
+    for line in 0..120 {
+        setup.push_str(&format!("line {line}\r\n"));
+    }
+    // Three live rows left over contiguous history, then the prompt: the gap §5 fills
+    // is most of the screen, well past the band.
+    setup.push_str("\x1b[3;1H\x1b[J\x1b]133;A\x07\u{276f} \x1b]133;B\x07\x1b]7784;buf;0;\x07");
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(setup.as_bytes(), 0);
+    renderer.apply_scroll(0.0);
+    renderer.refresh_row_infos();
+    assert!(renderer.anchor_gap().1 > 6, "the setup's fill does not reach past the band");
+    assert!(view_holds_only_the_fill(&renderer), "the setup is not at the bottom");
+    let cell_h = renderer.layout.cell_h;
+
+    renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
+    renderer.poll_session(1.0);
+    assert!(renderer.alt_screen(), "the program did not take the screen");
+    // A divider dragged well past the band the alternate screen gave back — a shrink
+    // smaller than that only ever grows the parked grid — then a width change.
+    renderer.resize(1200.0, 1400.0 - 6.0 * cell_h, 2.0);
+    renderer.resize(1000.0, 1400.0 - 8.0 * cell_h, 2.0);
+
+    renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?1049l");
+    renderer.poll_session(2.0);
+    assert!(!renderer.alt_screen(), "the program did not give the screen back");
+    assert!(
+        renderer.scroll.is_at_bottom(),
+        "leaving the program left the animator scrolled back"
+    );
+    assert!(
+        view_holds_only_the_fill(&renderer),
+        "the resizes behind the program walked the parked view off the prompt: offset {} \
+         with fill {}",
+        renderer.session.as_ref().unwrap().view_offset(),
+        renderer.anchor_gap().1
     );
 }

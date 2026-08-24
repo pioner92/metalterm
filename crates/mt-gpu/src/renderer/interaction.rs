@@ -103,11 +103,22 @@ impl Renderer {
         // `applied_scroll_lines` — the caret's row, the content origin — maps through the
         // same number.
         let fill = self.anchor_gap().1;
-        let reached = match &mut self.session {
-            Some(session) => session.set_view_lines(placement.lines + fill),
-            None => 0,
+        // The model moves its own offset between two of these calls: `push_history`
+        // holds a positive `view_offset` still as output scrolls, and at the live bottom
+        // of a dock-owning prompt that offset is §5's fill, not a scroll. The pump then
+        // rebuilt its rows through that held view — the new lines just below it — and
+        // putting the fill back here landed on the same `applied_scroll_lines` as before,
+        // so nothing was rebuilt: `git` then `pwd` on a full screen drew neither until a
+        // keystroke. Either side moving means every visible row changed.
+        let (reached, model_moved) = match &mut self.session {
+            Some(session) => {
+                let held = session.view_offset();
+                let reached = session.set_view_lines(placement.lines + fill);
+                (reached, reached != held)
+            }
+            None => (0, false),
         };
-        let lines_changed = reached != self.applied_scroll_lines;
+        let lines_changed = reached != self.applied_scroll_lines || model_moved;
         self.applied_scroll_lines = reached;
         self.scroll_shift = placement.shift;
 
@@ -173,9 +184,10 @@ impl Renderer {
     /// it — so it snaps rather than glides.
     ///
     /// At the live bottom, which is where the view spends nearly all of its time, the
-    /// rewrap leaves the offset at zero (`reflow` only anchors when `view_offset > 0`)
-    /// and the animator is already there, so this is a `placement` and a comparison and
-    /// nothing else runs.
+    /// rewrap leaves the offset at zero (`ViewAnchor::LiveBottom`) and the animator is
+    /// already there. With no fill to put back this is a `placement` and a comparison
+    /// and nothing else runs; with one — the dock's hidden prompt row — it is a snap to
+    /// zero and one `apply_scroll`, on a resize and never per frame.
     pub(super) fn sync_scroll_to_view(&mut self) {
         self.sync_scroll_to_view_with_fraction(None);
     }
@@ -1048,12 +1060,24 @@ impl Renderer {
         self.live_resizing
     }
 
+    /// Where a rewrap should leave the view, read off the animator — the authority on
+    /// the view's position. `ViewAnchor` explains why the model cannot answer this
+    /// itself.
+    pub(super) fn view_anchor(&self) -> mt_core::ViewAnchor {
+        if self.scroll.is_at_bottom() {
+            mt_core::ViewAnchor::LiveBottom
+        } else {
+            mt_core::ViewAnchor::TopLine
+        }
+    }
+
     /// Whether rows are currently interpolating from a previous wrap. Used by the
     /// AppKit split lifecycle test to verify a transactional resize preserved the
     /// renderer's ordinary settle animation.
     #[doc(hidden)]
     pub fn reflow_settling(&self) -> bool {
-        self.settle_start.is_some()
+        self.settle_start
+            .is_some_and(|start| self.clock.now() - start < SETTLE_SECONDS)
     }
 
     pub fn note_keystroke(&mut self, now: f64) {

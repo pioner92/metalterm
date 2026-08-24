@@ -2,13 +2,11 @@
 //!
 //! The owner's report, verbatim:
 //!
-//! > это только в режиме cli claude code, когда я запускаю claude code в терминале этом
-//! > (Metalterm) то там сверху печатается много текста с warnings и в самом низу блок с
-//! > инпутом, если я сделаю ресайз окна апп, то весь текст warnings скрывается и виден
-//! > только рамка и инпут claude и вот тут начинается баг, если я хоть на пиксель начну
-//! > скролить вверх, то сразу появляется весь скрытый текст, если я опять до упора вниз
-//! > проскролю чтобы упереться вниз, то опять весь текст скрывается над рамкой с инпутом
-//! > Claude code
+//! > This only happens in CLI Claude Code mode. When I run Claude Code in Metalterm, a large
+//! > amount of warning text appears above the input box. If I resize the app window, that text
+//! > is hidden and only the Claude input border remains visible. The bug starts here: scrolling
+//! > up by even one pixel immediately reveals the hidden text. Scrolling all the way down again
+//! > hides it above the input border once more.
 //!
 //! This is a **probe**, not an assertion: it runs the real program over a real pty and
 //! prints the numbers `Renderer::anchor_gap` is built from. The deterministic guard lives
@@ -97,7 +95,7 @@ fn rd01_the_bottom_stop_after_a_resize_under_a_real_ink_app() {
     let epoch = std::time::Instant::now();
     pump_for(&mut session, 1.0, epoch);
 
-    // The owner's "много текста с warnings": enough to push a deep scrollback.
+    // The owner's "a large amount of warning text": enough to push a deep scrollback.
     session.write(b"for i in $(seq 1 200); do echo \"RD01WARNING line $i\"; done\r");
     pump_for(&mut session, 2.5, epoch);
     report(&session, before.rows, "after the warnings");
@@ -110,7 +108,7 @@ fn rd01_the_bottom_stop_after_a_resize_under_a_real_ink_app() {
     pump_for(&mut session, 4.0, epoch);
     report(&session, after.rows, "AFTER THE RESIZE");
 
-    // "если я хоть на пиксель начну скролить вверх" — the animator jumps the invisible
+    // "if I start scrolling up by even one pixel" — the animator jumps the invisible
     // interval atomically, which lands the model on `blank` lines of history.
     let (_, blank, _) = anchor_gap(&session, after.rows);
     let reached = session.set_view_lines(blank.max(1));

@@ -819,7 +819,7 @@ impl Screen {
             return;
         }
         // **An erase that reaches the continuation column ends the line — `R3e-02`, decided by
-        // the owner on 2026-08-18: «делаем как большинство движков».** This block said the
+        // the owner on 2026-08-18: "follow the majority of engines."** This block said the
         // opposite for one round, and the reversal is a decision rather than a discovery: D-10
         // settled the *print* axis as keep-ours on a 2–1 count (ghostty stores the flag on the
         // row as we do, rio and wezterm on the last cell), and `R4b-03` made the erase path

@@ -1618,6 +1618,9 @@ fn the_feed_lift_is_not_a_displacement() {
     }
 }
 
+#[path = "tests/probes.rs"]
+mod probes;
+use probes::rows_drawn_from_a_stale_view;
 #[path = "tests/animation.rs"]
 mod animation;
 #[path = "tests/feed.rs"]

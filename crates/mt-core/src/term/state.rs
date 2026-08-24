@@ -216,7 +216,13 @@ impl TermState {
         self.objects_trimmed_to = map.point(self.objects_trimmed_to, 0).0;
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16, window: Option<usize>) {
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        window: Option<usize>,
+        anchor: crate::screen::ViewAnchor,
+    ) {
         let (cols, rows) = (cols.max(1), rows.max(1));
 
         // The stop table is indexed by column, so it has to follow the width. Columns that
@@ -266,7 +272,7 @@ impl TermState {
             // advances, so both still describe the parked primary — whose cursor is the
             // one saved on the way in, not the one on screen.
             let old_cursor_line = self.viewport_line + u64::from(cursor.1);
-            let out = saved.reflow(cols, rows, cursor, window, first_line);
+            let out = saved.reflow(cols, rows, cursor, window, first_line, anchor);
             self.saved_primary = Some(saved);
             self.viewport_line = out.viewport_line;
             self.alternate_cursor = Some(out.cursor);
@@ -293,7 +299,7 @@ impl TermState {
             let old_cursor_line = self.viewport_line + u64::from(self.row);
             let out = self
                 .screen
-                .reflow(cols, rows, (self.col, self.row), window, first_line);
+                .reflow(cols, rows, (self.col, self.row), window, first_line, anchor);
             self.viewport_line = out.viewport_line;
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);

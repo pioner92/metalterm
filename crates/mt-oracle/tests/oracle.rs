@@ -462,8 +462,8 @@ fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
 /// what closed it is `R5-04`'s content axis (`row_aligned`), which gave the sweep a way to say
 /// that a witness displaced *inside* a row is unreadable there. Measured after that landed:
 /// `test result: ok. 50 passed; 0 failed; 15 ignored` at `MT_ORACLE_SEEDS=2000`, with
-/// `random_streams_agree` reporting `rio один … 59, wezterm слеп по глубине 3, wezterm слеп по
-/// содержимому строки 3, необъяснённых 0`.
+/// `random_streams_agree` reporting `rio alone … 59, wezterm blind to depth 3, wezterm blind
+/// to row content 3, unexplained 0`.
 ///
 /// **What was red at 2000 shrank to one test, then to none.** This paragraph said four until
 /// `R4f` re-ran it. It read: *"at 2000 the widened alphabet reaches four further divergences —
@@ -471,7 +471,7 @@ fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
 /// last column, wezterm against the other two), R2x-06 (a wrap flag `DCH` drops and `ICH`
 /// does not restore) and six R2x-01 cells whose wezterm cross-check R2x-05 defeats."* Three of
 /// those four have since been characterised and bucketed — `attributes_agree_…`,
-/// `the_wrap_flag_agrees_…` and `scrollback_agrees_…` all report *наших багов 0* at 2000
+/// `the_wrap_flag_agrees_…` and `scrollback_agrees_…` all report *our bugs 0* at 2000
 /// seeds — and `R4f` moved the fourth from six cells to **three** by declaring a witness at a
 /// different buffer depth `Blind` (`R2x-05`). The remainder was the three seeds whose depths
 /// agree and whose wezterm cross-check fails on a column shift inside the row instead
@@ -742,7 +742,8 @@ fn the_locator_names_the_seed_the_ops_and_the_cell() {
 }
 
 /// Found by this sweep at seed 16, minimized from a 1086-byte, 259-op failing prefix
-/// down to this: fill all 20 columns (four copies of the 5-char, width-1 "абвгд"), which
+/// down to this: fill all 20 columns with four copies of a five-character, width-1 Cyrillic
+/// sample, which
 /// leaves the cursor parked on column 19 with a wrap deferred, then `CSI K` (EL, erase
 /// to end of line — the default parameter).
 ///
@@ -865,8 +866,8 @@ fn aligned(mine: usize, witness: usize) -> Aligned {
 /// row with the cursor below a `DECSTBM` region. Measured, `probe_the_r4f06_rows_as_ink`:
 ///
 /// ```text
-/// seed 1386 row 4  mt  "語 本 日 абвгдабвгд日   "   wez "本 日 абвгдабвгд日     "
-/// seed  292 row 4  mt  "本         日 абвгда  "     wez "       日 абвгдабвг  "
+/// seed 1386 row 4: the models disagree after a CJK/Cyrillic mixed-content sequence.
+/// seed  292 row 4: the models disagree again, with a different row displacement.
 /// ```
 ///
 /// So the reading below is about **content**: a witness's row is in our coordinate frame at
@@ -1082,7 +1083,8 @@ fn rios_dch_blanks_columns_left_of_the_cursor_and_the_third_lineage_says_it_is_w
 /// bucket in `the_wrap_flag_agrees_under_the_consensus_rule` went with it.
 #[test]
 fn ich_vacating_the_last_column_clears_our_wrap_flag() {
-    // а and б land on columns 18-19 of row 0; в, г, д wrap onto row 1. Then `ICH 4` at
+    // The first two characters land on columns 18–19 of row 0; the remaining three wrap onto
+    // row 1. Then `ICH 4` at
     // column 4 pushes both off the row, leaving row 0 blank — and unwrapped, as it should.
     let bytes = "\x1b[1;19Hабвгд\x1b[1;5H\x1b[4@".as_bytes();
     let mine = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -1316,7 +1318,7 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
 ///
 /// Reduced op-wise against the fixture (not against a seed number — R2x-03's widening moved
 /// the corpus under seed 1014), 610 ops → 9:
-/// `\e[8m\e[9m\e[5;15Hд\e[1m\e[21m\e[3L\e[8;20H日`. `IL 3` paints three blank rows with the
+/// the minimized stream below. `IL 3` paints three blank rows with the
 /// pen, the wide character at the last column wraps and scrolls one of them to the bottom,
 /// and the consensus rule convicts us on one cell of it.
 ///
@@ -3741,8 +3743,8 @@ fn overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence() {
 /// `IL` and `DL` now push a wrapped row's last column off the end and leave a blank there.
 /// Both witnesses keep the flag on that cell and lose it with the cell; ours is a bit on the
 /// row and survives — the *same* mechanism the signature above names, in its blank spelling.
-/// Minimal case, reduced op-wise from seed 50: `\e[1;19Hабвгд\e[1;5H\e[4@` — а and б land on
-/// columns 18-19 of row 0 and в, г, д wrap onto row 1, then `ICH 4` at column 4 pushes both
+/// Minimal case, reduced op-wise from seed 50: the first two characters land on columns 18–19
+/// of row 0 and the remaining three wrap onto row 1, then `ICH 4` at column 4 pushes both
 /// off the row, and row 0 reads `wrapped = true` with an all-blank last column.
 ///
 /// mt-core was **internally inconsistent** here, which is why it was filed as ours rather
@@ -3809,7 +3811,7 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
             // was in fact written — by the *lead* beside it. That put a plain instance of the
             // accepted overwrite divergence below (`overwriting_the_last_column_…`) into the
             // conviction list instead of into `we_hold_it_alone`. Seed 14 was the case:
-            // `"д                a本 "`, ours holding the flag, both witnesses having lost it to
+            // a mixed Cyrillic/CJK sample row, ours holding the flag, both witnesses having lost it to
             // the write.
             let line = &text[text.len() - back];
             let last = SWEEP_COLS as usize - 1;
@@ -4180,7 +4182,8 @@ fn a_recycled_row_does_not_inherit_a_wrap_flag() {
 /// at a row two above the cursor's own.
 ///
 /// **What this establishes, and what it does not.** Measured (`probe_rewrap_dump`): after
-/// the narrowing our buffer is 8 rows ending `"абвгд"`, wezterm's is the same 8, and rio's
+/// the narrowing our buffer is 8 rows ending in the five-character Cyrillic sample, wezterm's
+/// is the same 8, and rio's
 /// is 9 — it carries an extra trailing blank row. The witnesses disagree *with each other*
 /// about this rewrap, so every line where they do falls into the one-sided branch and the
 /// consensus rule rules nothing here. This test therefore reports agreement where the two
@@ -4859,7 +4862,7 @@ fn mode_state_agrees_under_the_consensus_rule() {
 
     // The control for the guard itself, and this axis needs one more than the others do: the
     // guard decides *which modes are gated at all*, so a version of it that excluded
-    // everything would still print "наших багов 0" and pass. The list is pinned by name
+    // everything would still print "our bugs 0" and pass. The list is pinned by name
     // rather than counted, because `rio-vt = "0.5"` is a caret range — a bump that quietly
     // stopped reporting one more mode would shrink the gate instead of failing.
     deaf_modes.sort_unstable();
@@ -5055,11 +5058,11 @@ fn probe_wez_alt_screen() {
 /// Whether each visible row is a **prompt row** — and that is the only question all three
 /// engines can answer, which the survey below establishes before any comparison is built.
 ///
-/// | движок | форма | классы |
+/// | engine | representation | classes |
 /// | --- | --- | --- |
-/// | наш | на строку, из блоков (`RowSemantic`) | PROMPT, INPUT, OUTPUT + состояние блока |
-/// | rio | на строку (`Row::semantic_prompt`) | None, Prompt, PromptContinuation |
-/// | wezterm | на ячейку (перо) плюс зоны | Output (умолчание), Input, Prompt |
+/// | ours | per row, from blocks (`RowSemantic`) | PROMPT, INPUT, OUTPUT + block state |
+/// | rio | per row (`Row::semantic_prompt`) | None, Prompt, PromptContinuation |
+/// | wezterm | per cell (pen), plus zones | Output (default), Input, Prompt |
 ///
 /// rio parses `133;A` and `133;P` and **ignores `B`, `C` and `D` outright** (`performer/osc.rs`,
 /// `_ => None`), so it has no notion of input or output at all. wezterm has all three, but its
@@ -5164,8 +5167,8 @@ fn prompt_stream(seed: u64, commands: usize) -> Vec<u8> {
 #[test]
 #[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
 fn probe_prompt_rows() {
-    // 0 — обычный случай; 37 и 62 — продолжение промпта на строке 0, чья первая строка уехала
-    // за верхний край: та самая форма, на которой первая версия сигнатуры сломалась.
+    // 0 is the ordinary case; 37 and 62 continue a prompt on row 0 whose first row scrolled
+    // past the top edge: the exact shape that broke the first signature implementation.
     for seed in [0u64, 37, 62] {
         let bytes = prompt_stream(seed, PROMPT_COMMANDS);
         let mine = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -6146,8 +6149,8 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
                     // So two engines out of three outvote a change made *because* the
                     // standard says so. A majority is a question, not a verdict — the two
                     // are different lineages here, so this is not even shared ancestry, just
-                    // two independent implementations making the same call. "Эталон — не
-                    // истина" applies to a majority exactly as it applies to one witness.
+                    // two independent implementations making the same call. "A reference is
+                    // not the truth" applies to a majority exactly as it applies to one witness.
                     Some(m)
                         if m.bold
                             && m.dim
@@ -7475,7 +7478,7 @@ fn probe_reduce_the_three_unexplained_2000_seed_cells() {
 ///
 /// **`R5-04` closed it, and this test is now the characterisation rather than the remainder.**
 /// `row_aligned` gives the sweep the content axis `Aligned` was missing, and these three land
-/// in a bucket of their own — *wezterm слеп по содержимому строки (R5-04) 3* — which is an
+/// in a bucket of their own — *wezterm blind to row content (R5-04) 3* — which is an
 /// abstention, not a conviction of rio. Seed 292 is the one that shows why the bucket is worded
 /// that way: wezterm's row 4 is not our row 4 displaced, it is a different line, because
 /// wezterm wraps differently at the bottom row with the cursor below a `DECSTBM` region. Its
@@ -7805,7 +7808,7 @@ fn a12_shape(mine: Attrs, m: Attrs) -> String {
     }
 }
 
-/// Every cell of one stream that A12 counts in `против нас необъяснённых`, as
+/// Every cell of one stream that A12 counts as `unexplained against us`, as
 /// `(row, col, ours, the majority's)`. A restatement of A12's own match arms — a second copy
 /// would drift, so this is written once and the probe above is the only caller.
 #[cfg(feature = "ghostty")]
