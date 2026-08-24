@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "generated": {
+    "unicode_version": "17.0.0",
+    "source_manifest": "tools/unicode/sources.json"
+  },
+  "mt_core_runtime": {
+    "crate": "unicode-width",
+    "crate_version": "0.2.2",
+    "unicode_version": "17.0.0"
+  },
+  "ghostty": {
+    "libghostty_vt_version": "0.2.1",
+    "commit": "a887df42c56f6de86c0fe6da9c4eeca37931e083",
+    "uucode_version": "0.2.0",
+    "unicode_version": "17.0.0"
+  },
+  "version_skew": {
+    "generated_vs_mt_core_runtime": "none",
+    "generated_vs_ghostty_uucode": "none"
+  }
+}

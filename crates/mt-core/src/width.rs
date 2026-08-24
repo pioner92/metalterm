@@ -6,6 +6,15 @@
 
 use unicode_width::UnicodeWidthChar;
 
+/// Unicode release used by the reproducible S060 property tables.
+pub const UNICODE_DATA_VERSION: &str = "17.0.0";
+/// Unicode release embedded by the shipped `unicode-width` 0.2.2 dependency.
+pub const UNICODE_WIDTH_RUNTIME_VERSION: &str = "17.0.0";
+/// Pinned Ghostty commit whose Unicode provenance the parity oracle records.
+pub const UNICODE_GHOSTTY_COMMIT: &str = "a887df42c56f6de86c0fe6da9c4eeca37931e083";
+/// Pinned uucode release used by that Ghostty commit.
+pub const UNICODE_GHOSTTY_UUCODE_VERSION: &str = "0.2.0";
+
 /// How many columns `c` occupies: 0 for a combining mark, 1 for ordinary text, 2 for
 /// the East Asian wide and fullwidth ranges and for emoji presentation.
 ///
@@ -276,6 +285,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "width/unicode_tables.rs"]
+mod unicode_tables;
 
 #[cfg(test)]
 #[path = "width/unicode_tables_tests.rs"]
