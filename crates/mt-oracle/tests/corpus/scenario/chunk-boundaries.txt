@@ -1,0 +1,6 @@
+# name: hex bytes | required split offset
+utf8: 41 e2 82 ac 42 | 2
+csi-parameter: 1b 5b 31 32 3b 33 34 6d | 5
+escape-intermediate: 1b 28 30 | 2
+osc-st-terminator: 1b 5d 30 3b 74 69 74 6c 65 1b 5c | 10
+dcs-c1-st-terminator: 1b 50 71 70 61 79 6c 6f 61 64 9c | 10

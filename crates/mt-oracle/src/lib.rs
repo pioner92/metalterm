@@ -27,6 +27,8 @@
 //! integrations remain in `tests/`: they are exercised by comparisons and never linked by
 //! the product.
 
+mod scenario;
 mod snapshot;
 
+pub use scenario::*;
 pub use snapshot::*;
