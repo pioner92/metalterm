@@ -4,6 +4,25 @@ fn term(cols: u16, rows: u16) -> Term {
     Term::new(cols, rows)
 }
 
+/// Exact retained-layout baseline for S010. The release harness records the public
+/// terminal sizes; this crate-local guard also reaches the cell and history header whose
+/// visibility is intentionally narrower than the integration-test API.
+#[test]
+fn saved_cursor_ram_layout_baseline() {
+    use std::mem::size_of;
+
+    assert_eq!(size_of::<crate::screen::Cell>(), 12);
+    assert_eq!(size_of::<crate::screen::HistoryLine>(), 32);
+    println!("size_of_Term={}", size_of::<Term>());
+    println!("size_of_TermState={}", size_of::<TermState>());
+    println!("size_of_Cell={}", size_of::<crate::screen::Cell>());
+    println!("size_of_Screen={}", size_of::<Screen>());
+    println!(
+        "size_of_HistoryLine={}",
+        size_of::<crate::screen::HistoryLine>()
+    );
+}
+
 /// Drains the reply buffer, so a test that sends several queries reads each answer on
 /// its own rather than the running concatenation of all of them.
 fn reply(t: &mut Term) -> String {
