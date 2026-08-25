@@ -686,6 +686,31 @@ fn feed_anchor_enabled(screen_mode: mt_core::ScreenMode, feed_bottom_anchor: boo
     screen_mode == mt_core::ScreenMode::Primary && feed_bottom_anchor
 }
 
+/// Raw-input primary-screen programs reclaim the dock and own a top-anchored surface.
+/// OMP repaints different transcript heights while streaming; retaining the shell's
+/// sparse bottom anchor would translate the complete grid on every height change.
+fn feed_anchor_enabled_for_dock(
+    screen_mode: mt_core::ScreenMode,
+    feed_bottom_anchor: bool,
+    inline_agent_dock: InlineAgentDock,
+) -> bool {
+    feed_anchor_enabled(screen_mode, feed_bottom_anchor) && !inline_agent_dock.releases_dock()
+}
+
+/// Whether Metalterm may add New line entrances and a smoothed feed translation.
+///
+/// A primary-screen raw-input program keeps real scrollback, unlike an alternate-screen
+/// TUI, but it owns feed placement and line-arrival timing. OMP redraws while streaming;
+/// a renderer-owned lift retargeted on every update and made the full transcript jump
+/// once it reached the bottom. Both surfaces therefore suppress these two extra motions
+/// while leaving the terminal model's actual scroll and history untouched.
+fn feed_motion_enabled(
+    screen_mode: mt_core::ScreenMode,
+    inline_agent_dock: InlineAgentDock,
+) -> bool {
+    screen_mode == mt_core::ScreenMode::Primary && !inline_agent_dock.releases_dock()
+}
+
 /// Which side of its settled row New line `Slide` enters from.
 ///
 /// Device-space y grows downward. The pinned dock therefore keeps the original positive
@@ -750,9 +775,19 @@ fn commit_handoff(
 /// every prompt after it floated at the top with the window empty beneath it. A full
 /// screen needs no exception here — `feed_anchor_shift` is already zero when the rows
 /// are all used.
+fn feed_anchor_rows_for_dock(session: &Session, inline_agent_dock: InlineAgentDock) -> Option<u16> {
+    feed_anchor_enabled_for_dock(
+        session.screen_mode(),
+        session.feed_bottom_anchor(),
+        inline_agent_dock,
+    )
+    .then(|| visible_feed_used_rows(session))
+}
+
+/// Test shorthand for the shell-owned sparse-feed case.
+#[cfg(test)]
 fn feed_anchor_rows(session: &Session) -> Option<u16> {
-    feed_anchor_enabled(session.screen_mode(), session.feed_bottom_anchor())
-        .then(|| visible_feed_used_rows(session))
+    feed_anchor_rows_for_dock(session, InlineAgentDock::Held)
 }
 
 /// Recolours the matched cells' foreground.

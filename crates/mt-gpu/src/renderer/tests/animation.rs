@@ -775,6 +775,161 @@ fn sparse_feed_obeys_the_spawned_sessions_anchor_policy() {
     assert!(!feed_anchor_enabled(mt_core::ScreenMode::Alternate, true));
 }
 
+/// OMP is a raw-input TUI on the primary screen, so it reclaims the dock without taking
+/// the alternate screen. Its streaming renderer repeatedly clears and rebuilds a
+/// different-height transcript, then scrolls it once the window fills. The shell's sparse
+/// bottom anchor and Metalterm's feed motion must both leave with the dock, or the two
+/// phases translate the complete surface for different reasons.
+#[test]
+fn a_primary_screen_agent_owns_its_anchor_and_repaint_motion() {
+    // Exhaust the matrix rather than sampling it: the two new cells are precisely
+    // primary + Submitted/Active, and every other combination is a negative control.
+    for mode in [mt_core::ScreenMode::Primary, mt_core::ScreenMode::Alternate] {
+        for bottom_anchor in [false, true] {
+            for handoff in [
+                InlineAgentDock::Held,
+                InlineAgentDock::Submitted,
+                InlineAgentDock::Active,
+            ] {
+                let primary_shell =
+                    mode == mt_core::ScreenMode::Primary && handoff == InlineAgentDock::Held;
+                assert_eq!(
+                    feed_anchor_enabled_for_dock(mode, bottom_anchor, handoff),
+                    primary_shell && bottom_anchor,
+                    "anchor: {mode:?}, bottom={bottom_anchor}, {handoff:?}"
+                );
+                assert_eq!(
+                    feed_motion_enabled(mode, handoff),
+                    primary_shell,
+                    "motion: {mode:?}, {handoff:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Observation changes `Held → Active` after the parser pump has already classified
+/// arrived rows. The frame boundary is the last authority before uniforms are uploaded:
+/// it must settle both kinds of renderer-owned motion there, then leave the ordinary
+/// shell path able to animate again after the agent exits.
+#[test]
+fn a_primary_agent_atomically_settles_inflight_renderer_motion() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+    // Exercise the dangerous cheap path: these rows are already upload-ready, so
+    // cancelling a translate has to move them now. A dirty grid would be rebuilt from
+    // the settled state later in this same frame and could not expose a stale offset.
+    renderer.grid_dirty = false;
+    renderer.inline_agent_dock = InlineAgentDock::Active;
+    renderer.new_rows = (0, 1);
+    renderer.rewrapped = true;
+    renderer.scroll.note_feed(1.0, 1.0, false);
+    renderer.apply_scroll(1.0);
+    assert!(renderer.scroll.feed_is_animating());
+    assert!(
+        (renderer.feed_origin() - renderer.content_origin()).abs() > 1.0,
+        "the setup did not put a renderer-owned shift on screen"
+    );
+
+    renderer.note_feed_displacement(1.0);
+
+    assert_eq!(renderer.new_rows, (u32::MAX, 0));
+    assert!(!renderer.scroll.feed_is_animating());
+    assert!(!renderer.rewrapped);
+    assert!(
+        (renderer.feed_origin() - renderer.content_origin()).abs() < f64::EPSILON,
+        "cancelling the lift left rows at a stale animated position"
+    );
+
+    // Returning to Held restores the old path; suppression is a state, not a latch.
+    renderer.inline_agent_dock = InlineAgentDock::Held;
+    renderer.new_rows = (5, 2);
+    renderer.scroll.note_feed(1.0, 1.0, false);
+    renderer.apply_scroll(2.0);
+    renderer.last_content_origin = Some(renderer.content_origin());
+    renderer.note_feed_displacement(2.0);
+    assert_eq!(renderer.new_rows, (5, 2));
+    assert!(renderer.scroll.feed_is_animating());
+
+    // The structural path settles at the same point. Here `apply_scroll` deliberately
+    // cannot patch the old RowInfo buffer because the whole grid is due for rebuild;
+    // `prepare_frame_unpaced` must rebuild it from the already-cancelled state before
+    // anything is uploaded.
+    renderer.inline_agent_dock = InlineAgentDock::Active;
+    renderer.new_rows = (6, 3);
+    renderer.rewrapped = true;
+    renderer.grid_dirty = true;
+    assert!(renderer.prepare_frame_unpaced(3.0, 0.016).is_some());
+    assert_eq!(renderer.new_rows, (u32::MAX, 0));
+    assert!(!renderer.scroll.feed_is_animating());
+    assert!(
+        (renderer.feed_origin() - renderer.content_origin()).abs() < f64::EPSILON,
+        "the dirty-grid rebuild uploaded an animated offset"
+    );
+    // `flush_pty_resize` may rewrap during the rebuild, after this frame's motion
+    // measurement. It is only a marker for the next measurement; the raw-primary path
+    // consumes it without arming a lift.
+    renderer.note_feed_displacement(3.016);
+    assert!(!renderer.rewrapped);
+    assert!(!renderer.scroll.feed_is_animating());
+}
+
+/// The new suppression is not a generic "motion off" state. Alternate screens retain
+/// their original lifecycle, and a renderer without a session still takes the original
+/// first-frame path. These negative controls protect both boundaries explicitly.
+#[test]
+fn non_agent_surfaces_keep_their_existing_feed_motion_lifecycle() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(b"\x1b[?1049h", 0);
+    renderer.session = Some(session);
+    renderer.inline_agent_dock = InlineAgentDock::Active;
+    renderer.new_rows = (7, 4);
+    renderer.rewrapped = true;
+    renderer.scroll.note_feed(1.0, 1.0, false);
+    renderer.last_content_origin = Some(renderer.content_origin());
+
+    renderer.note_feed_displacement(4.0);
+
+    assert_eq!(renderer.new_rows, (7, 4));
+    assert!(!renderer.scroll.feed_is_animating());
+    assert!(!renderer.rewrapped);
+
+    // Dropping the session makes `screen_mode` None. That path originally returned on
+    // its first observation without cancelling anything, and still must.
+    renderer.session.take();
+    renderer.new_rows = (8, 5);
+    renderer.scroll.note_feed(1.0, 1.0, false);
+    renderer.last_content_origin = None;
+    renderer.note_feed_displacement(5.0);
+    assert_eq!(renderer.new_rows, (8, 5));
+    assert!(renderer.scroll.feed_is_animating());
+}
+
 #[test]
 fn new_line_slide_enters_toward_the_layouts_content_flow() {
     assert_eq!(new_line_slide_direction(true), 1.0);

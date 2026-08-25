@@ -846,7 +846,17 @@ impl Renderer {
         let (Some(before), Some(session)) = (high_before, self.session.as_ref()) else {
             return 0;
         };
-        if session.high_line() <= before || session.is_alternate_screen() {
+        // Preserve the alternate screen's old event lifecycle exactly: it owns its
+        // canvas, so no arrival is armed, but a primary event already in flight is not
+        // cleared here. The screen transition has its own complete rebuild.
+        if session.is_alternate_screen() {
+            return 0;
+        }
+        if !feed_motion_enabled(session.screen_mode(), self.inline_agent_dock) {
+            self.new_rows = (u32::MAX, 0);
+            return 0;
+        }
+        if session.high_line() <= before {
             return 0;
         }
         let arrived = session.high_line() - before;
