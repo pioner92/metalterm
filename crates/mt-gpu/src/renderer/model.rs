@@ -48,7 +48,7 @@ impl Renderer {
         let feed_anchor_before = self
             .session
             .as_ref()
-            .and_then(|session| feed_anchor_rows(session));
+            .and_then(|session| feed_anchor_rows_for_dock(session, self.inline_agent_dock));
         // Which rows the shell's own echo of the input occupies. `pin_input_card` writes
         // that answer into the row buffer, so the buffer goes stale the moment the span
         // moves — and a completion list moves it without touching anything else this
@@ -298,7 +298,7 @@ impl Renderer {
         let feed_anchor_now = self
             .session
             .as_ref()
-            .and_then(|session| feed_anchor_rows(session));
+            .and_then(|session| feed_anchor_rows_for_dock(session, self.inline_agent_dock));
         let feed_anchor_changed = feed_anchor_now != feed_anchor_before;
         if feed_anchor_changed && !alternate_now && self.scroll.is_at_bottom() {
             // `anchor_gap` can spend newly freed feed rows in two ways: a pixel shift
@@ -698,7 +698,7 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return (0.0, 0);
         };
-        let Some(used_rows) = feed_anchor_rows(session) else {
+        let Some(used_rows) = feed_anchor_rows_for_dock(session, self.inline_agent_dock) else {
             return (0.0, 0);
         };
         let gap = f64::from(self.layout.feed_anchor_shift(used_rows, true)) / self.layout.cell_h;

@@ -510,10 +510,36 @@ impl Renderer {
     /// command whose `arrived_lines` was zero.
     pub(super) fn note_feed_displacement(&mut self, now: f64) {
         let origin = self.content_origin();
-        let Some(previous) = self.last_content_origin.replace(origin) else {
+        let screen_mode = self.session.as_ref().map(Session::screen_mode);
+        // `None` keeps the old no-session behaviour. Only an actual surface can opt out.
+        let feed_motion =
+            screen_mode.is_none_or(|mode| feed_motion_enabled(mode, self.inline_agent_dock));
+        let previous = self.last_content_origin.replace(origin);
+        if screen_mode == Some(mt_core::ScreenMode::Primary) && !feed_motion {
+            // The raw-input observation is updated after `note_arrived_rows` in the
+            // parser pump. Clear an entrance again at this final pre-upload boundary so
+            // the transition to `Active` cannot present one stale shell-owned frame.
+            if self.new_rows.0 != u32::MAX {
+                self.new_rows = (u32::MAX, 0);
+            }
+            let feed_active = self.scroll.feed_is_animating();
+            let shifted = feed_active && self.scroll.feed_offset() != 0.0;
+            if feed_active {
+                self.scroll.cancel_feed();
+            }
+            self.rewrapped = false;
+            if shifted {
+                // `apply_scroll` already ran this frame with the old feed offset. Land
+                // the rows now, rather than carrying that stale shift into one last
+                // presented frame and removing it as a visible step on the next tick.
+                self.apply_scroll(now);
+            }
             return;
-        };
-        if self.alt_screen() {
+        }
+        let Some(previous) = previous else { return };
+        // Alternate-screen handling is intentionally still the original branch: no
+        // added motion, no primary-screen landing logic, no changed first-frame path.
+        if screen_mode == Some(mt_core::ScreenMode::Alternate) {
             self.scroll.cancel_feed();
             self.rewrapped = false;
             return;
