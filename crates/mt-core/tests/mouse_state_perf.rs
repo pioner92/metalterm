@@ -1,8 +1,9 @@
 //! Release-mode guardrail for compact mouse mode state and encoding.
 //!
 //! Run with `cargo test -p mt-core --release --test mouse_state_perf -- --nocapture
-//! --test-threads=1`. Each timing round interleaves rejection, SGR encoding and a complete
-//! transition/query cycle so machine drift affects all three workloads together.
+//! --test-threads=1`. Each timing round interleaves rejection, one-event SGR encoding, a
+//! fixed press/drag/release/wheel SGR corpus and a complete transition/query cycle so machine
+//! drift affects all workloads together.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
@@ -17,6 +18,7 @@ use mt_core::{Session, Term};
 const SAMPLE_COUNT: usize = 7;
 const REJECTION_OPS: usize = 4_000_000;
 const SGR_OPS: usize = 1_000_000;
+const SGR_CORPUS_OPS: usize = 1_000_000;
 const CYCLE_OPS: usize = 50_000;
 const ALLOCATION_OPS: usize = 10_000;
 const MAX_REGRESSION: f64 = 1.02;
@@ -103,6 +105,67 @@ fn encode_sgr(count: usize, out: &mut Vec<u8>) {
     black_box(out.len());
 }
 
+fn encode_sgr_corpus(count: usize, out: &mut Vec<u8>) {
+    let mut tracking = configured_sgr();
+    assert!(tracking.set_mode(1002, true));
+    for event in 0..count {
+        let (kind, button, col, row, modifiers) = match event & 3 {
+            0 => (
+                MouseEvent::Press,
+                Button::Left,
+                0,
+                0,
+                MouseModifiers::default(),
+            ),
+            1 => (
+                MouseEvent::Drag,
+                Button::Right,
+                640,
+                359,
+                MouseModifiers {
+                    shift: true,
+                    alt: false,
+                    control: true,
+                },
+            ),
+            2 => (
+                MouseEvent::Release,
+                Button::Middle,
+                12_799,
+                7_199,
+                MouseModifiers {
+                    shift: false,
+                    alt: true,
+                    control: false,
+                },
+            ),
+            _ => (
+                MouseEvent::Wheel,
+                Button::WheelDown,
+                u16::MAX,
+                4_095,
+                MouseModifiers {
+                    shift: true,
+                    alt: true,
+                    control: true,
+                },
+            ),
+        };
+        out.clear();
+        black_box(encode(
+            black_box(tracking),
+            kind,
+            button,
+            col,
+            row,
+            modifiers,
+            out,
+        ));
+    }
+    assert_eq!(out, b"\x1b[<93;65536;4096M");
+    black_box(out.len());
+}
+
 fn transition_query_cycles(term: &mut Term, count: usize) {
     for _ in 0..count {
         term.state.reply.clear();
@@ -140,20 +203,27 @@ fn mouse_state_release_performance_and_ram_contract() {
     let mut term = Term::new(80, 24);
     reject_no_mouse(10_000, &mut out);
     encode_sgr(10_000, &mut out);
+    encode_sgr_corpus(10_000, &mut out);
     transition_query_cycles(&mut term, 100);
 
     let rejection_allocations = measure_allocations(|| reject_no_mouse(ALLOCATION_OPS, &mut out));
     let sgr_allocations = measure_allocations(|| encode_sgr(ALLOCATION_OPS, &mut out));
+    let sgr_corpus_allocations =
+        measure_allocations(|| encode_sgr_corpus(ALLOCATION_OPS, &mut out));
     let cycle_allocations =
         measure_allocations(|| transition_query_cycles(&mut term, ALLOCATION_OPS));
 
     let mut rejection_samples = [0.0; SAMPLE_COUNT];
     let mut sgr_samples = [0.0; SAMPLE_COUNT];
+    let mut sgr_corpus_samples = [0.0; SAMPLE_COUNT];
     let mut cycle_samples = [0.0; SAMPLE_COUNT];
     for sample in 0..SAMPLE_COUNT {
         rejection_samples[sample] =
             ns_per_op(REJECTION_OPS, || reject_no_mouse(REJECTION_OPS, &mut out));
         sgr_samples[sample] = ns_per_op(SGR_OPS, || encode_sgr(SGR_OPS, &mut out));
+        sgr_corpus_samples[sample] = ns_per_op(SGR_CORPUS_OPS, || {
+            encode_sgr_corpus(SGR_CORPUS_OPS, &mut out);
+        });
         cycle_samples[sample] = ns_per_op(CYCLE_OPS, || {
             transition_query_cycles(&mut term, CYCLE_OPS);
         });
@@ -161,6 +231,7 @@ fn mouse_state_release_performance_and_ram_contract() {
 
     let rejection_median = median(rejection_samples);
     let sgr_median = median(sgr_samples);
+    let sgr_corpus_median = median(sgr_corpus_samples);
     let cycle_median = median(cycle_samples);
     assert_eq!(
         rejection_allocations,
@@ -171,6 +242,11 @@ fn mouse_state_release_performance_and_ram_contract() {
         sgr_allocations,
         (0, 0),
         "preallocated SGR encoding must allocate neither objects nor bytes"
+    );
+    assert_eq!(
+        sgr_corpus_allocations,
+        (0, 0),
+        "preallocated fixed SGR event corpus must allocate neither objects nor bytes"
     );
     assert_eq!(
         cycle_allocations,
@@ -205,6 +281,12 @@ fn mouse_state_release_performance_and_ram_contract() {
         "mouse_sgr_median_ops_per_second={:.3}",
         1_000_000_000.0 / sgr_median
     );
+    println!("mouse_sgr_corpus_samples_ns_per_event={sgr_corpus_samples:?}");
+    println!("mouse_sgr_corpus_median_ns_per_event={sgr_corpus_median:.3}");
+    println!(
+        "mouse_sgr_corpus_median_events_per_second={:.3}",
+        1_000_000_000.0 / sgr_corpus_median
+    );
     println!("mouse_transition_query_samples_ns_per_cycle={cycle_samples:?}");
     println!("mouse_transition_query_median_ns_per_cycle={cycle_median:.3}");
     println!(
@@ -213,6 +295,7 @@ fn mouse_state_release_performance_and_ram_contract() {
     );
     println!("mouse_no_tracking_allocations={rejection_allocations:?}");
     println!("mouse_sgr_allocations={sgr_allocations:?}");
+    println!("mouse_sgr_corpus_allocations={sgr_corpus_allocations:?}");
     println!("mouse_transition_query_allocations={cycle_allocations:?}");
     println!("size_of_Tracking={}", size_of::<Tracking>());
     println!("size_of_TermState={}", size_of::<TermState>());
