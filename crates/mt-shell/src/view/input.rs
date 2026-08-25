@@ -471,6 +471,19 @@ impl TerminalView {
             return;
         }
 
+        // Warp-style acceptance without taking editing away from ZLE: the renderer sends
+        // only the missing suffix as ordinary input. Modified Right, an active dock
+        // selection, shell-owned ghost text and every non-dock surface fall through.
+        if native_suggestion_accept_chord(key_code, mods)
+            && self
+                .ivars()
+                .renderer
+                .borrow_mut()
+                .accept_native_suggestion(current_time())
+        {
+            return;
+        }
+
         // Shift adds a local selection to the dock's ordinary cursor movement. The
         // renderer arms a stable anchor, then the encoder below sends the *unshifted*
         // equivalent to the child. Its next edit-line report moves both the real caret

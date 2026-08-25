@@ -179,6 +179,7 @@ impl Renderer {
             status_bar_cache: crate::elements::statusbar::StatusBarCache::default(),
             chrome_dirty: true,
             dock_revision: 0,
+            native_suggestion: "",
             dock_geometry: None,
             dock_caret_birth_ms: 0,
             new_rows: (u32::MAX, 0),

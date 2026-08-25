@@ -4,6 +4,7 @@
 //! anywhere and run fast. The real `Term` lands at S4; what exists now is the seam it
 //! will plug into.
 
+pub mod completion;
 pub mod editline;
 pub mod gitstatus;
 pub mod inline;
@@ -20,6 +21,7 @@ pub mod term;
 pub mod theme;
 pub mod width;
 
+pub use completion::inline_suffix;
 pub use editline::EditLine;
 pub use gitstatus::{GitStatus, GitStatusWatcher};
 pub use inline::{
