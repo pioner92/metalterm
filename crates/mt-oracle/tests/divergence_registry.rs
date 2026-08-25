@@ -74,7 +74,7 @@ fn unknown_mismatches_and_stale_entries_fail_closed() {
     let audit = RegistryAudit::new(&registry);
     assert!(matches!(
         audit.finish(),
-        Err(RegistryError::StaleEntries(ids)) if ids == ["D-COMBINE-CAP", "B3"]
+        Err(RegistryError::StaleEntries(ids)) if ids == ["B3"]
     ));
 }
 

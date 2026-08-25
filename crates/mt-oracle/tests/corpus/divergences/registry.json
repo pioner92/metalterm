@@ -2,24 +2,6 @@
   "schema_version": 1,
   "accepted_mismatches": [
     {
-      "stable_id": "D-COMBINE-CAP",
-      "predecessor_evidence_id": "legacy B2",
-      "prior_verdict": "design difference: fixed three-mark storage cap versus unbounded witness storage",
-      "scenario": "b2-combining-storage-cap",
-      "checkpoint": "after-fourth-mark",
-      "left_engine": "mt-core",
-      "right_engine": "libghostty-vt",
-      "snapshot_path": "$.viewport[0].cells[0].grapheme",
-      "expected_left": "è́̂",
-      "expected_right": "è́̂̃",
-      "reason": "mt-core deliberately retains at most three combining marks per legacy-mode cell; the pinned Ghostty reader retains the fourth mark.",
-      "owner": "S059/S061",
-      "session": "S003",
-      "decision_link": "docs/superpowers/plans/oracle-divergences.md:978-1035",
-      "review_trigger": "Review if mt-core MAX_MARKS, the paired atlas cluster capacity, or Ghostty grapheme storage changes.",
-      "minimized_fixture": "tests/corpus/divergences/d-combine-cap.json"
-    },
-    {
       "stable_id": "B3",
       "predecessor_evidence_id": "legacy B3",
       "prior_verdict": "accepted ecosystem compatibility departure from strict DEC STD 070 deferred-wrap EL behavior",
@@ -39,6 +21,21 @@
     }
   ],
   "regression_invariants": [
+    {
+      "stable_id": "D-COMBINE-CAP",
+      "predecessor_evidence_id": "legacy B2",
+      "prior_verdict": "closed by lossless owner-local grapheme storage",
+      "scenario": "b2-combining-storage-cap",
+      "checkpoint": "after-fourth-mark",
+      "snapshot_path": "$.viewport[0].cells[0].grapheme",
+      "expected_value": "è́̂̃",
+      "reason": "With mode 2027 in its reset state, mt-core and pinned Ghostty retain the complete four-mark grapheme under every input layout.",
+      "owner": "S061",
+      "session": "S003",
+      "decision_link": "audit/libghostty-vt-parity/decisions/D003-GRAPHEME-STORAGE.md",
+      "review_trigger": "Review if owner-local cluster storage, u32 ids, or complete grapheme snapshot resolution changes.",
+      "minimized_fixture": "tests/corpus/divergences/d-combine-cap.json"
+    },
     {
       "stable_id": "D-GRAPHEME",
       "predecessor_evidence_id": "legacy ZWJ ruling; Rio/UAX #29",

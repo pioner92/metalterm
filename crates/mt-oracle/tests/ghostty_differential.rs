@@ -346,23 +346,24 @@ fn run_accepted(scenario: &Scenario, fixture: &ScenarioFixture, checkpoint: &str
 }
 
 #[test]
-fn s002_runs_real_mt_core_and_s001_ghostty_with_a_fail_closed_allowlist() {
+fn s061_d_combine_cap_is_exact_for_whole_byte_and_chunked_input() {
     let b2 = fixture(B2_JSON);
     let scenario = b2.scenario().unwrap();
-    assert!(run_accepted(&scenario, &b2, "after-fourth-mark"));
-
-    let minimized = minimize_scenario(&scenario, |candidate| {
-        run_accepted(candidate, &b2, "after-fourth-mark")
-    })
-    .expect("B2 mismatch reproduces");
-    assert_eq!(
-        minimized.actions(),
-        scenario.actions(),
-        "checked-in B2 corpus must already be event-local-minimal"
-    );
-    assert!(is_local_minimum(&minimized, |candidate| {
-        run_accepted(candidate, &b2, "after-fourth-mark")
-    }));
+    let report = ScenarioRunner::new([0x5eed, 0xc0ffee])
+        .run(&scenario, &engines(b2.columns, b2.rows), exact_compare)
+        .unwrap_or_else(|error| panic!("D-COMBINE-CAP: {error}"));
+    assert_eq!(report.runs().len(), 8, "two engines × four layouts");
+    for run in report.runs() {
+        let checkpoint = &run.checkpoints()[0];
+        assert_eq!(checkpoint.label(), "after-fourth-mark");
+        assert_eq!(
+            value_at_path(checkpoint.snapshot(), "$.viewport[0].cells[0].grapheme"),
+            Some(Value::String("e\u{300}\u{301}\u{302}\u{303}".to_string())),
+            "{} under {} input",
+            run.engine(),
+            run.layout()
+        );
+    }
 }
 
 #[test]

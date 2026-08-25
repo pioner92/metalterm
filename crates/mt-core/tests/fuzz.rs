@@ -835,7 +835,11 @@ fn max_rss_bytes() -> u64 {
 const CELL_BYTES: usize = 12;
 
 fn history_bytes(term: &Term) -> usize {
-    term.screen().scrollback_cells() * CELL_BYTES + term.screen().mark_storage_bytes()
+    term.screen().scrollback_cells() * CELL_BYTES
+        + term.screen().mark_storage_bytes()
+        + term.screen().cluster_storage_bytes()
+        + term.screen().history_cluster_storage_bytes()
+        + term.screen().cluster_payload_bytes()
 }
 
 /// 16 MB of output through a 2 000-line scrollback — about twelve times what the limit

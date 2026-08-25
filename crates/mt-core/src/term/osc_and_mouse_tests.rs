@@ -358,19 +358,19 @@ fn a_cluster_reaches_the_render_seam_whole() {
     assert_eq!(next.cluster, crate::screen::NO_CLUSTER);
 }
 
-/// The cap is still a cap, and the fourth mark still goes. Pinned rather than left
-/// implicit: "three" is a measured number, not an absence of a limit, and a reader who
-/// finds the fourth missing should find it named here rather than guess.
+/// Reset mode 2027 keeps its legacy attachment decisions, but storage is lossless.
 #[test]
-fn a_fourth_combining_mark_is_still_dropped() {
+fn a_fourth_combining_mark_is_preserved_losslessly() {
     let mut t = Term::new(20, 4);
-    feed(&mut t, "e\u{0300}\u{0301}\u{0302}\u{0303}");
-    let cell = t.cell(0, 0).expect("the base landed on the first cell");
-    let kept = cell.marks.iter().filter(|c| **c != '\0').count();
+    let expected = "e\u{0300}\u{0301}\u{0302}\u{0303}";
+    feed(&mut t, expected);
+    let cell =
+        crate::source::GridSource::cell(&t, 0, 0).expect("the base landed on the first cell");
     assert_eq!(
-        kept,
-        crate::screen::MAX_MARKS,
-        "the cap is MAX_MARKS, whatever it is"
+        crate::source::GridSource::cluster(&t, cell.cluster)
+            .iter()
+            .collect::<String>(),
+        expected
     );
 }
 

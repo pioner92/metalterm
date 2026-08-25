@@ -502,7 +502,60 @@ impl TermState {
         } else {
             col
         };
+        if crate::width::is_combining(mark) {
+            if !self.grapheme_clustering {
+                let Some((_, marks, written)) = self.screen.cluster_seed(col, self.row) else {
+                    return;
+                };
+                if self.screen.cluster_at(col, self.row) == crate::screen::NO_CLUSTER {
+                    if written {
+                        if marks.contains(&'\0') {
+                            self.screen.add_combining(col, self.row, mark);
+                            return;
+                        }
+                    } else if self.last_printed != Some(' ')
+                        || self.open_cluster_at != Some((self.col, self.row))
+                    {
+                        self.screen.add_combining(col, self.row, mark);
+                        return;
+                    }
+                }
+            }
+            // A printable ASCII bulk run deliberately does not maintain open-cluster
+            // state. Reconstruct only when a zero-width scalar actually arrives, keeping
+            // the ASCII write path byte-for-byte unchanged.
+            if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
+                let Some((base, marks, _)) = self.screen.cluster_seed(col, self.row) else {
+                    return;
+                };
+                self.open_cluster.clear();
+                let id = self.screen.cluster_at(col, self.row);
+                if id == crate::screen::NO_CLUSTER {
+                    self.open_cluster.push(base);
+                    self.open_cluster
+                        .extend(marks.into_iter().filter(|&part| part != '\0'));
+                } else if let Some(text) = self.screen.cluster_text(id) {
+                    self.open_cluster.extend_from_slice(text);
+                } else {
+                    panic!("lossless grapheme lane contains an invalid owner-local id");
+                }
+                self.open_cluster_at = Some((self.col, self.row));
+            }
+            self.open_cluster.push(mark);
+            let at = self.open_cluster.len() - 1;
+            if !self.grapheme_clustering || cluster_continues(&self.open_cluster, at) {
+                self.store_open_cluster(col);
+                return;
+            }
+            self.open_cluster.pop();
+        }
         self.screen.add_combining(col, self.row, mark);
+    }
+
+    fn store_open_cluster(&mut self, lead: u16) {
+        self.screen
+            .store_growing_cluster(lead, self.row, &self.open_cluster)
+            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
     }
 
     /// Extends the grapheme cluster under the cursor with `c`, or reports that `c` starts
@@ -538,7 +591,12 @@ impl TermState {
         // B5 is actually about: is this one of the families the per-codepoint path draws
         // wrong. An `e` and its acute pass the first and fail the second, which is what
         // leaves them on the `marks` path they have always been drawn correctly by.
-        if !joins_as_emoji(prev, c) {
+        let joins_as_emoji = joins_as_emoji(prev, c);
+        // S061 widens storage, not segmentation: zero-width combining scalars already
+        // reached `add_combining` in this exact branch. In explicit mode 2027 they now
+        // take the existing open-cluster path so storage can preserve the complete text;
+        // S062 still owns every additional UAX #29 rule and streaming state.
+        if !joins_as_emoji && !crate::width::is_combining(c) {
             return false;
         }
         self.open_cluster.push(c);
@@ -565,7 +623,7 @@ impl TermState {
             .screen
             .cell(lead, self.row)
             .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
-        if width == 2 && !already_wide && lead + 1 < self.cols() {
+        if joins_as_emoji && width == 2 && !already_wide && lead + 1 < self.cols() {
             // The flag, and only the flag: the pair has to claim the column the second
             // indicator would otherwise have taken, so the cell is rewritten as a wide one
             // and the cursor advances over the trail. Refused rather than forced when the
@@ -592,12 +650,7 @@ impl TermState {
             }
             self.open_cluster_at = Some((self.col, self.row));
         }
-        // Past the cap the cluster is not stored as one, and the tail spells itself out per
-        // codepoint exactly as it did before B5 — the cell keeps a coherent character
-        // either way, which is why this is a degradation and not a corruption.
-        if let Some(id) = self.screen.intern_cluster(&self.open_cluster) {
-            self.screen.set_cluster(lead, self.row, id);
-        }
+        self.store_open_cluster(lead);
         true
     }
 
@@ -1069,7 +1122,10 @@ impl TermState {
                         self.col = self.cols().saturating_sub(1);
                         self.wrap_pending = self.autowrap;
                     }
-                    self.last_printed = Some(run[i + span - 1]);
+                    let last = run[i + span - 1];
+                    self.last_printed = Some(last);
+                    self.open_cluster.clear();
+                    self.open_cluster_at = (last == ' ').then_some((self.col, self.row));
                     i += span;
                     continue;
                 }
@@ -1225,6 +1281,8 @@ impl TermState {
         alternate.resize_dropping(self.cols(), self.rows(), 0);
         alternate.set_mode(ScreenMode::Alternate);
         self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
+        self.open_cluster.clear();
+        self.open_cluster_at = None;
         self.alternate_cursor = Some((self.col, self.row));
         std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
@@ -1240,6 +1298,8 @@ impl TermState {
         };
         primary.mark_all_dirty();
         let mut alternate = std::mem::replace(&mut self.screen, primary);
+        self.open_cluster.clear();
+        self.open_cluster_at = None;
         if mode == 47 {
             alternate.mark_all_dirty();
             self.inactive_alternate = Some(alternate);

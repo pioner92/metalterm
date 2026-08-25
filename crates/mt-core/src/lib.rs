@@ -23,16 +23,16 @@ pub mod width;
 pub use editline::EditLine;
 pub use gitstatus::{GitStatus, GitStatusWatcher};
 pub use inline::{
-    ClusterTable, ElementId, InlineObject, LinkTable, MAX_CLUSTERS, MAX_LINKS, MAX_OBJECT_ROWS,
-    MAX_OBJECTS, ObjectTable,
+    ClusterStorageError, ClusterTable, ElementId, InlineObject, LinkTable, MAX_LINKS,
+    MAX_OBJECT_ROWS, MAX_OBJECTS, ObjectTable,
 };
 pub use material::Material;
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, ShellSettings, WinSize, set_shell_settings, shell_settings_declared};
 pub use reflow::ReflowMap;
 pub use screen::{
-    ClusterId, Deletion, LinkId, NO_CLUSTER, NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor,
-    ext_flags, flags,
+    CLUSTER_COMPACTION_MIN_DEAD, ClusterCompaction, ClusterId, Deletion, LinkId, NO_CLUSTER,
+    NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor, ext_flags, flags,
 };
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::{ChildExit, Session};

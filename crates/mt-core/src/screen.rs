@@ -77,10 +77,10 @@ pub const NO_LINK: LinkId = 0;
 /// [`ClusterTable`](crate::inline::ClusterTable).
 ///
 /// An index rather than the scalars, and the arithmetic is [`LinkId`]'s exactly: a family
-/// emoji is seven scalars and the cells that show it are one per occurrence, so two bytes
+/// emoji is seven scalars and the cells that show it are one per occurrence, so four bytes
 /// in a lazily-allocated parallel array buys what an inline `[char; 8]` would charge every
 /// cell in the grid. `Cell` stays in its three packed words for this.
-pub type ClusterId = u16;
+pub type ClusterId = u32;
 
 /// The id carried by a cell whose character is the whole of its own grapheme cluster —
 /// which is every cell of an ordinary session.
@@ -88,6 +88,27 @@ pub type ClusterId = u16;
 /// Zero for [`NO_LINK`]'s reason: the array's lazy `vec![0; len]` fill already means
 /// "nothing here", so allocating it costs no second pass.
 pub const NO_CLUSTER: ClusterId = 0;
+
+/// Minimum unreachable entries before a cold boundary considers table compaction.
+///
+/// The second policy arm lives in [`Screen::compact_clusters_if_needed`]: dead entries
+/// must also be at least half of the table. This keeps ordinary overwrite churn from
+/// rebuilding a healthy table and bounds a qualifying rebuild to at most 2x live payload.
+pub const CLUSTER_COMPACTION_MIN_DEAD: usize = 2_048;
+const NO_PENDING_CLUSTER_CELL: usize = usize::MAX;
+
+/// Resource accounting returned by one completed atomic cluster-table compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterCompaction {
+    pub entries_before: usize,
+    pub entries_after: usize,
+    pub live_entries: usize,
+    pub dead_entries: usize,
+    pub payload_bytes_before: usize,
+    pub payload_bytes_after: usize,
+    pub lane_bytes_before: usize,
+    pub lane_bytes_after: usize,
+}
 
 /// The sentinel of [`Screen`]'s `ul_colours`: this cell's underline is drawn in the cell's own
 /// foreground, which is every cell of every session that never met an `SGR 58`.
@@ -864,6 +885,7 @@ impl HistoryLine {
     }
 }
 
+#[derive(Clone)]
 pub struct Screen {
     cells: Vec<Cell>,
     /// Number of visible cells in each live row, plus the last non-empty row.
@@ -904,7 +926,7 @@ pub struct Screen {
     ///
     /// Parallel and lazy for `marks`'s reasons and `links`'s arithmetic: **a screen that
     /// never met a cluster never allocates this at all**, and one that has spends two
-    /// bytes a cell — 20 KB on a 200×50 grid — rather than widening every `Cell` in the
+    /// bytes a cell — 40 KB on a 200×50 grid — rather than widening every `Cell` in the
     /// scrollback. It shares the same lifecycle as the other two and travels in the same
     /// calls, which is why the helpers below take all three at once.
     clusters: Vec<ClusterId>,
@@ -944,6 +966,9 @@ pub struct Screen {
     /// swap) and never cell-copied, and because `rewrap` moves ids without ever resolving
     /// one — so no id crosses a table. Empty for any session that never printed a cluster.
     cluster_table: crate::inline::ClusterTable,
+    /// Physical live-grid slot carrying the table's one mutable in-progress cluster.
+    /// Completed clusters have no location metadata and remain plain ids during moves.
+    pending_cluster_cell: usize,
     cols: u16,
     rows: u16,
     default_fg: u32,
@@ -1051,6 +1076,7 @@ impl Screen {
             clusters: Vec::new(),
             ul_colours: Vec::new(),
             cluster_table: crate::inline::ClusterTable::default(),
+            pending_cluster_cell: NO_PENDING_CLUSTER_CELL,
             cols,
             rows,
             default_fg,
