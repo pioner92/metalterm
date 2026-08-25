@@ -617,7 +617,8 @@ impl TermState {
                     return false;
                 }
                 let mut state = GraphemeState::new();
-                debug_assert!(!state.continues(base));
+                let continues = state.continues(base);
+                debug_assert!(!continues);
                 for mark in marks.into_iter().filter(|&mark| mark != '\0') {
                     state.continues(mark);
                 }
@@ -696,7 +697,8 @@ impl TermState {
                     return false;
                 }
                 let mut state = GraphemeState::new();
-                debug_assert!(!state.continues(base));
+                let continues = state.continues(base);
+                debug_assert!(!continues);
                 for mark in marks.into_iter().filter(|&mark| mark != '\0') {
                     state.continues(mark);
                 }
@@ -1458,7 +1460,10 @@ impl TermState {
         // This cell is now the one a continuation would extend. The full text is owned by
         // the screen only if a continuation actually arrives.
         self.grapheme_state.reset();
-        debug_assert!(!self.grapheme_state.continues(c));
+        if self.grapheme_clustering {
+            let continues = self.grapheme_state.continues(c);
+            debug_assert!(!continues);
+        }
         self.open_grapheme_at = Some(self.current_grapheme_location());
     }
 
