@@ -1020,11 +1020,14 @@ impl Screen {
         let attrs = attrs & ATTR_MASK;
         // Marks count as content: re-printing a bare `e` over an `e` that carries an
         // acute must produce a bare `e`, not silently keep the accent.
+        // Cluster ids count as content too: re-printing the same bare base must retire the
+        // old complete owner instead of resuming it when a new continuation arrives.
         // `ext` belongs in this test as much as `attrs` do: concealing a character that
         // is already there changes nothing else about the cell, and without it SGR 8 over
         // identical text would be dropped as a write that changed nothing.
         if old.matches_write(ch, fg, bg, attrs, ext)
             && (self.marks.is_empty() || self.marks[i] == NO_MARKS)
+            && (self.clusters.is_empty() || self.clusters[i] == NO_CLUSTER)
         {
             return;
         }
@@ -1143,11 +1146,9 @@ impl Screen {
         let base = self.row_start(row) + usize::from(col);
         debug_assert!(base + len <= self.cells.len());
         let marked = !self.marks.is_empty();
+        let clustered = !self.clusters.is_empty();
         let alt = self.mode == ScreenMode::Alternate;
-        let any_side = marked
-            || !self.links.is_empty()
-            || !self.clusters.is_empty()
-            || !self.ul_colours.is_empty();
+        let any_side = marked || !self.links.is_empty() || clustered || !self.ul_colours.is_empty();
         if self.batch_repaint
             && !any_side
             && !self.cells[base..base + len]
@@ -1173,10 +1174,11 @@ impl Screen {
             // range above. Keeping that proof at the run boundary removes repeated bounds
             // checks from every parallel array in the hottest loop of the parser.
             let old = unsafe { *self.cells.get_unchecked(i) };
-            // Same test as `put_ext`, and for the same reasons — marks count as content,
-            // and `ext` belongs in it as much as `attrs` do.
+            // Same test as `put_ext`, and for the same reasons — marks and cluster ids
+            // count as content, and `ext` belongs in it as much as `attrs` do.
             if old.matches_write(ch, fg, bg, attrs, ext)
                 && (!marked || unsafe { *self.marks.get_unchecked(i) == NO_MARKS })
+                && (!clustered || unsafe { *self.clusters.get_unchecked(i) == NO_CLUSTER })
             {
                 continue;
             }
