@@ -316,16 +316,6 @@ impl ClusterTable {
         pending.text.extend_from_slice(source);
         pending.text.push(scalar);
         pending.fingerprint = extend_cluster_fingerprint(cluster_fingerprint(source), scalar);
-
-        let pending = self.pending.as_ref().expect("active pending cluster");
-        if let Some(existing) = self.lookup(&pending.text, pending.fingerprint)?.0 {
-            self.pending
-                .as_mut()
-                .expect("active pending cluster")
-                .text
-                .clear();
-            return Ok(existing);
-        }
         Ok(pending_id)
     }
 
@@ -344,15 +334,6 @@ impl ClusterTable {
             .map_err(|_| ClusterStorageError::AllocationFailed)?;
         pending.text.push(scalar);
         pending.fingerprint = extend_cluster_fingerprint(pending.fingerprint, scalar);
-        let pending = self.pending.as_ref().expect("active pending cluster");
-        if let Some(id) = self.lookup(&pending.text, pending.fingerprint)?.0 {
-            self.pending
-                .as_mut()
-                .expect("active pending cluster")
-                .text
-                .clear();
-            return Ok(id);
-        }
         Ok(pending_id)
     }
 

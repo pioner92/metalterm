@@ -584,7 +584,7 @@ impl TermState {
     /// directly to the owning screen after the decision. A printable-ASCII bulk run keeps
     /// no Unicode state and reconstructs at most one cell plus its fixed three-mark inline
     /// prefix only if a joining scalar actually follows it.
-    fn extend_cluster(&mut self, c: char) -> bool {
+    fn extend_cluster(&mut self, c: char) -> Option<GraphemeState> {
         if matches!(c, '\u{fe0e}' | '\u{fe0f}') {
             return self.extend_variation_selector(c);
         }
@@ -597,13 +597,19 @@ impl TermState {
                 self.col = open.col.min(self.cols().saturating_sub(1));
                 self.row = open.row.min(self.rows().saturating_sub(1));
             }
-            return false;
+            return Some(state);
         }
         if self.grapheme_state.resume_blocked() {
-            return false;
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
         }
         let Some(lead) = self.cluster_lead_col() else {
-            return false;
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
         };
         let location = self.current_grapheme_location();
         let mut state =
@@ -611,20 +617,27 @@ impl TermState {
                 self.grapheme_state
             } else {
                 let Some((base, marks, written)) = self.screen.cluster_seed(lead, self.row) else {
-                    return false;
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
                 };
                 if !written || self.screen.cluster_at(lead, self.row) != crate::screen::NO_CLUSTER {
-                    return false;
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
                 }
                 let mut state = GraphemeState::new();
-                debug_assert!(!state.continues(base));
+                let continues = state.continues(base);
+                debug_assert!(!continues);
                 for mark in marks.into_iter().filter(|&mark| mark != '\0') {
                     state.continues(mark);
                 }
                 state
             };
         if !state.continues(c) {
-            return false;
+            return Some(state);
         }
 
         let already_wide = self
@@ -660,12 +673,12 @@ impl TermState {
             .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
         self.grapheme_state = state;
         self.open_grapheme_at = Some(self.current_grapheme_location());
-        true
+        None
     }
 
     #[cold]
     #[inline(never)]
-    fn extend_variation_selector(&mut self, c: char) -> bool {
+    fn extend_variation_selector(&mut self, c: char) -> Option<GraphemeState> {
         let variation_selector = self.grapheme_clustering && matches!(c, '\u{fe0e}' | '\u{fe0f}');
         let location = self.current_grapheme_location();
         if let Some(open) = self.open_grapheme_at
@@ -676,13 +689,25 @@ impl TermState {
                 self.col = open.col.min(self.cols().saturating_sub(1));
                 self.row = open.row.min(self.rows().saturating_sub(1));
             }
-            return false;
+            return Some(state);
         }
         if self.grapheme_state.resume_blocked() {
-            return variation_selector;
+            if variation_selector {
+                return None;
+            }
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
         }
         let Some(lead) = self.cluster_lead_col() else {
-            return variation_selector;
+            if variation_selector {
+                return None;
+            }
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
         };
         let location = self.current_grapheme_location();
         let mut state =
@@ -690,13 +715,20 @@ impl TermState {
                 self.grapheme_state
             } else {
                 let Some((base, marks, written)) = self.screen.cluster_seed(lead, self.row) else {
-                    return false;
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
                 };
                 if !written || self.screen.cluster_at(lead, self.row) != crate::screen::NO_CLUSTER {
-                    return false;
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
                 }
                 let mut state = GraphemeState::new();
-                debug_assert!(!state.continues(base));
+                let continues = state.continues(base);
+                debug_assert!(!continues);
                 for mark in marks.into_iter().filter(|&mark| mark != '\0') {
                     state.continues(mark);
                 }
@@ -704,17 +736,17 @@ impl TermState {
             };
         let variation_effect = if variation_selector {
             let Some(previous) = self.screen.cluster_last_scalar(lead, self.row) else {
-                return true;
+                return None;
             };
             let Some(effect) = crate::width::variation_selector_effect(previous, c) else {
-                return true;
+                return None;
             };
             Some(effect)
         } else {
             None
         };
         if !state.continues(c) {
-            return false;
+            return Some(state);
         }
 
         let already_wide = self
@@ -756,7 +788,7 @@ impl TermState {
             }
             self.grapheme_state = state;
             self.open_grapheme_at = Some(self.current_grapheme_location());
-            return true;
+            return None;
         }
         if let Some(effect) = variation_effect {
             let target_wide = matches!(effect, crate::width::VariationSelectorEffect::Wide);
@@ -766,7 +798,7 @@ impl TermState {
                     .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
                 self.grapheme_state = state;
                 self.open_grapheme_at = Some(self.current_grapheme_location());
-                return true;
+                return None;
             }
             let (fg, bg) = self.pen.resolved(&self.theme);
             let changed = self.screen.set_grapheme_width(
@@ -785,7 +817,7 @@ impl TermState {
                 if lead + 1 >= self.cols() {
                     self.wrap_pending = true;
                 }
-                return true;
+                return None;
             }
             if target_wide {
                 if self.col + 1 < self.cols() {
@@ -830,7 +862,7 @@ impl TermState {
             .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
         self.grapheme_state = state;
         self.open_grapheme_at = Some(self.current_grapheme_location());
-        true
+        None
     }
 
     /// The column of the cell a cluster continuation attaches to.
@@ -1350,9 +1382,27 @@ impl TermState {
             // wide and would print a cell of its own. Checked on the untranslated
             // codepoint for `char_width`'s own reason — DEC special graphics only remaps
             // printable ASCII, which can never join anything.
-            if self.grapheme_clustering && self.extend_cluster(c) {
-                continue;
-            }
+            let state = if self.grapheme_clustering {
+                if !self.grapheme_state.is_empty()
+                    || width != 1
+                    || crate::width::is_regional_indicator(c)
+                    || crate::width::is_lazy_grapheme_candidate(c)
+                {
+                    let Some(state) = self.extend_cluster(c) else {
+                        continue;
+                    };
+                    state
+                } else if crate::width::is_grapheme_prepend(c) {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    state
+                } else {
+                    GraphemeState::new()
+                }
+            } else {
+                GraphemeState::new()
+            };
             if width == 0 {
                 self.add_combining(c);
                 continue;
@@ -1362,7 +1412,7 @@ impl TermState {
             } else {
                 c
             };
-            self.print_char(c);
+            self.print_char_with_state(c, state);
         }
 
         self.print_run = run;
@@ -1375,6 +1425,16 @@ impl TermState {
     /// like one that arrived twice, rather than a second copy of this logic drifting
     /// from the first.
     pub(super) fn print_char(&mut self, c: char) {
+        let mut state = GraphemeState::new();
+        if self.grapheme_clustering && crate::width::is_grapheme_prepend(c) {
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+        }
+        self.print_char_with_state(c, state);
+    }
+
+    #[inline]
+    fn print_char_with_state(&mut self, c: char, state: GraphemeState) {
         self.flush_wrap();
         let wide = char_width(c) == 2;
 
@@ -1457,8 +1517,7 @@ impl TermState {
         self.last_printed = Some(c);
         // This cell is now the one a continuation would extend. The full text is owned by
         // the screen only if a continuation actually arrives.
-        self.grapheme_state.reset();
-        debug_assert!(!self.grapheme_state.continues(c));
+        self.grapheme_state = state;
         self.open_grapheme_at = Some(self.current_grapheme_location());
     }
 

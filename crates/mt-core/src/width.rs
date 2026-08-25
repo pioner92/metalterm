@@ -229,6 +229,29 @@ pub(crate) const fn is_regional_indicator(c: char) -> bool {
     matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
 }
 
+/// Scalars whose own boundary class must be retained before the next printable ASCII run.
+/// Prepend is the only Unicode grapheme class that can join forward into ordinary ASCII.
+#[inline]
+pub(crate) const fn is_grapheme_prepend(c: char) -> bool {
+    matches!(c,
+        '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}'
+        | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{0D4E}'
+        | '\u{110BD}' | '\u{110CD}' | '\u{111C2}'..='\u{111C3}'
+        | '\u{113D1}' | '\u{1193F}' | '\u{11941}'
+        | '\u{11A84}'..='\u{11A89}' | '\u{11D46}' | '\u{11F02}'
+    )
+}
+
+/// Cheap superset of one-column scalars that can continue an unseeded base.
+/// Zero/two-column scalars and regional indicators are handled by the caller.
+#[inline]
+pub(crate) const fn is_lazy_grapheme_candidate(c: char) -> bool {
+    matches!(c,
+        '\u{0900}'..='\u{1FFF}' | '\u{A800}'..='\u{ABFF}'
+        | '\u{11000}'..='\u{11FFF}' | '\u{16100}'..='\u{16FFF}'
+    )
+}
+
 /// A Fitzpatrick skin-tone modifier.
 ///
 /// These are why B5 is wider than its cell says. UAX #29 gives them `GCB=Extend`, so they
