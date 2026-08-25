@@ -9,8 +9,8 @@
 //! | `MTLDevice`, `MTLCommandQueue` | — | process |
 //! | `default.metallib`, read from disk | one file read | process |
 //! | Six render pipelines | a compile apiece | process |
-//! | Glyph atlas texture, 4096² R8 | **16 MB** | font size and backing scale |
-//! | `FontSet`: four faces plus the system cascade | ~23 ms | font size and backing scale |
+//! | Glyph atlas texture, 4096² R8 | **16 MB** | family, size, effective row geometry and backing scale |
+//! | `FontSet`: four faces plus the system cascade | ~23 ms | family, size, effective row geometry and backing scale |
 //!
 //! Building all of that per tab is what made a second tab cost 16 MB and a visible
 //! pause. Everything here is handed out as a shared handle instead.
@@ -170,7 +170,7 @@ impl Clone for AtlasHandle {
     }
 }
 
-/// Requested family, font size and backing scale — the size and scale as exact bits.
+/// Requested family, font size, line height and backing scale — numeric values as exact bits.
 ///
 /// **The family joined the key when `font.family` shipped** (`R9b-05`), and the comment
 /// that stood here predicted it: while `FontSet` resolved the family from one fixed chain
@@ -189,15 +189,21 @@ struct AtlasKey {
     family: String,
     size: u64,
     scale: u64,
+    line_height: u64,
 }
 
 impl AtlasKey {
-    fn new(family: &str, size: f64, scale: f64) -> Self {
+    fn new(family: &str, size: f64, scale: f64, line_height: f64) -> Self {
         Self {
             family: family.trim().to_string(),
             size: size.to_bits(),
             scale: scale.to_bits(),
+            line_height: line_height.to_bits(),
         }
+    }
+
+    fn same_face_request(&self, other: &Self) -> bool {
+        self.family == other.family && self.size == other.size && self.scale == other.scale
     }
 }
 
@@ -226,8 +232,9 @@ impl GpuContext {
         }))
     }
 
-    /// The atlas for a family, font size and backing scale, opening one if this is the
-    /// first terminal to ask for that combination.
+    /// The Ghostty-density atlas for a family, font size and backing scale. Runtime
+    /// terminals use [`Self::atlas_with_line_height`]; this convenience keeps tests and
+    /// callers that explicitly want `1.0` concise.
     ///
     /// Two tabs at the same size on the same display share one 16 MB texture and one
     /// `FontSet`. A tab dragged to a display with a different backing scale gets its
@@ -243,10 +250,36 @@ impl GpuContext {
     /// more, so walking the font size up and down, or dragging a window across displays,
     /// cannot leave a 16 MB texture behind for each combination it passed through.
     pub fn atlas(&self, family: &str, size: f64, scale: f64) -> Result<AtlasHandle, RendererError> {
-        let key = AtlasKey::new(family, size, scale);
+        self.atlas_with_line_height(family, size, scale, 1.0)
+    }
+
+    pub fn atlas_with_line_height(
+        &self,
+        family: &str,
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<AtlasHandle, RendererError> {
+        let line_height = mt_core::settings::normalize_line_height(line_height);
+        let key = AtlasKey::new(family, size, scale, line_height);
         {
             let atlases = self.atlases.borrow();
             if let Some((_, handle)) = atlases.iter().find(|(existing, _)| *existing == key) {
+                return Ok(handle.clone());
+            }
+            // Different 0.05 stops can round to the same physical row, especially at
+            // 1x. The resulting baseline, decorations and raster bounds are identical,
+            // so let new terminals share the existing 16 MB texture too. This scan runs
+            // only after an exact-key miss and the cache normally contains one entry.
+            if let Some((_, handle)) = atlases.iter().find(|(existing, handle)| {
+                if !existing.same_face_request(&key) {
+                    return false;
+                }
+                let atlas = handle.atlas.borrow();
+                let font = atlas.font();
+                (font.cell_height_for_line_height(line_height) - font.cell_height()).abs()
+                    < f64::EPSILON
+            }) {
                 return Ok(handle.clone());
             }
         }
@@ -257,7 +290,7 @@ impl GpuContext {
             .borrow_mut()
             .retain(|(_, handle)| Rc::strong_count(&handle.atlas) > 1);
 
-        let fonts = FontSet::preferred(Some(family), size, scale)?;
+        let fonts = FontSet::preferred_with_line_height(Some(family), size, scale, line_height)?;
         let atlas = Atlas::new(fonts);
         let texture = crate::text::make_atlas_texture(&self.gpu, atlas.size())?;
         let handle = AtlasHandle {
@@ -271,10 +304,19 @@ impl GpuContext {
         Ok(handle)
     }
 
-    /// How many distinct atlases are open. One per font size and backing scale in use,
-    /// never one per terminal.
+    /// How many distinct atlases are open. One per family, font size, physical row
+    /// geometry and backing scale in use, never one per terminal.
     pub fn atlas_count(&self) -> usize {
         self.atlases.borrow().len()
+    }
+
+    /// Releases cache entries after a renderer has swapped away from its old atlas.
+    /// Entries held by another renderer survive; an entry owned only by this cache is
+    /// no longer useful and would otherwise retain its 16 MB Metal texture indefinitely.
+    pub(crate) fn prune_unused_atlases(&self) {
+        self.atlases
+            .borrow_mut()
+            .retain(|(_, handle)| Rc::strong_count(&handle.atlas) > 1);
     }
 
     /// Bytes of GPU texture the open atlases hold, coverage pages and colour pages
@@ -364,6 +406,73 @@ mod tests {
         assert_eq!(ctx.atlas_count(), 2);
     }
 
+    #[test]
+    fn a_different_line_height_gets_its_own_atlas() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let dense = ctx.atlas_with_line_height("", 14.0, 2.0, 1.0).unwrap();
+        let roomy = ctx.atlas_with_line_height("", 14.0, 2.0, 1.2).unwrap();
+        assert_eq!(ctx.atlas_count(), 2);
+        assert!(!Rc::ptr_eq(&dense.atlas, &roomy.atlas));
+        assert!(
+            roomy.atlas.borrow().font().cell_height() > dense.atlas.borrow().font().cell_height()
+        );
+    }
+
+    #[test]
+    fn equivalent_line_height_floats_share_one_atlas() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let exact = ctx.atlas_with_line_height("", 14.0, 2.0, 1.2).unwrap();
+        let noisy = ctx
+            .atlas_with_line_height("", 14.0, 2.0, 1.200_000_000_000_000_2)
+            .unwrap();
+        assert!(Rc::ptr_eq(&exact.atlas, &noisy.atlas));
+    }
+
+    #[test]
+    fn pixel_equivalent_line_height_stops_share_one_atlas() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let probe = ctx.atlas_with_line_height("", 10.0, 1.0, 1.0).unwrap();
+        let stops: Vec<f64> = (0..=8).map(|index| 1.0 + f64::from(index) * 0.05).collect();
+        let pair = {
+            let atlas = probe.atlas.borrow();
+            let font = atlas.font();
+            stops.iter().enumerate().find_map(|(index, &left)| {
+                stops[index + 1..].iter().copied().find_map(|right| {
+                    (font.cell_height_for_line_height(left)
+                        == font.cell_height_for_line_height(right))
+                    .then_some((left, right))
+                })
+            })
+        }
+        .expect("nine 0.05 stops over this 10 pt row must contain a rounded duplicate");
+        drop(probe);
+
+        let first = ctx.atlas_with_line_height("", 10.0, 1.0, pair.0).unwrap();
+        let independently_opened =
+            FontSet::preferred_with_line_height(Some(""), 10.0, 1.0, pair.1).unwrap();
+        {
+            let first_atlas = first.atlas.borrow();
+            let cached = first_atlas.font();
+            let expected = independently_opened.primary();
+            assert_eq!(cached.cell_height(), expected.cell_height());
+            assert_eq!(cached.baseline(), expected.baseline());
+            assert_eq!(cached.underline_offset(), expected.underline_offset());
+            assert_eq!(cached.strike_offset(), expected.strike_offset());
+        }
+        let second = ctx.atlas_with_line_height("", 10.0, 1.0, pair.1).unwrap();
+        assert!(Rc::ptr_eq(&first.atlas, &second.atlas));
+        assert_eq!(ctx.atlas_count(), 1);
+    }
+
     /// With one texture behind several terminals, a second tab clearing "its" atlas on
     /// first paint would wipe the glyphs the first tab had already uploaded.
     #[test]
@@ -443,6 +552,23 @@ mod tests {
             1,
             "the (14.0, 2.0) atlas must have been evicted, only (16.0, 2.0) remains"
         );
+    }
+
+    #[test]
+    fn a_renderer_swap_can_release_its_old_atlas_immediately() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let old = ctx.atlas("", 14.0, 2.0).unwrap();
+        let new = ctx.atlas("", 16.0, 2.0).unwrap();
+        assert_eq!(ctx.atlas_count(), 2);
+
+        drop(old);
+        ctx.prune_unused_atlases();
+        assert_eq!(ctx.atlas_count(), 1);
+        let again = ctx.atlas("", 16.0, 2.0).unwrap();
+        assert!(Rc::ptr_eq(&new.atlas, &again.atlas));
     }
 
     /// The other half of eviction, and the more important one: an atlas a terminal is

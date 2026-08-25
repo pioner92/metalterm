@@ -471,24 +471,16 @@ fn the_card_band_is_one_grid_row_plus_ui_padding() {
     );
 }
 
-/// `tokens.json`'s `sizes.resolved` — the dock's height at every type size the
-/// settings offer. Six numbers from one formula, `row(T) + 24`, which is the point:
-/// the blueprint sheet is drawn at T 14 and reads 48, the default T 11.5 gives 44, and
-/// neither is a constant to match. Pinned here because a padding change that got the
-/// arithmetic right at one size and wrong at the rest would otherwise pass.
+/// The dock's height at every type size the settings offer. The row is the selected
+/// face's line box, not a size ratio, while the card keeps its authored 24 pt of vertical
+/// padding. Pinned here because a padding change that got the arithmetic right at one
+/// size and wrong at the rest would otherwise pass.
 #[test]
-fn the_dock_matches_the_designs_resolved_sizes() {
-    for (t, expected) in [
-        (11.5, 44.0),
-        (12.0, 45.0),
-        (13.0, 47.0),
-        (14.0, 48.0),
-        (15.0, 50.0),
-        (17.0, 54.0),
-    ] {
-        // The design's row: round(T · 1.74).
-        let row = (t * 1.74_f64).round();
-        assert_eq!(card_band_points(row), expected, "the dock at T {t}");
+fn the_dock_keeps_its_padding_around_each_font_line_box() {
+    for t in [11.5, 12.0, 13.0, 14.0, 15.0, 17.0] {
+        let atlas = Atlas::new(FontSet::new(t, 2.0).expect("no usable monospace font"));
+        let row = atlas.font().cell_height();
+        assert_eq!(card_band_points(row) - row, 24.0, "the dock at T {t}");
     }
 }
 
@@ -521,7 +513,10 @@ fn ui_scale_moves_chrome_without_resizing_the_terminal_grid() {
         "U must not change the row height"
     );
     assert_eq!(base.cell_w, 11.5 * 0.60 * 2.0);
-    assert_eq!(base.cell_h, (11.5_f64 * 1.74).round() * 2.0);
+    assert_eq!(
+        base.cell_h,
+        atlas.font().cell_height() * atlas.font().scale()
+    );
     close(base.ui_scale, 1.2);
     close(large.ui_scale, 1.3 * 1.2);
     // From the constant, not a copy of it: the band's height is a design decision that
@@ -1018,21 +1013,48 @@ fn a_tiny_drawable_still_yields_a_usable_grid() {
 
 #[test]
 fn row_tops_are_pixel_snapped_and_evenly_spaced() {
-    let a = atlas();
-    let l = GridLayout::new(&a, 2480.0, 1544.0);
-    for row in 0..l.rows {
-        let y = l.row_y(row);
-        assert_eq!(y, y.round(), "row {row} top {y} is not pixel-snapped");
+    let mut exercised = 0;
+    for family in ["JetBrains Mono", "SF Mono", "Menlo", "Fira Code", "Iosevka"] {
+        for size in 12..=16 {
+            for scale in [1.0, 2.0] {
+                for line_height in [1.0, 1.2, 1.4] {
+                    let Ok(fonts) = FontSet::with_family_and_line_height(
+                        family,
+                        f64::from(size),
+                        scale,
+                        line_height,
+                    ) else {
+                        continue;
+                    };
+                    let a = Atlas::new(fonts);
+                    let l = GridLayout::new(&a, 2480.0, 1544.0);
+                    assert_eq!(
+                        l.cell_h,
+                        l.cell_h.round(),
+                        "{family} {size}pt @{scale}x {line_height:.2}× row height is fractional"
+                    );
+                    for row in 0..l.rows {
+                        let y = l.row_y(row);
+                        assert_eq!(
+                            y,
+                            y.round(),
+                            "{family} {size}pt @{scale}x {line_height:.2}× row {row} top {y} is not pixel-snapped"
+                        );
+                    }
+                    let first = l.row_y(0);
+                    let last = l.row_y(l.rows - 1);
+                    let ideal = f64::from(l.rows - 1) * l.cell_h;
+                    assert_eq!(
+                        last - first,
+                        ideal,
+                        "{family} {size}pt @{scale}x {line_height:.2}× accumulated vertical drift"
+                    );
+                    exercised += 1;
+                }
+            }
+        }
     }
-    // Snapping must not accumulate drift.
-    let first = l.row_y(0);
-    let last = l.row_y(l.rows - 1);
-    let ideal = f64::from(l.rows - 1) * l.cell_h;
-    assert!(
-        (last - first - ideal).abs() <= 1.0,
-        "row spacing drifted by {}",
-        last - first - ideal
-    );
+    assert!(exercised > 0, "none of the requested fonts is installed");
 }
 
 #[test]

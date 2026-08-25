@@ -29,12 +29,17 @@ impl Renderer {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let handle = ctx.atlas(&family, size, scale)?;
+        let line_height = settings
+            .borrow()
+            .get(mt_core::Field::LineHeight)
+            .as_float()
+            .unwrap_or(1.2);
+        let handle = ctx.atlas_with_line_height(&family, size, scale, line_height)?;
         {
             let atlas = handle.atlas.borrow();
             let font = atlas.font();
             eprintln!(
-                "mt-gpu: grid font {} {}pt @ {scale}x, cell {:.2}×{:.2} pt",
+                "mt-gpu: grid font {} {}pt @ {scale}x, line height {line_height:.2}×, cell {:.2}×{:.2} pt",
                 font.family(),
                 font.size(),
                 font.cell_width(),
@@ -50,6 +55,7 @@ impl Renderer {
             ctx,
             atlas_handle: handle,
             font_family: family,
+            line_height,
             // No session yet, so the dock owns nothing — and the empty row buffer agrees.
             rows_dock_owning: false,
             row_info_rebuilds: 0,
@@ -645,6 +651,9 @@ impl Renderer {
                     self.set_font_size(size);
                 }
             }
+            Field::LineHeight => {
+                self.set_line_height(value.as_float().unwrap_or(1.2));
+            }
             // The same Regrid as the size, and the same code — see `set_font_family`. An
             // empty value is "no preference", which is the shipped default and the state
             // every install that has never opened this row is in.
@@ -790,7 +799,34 @@ impl Renderer {
             return;
         }
         let family = self.font_family.clone();
-        self.regrid_font(&family, size);
+        self.regrid_font(&family, size, self.line_height);
+    }
+
+    /// Regrid the terminal after changing the multiplier over the authored line box.
+    /// The clamp mirrors the settings row so hand-edited or programmatic values cannot
+    /// create an unbounded grid or compress glyphs below the Ghostty-compatible box.
+    pub fn set_line_height(&mut self, line_height: f64) {
+        let line_height = mt_core::settings::normalize_line_height(line_height);
+        if (self.line_height - line_height).abs() < f64::EPSILON {
+            return;
+        }
+        // On a low-DPI display, two adjacent 0.05 stops can round to the same whole
+        // backing-pixel row. Baseline and decoration positions are functions of that
+        // same row height, so rebuilding a 16 MB atlas, clearing glyph tables, reflowing
+        // scrollback and notifying the PTY would do work for no visual change at all.
+        let same_physical_row = {
+            let atlas = self.atlas();
+            let font = atlas.font();
+            (font.cell_height_for_line_height(line_height) - font.cell_height()).abs()
+                < f64::EPSILON
+        };
+        if same_physical_row {
+            self.line_height = line_height;
+            return;
+        }
+        let family = self.font_family.clone();
+        let size = self.atlas().font().size();
+        self.regrid_font(&family, size, line_height);
     }
 
     /// Regrid (§6): a new grid **family**, by the same path a new size takes.
@@ -810,22 +846,27 @@ impl Renderer {
             return;
         }
         let size = self.atlas().font().size();
-        self.regrid_font(family, size);
+        self.regrid_font(family, size, self.line_height);
     }
 
-    /// The rebuild both of the two above perform: swap the atlas, drop everything keyed to
+    /// The rebuild all three font controls above perform: swap the atlas, drop everything keyed to
     /// the old one, re-lay out the grid and tell the child about its new window.
-    pub(super) fn regrid_font(&mut self, family: &str, size: f64) {
+    pub(super) fn regrid_font(&mut self, family: &str, size: f64, line_height: f64) {
         let scale = self.atlas().font().scale();
-        match self.ctx.atlas(family, size, scale) {
+        match self
+            .ctx
+            .atlas_with_line_height(family, size, scale, line_height)
+        {
             Ok(handle) => {
                 // Only on success: a family recorded here while the atlas open failed
                 // would be a setting the renderer believes it applied and did not.
                 self.font_family = family.trim().to_string();
+                self.line_height = line_height;
                 self.text.set_atlas_texture(handle.texture.clone());
                 // A different atlas has a different colour page — or none yet.
                 self.text.set_colour_texture(handle.colour());
                 self.atlas_handle = handle;
+                self.ctx.prune_unused_atlases();
                 self.text.reset_glyph_tables();
                 self.needs_warm = true;
                 self.decay.clear();

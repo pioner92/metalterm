@@ -614,6 +614,40 @@ fn ui_scale_reads_as_a_multiplier_at_every_stop() {
     assert_eq!(format_value(Field::UiZoom, &Value::Float(1.3)), "1.3×");
 }
 
+#[test]
+fn line_height_has_the_warp_like_default_and_ghostty_compatible_floor() {
+    assert_eq!(Field::LineHeight.default_value(), Value::Float(1.2));
+    assert_eq!(control_of(Field::LineHeight), Control::Stepper);
+    assert_eq!(range(Field::LineHeight), (1.0, 1.4, 0.05));
+    assert_eq!(format_value(Field::LineHeight, &Value::Float(1.0)), "1.00×");
+    assert_eq!(format_value(Field::LineHeight, &Value::Float(1.2)), "1.20×");
+
+    let below = Settings {
+        document: Document::parse("[typography]\nline_height = 0.2\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    let above = Settings {
+        document: Document::parse("[typography]\nline_height = 9.0\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    assert_eq!(below.get(Field::LineHeight), Value::Float(1.0));
+    assert_eq!(above.get(Field::LineHeight), Value::Float(1.4));
+
+    let between_stops = Settings {
+        document: Document::parse("[typography]\nline_height = 1.23\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    assert_eq!(between_stops.get(Field::LineHeight), Value::Float(1.25));
+    assert_eq!(normalize_line_height(1.200_000_000_000_000_2), 1.2);
+    assert_eq!(normalize_line_height(f64::NAN), 1.2);
+}
+
 /// A chip row reads as its chip's label — the fallback used to assume `Value::Text`
 /// and hand back an empty string for anything else.
 #[test]
@@ -788,7 +822,7 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
 /// `Apply` is drawn, and it says what the call sites say.
 ///
 /// The classification itself is measured in `mt-gpu` —
-/// `both_regrid_rows_move_the_grid_and_no_live_row_does` drives `apply_setting` and
+/// `regrid_rows_move_the_grid_and_no_live_row_does` drives `apply_setting` and
 /// watches `GridLayout` — because a table asserting its own contents here would be the
 /// documentation `R9e-01` found: `apply()` had one caller, a test, and both non-`Live`
 /// variants were prose.
@@ -803,6 +837,8 @@ fn every_row_that_defers_its_change_carries_a_tag_saying_so() {
         vec![
             (Field::UiZoom, "resizes the grid"),
             (Field::FontSize, "resizes the grid"),
+            (Field::LineHeight, "resizes the grid"),
+            (Field::FontFamily, "resizes the grid"),
             (Field::ShellCommand, "applies to new tabs"),
             (Field::InputDock, "restart required"),
             (Field::ShellWorkingDirectory, "applies to new tabs"),

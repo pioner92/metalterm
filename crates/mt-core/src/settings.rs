@@ -26,8 +26,8 @@ pub enum Apply {
     /// Applied on the next frame, but re-lays out the grid and tells the child about its
     /// new window.
     ///
-    /// Both members are read off their call sites: `Renderer::set_font_size` and
-    /// `Renderer::set_ui_scale` each rebuild `GridLayout::session` and then call
+    /// The members are read off their call sites: font size, family, line height and UI
+    /// scale each rebuild `GridLayout::session` and then call
     /// `resize_session(win, false, true)`, whose `notify_child` reaches `Pty::resize` and
     /// `TIOCSWINSZ`.
     Regrid,
@@ -109,6 +109,7 @@ pub enum Field {
     ReduceMotion,
     Intensity,
     FontSize,
+    LineHeight,
     FontFamily,
     UiZoom,
     CursorShape,
@@ -193,7 +194,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -216,9 +217,9 @@ impl Field {
         Self::ReduceMotion,
         Self::Intensity,
         Self::FontSize,
-        // After the size, by §3.1's own rule: the size is nudged, the family is chosen
-        // once. Reading the rule the other way — the family is the more *important* of
-        // the two — is not what §3.1 says, and the two orders disagree only here.
+        Self::LineHeight,
+        // After the numeric grid controls: they are nudged, while the family is chosen
+        // once.
         Self::FontFamily,
         Self::CursorShape,
         Self::CursorBlink,
@@ -265,6 +266,7 @@ impl Field {
             Self::ReduceMotion => ("motion", "reduce_motion"),
             Self::Intensity => ("motion", "intensity"),
             Self::FontSize => ("typography", "font_size"),
+            Self::LineHeight => ("typography", "line_height"),
             Self::FontFamily => ("typography", "family"),
             Self::UiZoom => ("appearance", "ui_scale"),
             Self::CursorShape => ("typography", "cursor"),
@@ -325,9 +327,11 @@ impl Field {
             | Self::Intensity => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
-            Self::FontSize | Self::FontFamily | Self::CursorShape | Self::CursorBlink => {
-                Section::Typography
-            }
+            Self::FontSize
+            | Self::LineHeight
+            | Self::FontFamily
+            | Self::CursorShape
+            | Self::CursorBlink => Section::Typography,
             // Named rather than left to the fallthrough: the `_` arm below sends anything
             // unlisted to `Renderer`, and a Shell field that lands there is one
             // `reset_section(Section::Shell)` silently does not reach.
@@ -356,18 +360,11 @@ impl Field {
     pub const fn apply(self) -> Apply {
         match self {
             // The grid is re-laid-out and the child is told about it.
-            Self::FontSize | Self::UiZoom => Apply::Regrid,
-            // **`Live`, and it is measured rather than inferred from the code path.**
-            // `FontFamily` reaches the very same `Renderer::regrid_font` that `FontSize`
-            // does — atlas rebuilt, layout recomputed, child notified — which is an
-            // argument for `Regrid` until you ask what the tag *claims*. The cell is
-            // `size × CELL_WIDTH_RATIO` wide and `round(size × LINE_HEIGHT_RATIO)` tall,
-            // both functions of the size alone, so **no family can move a column or a
-            // row**: `mt-gpu`'s `both_regrid_rows_move_the_grid_and_no_live_row_does`
-            // drives this field and watches `GridLayout` hold still. A row tagged
-            // "resizes the grid" that demonstrably does not is the failure `R9e-01`
-            // found from the other side — a tag that is prose rather than behaviour.
-            Self::FontFamily => Apply::Live,
+            Self::FontSize | Self::LineHeight | Self::UiZoom => Apply::Regrid,
+            // The primary face owns its vertical metrics, so a family can change the
+            // number of rows as well as the atlas. The renderer already performs the
+            // matching synchronous regrid and PTY resize.
+            Self::FontFamily => Apply::Regrid,
             // Read once, by `Pty::spawn_in`, at the moment a session forks. A live pty
             // cannot change the program it is already running.
             Self::ShellCommand
@@ -442,6 +439,9 @@ impl Field {
             // moving the shipped default is a change every existing install sees on next
             // launch, so it is Alex's call and not a session's (`R9c-02`).
             Self::FontSize => Value::Float(14.0),
+            // Warp-like breathing room over the font's authored line box. `1.0` remains
+            // available as the exact Ghostty-compatible density.
+            Self::LineHeight => Value::Float(1.2),
             // Empty is "no preference": `mt_atlas::font::preferred_chain` then hands back
             // `FALLBACK_CHAIN` unchanged, which is the face this build drew in before there
             // was a row — so a config that never names a family, and a config reset with
@@ -540,6 +540,7 @@ impl Field {
             Self::ReduceMotion => "Reduce motion",
             Self::Intensity => "Intensity",
             Self::FontSize => "Text size",
+            Self::LineHeight => "Line height",
             Self::FontFamily => "Font",
             Self::UiZoom => "UI scale",
             Self::CursorShape => "Shape",
@@ -591,6 +592,7 @@ impl Field {
             Self::ReduceMotion => "follow the system setting",
             Self::Intensity => "global effect multiplier",
             Self::FontSize => "terminal glyphs \u{b7} 10\u{2013}20 pt",
+            Self::LineHeight => "row spacing \u{b7} 1.0\u{2013}1.4\u{d7}",
             // What it affects, not what the control does (§5). The fallback is deliberately
             // not advertised here: a name this machine does not have resolves to the design
             // font and the row would be claiming a behaviour on every machine that *does*
@@ -856,6 +858,11 @@ impl Settings {
             let (min, max, _) = range(field);
             value = Value::Int(n.clamp(min as i64, max as i64));
         }
+        if field == Field::LineHeight
+            && let Value::Float(n) = value
+        {
+            value = Value::Float(normalize_line_height(n));
+        }
         value
     }
 
@@ -1050,9 +1057,9 @@ pub fn control_of(field: Field) -> Control {
         // settings screen draws the row moves.
         Field::FontFamily => Control::Picker,
         Field::ClipboardOsc52 | Field::ShellWorkingDirectory | Field::Bell => Control::Chips,
-        // Both of §2's size rows are steppers. `UiZoom` was four chips, which is a
-        // different control for the same kind of quantity sitting directly under one.
-        Field::FontSize | Field::UiZoom => Control::Stepper,
+        // The three size controls are steppers. `UiZoom` was four chips, which is a
+        // different control for the same kind of quantity sitting directly under them.
+        Field::FontSize | Field::LineHeight | Field::UiZoom => Control::Stepper,
     }
 }
 
@@ -1200,12 +1207,29 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         // the other sixteen do. See this field's note in `default_value`, and
         // `Atlas::reachable_buckets`, which is where the 3× is decided.
         Field::FontSize => (10.0, 20.0, 0.5),
+        Field::LineHeight => (1.0, 1.4, 0.05),
         // Tenths, with 1.0 among them. Narrower than the design's `0.8–1.5×`: below 0.9
         // the chrome's hairlines stop resolving and above 1.3 the sidebar crowds the
         // content column at the window's minimum width.
         Field::UiZoom => (0.9, 1.3, 0.1),
         _ => (0.0, 1.0, 0.1),
     }
+}
+
+/// Clamps line height to its supported range and snaps it to the setting's real stops.
+///
+/// Keeping one canonical `f64` per visible value is more than file hygiene: line height
+/// participates in the glyph-atlas cache key, and `1.2` and `1.2000000000000002` must not
+/// allocate two otherwise identical 16 MB textures. Hand-edited values follow the same
+/// 0.05 increments as the settings stepper.
+#[must_use]
+pub fn normalize_line_height(value: f64) -> f64 {
+    let (min, max, step) = range(Field::LineHeight);
+    let value = if value.is_finite() { value } else { 1.2 };
+    let snapped = min + ((value.clamp(min, max) - min) / step).round() * step;
+    // Every supported stop has two decimal places. Remove the arithmetic residue from
+    // multiplying by 0.05 before the value reaches exact-bit cache keys.
+    (snapped.clamp(min, max) * 100.0).round() / 100.0
 }
 
 /// A row's largest value, in the variant the field stores. What a slider reserves room for,
@@ -1256,6 +1280,7 @@ pub fn format_value(field: Field, value: &Value) -> String {
                 format!("{value:.1} pt")
             }
         }
+        Field::LineHeight => format!("{:.2}\u{d7}", value.as_float().unwrap_or(1.2)),
         // The stored value is empty until the user names a shell, and an empty row is a
         // row that says nothing. Reading back as the program a session *would* start says
         // the same thing and is checkable — the screen draws it dimmed to keep the

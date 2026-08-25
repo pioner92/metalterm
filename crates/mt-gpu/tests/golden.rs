@@ -1813,21 +1813,50 @@ fn an_underline_colour_reaches_the_rule_and_not_the_glyph() {
     );
     // The reference rule is white-ish: red and blue are as strong as green.
     assert!(
-        plain_rule.0 + 16 >= plain_rule.1 && plain_rule.2 + 16 >= plain_rule.1,
+        u16::from(plain_rule.0) + 16 >= u16::from(plain_rule.1)
+            && u16::from(plain_rule.2) + 16 >= u16::from(plain_rule.1),
         "the reference underline is not being drawn in the foreground: {plain_rule:?}"
     );
-    // The coloured one is not: green survives, red and blue drop away. The glyph above is
-    // still in the frame, so this is a comparison of the band's *balance*, not of totals.
+    // The coloured rule raises the green channel while leaving the same glyph's red and
+    // blue peaks alone. Compare with the plain control: dense rows put more glyph AA in
+    // this band, so requiring green to exceed red by an arbitrary 64 misreads that overlap.
     assert!(
-        green_rule.1 > green_rule.0 + 64 && green_rule.1 > green_rule.2 + 64,
+        u16::from(green_rule.1) > u16::from(plain_rule.1) + 16
+            && green_rule.0.abs_diff(plain_rule.0) <= 16
+            && green_rule.2.abs_diff(plain_rule.2) <= 16,
         "the underline was not drawn in SGR 58's colour: {green_rule:?} against a plain \
          {plain_rule:?}"
     );
     // And the glyph itself is untouched — the colour is the rule's, not the cell's.
     assert!(
-        green_glyph.0 + 16 >= green_glyph.1 && green_glyph.2 + 16 >= green_glyph.1,
+        u16::from(green_glyph.0) + 16 >= u16::from(green_glyph.1)
+            && u16::from(green_glyph.2) + 16 >= u16::from(green_glyph.1),
         "SGR 58 tinted the glyph as well as its underline: {green_glyph:?}"
     );
+}
+
+/// Dense authored line boxes leave no spare descent for multi-stroke decorations.
+/// Their complete three-stroke band must stay in the owning row instead of painting
+/// the following row or being cut off at the bottom of the feed.
+#[test]
+fn dense_double_and_curly_underlines_do_not_leak_into_the_next_row() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    for (name, sgr) in [("double", "\x1b[4:2m"), ("curly", "\x1b[4:3m")] {
+        let mut term = Term::new(h.layout.cols, h.layout.rows);
+        term.advance(format!("{sgr}MMMM\x1b[0m").as_bytes(), 0);
+        let pixels = h.draw_source(&term, SETTLED_MS);
+        let first_row: u64 = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).sum();
+        let next_row = h.band_ink(&pixels, 1, 4, 0.0, 0.25);
+        assert!(first_row > 0, "{name} underline produced no first-row ink");
+        assert_eq!(
+            next_row, 0,
+            "{name} underline crossed the terminal row boundary: {next_row} luminance"
+        );
+    }
 }
 
 /// SGR 4 has been parsed into the cell's flags since S4 and carried to the GPU ever
@@ -1947,22 +1976,10 @@ fn band_ink_measures_the_underline_at_every_backing_scale_the_harness_supports()
     }
 }
 
-/// The **face** half of GLD-01, which the scale guard above cannot reach.
-///
-/// That test runs on whatever face this machine resolves, and on the design font the rule
-/// sits inside the sampled band at every scale — so it proves the band is not a *scale*
-/// bug and stops there. GLD-01's actual blindness came from a **substituted face**: a font
-/// whose `underline_offset / cell_height` falls outside 0.75–1.0 puts the rule off the
-/// sampled band no matter how correct the renderer is. Until `FontSet::with_family` there
-/// was no way to pin that face from a test — `new`/`new_weighted` both search the fallback
-/// chain — which is why this guard did not exist and GLD-01 was left half-witnessed.
-///
-/// What it establishes, through the real pipeline rather than a `band_ink → 0` stub
-/// (GLD-03's synthetic case): the declared skip in `underline_draws_a_rule_under_the_glyph`
-/// is a **live branch over a real face**, not dead paranoia. The rule is drawn — total ink
-/// rises — and `band_ink` still reads zero in both bands.
+/// Menlo's authored row is substantially denser than the retired fixed-ratio row. Its
+/// underline must move with that row and remain visible in the lower-quarter probe.
 #[test]
-fn band_ink_goes_blind_on_menlo_while_the_rule_is_drawn() {
+fn menlo_underline_tracks_its_authored_dense_line_box() {
     let Some(gpu) = Gpu::new().ok() else {
         eprintln!("no Metal device; skipping");
         return;
@@ -2012,19 +2029,15 @@ fn band_ink_goes_blind_on_menlo_while_the_rule_is_drawn() {
     assert!(plain_total > 0, "Menlo never rendered");
     assert!(
         lined_total > plain_total,
-        "the rule was not drawn at all, so blindness is not what this measures: \
-         {lined_total} vs {plain_total}"
+        "the rule was not drawn: {lined_total} vs {plain_total}"
     );
     assert!(
-        !(0.75..1.0).contains(&ratio),
-        "Menlo's underline has moved inside band_ink's window ({ratio:.3}); GLD-01's face \
-         mechanism no longer reproduces and the skip branch it justifies is now unreachable"
+        (0.75..1.0).contains(&ratio),
+        "Menlo's underline is outside its dense row's lower quarter ({ratio:.3})"
     );
-    assert_eq!(
-        (plain_lower, lined_lower),
-        (0, 0),
-        "band_ink saw the rule on a face whose underline sits at {ratio:.3}, outside its \
-         0.75-1.0 window — the band no longer samples what it declares"
+    assert!(
+        lined_lower > plain_lower,
+        "the lower-quarter probe did not see Menlo's underline: {lined_lower} vs {plain_lower}"
     );
 }
 

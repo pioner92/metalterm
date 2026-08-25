@@ -4,6 +4,7 @@
 
 ## Changed
 
+- Added adjustable 1.0–1.4× line height with a 1.2× default over Ghostty-compatible monospaced font metrics, while keeping emoji, CJK glyphs, and text decorations inside their bounds, sharing pixel-identical atlases, and releasing obsolete ones after regridding.
 - Updated the status bar promptly after Git branch changes without increasing periodic Git polling.
 
 ## Fixed
