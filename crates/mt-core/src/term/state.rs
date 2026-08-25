@@ -1,6 +1,12 @@
 use super::*;
 
 impl TermState {
+    /// Whether the active cursor has a deferred autowrap waiting for the next printable.
+    #[must_use]
+    pub fn wrap_pending(&self) -> bool {
+        self.wrap_pending
+    }
+
     pub fn new(cols: u16, rows: u16) -> Self {
         Self::with_theme(cols, rows, default_theme())
     }
@@ -579,6 +585,9 @@ impl TermState {
     /// no Unicode state and reconstructs at most one cell plus its fixed three-mark inline
     /// prefix only if a joining scalar actually follows it.
     fn extend_cluster(&mut self, c: char) -> bool {
+        if matches!(c, '\u{fe0e}' | '\u{fe0f}') {
+            return self.extend_variation_selector(c);
+        }
         let location = self.current_grapheme_location();
         if let Some(open) = self.open_grapheme_at
             && open.alternate != location.alternate
@@ -624,11 +633,6 @@ impl TermState {
             .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
         let promote = char_width(c) == 2 || crate::width::is_regional_indicator(c);
         if promote && !already_wide && lead + 1 < self.cols() {
-            // The flag, and only the flag: the pair has to claim the column the second
-            // indicator would otherwise have taken, so the cell is rewritten as a wide one
-            // and the cursor advances over the trail. Refused rather than forced when the
-            // trail column does not exist — a cluster squeezed into one column draws small,
-            // where a pair written past the margin corrupts the row.
             let (fg, bg) = self.pen.resolved(&self.theme);
             let (attrs, ext, now) = (self.pen.write_attrs(), self.pen.ext, self.now_ms);
             let base = self
@@ -640,8 +644,6 @@ impl TermState {
                 .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
             self.screen.set_link(lead, self.row, self.link_id);
             self.screen.set_link(lead + 1, self.row, self.link_id);
-            // The promotion rewrites the lead cell, which clears its side arrays — so the
-            // pen's underline colour is restamped here beside the link for the same reason.
             self.screen
                 .set_ul_colour(lead, self.row, self.pen.ul_colour);
             self.screen
@@ -661,6 +663,176 @@ impl TermState {
         true
     }
 
+    #[cold]
+    #[inline(never)]
+    fn extend_variation_selector(&mut self, c: char) -> bool {
+        let variation_selector = self.grapheme_clustering && matches!(c, '\u{fe0e}' | '\u{fe0f}');
+        let location = self.current_grapheme_location();
+        if let Some(open) = self.open_grapheme_at
+            && open.alternate != location.alternate
+        {
+            let mut state = self.grapheme_state;
+            if state.continues(c) {
+                self.col = open.col.min(self.cols().saturating_sub(1));
+                self.row = open.row.min(self.rows().saturating_sub(1));
+            }
+            return false;
+        }
+        if self.grapheme_state.resume_blocked() {
+            return variation_selector;
+        }
+        let Some(lead) = self.cluster_lead_col() else {
+            return variation_selector;
+        };
+        let location = self.current_grapheme_location();
+        let mut state =
+            if self.open_grapheme_at == Some(location) && !self.grapheme_state.is_empty() {
+                self.grapheme_state
+            } else {
+                let Some((base, marks, written)) = self.screen.cluster_seed(lead, self.row) else {
+                    return false;
+                };
+                if !written || self.screen.cluster_at(lead, self.row) != crate::screen::NO_CLUSTER {
+                    return false;
+                }
+                let mut state = GraphemeState::new();
+                debug_assert!(!state.continues(base));
+                for mark in marks.into_iter().filter(|&mark| mark != '\0') {
+                    state.continues(mark);
+                }
+                state
+            };
+        let variation_effect = if variation_selector {
+            let Some(previous) = self.screen.cluster_last_scalar(lead, self.row) else {
+                return true;
+            };
+            let Some(effect) = crate::width::variation_selector_effect(previous, c) else {
+                return true;
+            };
+            Some(effect)
+        } else {
+            None
+        };
+        if !state.continues(c) {
+            return false;
+        }
+
+        let already_wide = self
+            .screen
+            .cell(lead, self.row)
+            .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
+        if variation_effect == Some(crate::width::VariationSelectorEffect::Wide)
+            && !already_wide
+            && lead + 1 >= self.cols()
+            && self.wrap_pending
+            && self.autowrap
+            && self.cols() >= 2
+            && self.row < self.scroll_bottom
+        {
+            self.screen
+                .append_growing_cluster(lead, self.row, c)
+                .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+            let (fg, bg) = self.pen.resolved(&self.theme);
+            let moved = self.screen.wrap_grapheme_wide(
+                lead,
+                self.row,
+                self.row + 1,
+                fg,
+                bg,
+                self.pen.write_attrs(),
+                self.pen.ext,
+                self.now_ms,
+                self.link_id,
+                self.pen.ul_colour,
+            );
+            debug_assert!(moved);
+            self.line_feed_wrapping(true);
+            self.wrap_pending = false;
+            if 2 < self.cols() {
+                self.col = 2;
+            } else {
+                self.col = self.cols() - 1;
+                self.wrap_pending = true;
+            }
+            self.grapheme_state = state;
+            self.open_grapheme_at = Some(self.current_grapheme_location());
+            return true;
+        }
+        if let Some(effect) = variation_effect {
+            let target_wide = matches!(effect, crate::width::VariationSelectorEffect::Wide);
+            if target_wide == already_wide {
+                self.screen
+                    .append_growing_cluster(lead, self.row, c)
+                    .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+                self.grapheme_state = state;
+                self.open_grapheme_at = Some(self.current_grapheme_location());
+                return true;
+            }
+            let (fg, bg) = self.pen.resolved(&self.theme);
+            let changed = self.screen.set_grapheme_width(
+                lead,
+                self.row,
+                target_wide,
+                fg,
+                bg,
+                self.pen.write_attrs(),
+                self.pen.ext,
+                self.now_ms,
+                self.link_id,
+                self.pen.ul_colour,
+            );
+            if !changed {
+                if lead + 1 >= self.cols() {
+                    self.wrap_pending = true;
+                }
+                return true;
+            }
+            if target_wide {
+                if self.col + 1 < self.cols() {
+                    self.col += 1;
+                } else {
+                    self.col = self.cols().saturating_sub(1);
+                    self.wrap_pending = self.autowrap;
+                }
+            } else if self.wrap_pending {
+                self.wrap_pending = false;
+            } else {
+                self.col = self.col.saturating_sub(1);
+            }
+        } else {
+            let promote = char_width(c) == 2 || crate::width::is_regional_indicator(c);
+            if promote && !already_wide && lead + 1 < self.cols() {
+                let (fg, bg) = self.pen.resolved(&self.theme);
+                let (attrs, ext, now) = (self.pen.write_attrs(), self.pen.ext, self.now_ms);
+                let base = self
+                    .screen
+                    .cell(lead, self.row)
+                    .map(|cell| cell.ch)
+                    .unwrap_or(c);
+                self.screen
+                    .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
+                self.screen.set_link(lead, self.row, self.link_id);
+                self.screen.set_link(lead + 1, self.row, self.link_id);
+                self.screen
+                    .set_ul_colour(lead, self.row, self.pen.ul_colour);
+                self.screen
+                    .set_ul_colour(lead + 1, self.row, self.pen.ul_colour);
+                if self.col + 1 < self.cols() {
+                    self.col += 1;
+                } else {
+                    self.col = self.cols().saturating_sub(1);
+                    self.wrap_pending = self.autowrap;
+                }
+            }
+        }
+        self.screen
+            .append_growing_cluster(lead, self.row, c)
+            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+        self.grapheme_state = state;
+        self.open_grapheme_at = Some(self.current_grapheme_location());
+        true
+    }
+
     /// The column of the cell a cluster continuation attaches to.
     ///
     /// [`Self::add_combining`]'s arithmetic, and deliberately the same: the column before
@@ -668,7 +840,14 @@ impl TermState {
     /// wrote — and except after a double-width character, where the column before the
     /// cursor is a continuation and the cluster belongs on the lead.
     fn cluster_lead_col(&self) -> Option<u16> {
-        let col = if self.wrap_pending {
+        let col = if self.wrap_pending
+            || (!self.autowrap
+                && self.col + 1 == self.cols()
+                && self
+                    .screen
+                    .cell(self.col, self.row)
+                    .is_some_and(|cell| Some(cell.ch) == self.last_printed))
+        {
             self.col
         } else {
             self.col.checked_sub(1)?
@@ -1113,15 +1292,11 @@ impl TermState {
 
         let mut i = 0;
         while i < run.len() {
-            // The width test comes before anything else touches the cursor. A combining
-            // mark arriving on a column with a deferred wrap attaches to the cell that is
-            // already there, so flushing the wrap first would carry it onto the next row —
-            // which is exactly what `a_mark_on_the_last_column_attaches_before_the_pending_wrap`
-            // caught here.
-            if plain_state
-                && char_width(run[i]) == 1
-                && !(run[i].is_ascii() && self.grapheme_state.ascii_continues())
-            {
+            // The direct printable-ASCII predicate is `char_width`'s entire fast arm, but
+            // avoids entering the Unicode width table before the bulk copy. Non-ASCII
+            // scalars cannot enter `put_run` and measure their width once below, before any
+            // operation touches the cursor.
+            if plain_state && bulk_run_takes(run[i]) && !self.grapheme_state.ascii_continues() {
                 self.flush_wrap();
                 let room = usize::from(self.cols().saturating_sub(self.col));
                 // **The bulk run pays nothing for the cluster machinery.** For an ASCII
@@ -1163,6 +1338,7 @@ impl TermState {
 
             let c = run[i];
             i += 1;
+            let width = char_width(c);
             // A combining mark claims no column. Writing one into its own cell is what
             // pushes the remainder of an accented line one column right of where the
             // program that drew it believes it is. Checked on the untranslated codepoint —
@@ -1177,7 +1353,7 @@ impl TermState {
             if self.grapheme_clustering && self.extend_cluster(c) {
                 continue;
             }
-            if char_width(c) == 0 {
+            if width == 0 {
                 self.add_combining(c);
                 continue;
             }

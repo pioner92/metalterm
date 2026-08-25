@@ -706,3 +706,7 @@ mod absolute_line_tests;
 #[cfg(test)]
 #[path = "term/grapheme_segmentation_tests.rs"]
 mod grapheme_segmentation_tests;
+
+#[cfg(test)]
+#[path = "term/variation_selector_tests.rs"]
+mod variation_selector_tests;

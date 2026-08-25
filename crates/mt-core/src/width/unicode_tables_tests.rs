@@ -1,11 +1,15 @@
 use super::unicode_tables::{
+    EMOJI_VARIATION_BASE_COUNT, EMOJI_VARIATION_BASES, EMOJI_VARIATION_PAYLOAD_BYTES,
     EastAsianWidth, GENERATOR_FNV1A64, GRAPHEME_BREAK_TEST_BOUNDARIES, GRAPHEME_BREAK_TEST_CASES,
     GRAPHEME_BREAK_TEST_CODEPOINTS, GRAPHEME_RANGE_COUNT, GRAPHEME_RANGES, GraphemeClusterBreak,
     IndicConjunctBreak, MANIFEST_FNV1A64, MANIFEST_SHA256, PACKED_PAYLOAD_BYTES, SOURCE_SHA256S,
-    UNICODE_VERSION, WIDTH_RANGE_COUNT, WIDTH_RANGES, grapheme_properties, unpack_end,
-    unpack_start, unpack_value, width_properties,
+    UNICODE_VERSION, WIDTH_RANGE_COUNT, WIDTH_RANGES, grapheme_properties, is_emoji_variation_base,
+    unpack_end, unpack_start, unpack_value, width_properties,
 };
-use super::{UNICODE_DATA_VERSION, UNICODE_WIDTH_RUNTIME_VERSION, char_width};
+use super::{
+    UNICODE_DATA_VERSION, UNICODE_WIDTH_RUNTIME_VERSION, VariationSelectorEffect, char_width,
+    variation_selector_effect,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,18 +185,48 @@ fn uax29_properties_cover_controls_emoji_indic_and_hangul() {
 fn generated_artifact_pins_inputs_and_whole_fixture_counts() {
     assert_eq!(UNICODE_VERSION, UNICODE_DATA_VERSION);
     assert_eq!(UNICODE_WIDTH_RUNTIME_VERSION, UNICODE_DATA_VERSION);
-    assert_eq!(SOURCE_SHA256S.len(), 5);
+    assert_eq!(SOURCE_SHA256S.len(), 6);
     assert_eq!(GRAPHEME_BREAK_TEST_CASES, 766);
     assert_eq!(GRAPHEME_BREAK_TEST_CODEPOINTS, 1_990);
     assert_eq!(GRAPHEME_BREAK_TEST_BOUNDARIES, 2_756);
     assert_eq!(WIDTH_RANGE_COUNT, WIDTH_RANGES.len());
     assert_eq!(GRAPHEME_RANGE_COUNT, GRAPHEME_RANGES.len());
+    assert_eq!(EMOJI_VARIATION_BASE_COUNT, 371);
+    assert_eq!(EMOJI_VARIATION_BASE_COUNT, EMOJI_VARIATION_BASES.len());
+    assert_eq!(EMOJI_VARIATION_PAYLOAD_BYTES, 1_484);
+    assert!(EMOJI_VARIATION_PAYLOAD_BYTES < 4 * 1_024);
     assert_eq!(MANIFEST_SHA256.len(), 64);
     assert!(MANIFEST_SHA256.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(MANIFEST_FNV1A64, fnv1a64(MANIFEST));
     assert_eq!(GENERATOR_FNV1A64, fnv1a64(GENERATOR));
     assert!(black_box(PACKED_PAYLOAD_BYTES) <= 64 * 1024);
     assert!(GENERATED_SOURCE.len() <= 350 * 1024);
+}
+
+#[test]
+fn unicode_17_emoji_variation_bases_are_exact_and_sorted() {
+    assert!(
+        EMOJI_VARIATION_BASES
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    );
+    for &base in EMOJI_VARIATION_BASES {
+        assert!(is_emoji_variation_base(base));
+        let base = char::from_u32(base).expect("variation base is a scalar");
+        assert_eq!(
+            variation_selector_effect(base, '\u{fe0e}'),
+            Some(VariationSelectorEffect::Narrow)
+        );
+        assert_eq!(
+            variation_selector_effect(base, '\u{fe0f}'),
+            Some(VariationSelectorEffect::Wide)
+        );
+    }
+    for invalid in ['x', 'A', '\u{fe0e}', '\u{fe0f}'] {
+        assert_eq!(variation_selector_effect(invalid, '\u{fe0e}'), None);
+        assert_eq!(variation_selector_effect(invalid, '\u{fe0f}'), None);
+    }
+    assert_eq!(variation_selector_effect('❤', '\u{301}'), None);
 }
 
 #[test]

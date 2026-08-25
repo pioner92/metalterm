@@ -44,6 +44,30 @@ pub fn is_combining(c: char) -> bool {
     char_width(c) == 0
 }
 
+/// Width override carried by a valid Unicode emoji base/variation-selector pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VariationSelectorEffect {
+    Narrow,
+    Wide,
+}
+
+/// Returns the grapheme-level presentation width requested by `selector`.
+///
+/// The caller checks mode 2027 before reaching this lookup. Keeping the selector branch
+/// here also makes accidental calls for ordinary Unicode scalars constant-time and table-free.
+#[inline]
+pub(crate) fn variation_selector_effect(
+    base: char,
+    selector: char,
+) -> Option<VariationSelectorEffect> {
+    let effect = match selector {
+        '\u{fe0e}' => VariationSelectorEffect::Narrow,
+        '\u{fe0f}' => VariationSelectorEffect::Wide,
+        _ => return None,
+    };
+    unicode_tables::is_emoji_variation_base(base as u32).then_some(effect)
+}
+
 // ---- grapheme clusters ------------------------------------------------------------
 
 const PREVIOUS_MASK: u16 = 0x000f;

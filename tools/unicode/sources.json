@@ -31,6 +31,13 @@
       "version_markers": ["Emoji Data for UTS #51", "Version: 17.0"]
     },
     {
+      "name": "emoji_variation_sequences",
+      "path": "emoji/emoji-variation-sequences.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-variation-sequences.txt",
+      "sha256": "bb3d09ef03f206012c7532dd52dc0a21c9efddba0135ea4cf0d9201b8b9bba7e",
+      "version_markers": ["Emoji Variation Sequences for UTS #51", "Version: 17.0"]
+    },
+    {
       "name": "grapheme_break_test",
       "path": "auxiliary/GraphemeBreakTest.txt",
       "url": "https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt",

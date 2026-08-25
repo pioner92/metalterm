@@ -8,9 +8,10 @@ use `unicode-width`; the width ranges and official boundary corpus remain test-o
 
 `sources.json` pins Unicode 17.0.0 URLs and SHA-256 values for
 `DerivedEastAsianWidth.txt`, `GraphemeBreakProperty.txt`, `DerivedCoreProperties.txt`
-(`Indic_Conjunct_Break`), `emoji-data.txt`, and the whole `GraphemeBreakTest.txt`
-fixture. URLs are metadata only: `generate.py` has no downloader and never accesses the
-network. Supply an already populated UCD directory with the paths from the manifest.
+(`Indic_Conjunct_Break`), `emoji-data.txt`, `emoji-variation-sequences.txt`, and the whole
+`GraphemeBreakTest.txt` fixture. URLs are metadata only: `generate.py` has no downloader
+and never accesses the network. Supply an already populated UCD directory with the paths
+from the manifest.
 
 The parity target is `libghostty-vt` 0.2.1 at Ghostty
 `a887df42c56f6de86c0fe6da9c4eeca37931e083`. That commit pins uucode 0.2.0 through Zig
@@ -54,6 +55,8 @@ end plus eight property bits. Both tables are sorted, normalized, non-overlappin
 cover U+0000 through U+10FFFF without a 1,114,112-entry scalar array. Width entries combine
 East_Asian_Width with Emoji_Presentation; grapheme entries combine
 Grapheme_Cluster_Break, Indic_Conjunct_Break, Extended_Pictographic, and Emoji_Modifier.
+The exact 371 emoji variation bases are emitted as a sorted `u32` lookup: 1,484 bytes,
+with both VS15 and VS16 required for every accepted base.
 
 The artifact contains 613 width ranges and 2,168 grapheme ranges: 22,248 packed bytes in
 the generated source, of which the shipped grapheme payload is 17,344 bytes. Generation
