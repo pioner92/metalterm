@@ -1,6 +1,22 @@
 # MetalTerm semantic shell integration. Sourced from a wrapper rcfile after the user's own.
 if [ -z "${METALTERM_SHELL_INTEGRATION_ACTIVE-}" ]; then
   METALTERM_SHELL_INTEGRATION_ACTIVE=1
+
+  # OpenSSH forwards TERM with every requested pty, but it cannot forward the local
+  # ~/.terminfo entry that makes xterm-metalterm resolvable. Use the standard base entry
+  # for remote sessions so a clean server can start ncurses tools at all. Local programs
+  # keep the exact MetalTerm entry, and an existing user alias/function keeps precedence.
+  if ! alias ssh >/dev/null 2>&1 \
+    && ! declare -F ssh >/dev/null 2>&1 \
+    && command -v ssh >/dev/null 2>&1; then
+    function ssh {
+      case ${TERM-} in
+        xterm-metalterm|metalterm) TERM=xterm-256color command ssh "$@" ;;
+        *) command ssh "$@" ;;
+      esac
+    }
+  fi
+
   # D (exit status) and A (prompt start) both belong to the moment before the prompt is
   # drawn, and PROMPT_COMMAND is the only hook bash gives for that. The status has to be
   # read on the very first line or anything else in the function clobbers it.

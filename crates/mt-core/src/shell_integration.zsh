@@ -24,6 +24,20 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -g METALTERM_SHELL_INTEGRATION_ACTIVE=1
   typeset -g _metalterm_command_running=0
   typeset -gr _metalterm_prompt_end=$'%{\e]133;B\a%}'
+
+  # OpenSSH forwards TERM with every requested pty, but it cannot forward the local
+  # ~/.terminfo entry that makes xterm-metalterm resolvable. Use the standard base entry
+  # for remote sessions so a clean server can start ncurses tools at all. Local programs
+  # keep the exact MetalTerm entry, and an existing user alias/function keeps precedence.
+  if (( ! $+aliases[ssh] && ! $+functions[ssh] && $+commands[ssh] )); then
+    ssh() {
+      case ${TERM-} in
+        xterm-metalterm|metalterm) TERM=xterm-256color command ssh "$@" ;;
+        *) command ssh "$@" ;;
+      esac
+    }
+  fi
+
   # What was last reported, so a redraw that changed nothing writes nothing. zsh redraws
   # for reasons that are not typing — syntax highlighting, an autosuggestion, a keymap
   # change — and each one would otherwise repeat the whole buffer down the pty.
