@@ -806,7 +806,9 @@ impl Renderer {
         };
         let m = self.dock_metrics();
 
-        let (command, cursor, suggestion) = self.session.as_ref().map_or(("", 0, ""), dock_command);
+        let (command, cursor, shell_suggestion) =
+            self.session.as_ref().map_or(("", 0, ""), dock_command);
+        let suggestion = dock_suggestion(shell_suggestion, self.native_suggestion);
         let selection = self.dock_selection.map(DockSelection::ordered);
         let now_ms = self.clock.time_ms();
 

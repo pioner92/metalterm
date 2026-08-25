@@ -9,6 +9,8 @@
 
 ## Fixed
 
+- Suggested common Git, package, container, cloud, and build-tool subcommands—including nested commands—inline even when they were absent from recent shell history.
+
 - Kept primary-screen coding agent content stable while the agent streams, repaints, and scrolls its transcript.
 - Kept command gutters uniformly thin, applied theme-correct running and result colours, and stopped them before the empty row separating consecutive commands.
 - Kept remote SSH tools usable when a server lacks MetalTerm's custom terminfo entry.
