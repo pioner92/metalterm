@@ -151,11 +151,10 @@ impl ScenarioEngine for GhosttyEngine {
         Ok(())
     }
 
-    fn resize(&mut self, _cols: u16, _rows: u16) -> Result<(), String> {
-        Err(
-            "the S003 corpus contains no resize until the public Ghostty adapter exposes it"
-                .to_string(),
-        )
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        self.reader
+            .resize(cols, rows)
+            .map_err(|error| error.to_string())
     }
 
     fn reset(&mut self, kind: ResetKind) -> Result<(), String> {
@@ -364,6 +363,179 @@ fn s061_d_combine_cap_is_exact_for_whole_byte_and_chunked_input() {
             run.layout()
         );
     }
+}
+
+#[test]
+fn s062_resize_adapter_observes_live_geometry() {
+    let mut reader = GhosttySnapshotReader::constructor_default(4, 2, 1 << 20)
+        .expect("construct pinned Ghostty reader");
+    reader.resize(7, 3).expect("resize pinned Ghostty");
+    let snapshot = reader.snapshot_now();
+    assert_eq!(snapshot.configuration.columns, Observation::Observed(4));
+    assert_eq!(snapshot.configuration.rows, Observation::Observed(2));
+    let viewport = observed(
+        snapshot.screens.primary.viewport,
+        "resized Ghostty viewport",
+    )
+    .expect("observe resized Ghostty viewport");
+    assert_eq!(viewport.len(), 3);
+    assert!(
+        viewport
+            .iter()
+            .all(|row| { matches!(&row.cells, Observation::Observed(cells) if cells.len() == 7) })
+    );
+}
+
+#[derive(Clone, Copy)]
+enum S062ProbeAction<'a> {
+    Write(&'a [u8]),
+    Resize(u16, u16),
+}
+
+fn s062_probe(name: &str, columns: u16, rows: u16, actions: &[S062ProbeAction<'_>]) {
+    let mut engine = GhosttyEngine::new(columns, rows);
+    let mut events = Vec::new();
+    for action in actions {
+        match action {
+            S062ProbeAction::Write(bytes) => {
+                events.push(format!("write:{}", hex_bytes(bytes)));
+                engine.write(bytes).expect("write pinned Ghostty probe");
+            }
+            S062ProbeAction::Resize(columns, rows) => {
+                events.push(format!("resize:{columns}x{rows}"));
+                engine
+                    .resize(*columns, *rows)
+                    .expect("resize pinned Ghostty probe");
+            }
+        }
+    }
+    let snapshot = engine.snapshot().expect("snapshot pinned Ghostty probe");
+    let semantic = engine.reader.snapshot_now();
+    let active = observed(semantic.screens.active, "Ghostty probe active screen")
+        .expect("observe Ghostty probe active screen");
+    let pending_wrap = observed(semantic.cursor.pending_wrap, "Ghostty probe pending wrap")
+        .expect("observe Ghostty probe pending wrap");
+    let mut cells = Vec::new();
+    for (row, contents) in snapshot.viewport.iter().enumerate() {
+        for (column, cell) in contents.cells.iter().enumerate() {
+            if !cell.grapheme.is_empty() {
+                cells.push(format!("{column},{row}={:?}", cell.grapheme));
+            }
+        }
+    }
+    eprintln!(
+        "S062_GHOSTTY name={name} events={events:?} active={active:?} geometry={}x{} cursor={},{} pending_wrap={pending_wrap} cells={cells:?}",
+        snapshot.viewport.first().map_or(0, |row| row.cells.len()),
+        snapshot.viewport.len(),
+        snapshot.cursor.column,
+        snapshot.cursor.row,
+    );
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+#[ignore = "pre-implementation S062 pinned Ghostty lifecycle measurements"]
+fn s062_probe_pinned_ghostty_grapheme_lifecycle() {
+    const ENABLE: S062ProbeAction<'_> = S062ProbeAction::Write(b"\x1b[?2027h");
+    const BASE: S062ProbeAction<'_> = S062ProbeAction::Write("👍".as_bytes());
+    const SUFFIX: S062ProbeAction<'_> = S062ProbeAction::Write("🏽".as_bytes());
+
+    s062_probe("whole", 8, 3, &[ENABLE, BASE, SUFFIX]);
+    s062_probe(
+        "cr",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\r"), SUFFIX],
+    );
+    s062_probe(
+        "lf",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\n"), SUFFIX],
+    );
+    s062_probe(
+        "bel-control",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\x07"), SUFFIX],
+    );
+    s062_probe(
+        "sgr",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\x1b[31m"), SUFFIX],
+    );
+    s062_probe(
+        "osc",
+        8,
+        3,
+        &[
+            ENABLE,
+            BASE,
+            S062ProbeAction::Write(b"\x1b]2;s062\x07"),
+            SUFFIX,
+        ],
+    );
+    s062_probe(
+        "dcs",
+        8,
+        3,
+        &[
+            ENABLE,
+            BASE,
+            S062ProbeAction::Write(b"\x1bPqignored\x1b\\"),
+            SUFFIX,
+        ],
+    );
+    s062_probe(
+        "cursor-left-two",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\x1b[2D"), SUFFIX],
+    );
+    s062_probe("wrap", 2, 3, &[ENABLE, BASE, SUFFIX]);
+    s062_probe(
+        "resize",
+        4,
+        2,
+        &[ENABLE, BASE, S062ProbeAction::Resize(7, 3), SUFFIX],
+    );
+    s062_probe(
+        "soft-reset",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\x1b[!p"), SUFFIX],
+    );
+    s062_probe(
+        "full-reset",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\x1bc"), SUFFIX],
+    );
+    s062_probe(
+        "screen-switch",
+        8,
+        3,
+        &[ENABLE, BASE, S062ProbeAction::Write(b"\x1b[?1049h"), SUFFIX],
+    );
+    s062_probe(
+        "screen-roundtrip",
+        8,
+        3,
+        &[
+            ENABLE,
+            BASE,
+            S062ProbeAction::Write(b"\x1b[?1049h\x1b[?1049l"),
+            SUFFIX,
+        ],
+    );
 }
 
 #[test]

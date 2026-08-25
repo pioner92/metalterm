@@ -177,6 +177,11 @@ impl GhosttySnapshotReader {
         self.terminal.vt_write(bytes);
     }
 
+    #[allow(dead_code)]
+    pub fn resize(&mut self, columns: u16, rows: u16) -> Result<(), Error> {
+        self.terminal.resize(columns, rows, 0, 0)
+    }
+
     pub fn snapshot_now(&mut self) -> SemanticSnapshot {
         let mut snapshot = SemanticSnapshot::unavailable(
             ENGINE_NAME,
