@@ -95,6 +95,7 @@ pub const NO_CLUSTER: ClusterId = 0;
 /// must also be at least half of the table. This keeps ordinary overwrite churn from
 /// rebuilding a healthy table and bounds a qualifying rebuild to at most 2x live payload.
 pub const CLUSTER_COMPACTION_MIN_DEAD: usize = 2_048;
+const NO_PENDING_CLUSTER_CELL: usize = usize::MAX;
 
 /// Resource accounting returned by one completed atomic cluster-table compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,12 +966,9 @@ pub struct Screen {
     /// swap) and never cell-copied, and because `rewrap` moves ids without ever resolving
     /// one — so no id crosses a table. Empty for any session that never printed a cluster.
     cluster_table: crate::inline::ClusterTable,
-    /// Cluster-id replacements since the last compaction.
-    ///
-    /// This is a conservative cold-trigger hint, not a per-entry reference count: it is
-    /// updated only on cluster writes, never on ASCII cells, scroll or reflow. The exact
-    /// live/dead count is computed only after the hint reaches the cold threshold.
-    cluster_stale_writes: usize,
+    /// Physical live-grid slot carrying the table's one mutable in-progress cluster.
+    /// Completed clusters have no location metadata and remain plain ids during moves.
+    pending_cluster_cell: usize,
     cols: u16,
     rows: u16,
     default_fg: u32,
@@ -1078,7 +1076,7 @@ impl Screen {
             clusters: Vec::new(),
             ul_colours: Vec::new(),
             cluster_table: crate::inline::ClusterTable::default(),
-            cluster_stale_writes: 0,
+            pending_cluster_cell: NO_PENDING_CLUSTER_CELL,
             cols,
             rows,
             default_fg,

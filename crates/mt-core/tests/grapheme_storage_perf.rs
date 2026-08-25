@@ -288,8 +288,51 @@ fn release_storage_resources() {
         assert!(mixed.cluster_text(id).is_some());
     }
 
+    let long_text = format!("x{}", "\u{0301}".repeat(4_096));
+    let mut long_term = Term::new(20, 4);
+    long_term.advance(b"\x1b[?2027h", 0);
+    let (long_ns, long_allocs, long_bytes, ()) = measure(|| {
+        for byte in long_text.as_bytes() {
+            long_term.advance(std::slice::from_ref(byte), 0);
+        }
+    });
+    assert_eq!(long_term.state.screen.cluster_count(), 1);
+    assert_eq!(
+        long_term.state.screen.cluster_payload_bytes(),
+        4_097 * size_of::<char>()
+    );
+    assert!(
+        long_bytes < 1_000_000,
+        "streamed growth must remain linear, measured {long_bytes} requested bytes"
+    );
+
+    let mut ingestion = Term::new(20, 4);
+    for index in 0..4_096u32 {
+        let text = [char::from_u32(0x1_0000 + index).unwrap(), '\u{200d}'];
+        ingestion.state.screen.intern_cluster(&text).unwrap();
+    }
+    ingestion.advance(b"\x1b[Hplain", 0);
+    let ingestion_before = (
+        ingestion.state.screen.cluster_count(),
+        ingestion.state.screen.cluster_payload_bytes(),
+    );
+    let (ingestion_ns, ingestion_allocs, ingestion_bytes, ()) = measure(|| {
+        for _ in 0..1_000 {
+            ingestion.advance(b"\x1b[Hplain", 0);
+        }
+    });
+    assert_eq!((ingestion_allocs, ingestion_bytes), (0, 0));
+    assert_eq!(
+        (
+            ingestion.state.screen.cluster_count(),
+            ingestion.state.screen.cluster_payload_bytes(),
+        ),
+        ingestion_before,
+        "print/advance must not scan or compact a stale table"
+    );
+
     println!(
-        "s061_resources ascii_population_allocs={} ascii_population_bytes={} ascii_cluster_lane_bytes={} ascii_payload_bytes={} repeated_lane_bytes={} repeated_clone_ns_per_clone={:.3} repeated_clone_allocs_per_clone={:.3} repeated_clone_bytes_per_clone={:.3} unique_clone_ns_per_clone={:.3} unique_clone_allocs_per_clone={:.3} unique_clone_bytes_per_clone={:.3} all_dead_compaction_ns={:.3} all_dead_compaction_allocs={} all_dead_compaction_bytes={} all_dead_before_entries={} all_dead_after_entries={} all_dead_before_payload_bytes={} all_dead_after_payload_bytes={} all_dead_before_lane_bytes={} all_dead_after_lane_bytes={} mixed_compaction_ns={:.3} mixed_compaction_allocs={} mixed_compaction_bytes={} mixed_live={} mixed_dead={} mixed_before_payload_bytes={} mixed_after_payload_bytes={} compaction_threshold={}",
+        "s061_resources ascii_population_allocs={} ascii_population_bytes={} ascii_cluster_lane_bytes={} ascii_payload_bytes={} repeated_lane_bytes={} repeated_clone_ns_per_clone={:.3} repeated_clone_allocs_per_clone={:.3} repeated_clone_bytes_per_clone={:.3} unique_clone_ns_per_clone={:.3} unique_clone_allocs_per_clone={:.3} unique_clone_bytes_per_clone={:.3} all_dead_compaction_ns={:.3} all_dead_compaction_allocs={} all_dead_compaction_bytes={} all_dead_before_entries={} all_dead_after_entries={} all_dead_before_payload_bytes={} all_dead_after_payload_bytes={} all_dead_before_lane_bytes={} all_dead_after_lane_bytes={} mixed_compaction_ns={:.3} mixed_compaction_allocs={} mixed_compaction_bytes={} mixed_live={} mixed_dead={} mixed_before_payload_bytes={} mixed_after_payload_bytes={} streamed_long_ns={:.3} streamed_long_allocs={} streamed_long_bytes={} streamed_long_entries={} streamed_long_payload_bytes={} ingestion_ns_per_advance={:.3} ingestion_allocs={} ingestion_bytes={} ingestion_entries={} compaction_threshold={}",
         ascii_allocs,
         ascii_bytes,
         ascii.cluster_storage_bytes(),
@@ -317,6 +360,15 @@ fn release_storage_resources() {
         mixed_report.dead_entries,
         mixed_report.payload_bytes_before,
         mixed_report.payload_bytes_after,
+        long_ns,
+        long_allocs,
+        long_bytes,
+        long_term.state.screen.cluster_count(),
+        long_term.state.screen.cluster_payload_bytes(),
+        ingestion_ns / 1_000.0,
+        ingestion_allocs,
+        ingestion_bytes,
+        ingestion.state.screen.cluster_count(),
         mt_core::CLUSTER_COMPACTION_MIN_DEAD,
     );
 }

@@ -247,32 +247,22 @@ fn a_combining_mark_agrees_and_is_actually_seen() {
     grids_match(bytes, 20, 6).expect("base + one combining accent, both sides");
 }
 
-/// A real divergence in the marks Finding 1 made visible — not manufactured to satisfy a
-/// prediction. A lone combining accent (above) agrees on both sides; this one doesn't,
-/// because it is past our own documented limit. rio's `Extras::zerowidth` is an unbounded
-/// `Vec<char>`, ours is a fixed array, so past the cap the extra mark survives only on
-/// rio's side.
+/// The four-mark B2 witness now agrees losslessly. Reset mode 2027 keeps the existing
+/// attachment decision while owner-local cluster storage carries the complete text beyond
+/// the inline three-mark fast path.
 ///
-/// **Moved from three marks to four (B2, 2026-08-14).** The three-mark case used to sit
-/// here and now agrees: `MAX_MARKS` went 2 → 3 because real text needs three — Biblical
-/// Hebrew with cantillation, measured on Genesis 1:1, where two of eighteen bases carry
-/// three marks. The divergence did not vanish, it moved up by one, which is what a cap
-/// does; the test follows it rather than being deleted, since the *shape* — fixed array
-/// against unbounded vector — is unchanged and still worth a witness.
-///
-/// Verdict: design difference — our fixed cap versus rio's unbounded mark storage.
-/// Recorded in `docs/superpowers/plans/oracle-divergences.md`.
+/// Verdict: fixed — mt-core and rio both retain all four combining marks.
 #[test]
-fn marks_past_our_cap_are_a_known_divergence() {
-    // grave + acute + circumflex + tilde: four marks, one past the cap.
+fn four_marks_are_retained_losslessly() {
     let bytes = "e\u{0300}\u{0301}\u{0302}\u{0303}".as_bytes();
-    let err = grids_match(bytes, 20, 6)
-        .expect_err("the cap should drop the fourth accent on our side, not rio's");
-    let expected = format!(
-        "row 0 col 0: наш {:?}, rio {:?}",
-        "e\u{0300}\u{0301}\u{0302}", "e\u{0300}\u{0301}\u{0302}\u{0303}"
+    let mut term = Term::new(20, 6);
+    term.advance(bytes, 0);
+    assert_eq!(
+        ours(&term, 0, 0),
+        "e\u{0300}\u{0301}\u{0302}\u{0303}",
+        "reset mode must retain the fourth combining mark"
     );
-    assert_eq!(err, expected);
+    grids_match(bytes, 20, 6).expect("four combining marks, mt-core against rio");
 }
 
 /// The other half of the same change, and the one that makes it worth having: three marks

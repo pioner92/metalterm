@@ -140,17 +140,48 @@ impl std::error::Error for ClusterStorageError {}
 /// cost, against the twenty-four an inline `[char; 6]` would spend on every cell in the
 /// grid whether or not anything is a cluster.
 ///
-/// `Arc<[char]>` rather than `Box<[char]>` so the map key and the table entry are **one**
-/// allocation instead of two — exactly what [`LinkTable`] does with its `Arc<str>`.
+/// Completed payloads are immutable `Arc<[char]>` values. One reusable pending buffer holds
+/// the cluster currently growing under the cursor; appending a scalar is amortized O(1), and
+/// the buffer is indexed only when its complete text is known. The fingerprint index resolves
+/// collisions by comparing complete text, so it is an acceleration structure, not an identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ClusterKey {
+    fingerprint: u64,
+    scalars: usize,
+}
+
+const CLUSTER_FINGERPRINT_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const CLUSTER_FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
+const CLUSTER_PROBE_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline]
+fn extend_cluster_fingerprint(fingerprint: u64, scalar: char) -> u64 {
+    (fingerprint ^ u64::from(scalar as u32)).wrapping_mul(CLUSTER_FINGERPRINT_PRIME)
+}
+
+fn cluster_fingerprint(text: &[char]) -> u64 {
+    text.iter()
+        .fold(CLUSTER_FINGERPRINT_OFFSET, |fingerprint, &scalar| {
+            extend_cluster_fingerprint(fingerprint, scalar)
+        })
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ClusterTable {
     /// Index `n` holds the text of id `n + 1`; id 0 is
     /// [`NO_CLUSTER`](crate::screen::NO_CLUSTER).
     texts: Vec<std::sync::Arc<[char]>>,
-    /// Text → id, so a `git log` that prints the same emoji on every line spends one
-    /// entry rather than one per line. Without it the cap above is reached by repetition
-    /// instead of by variety.
-    index: std::collections::HashMap<std::sync::Arc<[char]>, crate::screen::ClusterId>,
+    /// Fingerprint/length/probe → id. Complete text is compared before accepting a hit.
+    index: std::collections::HashMap<ClusterKey, crate::screen::ClusterId>,
+    /// Lazily allocated state for the one cluster currently growing. Empty text retains
+    /// scratch capacity between clusters but denotes no active id.
+    pending: Option<Box<PendingCluster>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCluster {
+    fingerprint: u64,
+    text: Vec<char>,
 }
 
 impl ClusterTable {
@@ -162,7 +193,12 @@ impl ClusterTable {
         &mut self,
         text: &[char],
     ) -> Result<crate::screen::ClusterId, ClusterStorageError> {
-        if let Some(&id) = self.index.get(text) {
+        if self.pending_id() != crate::screen::NO_CLUSTER {
+            return Err(ClusterStorageError::InvalidId);
+        }
+        let fingerprint = cluster_fingerprint(text);
+        let (found, key) = self.lookup(text, fingerprint)?;
+        if let Some(id) = found {
             return Ok(id);
         }
         let id = self
@@ -180,15 +216,160 @@ impl ClusterTable {
         let text: std::sync::Arc<[char]> = std::sync::Arc::from(text);
         // Ids start at 1 so that zero can mean "not a cluster" and the lazily-zeroed id
         // array needs no second pass to initialise — `NO_LINK`'s trick, same reason.
-        self.texts.push(std::sync::Arc::clone(&text));
-        self.index.insert(text, id);
+        self.texts.push(text);
+        self.index.insert(key, id);
         Ok(id)
+    }
+
+    fn lookup(
+        &self,
+        text: &[char],
+        fingerprint: u64,
+    ) -> Result<(Option<crate::screen::ClusterId>, ClusterKey), ClusterStorageError> {
+        for probe in 0..=u32::MAX {
+            let key = ClusterKey {
+                fingerprint: fingerprint
+                    .wrapping_add(u64::from(probe).wrapping_mul(CLUSTER_PROBE_STEP)),
+                scalars: text.len(),
+            };
+            let Some(&id) = self.index.get(&key) else {
+                return Ok((None, key));
+            };
+            if self
+                .texts
+                .get(
+                    usize::try_from(id)
+                        .ok()
+                        .and_then(|id| id.checked_sub(1))
+                        .ok_or(ClusterStorageError::InvalidId)?,
+                )
+                .is_some_and(|candidate| candidate.as_ref() == text)
+            {
+                return Ok((Some(id), key));
+            }
+        }
+        Err(ClusterStorageError::IdExhausted)
+    }
+
+    pub(crate) fn start_pending(
+        &mut self,
+        text: &[char],
+    ) -> Result<crate::screen::ClusterId, ClusterStorageError> {
+        if self.pending_id() != crate::screen::NO_CLUSTER {
+            return Err(ClusterStorageError::InvalidId);
+        }
+        let id = self
+            .texts
+            .len()
+            .checked_add(1)
+            .and_then(|id| crate::screen::ClusterId::try_from(id).ok())
+            .ok_or(ClusterStorageError::IdExhausted)?;
+        let pending = self.pending.get_or_insert_with(|| {
+            Box::new(PendingCluster {
+                fingerprint: CLUSTER_FINGERPRINT_OFFSET,
+                text: Vec::new(),
+            })
+        });
+        pending
+            .text
+            .try_reserve(text.len())
+            .map_err(|_| ClusterStorageError::AllocationFailed)?;
+        pending.text.clear();
+        pending.text.extend_from_slice(text);
+        pending.fingerprint = cluster_fingerprint(text);
+        Ok(id)
+    }
+
+    pub(crate) fn append_pending(
+        &mut self,
+        scalar: char,
+    ) -> Result<crate::screen::ClusterId, ClusterStorageError> {
+        let pending_id = self.pending_id();
+        if pending_id == crate::screen::NO_CLUSTER {
+            return Err(ClusterStorageError::InvalidId);
+        }
+        let pending = self.pending.as_mut().expect("active pending cluster");
+        pending
+            .text
+            .try_reserve(1)
+            .map_err(|_| ClusterStorageError::AllocationFailed)?;
+        pending.text.push(scalar);
+        pending.fingerprint = extend_cluster_fingerprint(pending.fingerprint, scalar);
+        let pending = self.pending.as_ref().expect("active pending cluster");
+        if let Some(id) = self.lookup(&pending.text, pending.fingerprint)?.0 {
+            self.pending
+                .as_mut()
+                .expect("active pending cluster")
+                .text
+                .clear();
+            return Ok(id);
+        }
+        Ok(pending_id)
+    }
+
+    pub(crate) fn finish_pending(
+        &mut self,
+    ) -> Result<Option<(crate::screen::ClusterId, crate::screen::ClusterId)>, ClusterStorageError>
+    {
+        let old_id = self.pending_id();
+        if old_id == crate::screen::NO_CLUSTER {
+            return Ok(None);
+        }
+        let pending = self.pending.as_ref().expect("active pending cluster");
+        let (found, key) = self.lookup(&pending.text, pending.fingerprint)?;
+        if let Some(id) = found {
+            self.pending
+                .as_mut()
+                .expect("active pending cluster")
+                .text
+                .clear();
+            return Ok(Some((old_id, id)));
+        }
+        self.texts
+            .try_reserve(1)
+            .map_err(|_| ClusterStorageError::AllocationFailed)?;
+        self.index
+            .try_reserve(1)
+            .map_err(|_| ClusterStorageError::AllocationFailed)?;
+        let text: std::sync::Arc<[char]> = std::sync::Arc::from(
+            self.pending
+                .as_ref()
+                .expect("active pending cluster")
+                .text
+                .as_slice(),
+        );
+        self.texts.push(text);
+        self.index.insert(key, old_id);
+        self.pending
+            .as_mut()
+            .expect("active pending cluster")
+            .text
+            .clear();
+        Ok(Some((old_id, old_id)))
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.text.clear();
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn pending_id(&self) -> crate::screen::ClusterId {
+        self.pending
+            .as_ref()
+            .filter(|pending| !pending.text.is_empty())
+            .and_then(|_| crate::screen::ClusterId::try_from(self.texts.len() + 1).ok())
+            .unwrap_or(crate::screen::NO_CLUSTER)
     }
 
     /// The scalars behind an id, or `None` for `NO_CLUSTER` and for anything never
     /// interned.
     #[must_use]
     pub fn text(&self, id: crate::screen::ClusterId) -> Option<&[char]> {
+        if id != crate::screen::NO_CLUSTER && id == self.pending_id() {
+            return self.pending.as_ref().map(|pending| pending.text.as_slice());
+        }
         self.texts
             .get(usize::try_from(id).ok()?.checked_sub(1)?)
             .map(AsRef::as_ref)
@@ -198,12 +379,12 @@ impl ClusterTable {
     /// the RAM guard reads.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.texts.len()
+        self.texts.len() + usize::from(self.pending_id() != crate::screen::NO_CLUSTER)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.texts.is_empty()
+        self.texts.is_empty() && self.pending_id() == crate::screen::NO_CLUSTER
     }
 
     /// Bytes of scalar payload, excluding table/index/allocator headers.
@@ -212,7 +393,10 @@ impl ClusterTable {
         self.texts
             .iter()
             .map(|text| text.len() * std::mem::size_of::<char>())
-            .sum()
+            .sum::<usize>()
+            + self.pending.as_ref().map_or(0, |pending| {
+                pending.text.len() * std::mem::size_of::<char>()
+            })
     }
 
     /// Rebuilds only entries marked live and returns old-id → new-id remapping.
@@ -223,7 +407,7 @@ impl ClusterTable {
         &self,
         live: &[bool],
     ) -> Result<(Self, Vec<crate::screen::ClusterId>), ClusterStorageError> {
-        if live.len() != self.texts.len() {
+        if self.pending_id() != crate::screen::NO_CLUSTER || live.len() != self.texts.len() {
             return Err(ClusterStorageError::InvalidId);
         }
         let live_count = live.iter().filter(|&&entry| entry).count();
@@ -248,9 +432,10 @@ impl ClusterTable {
             }
             let new_id = crate::screen::ClusterId::try_from(compacted.texts.len() + 1)
                 .map_err(|_| ClusterStorageError::IdExhausted)?;
-            let text = std::sync::Arc::clone(text);
-            compacted.texts.push(std::sync::Arc::clone(&text));
-            compacted.index.insert(text, new_id);
+            let fingerprint = cluster_fingerprint(text);
+            let (_, key) = compacted.lookup(text, fingerprint)?;
+            compacted.texts.push(std::sync::Arc::clone(text));
+            compacted.index.insert(key, new_id);
             remap[old_index + 1] = new_id;
         }
         Ok((compacted, remap))

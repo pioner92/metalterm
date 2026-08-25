@@ -502,20 +502,38 @@ impl TermState {
         } else {
             col
         };
-        if self.grapheme_clustering && crate::width::is_combining(mark) {
+        if crate::width::is_combining(mark) {
+            if !self.grapheme_clustering {
+                let Some((_, marks, written)) = self.screen.cluster_seed(col, self.row) else {
+                    return;
+                };
+                if self.screen.cluster_at(col, self.row) == crate::screen::NO_CLUSTER {
+                    if written {
+                        if marks.contains(&'\0') {
+                            self.screen.add_combining(col, self.row, mark);
+                            return;
+                        }
+                    } else if self.last_printed != Some(' ')
+                        || self.open_cluster_at != Some((self.col, self.row))
+                    {
+                        self.screen.add_combining(col, self.row, mark);
+                        return;
+                    }
+                }
+            }
             // A printable ASCII bulk run deliberately does not maintain open-cluster
             // state. Reconstruct only when a zero-width scalar actually arrives, keeping
             // the ASCII write path byte-for-byte unchanged.
             if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
-                let Some(cell) = self.screen.cell(col, self.row) else {
+                let Some((base, marks, _)) = self.screen.cluster_seed(col, self.row) else {
                     return;
                 };
                 self.open_cluster.clear();
                 let id = self.screen.cluster_at(col, self.row);
                 if id == crate::screen::NO_CLUSTER {
-                    self.open_cluster.push(cell.ch);
+                    self.open_cluster.push(base);
                     self.open_cluster
-                        .extend(cell.marks.into_iter().filter(|&part| part != '\0'));
+                        .extend(marks.into_iter().filter(|&part| part != '\0'));
                 } else if let Some(text) = self.screen.cluster_text(id) {
                     self.open_cluster.extend_from_slice(text);
                 } else {
@@ -525,7 +543,7 @@ impl TermState {
             }
             self.open_cluster.push(mark);
             let at = self.open_cluster.len() - 1;
-            if cluster_continues(&self.open_cluster, at) {
+            if !self.grapheme_clustering || cluster_continues(&self.open_cluster, at) {
                 self.store_open_cluster(col);
                 return;
             }
@@ -535,12 +553,8 @@ impl TermState {
     }
 
     fn store_open_cluster(&mut self, lead: u16) {
-        let id = self
-            .screen
-            .intern_cluster(&self.open_cluster)
-            .unwrap_or_else(|error| panic!("lossless grapheme storage failed: {error}"));
         self.screen
-            .set_cluster(lead, self.row, id)
+            .store_growing_cluster(lead, self.row, &self.open_cluster)
             .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
     }
 
@@ -1108,7 +1122,10 @@ impl TermState {
                         self.col = self.cols().saturating_sub(1);
                         self.wrap_pending = self.autowrap;
                     }
-                    self.last_printed = Some(run[i + span - 1]);
+                    let last = run[i + span - 1];
+                    self.last_printed = Some(last);
+                    self.open_cluster.clear();
+                    self.open_cluster_at = (last == ' ').then_some((self.col, self.row));
                     i += span;
                     continue;
                 }
@@ -1144,10 +1161,6 @@ impl TermState {
 
         self.print_run = run;
         self.print_run.clear();
-        // A completed print run is the cold storage boundary. This returns after one
-        // integer comparison unless cluster-only replacement churn crossed the measured
-        // threshold; compaction never runs inside the per-character loop above.
-        self.screen.compact_clusters_after_batch_if_needed();
     }
 
     /// Places one printable, already-charset-translated character at the cursor and
@@ -1268,6 +1281,8 @@ impl TermState {
         alternate.resize_dropping(self.cols(), self.rows(), 0);
         alternate.set_mode(ScreenMode::Alternate);
         self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
+        self.open_cluster.clear();
+        self.open_cluster_at = None;
         self.alternate_cursor = Some((self.col, self.row));
         std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
@@ -1283,6 +1298,8 @@ impl TermState {
         };
         primary.mark_all_dirty();
         let mut alternate = std::mem::replace(&mut self.screen, primary);
+        self.open_cluster.clear();
+        self.open_cluster_at = None;
         if mode == 47 {
             alternate.mark_all_dirty();
             self.inactive_alternate = Some(alternate);

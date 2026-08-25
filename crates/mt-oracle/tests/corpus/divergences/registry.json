@@ -29,7 +29,7 @@
       "checkpoint": "after-fourth-mark",
       "snapshot_path": "$.viewport[0].cells[0].grapheme",
       "expected_value": "è́̂̃",
-      "reason": "With mode 2027 explicitly enabled, mt-core and pinned Ghostty retain the complete four-mark grapheme under every input layout.",
+      "reason": "With mode 2027 in its reset state, mt-core and pinned Ghostty retain the complete four-mark grapheme under every input layout.",
       "owner": "S061",
       "session": "S003",
       "decision_link": "audit/libghostty-vt-parity/decisions/D003-GRAPHEME-STORAGE.md",

@@ -7,7 +7,6 @@
   "columns": 20,
   "rows": 6,
   "actions": [
-    { "type": "bytes", "hex": "1b5b3f3230323768" },
     { "type": "bytes", "hex": "65" },
     { "type": "bytes", "hex": "cc80" },
     { "type": "bytes", "hex": "cc81" },

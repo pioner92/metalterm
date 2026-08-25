@@ -82,6 +82,8 @@ impl Screen {
         if (cols, rows) == (self.cols, self.rows) && drop_top == 0 {
             return;
         }
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
         // Rebuilds the arrays row by row against the old geometry, so the old geometry has
         // to be the plain one. Also leaves `row_map` in storage order, which the new grid
         // needs. (Named `row_base` until the ring became a permutation table — SCR-04.)
@@ -194,6 +196,21 @@ impl Screen {
     /// positive `view_offset` is a scroll to preserve or the renderer's fill to leave
     /// alone — see [`ViewAnchor`].
     pub fn reflow(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cursor: (u16, u16),
+        window: Option<usize>,
+        first_line: u64,
+        anchor: ViewAnchor,
+    ) -> Reflowed {
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
+        self.reflow_inner(cols, rows, cursor, window, first_line, anchor)
+    }
+
+    #[inline(never)]
+    fn reflow_inner(
         &mut self,
         cols: u16,
         rows: u16,
@@ -805,6 +822,8 @@ impl Screen {
 
     /// Copies row 0 into history, trimming the blank tail, before it is scrolled away.
     pub(super) fn push_history(&mut self, row: u16) {
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
         if self.mode == ScreenMode::Alternate || self.history_limit == 0 {
             return;
         }

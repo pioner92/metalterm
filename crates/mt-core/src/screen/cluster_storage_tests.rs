@@ -88,19 +88,46 @@ fn a_4097_scalar_cluster_round_trips_all_8193_utf8_bytes() {
 
     let mut term = Term::new(20, 4);
     term.advance(b"\x1b[?2027h", 0);
-    term.advance(expected.as_bytes(), 0);
+    for byte in expected.as_bytes() {
+        term.advance(std::slice::from_ref(byte), 0);
+    }
     let cell = GridSource::cell(&term, 0, 0).expect("cluster lead");
     let actual: String = GridSource::cluster(&term, cell.cluster).iter().collect();
     assert_eq!(actual, expected);
-    assert!(
-        term.state.screen.cluster_count() <= CLUSTER_COMPACTION_MIN_DEAD + 1,
-        "the cold post-run policy must bound dead incremental prefixes"
+    assert_eq!(term.state.screen.cluster_count(), 1);
+    assert_eq!(
+        term.state.screen.cluster_payload_bytes(),
+        4_097 * size_of::<char>()
     );
     term.state.screen.compact_clusters().unwrap();
     assert_eq!(term.state.screen.cluster_count(), 1);
     assert_eq!(
         term.state.screen.cluster_payload_bytes(),
         4_097 * size_of::<char>()
+    );
+}
+
+#[test]
+fn print_and_advance_never_run_cluster_compaction() {
+    let mut term = Term::new(20, 4);
+    for n in 0..4_096u32 {
+        let text = [char::from_u32(0x1_0000 + n).unwrap(), '\u{200d}'];
+        term.state.screen.intern_cluster(&text).unwrap();
+    }
+    let before = (
+        term.state.screen.cluster_count(),
+        term.state.screen.cluster_payload_bytes(),
+    );
+    for _ in 0..128 {
+        term.advance(b"plain ASCII output", 0);
+    }
+    assert_eq!(
+        (
+            term.state.screen.cluster_count(),
+            term.state.screen.cluster_payload_bytes(),
+        ),
+        before,
+        "ingestion must not scan, remap or compact the owner-local table"
     );
 }
 
