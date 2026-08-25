@@ -4,6 +4,8 @@
 
 ## Changed
 
+- Updated the status bar promptly after Git branch changes without increasing periodic Git polling.
+
 ## Fixed
 
 - Made mouse tracking honor the latest requested event level while keeping mode queries accurate.

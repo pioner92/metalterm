@@ -1529,10 +1529,9 @@ pub struct Renderer {
     /// The `overlay.revision()` last seen, purely for `rebuild_overlay_layer`'s own
     /// early-return gate — never passed to a GPU sync call.
     cached_overlay_revision: u64,
-    /// Lives exactly as long as the session does: it watches the *shell's* `cwd`, and its
-    /// thread runs `git status` once a second for whatever directory it was last given.
-    /// Created with the session in `start_session`, dropped with it in `close_session` —
-    /// dropping the watcher drops the `Sender` the thread waits on, which is how it stops.
+    /// Lives exactly as long as the session does: it watches the *shell's* `cwd`, refreshes
+    /// promptly when Git metadata changes, and retains a one-second fallback poll.
+    /// Created with the session in `start_session`, dropped with it in `close_session`.
     git_watcher: Option<mt_core::GitStatusWatcher>,
     git_status: mt_core::GitStatus,
     /// The `cwd` the status bar last drew. Compared every poll so a `cwd` change into
