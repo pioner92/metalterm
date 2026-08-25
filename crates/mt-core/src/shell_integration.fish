@@ -7,6 +7,23 @@ if not set -q METALTERM_SHELL_INTEGRATION_ACTIVE
     set -g METALTERM_SHELL_INTEGRATION_ACTIVE 1
     set -g _metalterm_command_running 0
 
+    # OpenSSH forwards TERM with every requested pty, but it cannot forward the local
+    # ~/.terminfo entry that makes xterm-metalterm resolvable. Use the standard base entry
+    # for remote sessions so a clean server can start ncurses tools at all. Local programs
+    # keep the exact MetalTerm entry, and an existing user function keeps precedence.
+    if not functions -q ssh; and command -sq ssh
+        function ssh --wraps ssh --description 'Open SSH with a remotely portable TERM'
+            switch "$TERM"
+                case xterm-metalterm metalterm
+                    # `switch` is a local scope in fish. Function scope keeps the
+                    # fallback alive for the delegated command and still discards it
+                    # before control returns to the user's shell.
+                    set --function --export TERM xterm-256color
+            end
+            command ssh $argv
+        end
+    end
+
     function _metalterm_precmd --on-event fish_prompt
         if test $_metalterm_command_running -eq 1
             printf '\033]133;D;%d\a' $_metalterm_last_status

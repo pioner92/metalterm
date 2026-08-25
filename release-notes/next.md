@@ -10,3 +10,4 @@
 ## Fixed
 
 - Kept command gutters uniformly thin, applied theme-correct running and result colours, and stopped them before the empty row separating consecutive commands.
+- Kept remote SSH tools usable when a server lacks MetalTerm's custom terminfo entry.
