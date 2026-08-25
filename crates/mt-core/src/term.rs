@@ -18,12 +18,19 @@ use crate::screen::{
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
-use crate::width::{bulk_run_takes, char_width, cluster_continues, joins_as_emoji};
+use crate::width::{GraphemeState, bulk_run_takes, char_width};
 
 #[path = "term/model.rs"]
 mod model;
 use model::*;
 pub use model::{CursorShape, KeyboardProtocol, Notification, kitty};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OpenGraphemeLocation {
+    col: u16,
+    row: u16,
+    alternate: bool,
+}
 
 pub struct TermState {
     pub screen: Screen,
@@ -152,23 +159,13 @@ pub struct TermState {
     shifted_out: bool,
     /// The last character `print()` placed, for `REP` (`CSI Ps b`) to repeat.
     last_printed: Option<char>,
-    /// The scalars of the grapheme cluster the cursor's cell is still open to extend.
-    ///
-    /// **Not [`Self::last_printed`], deliberately.** That field is `REP`'s and means "the
-    /// character to repeat"; `add_combining` pointedly does not set it, and overloading it
-    /// would move `rep_repeats_the_last_printed_character` for a reason nobody reading it
-    /// would connect. This one answers a different question — *what has been appended to
-    /// the cell under the cursor* — and it exists for the run straddle: a cluster split by
-    /// an SGR in the middle of it, or by a PTY read boundary, arrives as two print runs,
-    /// and the predicate in `width.rs` can only see inside one.
-    ///
-    /// Cleared by anything that moves the cursor off that cell or writes something else
-    /// there, because a cluster cannot continue across a gap. Reused rather than
-    /// reallocated: it is the one scratch buffer this path keeps.
-    open_cluster: Vec<char>,
-    /// Where the cursor stood when [`Self::open_cluster`] was last written. A continuation
-    /// only extends a cell the cursor has not moved off.
-    open_cluster_at: Option<(u16, u16)>,
+    /// Bounded Unicode boundary history. The complete variable-length payload lives only
+    /// in the active [`Screen`]'s owner-local grapheme storage.
+    grapheme_state: GraphemeState,
+    /// Cursor and screen owner of the cell the boundary state can still extend. Keeping
+    /// the screen bit lets a 1049 roundtrip preserve the primary state without ever
+    /// attaching it to the alternate screen while that screen is active.
+    open_grapheme_at: Option<OpenGraphemeLocation>,
     /// `?2027`, grapheme clustering. On the terminal rather than the grid, so it is
     /// shared by the primary and alternate screens; `RIS` restores it from
     /// [`Self::grapheme_clustering_default`].
@@ -367,9 +364,21 @@ impl Perform for Performer<'_> {
 
     fn execute(&mut self, byte: u8) {
         let t = &mut *self.0;
-        t.flush_print_run();
+        if !t.print_run.is_empty() {
+            t.flush_print_run();
+        }
+        // CR is the reset paired with nearly every progress-line and benchmark bulk
+        // write. Give it a single comparison instead of routing it through the general
+        // sparse-control dispatch; unlike LF/BS/HT it deliberately preserves the open
+        // grapheme state, matching pinned Ghostty.
+        if byte == b'\r' {
+            t.col = 0;
+            t.wrap_pending = false;
+            return;
+        }
         match byte {
             b'\n' | 0x0b | 0x0c => {
+                t.break_grapheme();
                 // A control character cancels deferred autowrap. Flushing it first and
                 // then applying LF moved two rows after an exactly full line.
                 t.wrap_pending = false;
@@ -381,10 +390,6 @@ impl Perform for Performer<'_> {
                 }
                 t.line_feed_wrapping(false);
             }
-            b'\r' => {
-                t.col = 0;
-                t.wrap_pending = false;
-            }
             // BS does both, the way xterm's `CursorBack` does: it clears the deferred wrap
             // *and* steps left. The two used to be exclusive, so a backspace arriving at a
             // full row's last column spent itself on the flag and never moved — the next
@@ -393,6 +398,7 @@ impl Perform for Performer<'_> {
             // HT below, and for the same reason: BS is defined to move the cursor left, and
             // the flag must not absorb a movement that was asked for.
             0x08 => {
+                t.break_grapheme();
                 t.wrap_pending = false;
                 if t.col > 0 {
                     t.col -= 1;
@@ -405,7 +411,10 @@ impl Perform for Performer<'_> {
             // character overwrote the one already there. That destroyed a character all
             // three oracles keep — defect D1-a. Tab moves the cursor; it does not decide a
             // wrap that a previous character already committed to.
-            b'\t' => t.col = t.next_tab_stop(t.col),
+            b'\t' => {
+                t.break_grapheme();
+                t.col = t.next_tab_stop(t.col);
+            }
             0x07 => t.bell = true,
             // SO/SI: shift GL onto G1 or back onto G0. See SCS
             // (`ESC ( 0`/`ESC ( B`/`ESC ) 0`/`ESC ) B`) in `esc_dispatch` for what G0
@@ -612,3 +621,7 @@ mod resize_tests;
 #[cfg(test)]
 #[path = "term/absolute_line_tests.rs"]
 mod absolute_line_tests;
+
+#[cfg(test)]
+#[path = "term/grapheme_segmentation_tests.rs"]
+mod grapheme_segmentation_tests;

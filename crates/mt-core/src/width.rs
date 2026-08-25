@@ -6,6 +6,11 @@
 
 use unicode_width::UnicodeWidthChar;
 
+#[path = "width/unicode_tables.rs"]
+mod unicode_tables;
+
+use unicode_tables::{GraphemeClusterBreak as Gcb, IndicConjunctBreak as InCb};
+
 /// Unicode release used by the reproducible S060 property tables.
 pub const UNICODE_DATA_VERSION: &str = "17.0.0";
 /// Unicode release embedded by the shipped `unicode-width` 0.2.2 dependency.
@@ -41,12 +46,149 @@ pub fn is_combining(c: char) -> bool {
 
 // ---- grapheme clusters ------------------------------------------------------------
 
+const PREVIOUS_MASK: u16 = 0x000f;
+const INITIALIZED: u16 = 1 << 4;
+const RI_ODD: u16 = 1 << 5;
+const EMOJI_SHIFT: u16 = 6;
+const EMOJI_MASK: u16 = 0x0003 << EMOJI_SHIFT;
+const EMOJI_EXTEND: u16 = 1 << EMOJI_SHIFT;
+const EMOJI_ZWJ: u16 = 2 << EMOJI_SHIFT;
+const INDIC_SHIFT: u16 = 8;
+const INDIC_MASK: u16 = 0x0003 << INDIC_SHIFT;
+const INDIC_CONSONANT: u16 = 1 << INDIC_SHIFT;
+const INDIC_LINKED: u16 = 2 << INDIC_SHIFT;
+
+/// Bounded streaming state for Unicode 17.0.0 extended-grapheme boundaries.
+///
+/// The previous GCB, RI parity, and the two suffix automata required by GB11 and GB9c
+/// fit in ten bits. No scalar payload or lookback window is retained, so one transition
+/// is one generated-property lookup plus a fixed number of integer operations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct GraphemeState(u16);
+
+impl GraphemeState {
+    /// Starts a new stream with no preceding scalar.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    /// Clears all boundary history.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 & INITIALIZED == 0
+    }
+
+    #[inline]
+    pub(crate) fn ascii_continues(self) -> bool {
+        !self.is_empty() && self.previous() == Gcb::Prepend
+    }
+
+    /// Returns whether `current` continues the preceding extended grapheme, then advances
+    /// the state. The first scalar never continues anything (GB1).
+    #[inline]
+    pub fn continues(&mut self, current: char) -> bool {
+        let properties = unicode_tables::grapheme_properties(current as u32);
+        if self.0 & INITIALIZED == 0 {
+            self.update(properties);
+            return false;
+        }
+
+        let previous = self.previous();
+        let next = properties.cluster_break;
+        let continues = if previous == Gcb::Cr && next == Gcb::Lf {
+            true // GB3
+        } else if matches!(previous, Gcb::Control | Gcb::Cr | Gcb::Lf)
+            || matches!(next, Gcb::Control | Gcb::Cr | Gcb::Lf)
+        {
+            false // GB4/GB5
+        } else {
+            // GB6-GB9c, GB11, and GB12/GB13 are the remaining no-break rules.
+            (previous == Gcb::L && matches!(next, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt))
+                || (matches!(previous, Gcb::Lv | Gcb::V) && matches!(next, Gcb::V | Gcb::T))
+                || (matches!(previous, Gcb::Lvt | Gcb::T) && next == Gcb::T)
+                || matches!(next, Gcb::Extend | Gcb::Zwj | Gcb::SpacingMark)
+                || previous == Gcb::Prepend
+                || (properties.indic_conjunct_break == InCb::Consonant
+                    && self.0 & INDIC_MASK == INDIC_LINKED)
+                || (properties.extended_pictographic && self.0 & EMOJI_MASK == EMOJI_ZWJ)
+                || (next == Gcb::RegionalIndicator
+                    && previous == Gcb::RegionalIndicator
+                    && self.0 & RI_ODD != 0)
+        };
+
+        self.update(properties);
+        continues
+    }
+
+    #[inline]
+    fn previous(self) -> Gcb {
+        match (self.0 & PREVIOUS_MASK) as u8 {
+            0 => Gcb::Other,
+            1 => Gcb::Cr,
+            2 => Gcb::Lf,
+            3 => Gcb::Control,
+            4 => Gcb::Extend,
+            5 => Gcb::RegionalIndicator,
+            6 => Gcb::Prepend,
+            7 => Gcb::SpacingMark,
+            8 => Gcb::L,
+            9 => Gcb::V,
+            10 => Gcb::T,
+            11 => Gcb::Lv,
+            12 => Gcb::Lvt,
+            13 => Gcb::Zwj,
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, properties: unicode_tables::GraphemeProperties) {
+        let previous = (self.0 & PREVIOUS_MASK) as u8;
+        let next = properties.cluster_break as u8;
+        let ri = if properties.cluster_break == Gcb::RegionalIndicator {
+            if previous == Gcb::RegionalIndicator as u8 {
+                (self.0 & RI_ODD == 0) as u16 * RI_ODD
+            } else {
+                RI_ODD
+            }
+        } else {
+            0
+        };
+        let emoji = if properties.extended_pictographic {
+            EMOJI_EXTEND
+        } else {
+            match (self.0 & EMOJI_MASK, properties.cluster_break) {
+                (EMOJI_EXTEND, Gcb::Extend) => EMOJI_EXTEND,
+                (EMOJI_EXTEND, Gcb::Zwj) => EMOJI_ZWJ,
+                _ => 0,
+            }
+        };
+        let indic = match properties.indic_conjunct_break {
+            InCb::Consonant => INDIC_CONSONANT,
+            InCb::Extend => self.0 & INDIC_MASK,
+            InCb::Linker => match self.0 & INDIC_MASK {
+                INDIC_CONSONANT | INDIC_LINKED => INDIC_LINKED,
+                _ => 0,
+            },
+            InCb::None => 0,
+        };
+        self.0 = u16::from(next) | INITIALIZED | ri | emoji | indic;
+    }
+}
+
 /// Zero-width joiner: the character that makes 👨👩👧👦 one family rather than four people.
 const ZWJ: char = '\u{200D}';
 
 /// A regional indicator. Two in a row are a flag — 🇺🇸 is `U+1F1FA U+1F1F8` and nothing else.
 #[inline]
-const fn is_regional_indicator(c: char) -> bool {
+pub(crate) const fn is_regional_indicator(c: char) -> bool {
     matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
 }
 
@@ -66,17 +208,6 @@ const fn is_emoji_modifier(c: char) -> bool {
 #[inline]
 const fn is_tag(c: char) -> bool {
     matches!(c, '\u{E0020}'..='\u{E007F}')
-}
-
-/// Everything this file has to treat as UAX #29's `Extend`.
-///
-/// Ordinary combining marks and the variation selectors are already zero-width, so the
-/// width table answers for them. The two families it does not answer for are the ones
-/// above: an emoji modifier reads as wide and a tag reads as zero only by accident of
-/// being a default-ignorable, and neither may start a cell.
-#[inline]
-fn is_extend(c: char) -> bool {
-    char_width(c) == 0 || is_emoji_modifier(c) || is_tag(c)
 }
 
 /// Approximately `Extended_Pictographic`, by range rather than by table.
@@ -154,80 +285,7 @@ pub fn joins_as_emoji(prev: char, c: char) -> bool {
 /// indicators would be written cell-by-cell here and 🇺🇸 could never become one flag.
 #[inline]
 pub fn bulk_run_takes(c: char) -> bool {
-    if c.is_ascii() {
-        return c.is_ascii_graphic() || c == ' ';
-    }
-    char_width(c) == 1 && !is_regional_indicator(c)
-}
-
-/// Whether `run[i]` belongs to the grapheme cluster that ends at `run[i - 1]`, rather than
-/// starting one of its own.
-///
-/// The emoji subset of UAX #29's break rules, and only that subset: GB9 (`× Extend | ZWJ`),
-/// GB11 (`ExtPict Extend* ZWJ × ExtPict`) and GB12/GB13 (regional indicators pair up).
-/// Hangul jamo, `GB9c`'s Indic conjuncts and `CR LF` are absent because nothing in the
-/// consumers this was written for — `git log`, `gh`, `lazygit`, Claude Code's own output —
-/// produces them in a form the per-codepoint path gets wrong.
-///
-/// **Nothing calls this yet, and wiring it is not a one-file change.** The routing decision
-/// lives in `TermState::flush_print_run` (`term.rs:1268`) and the cursor arithmetic in
-/// `print_char` (`term.rs:1291`), and a cluster stored in one cell still rasterises as its
-/// parts overlaid at one pen origin (`atlas.rs:470-520` resolves each part separately;
-/// `raster.rs:90-121` draws them at the same origin) until the atlas can shape. Joining the
-/// model without that makes the picture worse, not better: 👍🏽 becomes a thumbs-up with a
-/// skin-tone swatch painted over it. See `INBOX-R7-02d.md` and matrix row B5.
-///
-/// A run boundary is a cluster boundary here — `i == 0` never continues. That is a real
-/// limitation and it belongs to the caller: a sequence split across two PTY reads, or by an
-/// SGR in the middle of it, arrives as two runs, and `TermState::last_printed` is the state
-/// that would carry it across.
-///
-/// Zero allocations, and no allocation is possible: it reads the caller's slice and returns
-/// a `bool`. The regional-indicator arm walks back over the run of indicators before `i` to
-/// get GB12's parity, which is O(k) in that run and reached only when two indicators are
-/// adjacent; every other arm is a handful of range tests.
-#[inline]
-pub fn cluster_continues(run: &[char], i: usize) -> bool {
-    let (Some(&c), Some(&prev)) = (run.get(i), i.checked_sub(1).and_then(|p| run.get(p))) else {
-        return false;
-    };
-
-    // The fast path, and the reason this is a predicate over a slice rather than a
-    // segmenter that returns spans: ASCII is `GCB=Other` throughout, so it neither joins
-    // nor is joined to, and one range test ends the question for nearly all input.
-    if c.is_ascii() {
-        return false;
-    }
-
-    // GB9: `× (Extend | ZWJ)`.
-    if is_extend(c) {
-        return true;
-    }
-
-    // GB11: `ExtPict Extend* ZWJ × ExtPict`. One character of lookback is not enough — the
-    // rule requires the pictograph *before* the joiner, and a ZWJ that follows a letter is
-    // a shaping control that must not drag an emoji into that letter's cell.
-    if prev == ZWJ && is_extended_pictographic(c) {
-        return run[..i - 1]
-            .iter()
-            .rev()
-            .find(|&&p| !is_extend(p))
-            .is_some_and(|&p| is_extended_pictographic(p));
-    }
-
-    // GB12/GB13: regional indicators pair. The third flag character starts a new flag, so
-    // 🇺🇸🇬🇧 is two clusters and not one four-scalar one.
-    if is_regional_indicator(c) && is_regional_indicator(prev) {
-        return run[..i]
-            .iter()
-            .rev()
-            .take_while(|&&p| is_regional_indicator(p))
-            .count()
-            % 2
-            == 1;
-    }
-
-    false
+    c.is_ascii() && (c.is_ascii_graphic() || c == ' ')
 }
 
 #[cfg(test)]
@@ -287,12 +345,12 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "width/unicode_tables.rs"]
-mod unicode_tables;
-
-#[cfg(test)]
 #[path = "width/unicode_tables_tests.rs"]
 mod unicode_tables_tests;
+
+#[cfg(test)]
+#[path = "width/grapheme_break_tests.rs"]
+mod grapheme_break_tests;
 
 #[cfg(test)]
 mod cluster_tests {
@@ -306,11 +364,11 @@ mod cluster_tests {
     /// one glyph and no glyph in this corpus is wider than an emoji. A regional-indicator
     /// pair is the reason it is a sum and not the base's width: both halves read as 1.
     fn segment(s: &str) -> Vec<(String, u8)> {
-        let run: Vec<char> = s.chars().collect();
         let mut out: Vec<(String, u8)> = Vec::new();
-        for (i, &c) in run.iter().enumerate() {
+        let mut state = GraphemeState::new();
+        for c in s.chars() {
             let w = char_width(c);
-            if cluster_continues(&run, i) {
+            if state.continues(c) {
                 let last = out
                     .last_mut()
                     .expect("a continuation with nothing to continue");
@@ -390,9 +448,9 @@ mod cluster_tests {
     /// The number that matters: ordinary output asks for no decision at all.
     #[test]
     fn ascii_never_continues_a_cluster() {
-        let run: Vec<char> = "git log --oneline | head -20".chars().collect();
-        for i in 0..run.len() {
-            assert!(!cluster_continues(&run, i), "{:?} at {i}", run[i]);
+        let mut state = GraphemeState::new();
+        for (index, scalar) in "git log --oneline | head -20".chars().enumerate() {
+            assert!(!state.continues(scalar), "{scalar:?} at {index}");
         }
     }
 
@@ -460,7 +518,7 @@ mod cluster_tests {
 mod b5_gap_tests {
     use crate::source::GridSource;
     use crate::term::Term;
-    use crate::width::{char_width, cluster_continues};
+    use crate::width::{GraphemeState, char_width};
 
     /// Columns one string consumes, measured the way the program that printed it counts:
     /// where the cursor ends up.
@@ -474,11 +532,11 @@ mod b5_gap_tests {
     /// What the predicate says the same string is worth, so the two readings sit in one
     /// assertion and the gap is a number rather than a description.
     fn columns_clustered(text: &str) -> u16 {
-        let run: Vec<char> = text.chars().collect();
         let mut cols = 0u16;
         let mut this = 0u16;
-        for (i, &c) in run.iter().enumerate() {
-            if cluster_continues(&run, i) {
+        let mut state = GraphemeState::new();
+        for c in text.chars() {
+            if state.continues(c) {
                 this = (this + u16::from(char_width(c))).min(2);
             } else {
                 cols += this;

@@ -440,6 +440,191 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
+#[derive(Clone, Copy, Debug)]
+enum S062Layout {
+    Whole,
+    Byte,
+    ChunksA,
+    ChunksB,
+}
+
+fn s062_write_layout<E: ScenarioEngine<Snapshot = DifferentialSnapshot>>(
+    engine: &mut E,
+    bytes: &[u8],
+    layout: S062Layout,
+) {
+    match layout {
+        S062Layout::Whole => engine.write(bytes).expect("whole S062 write"),
+        S062Layout::Byte => {
+            for byte in bytes {
+                engine
+                    .write(std::slice::from_ref(byte))
+                    .expect("byte S062 write");
+            }
+        }
+        S062Layout::ChunksA | S062Layout::ChunksB => {
+            let chunks: &[usize] = match layout {
+                S062Layout::ChunksA => &[1, 2, 5, 3, 8],
+                S062Layout::ChunksB => &[7, 1, 4, 2, 9, 3],
+                _ => unreachable!(),
+            };
+            let mut offset = 0;
+            let mut index = 0;
+            while offset < bytes.len() {
+                let end = (offset + chunks[index % chunks.len()]).min(bytes.len());
+                engine
+                    .write(&bytes[offset..end])
+                    .expect("chunked S062 write");
+                offset = end;
+                index += 1;
+            }
+        }
+    }
+}
+
+fn s062_run_actions<E: ScenarioEngine<Snapshot = DifferentialSnapshot>>(
+    engine: &mut E,
+    actions: &[S062ProbeAction<'_>],
+    layout: S062Layout,
+) -> DifferentialSnapshot {
+    let mut pending = Vec::new();
+    for action in actions {
+        match action {
+            S062ProbeAction::Write(bytes) => pending.extend_from_slice(bytes),
+            S062ProbeAction::Resize(columns, rows) => {
+                s062_write_layout(engine, &pending, layout);
+                pending.clear();
+                engine.resize(*columns, *rows).expect("S062 host resize");
+            }
+        }
+    }
+    s062_write_layout(engine, &pending, layout);
+    engine.snapshot().expect("S062 differential snapshot")
+}
+
+#[test]
+fn s062_streaming_controls_are_exact_for_whole_byte_and_two_chunk_layouts() {
+    const ENABLE: S062ProbeAction<'_> = S062ProbeAction::Write(b"\x1b[?2027h");
+    const BASE: S062ProbeAction<'_> = S062ProbeAction::Write("👍".as_bytes());
+    const SUFFIX: S062ProbeAction<'_> = S062ProbeAction::Write("🏽".as_bytes());
+    let cases = [
+        ("whole", 8, 3, vec![ENABLE, BASE, SUFFIX]),
+        (
+            "cr",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\r"), SUFFIX],
+        ),
+        (
+            "lf",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\n"), SUFFIX],
+        ),
+        (
+            "bel-control",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\x07"), SUFFIX],
+        ),
+        (
+            "sgr",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\x1b[31m"), SUFFIX],
+        ),
+        (
+            "osc",
+            8,
+            3,
+            vec![
+                ENABLE,
+                BASE,
+                S062ProbeAction::Write(b"\x1b]2;s062\x07"),
+                SUFFIX,
+            ],
+        ),
+        (
+            "dcs",
+            8,
+            3,
+            vec![
+                ENABLE,
+                BASE,
+                S062ProbeAction::Write(b"\x1bPqignored\x1b\\"),
+                SUFFIX,
+            ],
+        ),
+        (
+            "cursor-left-two",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\x1b[2D"), SUFFIX],
+        ),
+        ("wrap", 2, 3, vec![ENABLE, BASE, SUFFIX]),
+        (
+            "resize",
+            4,
+            2,
+            vec![ENABLE, BASE, S062ProbeAction::Resize(7, 3), SUFFIX],
+        ),
+        (
+            "soft-reset",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\x1b[!p"), SUFFIX],
+        ),
+        (
+            "full-reset",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\x1bc"), SUFFIX],
+        ),
+        (
+            "screen-switch",
+            8,
+            3,
+            vec![ENABLE, BASE, S062ProbeAction::Write(b"\x1b[?1049h"), SUFFIX],
+        ),
+        (
+            "screen-roundtrip",
+            8,
+            3,
+            vec![
+                ENABLE,
+                BASE,
+                S062ProbeAction::Write(b"\x1b[?1049h\x1b[?1049l"),
+                SUFFIX,
+            ],
+        ),
+    ];
+    for (name, columns, rows, actions) in cases {
+        let mut mt_baseline = None;
+        let mut ghostty_baseline = None;
+        for layout in [
+            S062Layout::Whole,
+            S062Layout::Byte,
+            S062Layout::ChunksA,
+            S062Layout::ChunksB,
+        ] {
+            let mt = s062_run_actions(&mut MtEngine::new(columns, rows), &actions, layout);
+            let ghostty =
+                s062_run_actions(&mut GhosttyEngine::new(columns, rows), &actions, layout);
+            assert_eq!(mt, ghostty, "{name} cross-engine under {layout:?}");
+            if let Some(baseline) = &mt_baseline {
+                assert_eq!(&mt, baseline, "{name} mt-core layout {layout:?}");
+            } else {
+                mt_baseline = Some(mt);
+            }
+            if let Some(baseline) = &ghostty_baseline {
+                assert_eq!(&ghostty, baseline, "{name} Ghostty layout {layout:?}");
+            } else {
+                ghostty_baseline = Some(ghostty);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "pre-implementation S062 pinned Ghostty lifecycle measurements"]
 fn s062_probe_pinned_ghostty_grapheme_lifecycle() {

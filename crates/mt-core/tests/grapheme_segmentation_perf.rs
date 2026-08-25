@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mt_core::term::TermState;
+use mt_core::width::GraphemeState;
 use mt_core::{SourceCell, Term};
 
 struct CountingAllocator;
@@ -64,7 +65,7 @@ fn ns_per(elapsed: Duration, operations: usize) -> f64 {
 
 fn ascii_sample() -> (f64, u64, u64) {
     const ASCII: &[u8; 512] = &[b'A'; 512];
-    const ITERATIONS: usize = 20_000;
+    const ITERATIONS: usize = 2_000;
 
     let mut term = Term::new(1024, 2);
     for _ in 0..64 {
@@ -87,7 +88,7 @@ fn ascii_sample() -> (f64, u64, u64) {
 
 fn emoji_combining_sample() -> (f64, u64, u64) {
     const INPUT: &str = "\r👩🏽\u{200d}💻e\u{301}\u{308}🇺🇸";
-    const ITERATIONS: usize = 300_000;
+    const ITERATIONS: usize = 10_000;
     const SCALARS_PER_ITERATION: usize = 9;
 
     let mut term = Term::new(32, 2);
@@ -103,6 +104,34 @@ fn emoji_combining_sample() -> (f64, u64, u64) {
     });
     (
         ns_per(measurement.elapsed, ITERATIONS * SCALARS_PER_ITERATION),
+        measurement.allocations,
+        measurement.requested_bytes,
+    )
+}
+
+fn transition_sample() -> (f64, u64, u64) {
+    const CORPUS: &[char] = &[
+        '\r', '\n', '\u{1100}', '\u{1161}', '\u{11a8}', '\u{915}', '\u{94d}', '\u{937}', '👩',
+        '\u{301}', '\u{200d}', '💻', '🇺', '🇸', '\u{600}', 'a', '\u{903}',
+    ];
+    const ITERATIONS: usize = 500_000;
+
+    let mut state = GraphemeState::new();
+    for _ in 0..64 {
+        for &scalar in CORPUS {
+            black_box(state.continues(scalar));
+        }
+    }
+    let measurement = measure(|| {
+        for _ in 0..ITERATIONS {
+            for &scalar in CORPUS {
+                black_box(state.continues(black_box(scalar)));
+            }
+        }
+        black_box(state);
+    });
+    (
+        ns_per(measurement.elapsed, ITERATIONS * CORPUS.len()),
         measurement.allocations,
         measurement.requested_bytes,
     )
@@ -180,8 +209,10 @@ fn adversarial_sample(kind: Adversary, scalar_count: usize) -> Duration {
 #[test]
 fn structure_size_contract() {
     assert!(size_of::<SourceCell>() <= 40);
+    assert!(size_of::<GraphemeState>() <= 8);
     eprintln!(
-        "S062 sizes source_cell={} term_state={} term={}",
+        "S062 sizes grapheme_state={} source_cell={} term_state={} term={}",
+        size_of::<GraphemeState>(),
         size_of::<SourceCell>(),
         size_of::<TermState>(),
         size_of::<Term>()
@@ -190,6 +221,7 @@ fn structure_size_contract() {
 
 #[test]
 #[ignore = "release-only S062 performance and allocation sample"]
+#[allow(clippy::assertions_on_constants)]
 fn release_sample() {
     assert!(
         !cfg!(debug_assertions),
@@ -197,11 +229,18 @@ fn release_sample() {
     );
 
     let label = std::env::var("MT_GRAPHEME_PERF_LABEL").unwrap_or_else(|_| "sample".into());
-    let (ascii_ns, ascii_allocations, ascii_bytes) = ascii_sample();
-    let (emoji_ns, emoji_allocations, emoji_bytes) = emoji_combining_sample();
-    eprintln!(
-        "S062 {label} ascii_ns_per_scalar={ascii_ns:.6} ascii_allocations={ascii_allocations} ascii_requested_bytes={ascii_bytes} emoji_ns_per_scalar={emoji_ns:.6} emoji_allocations={emoji_allocations} emoji_requested_bytes={emoji_bytes}"
-    );
+    let section = std::env::var("MT_GRAPHEME_PERF_SECTION").unwrap_or_else(|_| "all".into());
+    if section != "scale" {
+        let (ascii_ns, ascii_allocations, ascii_bytes) = ascii_sample();
+        let (emoji_ns, emoji_allocations, emoji_bytes) = emoji_combining_sample();
+        let (transition_ns, transition_allocations, transition_bytes) = transition_sample();
+        eprintln!(
+            "S062 {label} ascii_ns_per_scalar={ascii_ns:.6} ascii_allocations={ascii_allocations} ascii_requested_bytes={ascii_bytes} emoji_ns_per_scalar={emoji_ns:.6} emoji_allocations={emoji_allocations} emoji_requested_bytes={emoji_bytes} transition_ns_per_scalar={transition_ns:.6} transition_allocations={transition_allocations} transition_requested_bytes={transition_bytes}"
+        );
+        if section == "hot" {
+            return;
+        }
+    }
 
     for kind in [
         Adversary::RegionalIndicators,

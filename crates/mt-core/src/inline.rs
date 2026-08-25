@@ -280,6 +280,55 @@ impl ClusterTable {
         Ok(id)
     }
 
+    pub(crate) fn resume_pending(
+        &mut self,
+        id: crate::screen::ClusterId,
+        scalar: char,
+    ) -> Result<crate::screen::ClusterId, ClusterStorageError> {
+        if self.pending_id() != crate::screen::NO_CLUSTER {
+            return Err(ClusterStorageError::InvalidId);
+        }
+        let source_index = usize::try_from(id)
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+            .ok_or(ClusterStorageError::InvalidId)?;
+        let source = self
+            .texts
+            .get(source_index)
+            .ok_or(ClusterStorageError::InvalidId)?;
+        let pending_id = self
+            .texts
+            .len()
+            .checked_add(1)
+            .and_then(|id| crate::screen::ClusterId::try_from(id).ok())
+            .ok_or(ClusterStorageError::IdExhausted)?;
+        let pending = self.pending.get_or_insert_with(|| {
+            Box::new(PendingCluster {
+                fingerprint: CLUSTER_FINGERPRINT_OFFSET,
+                text: Vec::new(),
+            })
+        });
+        pending
+            .text
+            .try_reserve(source.len().saturating_add(1))
+            .map_err(|_| ClusterStorageError::AllocationFailed)?;
+        pending.text.clear();
+        pending.text.extend_from_slice(source);
+        pending.text.push(scalar);
+        pending.fingerprint = extend_cluster_fingerprint(cluster_fingerprint(source), scalar);
+
+        let pending = self.pending.as_ref().expect("active pending cluster");
+        if let Some(existing) = self.lookup(&pending.text, pending.fingerprint)?.0 {
+            self.pending
+                .as_mut()
+                .expect("active pending cluster")
+                .text
+                .clear();
+            return Ok(existing);
+        }
+        Ok(pending_id)
+    }
+
     pub(crate) fn append_pending(
         &mut self,
         scalar: char,

@@ -154,22 +154,19 @@ impl Screen {
         Ok(())
     }
 
-    /// Stores the complete text of the cluster growing in one cell.
+    /// Appends one scalar to the cluster owned by a cell without a terminal-local mirror.
     ///
-    /// The first continuation copies its short prefix into one reusable owner-local
-    /// buffer. Later continuations append one scalar without hashing or copying the prefix.
-    /// A completed text already in the immutable index canonicalizes immediately.
-    pub(crate) fn store_growing_cluster(
+    /// The common path appends to the table's existing pending buffer. A cluster finalized
+    /// by a cold lifecycle boundary (for example resize) is resumed directly from its
+    /// immutable owner-local payload; no temporary full-cluster copy is constructed.
+    pub(crate) fn append_growing_cluster(
         &mut self,
         col: u16,
         row: u16,
-        text: &[char],
+        scalar: char,
     ) -> Result<(), crate::inline::ClusterStorageError> {
         let Some(index) = self.index(col, row) else {
             return Ok(());
-        };
-        let Some(&last) = text.last() else {
-            return Err(crate::inline::ClusterStorageError::InvalidId);
         };
         self.reach(row, col);
 
@@ -178,15 +175,7 @@ impl Screen {
             && self.pending_cluster_cell == index
             && self.clusters.get(index).copied() == Some(pending_id)
         {
-            let pending_len = self
-                .cluster_table
-                .text(pending_id)
-                .map(<[char]>::len)
-                .ok_or(crate::inline::ClusterStorageError::InvalidId)?;
-            if pending_len.checked_add(1) != Some(text.len()) {
-                return Err(crate::inline::ClusterStorageError::InvalidId);
-            }
-            let id = self.cluster_table.append_pending(last)?;
+            let id = self.cluster_table.append_pending(scalar)?;
             self.clusters[index] = id;
             if id != pending_id {
                 self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
@@ -195,7 +184,26 @@ impl Screen {
         }
 
         self.finish_pending_cluster()?;
-        let id = self.cluster_table.start_pending(text)?;
+        let existing = self.clusters.get(index).copied().unwrap_or(NO_CLUSTER);
+        let id = if existing != NO_CLUSTER {
+            self.cluster_table.resume_pending(existing, scalar)?
+        } else {
+            let cell = self.cells[index];
+            if !cell.written() {
+                return Err(crate::inline::ClusterStorageError::InvalidId);
+            }
+            let marks = self.marks.get(index).copied().unwrap_or(NO_MARKS);
+            let mut seed = ['\0'; MAX_MARKS + 2];
+            seed[0] = cell.ch();
+            let mut length = 1;
+            for mark in marks.into_iter().filter(|&mark| mark != '\0') {
+                seed[length] = mark;
+                length += 1;
+            }
+            seed[length] = scalar;
+            length += 1;
+            self.cluster_table.start_pending(&seed[..length])?
+        };
         if self.clusters.is_empty() {
             self.clusters
                 .try_reserve_exact(self.cells.len())
