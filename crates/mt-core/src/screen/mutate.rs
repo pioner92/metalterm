@@ -455,13 +455,11 @@ impl Screen {
         // The cluster id joins the same call for the same reason, one axis over: a cell
         // left pointing at a family emoji whose character has been overwritten draws
         // somebody else's text.
-        if let Some(slot) = self.clusters.get_mut(index) {
-            if *slot != NO_CLUSTER && *slot == self.cluster_table.pending_id() {
-                assert_eq!(self.pending_cluster_cell, index);
-                self.cluster_table.discard_pending();
-                self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
+        if !self.clusters.is_empty() {
+            if self.pending_cluster_cell == index {
+                self.discard_pending_cluster_at(index);
             }
-            *slot = NO_CLUSTER;
+            self.clusters[index] = NO_CLUSTER;
         }
         // And the underline colour, one axis further over, for the third time the same
         // sentence: a cell whose character was replaced must not keep the previous
@@ -480,6 +478,10 @@ impl Screen {
             self.links[range.clone()].fill(NO_LINK);
         }
         if !self.clusters.is_empty() {
+            let pending = self.pending_cluster_cell;
+            if pending != NO_PENDING_CLUSTER_CELL && range.start <= pending && pending < range.end {
+                self.discard_pending_cluster_at(pending);
+            }
             self.clusters[range.clone()].fill(NO_CLUSTER);
         }
         if !self.ul_colours.is_empty() {
@@ -493,6 +495,17 @@ impl Screen {
         // under-counts the batch and makes a repaint less likely to be recognised.
         self.batch_mark[range.clone()].fill(0);
         self.deletion_mark[range].fill(0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn discard_pending_cluster_at(&mut self, index: usize) {
+        debug_assert_eq!(
+            self.clusters.get(index).copied(),
+            Some(self.cluster_table.pending_id())
+        );
+        self.cluster_table.discard_pending();
+        self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
     }
 
     #[inline]

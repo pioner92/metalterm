@@ -108,6 +108,39 @@ fn a_4097_scalar_cluster_round_trips_all_8193_utf8_bytes() {
 }
 
 #[test]
+fn terminal_bulk_erase_discards_pending_cluster_before_the_next_long_cluster() {
+    let first = "e\u{0300}\u{0301}\u{0302}\u{0303}";
+    let second = format!("x{}", "\u{0301}".repeat(4_096));
+
+    for erase in [b"\x1b[2K".as_slice(), b"\x1b[2J".as_slice()] {
+        let mut term = Term::new(20, 4);
+        term.advance(first.as_bytes(), 0);
+        assert_eq!(term.state.screen.cluster_count(), 1);
+
+        term.advance(erase, 0);
+        assert_eq!(term.state.screen.cluster_at(0, 0), NO_CLUSTER);
+        assert_eq!(term.state.screen.cluster_count(), 0);
+        assert_eq!(term.state.screen.cluster_payload_bytes(), 0);
+
+        term.advance(b"\x1b[H", 0);
+        term.advance(second.as_bytes(), 0);
+        let cell = GridSource::cell(&term, 0, 0).expect("second cluster lead");
+        assert_eq!(
+            GridSource::cluster(&term, cell.cluster)
+                .iter()
+                .collect::<String>(),
+            second
+        );
+        term.state.screen.compact_clusters().unwrap();
+        assert_eq!(term.state.screen.cluster_count(), 1);
+        assert_eq!(
+            term.state.screen.cluster_payload_bytes(),
+            4_097 * size_of::<char>()
+        );
+    }
+}
+
+#[test]
 fn print_and_advance_never_run_cluster_compaction() {
     let mut term = Term::new(20, 4);
     for n in 0..4_096u32 {
