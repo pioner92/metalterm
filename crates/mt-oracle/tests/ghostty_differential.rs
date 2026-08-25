@@ -779,3 +779,479 @@ fn value_at_path(snapshot: &DifferentialSnapshot, path: &str) -> Option<Value> {
     }
     Some(current.clone())
 }
+
+#[derive(Clone, Copy)]
+enum S063ProbeAction {
+    Write(&'static [u8]),
+    Resize(u16, u16),
+}
+
+#[derive(Clone, Copy)]
+enum S063Mode {
+    Enabled,
+    Disabled,
+    Default,
+}
+
+impl S063Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Enabled => "2027h",
+            Self::Disabled => "2027l",
+            Self::Default => "default",
+        }
+    }
+
+    fn prefix(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Enabled => Some(b"\x1b[?2027h"),
+            Self::Disabled => Some(b"\x1b[?2027l"),
+            Self::Default => None,
+        }
+    }
+}
+
+fn s063_probe(name: &str, columns: u16, rows: u16, mode: S063Mode, actions: &[S063ProbeAction]) {
+    let mut engine = GhosttyEngine::new(columns, rows);
+    let mut events = Vec::new();
+    if let Some(prefix) = mode.prefix() {
+        events.push(format!("write:{}", hex_bytes(prefix)));
+        engine.write(prefix).expect("write S063 mode prefix");
+    }
+    for action in actions {
+        match action {
+            S063ProbeAction::Write(bytes) => {
+                events.push(format!("write:{}", hex_bytes(bytes)));
+                engine
+                    .write(bytes)
+                    .expect("write pinned Ghostty S063 probe");
+            }
+            S063ProbeAction::Resize(columns, rows) => {
+                events.push(format!("resize:{columns}x{rows}"));
+                engine
+                    .resize(*columns, *rows)
+                    .expect("resize pinned Ghostty S063 probe");
+            }
+        }
+    }
+
+    let snapshot = engine.reader.snapshot_now();
+    let active = observed(snapshot.screens.active, "S063 active screen")
+        .expect("observe S063 active screen");
+    let buffer = match active {
+        ScreenKind::Primary => snapshot.screens.primary,
+        ScreenKind::Alternate => snapshot.screens.alternate,
+    };
+    let viewport = observed(buffer.viewport, "S063 viewport").expect("observe S063 viewport");
+    let geometry = (
+        viewport
+            .first()
+            .and_then(|row| match &row.cells {
+                Observation::Observed(cells) => Some(cells.len()),
+                _ => None,
+            })
+            .unwrap_or(0),
+        viewport.len(),
+    );
+    let mut cells = Vec::new();
+    let mut wrapped = Vec::new();
+    for (row_index, row) in viewport.into_iter().enumerate() {
+        wrapped.push(row.wrapped);
+        let row_cells = observed(row.cells, "S063 row cells").expect("observe S063 cells");
+        for (column, cell) in row_cells.into_iter().enumerate() {
+            let material = !matches!(&cell.grapheme, Observation::Observed(text) if text.is_empty())
+                || !matches!(cell.width, Observation::Observed(1))
+                || matches!(cell.spacer, Observation::Observed(true))
+                || matches!(cell.continuation, Observation::Observed(true));
+            if material {
+                cells.push(serde_json::json!({
+                    "row": row_index,
+                    "column": column,
+                    "cell": cell,
+                }));
+            }
+        }
+    }
+    let output = serde_json::json!({
+        "name": name,
+        "mode": mode.name(),
+        "events": events,
+        "active": active,
+        "geometry": {"columns": geometry.0, "rows": geometry.1},
+        "cursor": snapshot.cursor,
+        "wrapped": wrapped,
+        "cells": cells,
+        "timestamp": "unavailable: semantic snapshot exposes no cell timestamp",
+    });
+    eprintln!(
+        "S063_GHOSTTY {}",
+        serde_json::to_string(&output).expect("serialize S063 probe")
+    );
+}
+
+#[test]
+#[ignore = "manual pinned-Ghostty S063 evidence capture"]
+fn s063_explicit_2027_variation_selector_probe() {
+    use S063ProbeAction::{Resize, Write};
+
+    const HEART_VS16: &[u8] = "❤\u{fe0f}".as_bytes();
+    const WATCH_VS15: &[u8] = "⌚\u{fe0e}".as_bytes();
+    const HASH_VS15: &[u8] = "#\u{fe0e}".as_bytes();
+    const HASH_VS16: &[u8] = "#\u{fe0f}".as_bytes();
+    const DIGIT_VS15: &[u8] = "1\u{fe0e}".as_bytes();
+    const DIGIT_VS16: &[u8] = "1\u{fe0f}".as_bytes();
+    const INVALID_X_VS15: &[u8] = "x\u{fe0e}".as_bytes();
+    const INVALID_X_VS16: &[u8] = "x\u{fe0f}".as_bytes();
+    const BARE_VS15: &[u8] = "\u{fe0e}".as_bytes();
+    const BARE_VS16: &[u8] = "\u{fe0f}".as_bytes();
+    const AFTER_COMBINING: &[u8] = "❤\u{301}\u{fe0f}".as_bytes();
+    const REPEATED_OPPOSITE: &[u8] = "⌚\u{fe0e}\u{fe0f}❤\u{fe0f}\u{fe0e}".as_bytes();
+    const PIRATE_FLAG: &[u8] = "🏴\u{200d}☠\u{fe0f}".as_bytes();
+    const LAST_COLUMN: &[u8] = "abc❤\u{fe0f}".as_bytes();
+    const DEFERRED_WRAP: &[u8] = "abc❤\u{fe0f}Z".as_bytes();
+    const ONE_COLUMN: &[u8] = "❤\u{fe0f}".as_bytes();
+    const AUTOWRAP_OFF: &[u8] = "\x1b[?7labc❤\u{fe0f}".as_bytes();
+    const OCCUPIED_NEIGHBOR: &[u8] = "XY\x1b[1;1H❤\u{fe0f}".as_bytes();
+    const SGR_BETWEEN: &[u8] = "\x1b[31m❤\x1b[32m\u{fe0f}".as_bytes();
+    const OSC8_BETWEEN: &[u8] =
+        "\x1b]8;;https://a.invalid\x1b\\❤\x1b]8;;https://b.invalid\x1b\\\u{fe0f}".as_bytes();
+
+    let plain_cases: &[(&str, u16, u16, &'static [u8])] = &[
+        ("heart-vs16", 8, 3, HEART_VS16),
+        ("watch-vs15", 8, 3, WATCH_VS15),
+        ("hash-vs15", 8, 3, HASH_VS15),
+        ("hash-vs16", 8, 3, HASH_VS16),
+        ("digit-vs15", 8, 3, DIGIT_VS15),
+        ("digit-vs16", 8, 3, DIGIT_VS16),
+        ("invalid-x-vs15", 8, 3, INVALID_X_VS15),
+        ("invalid-x-vs16", 8, 3, INVALID_X_VS16),
+        ("bare-vs15", 8, 3, BARE_VS15),
+        ("bare-vs16", 8, 3, BARE_VS16),
+        ("selector-after-combining", 8, 3, AFTER_COMBINING),
+        ("repeated-opposite", 12, 3, REPEATED_OPPOSITE),
+        ("pirate-flag-zwj", 8, 3, PIRATE_FLAG),
+        ("last-column", 4, 3, LAST_COLUMN),
+        ("deferred-wrap", 4, 3, DEFERRED_WRAP),
+        ("one-column", 1, 3, ONE_COLUMN),
+        ("autowrap-off", 4, 3, AUTOWRAP_OFF),
+        ("occupied-neighbor", 4, 3, OCCUPIED_NEIGHBOR),
+        ("sgr-between", 8, 3, SGR_BETWEEN),
+        ("osc8-between", 8, 3, OSC8_BETWEEN),
+    ];
+    let requested_mode = std::env::var("MT_S063_PROBE_MODE").ok();
+    let requested_case = std::env::var("MT_S063_PROBE_CASE").ok();
+    for mode in [S063Mode::Enabled, S063Mode::Disabled, S063Mode::Default] {
+        if requested_mode
+            .as_deref()
+            .is_some_and(|name| name != mode.name())
+        {
+            continue;
+        }
+        for &(name, columns, rows, bytes) in plain_cases {
+            if requested_case
+                .as_deref()
+                .is_some_and(|requested| requested != name)
+            {
+                continue;
+            }
+            s063_probe(name, columns, rows, mode, &[Write(bytes)]);
+        }
+        if requested_case
+            .as_deref()
+            .is_none_or(|name| name == "resize-after-selector")
+        {
+            s063_probe(
+                "resize-after-selector",
+                8,
+                3,
+                mode,
+                &[Write(HEART_VS16), Resize(4, 3)],
+            );
+        }
+        if requested_case
+            .as_deref()
+            .is_none_or(|name| name == "resize-between-base-selector")
+        {
+            s063_probe(
+                "resize-between-base-selector",
+                8,
+                3,
+                mode,
+                &[Write("❤".as_bytes()), Resize(4, 3), Write(BARE_VS16)],
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct S063ExactSnapshot {
+    columns: usize,
+    rows: usize,
+    cursor: (u32, u32),
+    pending_wrap: bool,
+    wrapped: Vec<bool>,
+    cells: Vec<S063ExactCell>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct S063ExactCell {
+    grapheme: String,
+    width: u8,
+    continuation: bool,
+}
+
+fn s063_mt_snapshot(term: &Term) -> S063ExactSnapshot {
+    let cells = (0..term.rows())
+        .flat_map(|row| {
+            (0..term.cols()).map(move |column| {
+                let Some(cell) = term.cell(column, row) else {
+                    return S063ExactCell {
+                        grapheme: String::new(),
+                        width: if term.state.screen.is_wide_spacer(column, row) {
+                            0
+                        } else {
+                            1
+                        },
+                        continuation: false,
+                    };
+                };
+                let cluster = GridSource::cluster(term, cell.cluster);
+                let grapheme = if !cluster.is_empty() {
+                    cluster.iter().collect()
+                } else if cell.is_wide_trail() {
+                    String::new()
+                } else {
+                    let mut text = String::from(cell.ch);
+                    text.extend(cell.marks.into_iter().filter(|&mark| mark != '\0'));
+                    text
+                };
+                let continuation = cell.is_wide_trail();
+                let width = if continuation {
+                    0
+                } else if cell.flags & mt_core::screen::flags::WIDE != 0 {
+                    2
+                } else {
+                    1
+                };
+                S063ExactCell {
+                    grapheme,
+                    width,
+                    continuation,
+                }
+            })
+        })
+        .collect();
+    let (column, row) = term.cursor();
+    S063ExactSnapshot {
+        columns: usize::from(term.cols()),
+        rows: usize::from(term.rows()),
+        cursor: (u32::from(column), u32::from(row)),
+        pending_wrap: term.state.wrap_pending(),
+        wrapped: (0..term.rows())
+            .map(|row| term.state.screen.is_wrapped(row))
+            .collect(),
+        cells,
+    }
+}
+
+fn s063_ghostty_snapshot(reader: &mut GhosttySnapshotReader) -> S063ExactSnapshot {
+    let snapshot = reader.snapshot_now();
+    let active = observed(snapshot.screens.active, "S063 exact active").expect("active");
+    let buffer = match active {
+        ScreenKind::Primary => snapshot.screens.primary,
+        ScreenKind::Alternate => snapshot.screens.alternate,
+    };
+    let rows = observed(buffer.viewport, "S063 exact viewport").expect("viewport");
+    let columns = rows.first().map_or(0, |row| match &row.cells {
+        Observation::Observed(cells) => cells.len(),
+        _ => 0,
+    });
+    let mut wrapped = Vec::with_capacity(rows.len());
+    let mut cells = Vec::with_capacity(columns * rows.len());
+    for row in rows {
+        wrapped.push(observed(row.wrapped, "S063 exact wrapped").expect("wrapped"));
+        for cell in observed(row.cells, "S063 exact cells").expect("cells") {
+            cells.push(S063ExactCell {
+                grapheme: observed(cell.grapheme, "S063 exact grapheme").expect("grapheme"),
+                width: observed(cell.width, "S063 exact width").expect("width"),
+                continuation: observed(cell.continuation, "S063 exact continuation")
+                    .expect("continuation"),
+            });
+        }
+    }
+    let position = observed(snapshot.cursor.position, "S063 exact cursor").expect("cursor");
+    S063ExactSnapshot {
+        columns,
+        rows: wrapped.len(),
+        cursor: (position.column, position.row),
+        pending_wrap: observed(snapshot.cursor.pending_wrap, "S063 exact pending")
+            .expect("pending"),
+        wrapped,
+        cells,
+    }
+}
+
+fn s063_feed_mt(term: &mut Term, bytes: &[u8], layout: S062Layout) {
+    s062_write_layout(&mut MtEngineRef(term), bytes, layout);
+}
+
+struct MtEngineRef<'a>(&'a mut Term);
+
+impl ScenarioEngine for MtEngineRef<'_> {
+    type Snapshot = DifferentialSnapshot;
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.0.advance(bytes, 0);
+        Ok(())
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        self.0.resize(cols, rows);
+        Ok(())
+    }
+
+    fn reset(&mut self, _kind: ResetKind) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn host_event(&mut self, _event: &HostEvent) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn snapshot(&mut self) -> Result<Self::Snapshot, String> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn s063_whole_byte_and_two_chunk_differential_is_exact() {
+    let cases: &[(&str, u16, u16, &[u8])] = &[
+        (
+            "valid",
+            16,
+            3,
+            "❤\u{fe0f}⌚\u{fe0e}#\u{fe0f}1\u{fe0e}".as_bytes(),
+        ),
+        (
+            "invalid",
+            16,
+            3,
+            "x\u{fe0e}x\u{fe0f}\u{fe0e}\u{fe0f}".as_bytes(),
+        ),
+        (
+            "combining-repeat",
+            16,
+            3,
+            "❤\u{301}\u{fe0f}⌚\u{fe0e}\u{fe0f}".as_bytes(),
+        ),
+        ("zwj", 16, 3, "🏴\u{200d}☠\u{fe0f}".as_bytes()),
+        ("last-column", 4, 3, "abc❤\u{fe0f}".as_bytes()),
+        ("deferred-wrap", 4, 3, "abc❤\u{fe0f}Z".as_bytes()),
+        ("one-column", 1, 3, "❤\u{fe0f}".as_bytes()),
+        ("autowrap-off", 4, 3, "\x1b[?7labc❤\u{fe0f}".as_bytes()),
+        ("sgr-between", 8, 3, "\x1b[31m❤\x1b[32m\u{fe0f}".as_bytes()),
+        (
+            "osc8-between",
+            8,
+            3,
+            "\x1b]8;;https://a.invalid\x1b\\❤\x1b]8;;https://b.invalid\x1b\\\u{fe0f}".as_bytes(),
+        ),
+    ];
+    for &(name, columns, rows, bytes) in cases {
+        for layout in [
+            S062Layout::Whole,
+            S062Layout::Byte,
+            S062Layout::ChunksA,
+            S062Layout::ChunksB,
+        ] {
+            let mut mt = Term::new(columns, rows);
+            mt.advance(b"\x1b[?2027h", 0);
+            s063_feed_mt(&mut mt, bytes, layout);
+            let mut ghostty = GhosttySnapshotReader::constructor_default(columns, rows, 1 << 20)
+                .expect("construct S063 Ghostty differential");
+            ghostty.write(b"\x1b[?2027h");
+            let mut engine = GhosttyEngine { reader: ghostty };
+            s062_write_layout(&mut engine, bytes, layout);
+            assert_eq!(
+                s063_mt_snapshot(&mt),
+                s063_ghostty_snapshot(&mut engine.reader),
+                "{name} under {layout:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn s063_disabled_and_default_profiles_are_unchanged() {
+    for (profile, prefix) in [
+        ("2027l", Some(b"\x1b[?2027l".as_slice())),
+        ("default", None),
+    ] {
+        for bytes in ["❤\u{fe0f}⌚\u{fe0e}".as_bytes()] {
+            for layout in [
+                S062Layout::Whole,
+                S062Layout::Byte,
+                S062Layout::ChunksA,
+                S062Layout::ChunksB,
+            ] {
+                let mut mt = Term::new(16, 3);
+                let mut ghostty = GhosttySnapshotReader::constructor_default(16, 3, 1 << 20)
+                    .expect("construct disabled/default Ghostty differential");
+                if let Some(prefix) = prefix {
+                    mt.advance(prefix, 0);
+                    ghostty.write(prefix);
+                }
+                s063_feed_mt(&mut mt, bytes, layout);
+                let mut engine = GhosttyEngine { reader: ghostty };
+                s062_write_layout(&mut engine, bytes, layout);
+                assert_eq!(
+                    s063_mt_snapshot(&mt),
+                    s063_ghostty_snapshot(&mut engine.reader),
+                    "{profile} under {layout:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn s063_resize_before_and_after_selector_is_exact() {
+    for layout in [
+        S062Layout::Whole,
+        S062Layout::Byte,
+        S062Layout::ChunksA,
+        S062Layout::ChunksB,
+    ] {
+        let mut mt = Term::new(8, 3);
+        mt.advance(b"\x1b[?2027h", 0);
+        s063_feed_mt(&mut mt, "❤\u{fe0f}".as_bytes(), layout);
+        mt.resize(4, 3);
+        let mut ghostty = GhosttyEngine::new(8, 3);
+        ghostty.write(b"\x1b[?2027h").expect("enable Ghostty 2027");
+        s062_write_layout(&mut ghostty, "❤\u{fe0f}".as_bytes(), layout);
+        ghostty.resize(4, 3).expect("resize Ghostty after selector");
+        assert_eq!(
+            s063_mt_snapshot(&mt),
+            s063_ghostty_snapshot(&mut ghostty.reader),
+            "resize after selector under {layout:?}"
+        );
+
+        let mut mt = Term::new(8, 3);
+        mt.advance(b"\x1b[?2027h", 0);
+        mt.advance("❤".as_bytes(), 0);
+        mt.resize(4, 3);
+        s063_feed_mt(&mut mt, "\u{fe0f}".as_bytes(), layout);
+        let mut ghostty = GhosttyEngine::new(8, 3);
+        ghostty.write(b"\x1b[?2027h").expect("enable Ghostty 2027");
+        ghostty.write("❤".as_bytes()).expect("write Ghostty base");
+        ghostty
+            .resize(4, 3)
+            .expect("resize Ghostty before selector");
+        s062_write_layout(&mut ghostty, "\u{fe0f}".as_bytes(), layout);
+        assert_eq!(
+            s063_mt_snapshot(&mt),
+            s063_ghostty_snapshot(&mut ghostty.reader),
+            "resize before selector under {layout:?}"
+        );
+    }
+}

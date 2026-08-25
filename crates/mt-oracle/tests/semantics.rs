@@ -8503,9 +8503,10 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
     );
 }
 
-/// **B6 — variation selectors.** Pass 1: `PARTIAL`, *"VS is width 0 so it is stored as a mark,
-/// but no presentation switch is modelled"* (`MATRIX:169`). Measured, that description is
-/// right about us and **only one engine of the four models the switch**.
+/// **B6 — variation selectors in the constructor-default profile.** Pass 1: `PARTIAL`,
+/// *"VS is width 0 so it is stored as a mark, but no presentation switch is modelled"*
+/// (`MATRIX:169`). This legacy sweep does not enable mode 2027, so it says nothing about
+/// the explicit `?2027h` profile measured by S063.
 ///
 /// Note for the record: this session's own block cites `R0x-01`'s "B6 five-engine sweep" as the
 /// precondition to read before grading B6. That row is `oracle-divergences.md`'s **B6** — the
@@ -8513,7 +8514,7 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
 /// bear on variation selectors at all. Recorded in `ADDENDUM.md` §3.3; this row is graded from
 /// scratch.
 #[test]
-fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
+fn b6_default_profile_only_rio_switches_presentation_width_on_a_variation_selector() {
     for (name, bytes, ours) in [
         (
             "VS15 text presentation on a heart",
@@ -8542,10 +8543,9 @@ fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
         );
     }
 
-    // The one engine that models it, named. rio widens a VS16 sequence to two columns;
-    // wezterm, qwertty and libghostty leave it at the base's own width, as we do. So the
-    // `PARTIAL` is real and it is a **1-of-4** capability, not a consensus we are missing —
-    // which is what makes it an R7 ranking candidate rather than a defect.
+    // In this constructor-default sweep rio widens a VS16 sequence to two columns;
+    // wezterm, qwertty and libghostty leave it at the base's own width, as we do. S063's
+    // explicit `?2027h` differential is the authority for enabled semantics.
     let vs16 = lineage_cursor("\u{2764}\u{fe0f}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     assert_eq!(
         vs16.rio,

@@ -1,6 +1,13 @@
 use super::*;
 
 impl Screen {
+    /// Whether this live cell is the invisible margin spacer left by a wrapped wide glyph.
+    #[must_use]
+    pub fn is_wide_spacer(&self, col: u16, row: u16) -> bool {
+        self.index(col, row)
+            .is_some_and(|index| self.cells[index].ext() & ext_flags::WIDE_SPACER != 0)
+    }
+
     // ---- combining marks -------------------------------------------------------
     //
     // Every one of these is a no-op while `marks` is empty, which is the case for any
@@ -266,6 +273,231 @@ impl Screen {
             self.marks.get(index).copied().unwrap_or(NO_MARKS),
             self.cells[index].written(),
         ))
+    }
+
+    /// Last scalar stored by one live grapheme owner. Pending S061 storage exposes the
+    /// same slice as an interned entry, so `.last()` is O(1) and does not scan or copy it.
+    #[inline]
+    pub(crate) fn cluster_last_scalar(&self, col: u16, row: u16) -> Option<char> {
+        let index = self.index(col, row)?;
+        let id = self.clusters.get(index).copied().unwrap_or(NO_CLUSTER);
+        if id != NO_CLUSTER {
+            return self.cluster_table.text(id)?.last().copied();
+        }
+        self.marks
+            .get(index)
+            .and_then(|marks| marks.iter().rfind(|&&mark| mark != '\0').copied())
+            .or_else(|| self.cells[index].written().then(|| self.cells[index].ch()))
+    }
+
+    /// Changes only a grapheme owner's grid occupancy. The lead and all of its side data
+    /// stay in place; promotion creates one trail from the selector-time pen, while
+    /// demotion clears only a verified owned trail.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_grapheme_width(
+        &mut self,
+        col: u16,
+        row: u16,
+        wide: bool,
+        trail_fg: u32,
+        trail_bg: u32,
+        trail_attrs: u16,
+        trail_ext: u8,
+        trail_birth: u32,
+        trail_link: LinkId,
+        trail_ul_colour: u32,
+    ) -> bool {
+        let Some(lead_index) = self.index(col, row) else {
+            return false;
+        };
+        let lead = self.cells[lead_index];
+        let is_wide = lead.flags() & flags::WIDE != 0;
+        if wide == is_wide {
+            return true;
+        }
+        let Some(trail_col) = col.checked_add(1).filter(|&trail| trail < self.cols) else {
+            return false;
+        };
+        let trail_index = self.index(trail_col, row).expect("in-bounds trail");
+
+        if wide {
+            let trail = self.cells[trail_index];
+            if trail.written() && trail.flags() & flags::WIDE_TRAIL == 0 {
+                return false;
+            }
+            let lead_flags = (lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL)) | flags::WIDE;
+            self.replace_cell(
+                lead_index,
+                row,
+                col,
+                Cell::new(
+                    lead.ch(),
+                    lead.fg(),
+                    lead.bg(),
+                    lead_flags,
+                    lead.ext(),
+                    lead.written(),
+                ),
+            );
+            self.clear_side(trail_index);
+            self.replace_cell(
+                trail_index,
+                row,
+                trail_col,
+                Cell::new(
+                    ' ',
+                    trail_fg,
+                    trail_bg,
+                    (trail_attrs & ATTR_MASK) | flags::WIDE_TRAIL,
+                    trail_ext,
+                    true,
+                ),
+            );
+            self.birth[trail_index] = trail_birth;
+            self.set_link(trail_col, row, trail_link);
+            self.set_ul_colour(trail_col, row, trail_ul_colour);
+        } else {
+            if self.cells[trail_index].flags() & flags::WIDE_TRAIL == 0 {
+                return false;
+            }
+            let lead_flags = lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL);
+            self.replace_cell(
+                lead_index,
+                row,
+                col,
+                Cell::new(
+                    lead.ch(),
+                    lead.fg(),
+                    lead.bg(),
+                    lead_flags,
+                    lead.ext(),
+                    lead.written(),
+                ),
+            );
+            self.clear_side(trail_index);
+            self.replace_cell(
+                trail_index,
+                row,
+                trail_col,
+                Cell::erased(self.default_fg, Blank::bg(lead.bg())),
+            );
+            self.birth[trail_index] = 0;
+        }
+        self.touch_row(row);
+        true
+    }
+
+    /// Moves an already-extended narrow owner off the right margin and installs its wide
+    /// pair at column zero of the following row. The pending S061 id is moved, not resolved
+    /// or re-interned, so this stays O(1) and allocation-free after the selector append.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wrap_grapheme_wide(
+        &mut self,
+        from_col: u16,
+        from_row: u16,
+        to_row: u16,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        birth: u32,
+        link: LinkId,
+        ul_colour: u32,
+    ) -> bool {
+        if self.cols < 2 {
+            return false;
+        }
+        let Some(from) = self.index(from_col, from_row) else {
+            return false;
+        };
+        let Some(to) = self.index(0, to_row) else {
+            return false;
+        };
+        let trail = self.index(1, to_row).expect("two-column destination");
+        let lead = self.cells[from];
+        let marks = self.marks.get(from).copied().unwrap_or(NO_MARKS);
+        let cluster = self.clusters.get(from).copied().unwrap_or(NO_CLUSTER);
+        let owner_link = self.links.get(from).copied().unwrap_or(NO_LINK);
+        let owner_ul = self.ul_colours.get(from).copied().unwrap_or(NO_UL_COLOUR);
+        let owner_birth = self.birth[from];
+
+        self.clear_side(to);
+        self.clear_side(trail);
+        self.replace_cell(
+            to,
+            to_row,
+            0,
+            Cell::new(
+                lead.ch(),
+                lead.fg(),
+                lead.bg(),
+                (lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL)) | flags::WIDE,
+                lead.ext(),
+                lead.written(),
+            ),
+        );
+        self.replace_cell(
+            trail,
+            to_row,
+            1,
+            Cell::new(
+                ' ',
+                fg,
+                bg,
+                (attrs & ATTR_MASK) | flags::WIDE_TRAIL,
+                ext,
+                true,
+            ),
+        );
+        self.birth[to] = owner_birth;
+        self.birth[trail] = birth;
+        if !self.marks.is_empty() {
+            self.marks[to] = marks;
+        }
+        if !self.clusters.is_empty() {
+            self.clusters[to] = cluster;
+            if self.pending_cluster_cell == from {
+                self.pending_cluster_cell = to;
+            }
+        }
+        if !self.links.is_empty() {
+            self.links[to] = owner_link;
+            self.links[trail] = link;
+        }
+        if !self.ul_colours.is_empty() {
+            self.ul_colours[to] = owner_ul;
+            self.ul_colours[trail] = ul_colour;
+        }
+
+        if !self.marks.is_empty() {
+            self.marks[from] = NO_MARKS;
+        }
+        if !self.clusters.is_empty() {
+            self.clusters[from] = NO_CLUSTER;
+        }
+        if !self.links.is_empty() {
+            self.links[from] = NO_LINK;
+        }
+        if !self.ul_colours.is_empty() {
+            self.ul_colours[from] = NO_UL_COLOUR;
+        }
+        self.replace_cell(
+            from,
+            from_row,
+            from_col,
+            Cell::new(
+                ' ',
+                fg,
+                bg,
+                attrs & ATTR_MASK,
+                ext | ext_flags::WIDE_SPACER,
+                true,
+            ),
+        );
+        self.birth[from] = birth;
+        self.touch_row(from_row);
+        self.touch_row(to_row);
+        true
     }
 
     /// Atomically removes unreachable cluster payload and remaps live/history ids.
