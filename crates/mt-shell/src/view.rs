@@ -723,7 +723,9 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             guard("mouseDown:", || {
-                let (point, cell) = self.event_grid_location(event);
+                let location = self.event_grid_location(event);
+                let point = location.point;
+                let cell = location.cell;
                 let iv = self.ivars();
                 // An open panel takes the pointer as well as the keyboard. Outside it,
                 // the click dismisses — the design's click-through.
@@ -731,7 +733,10 @@ define_class!(
                     let action = iv
                         .renderer
                         .borrow_mut()
-                        .overlay_click(self.device_point(point), current_time());
+                        .overlay_click(
+                            location.device.unwrap_or_else(|| self.device_point(point)),
+                            current_time(),
+                        );
                     if let Some(action) = action {
                         self.perform_shell_action(action);
                     }
@@ -743,7 +748,9 @@ define_class!(
                 // branch so it remains a real control rather than an icon that starts a
                 // window drag. Settings itself is application-wide, so this follows the
                 // same shell action used by the command palette and application menu.
-                if iv.renderer.borrow().settings_button_hit_test(self.device_point(point)) {
+                if iv.renderer.borrow().settings_button_hit_test(
+                    location.device.unwrap_or_else(|| self.device_point(point)),
+                ) {
                     self.perform_shell_action(mt_gpu::ShellAction::OpenSettings);
                     return;
                 }
@@ -765,7 +772,7 @@ define_class!(
                 // decline. `rail_hit_test` works even while the rail is currently faded
                 // out — see its own doc comment — so this has to run unconditionally,
                 // not only when something is visibly there to click.
-                let device = self.device_point(point);
+                let device = location.device.unwrap_or_else(|| self.device_point(point));
                 if iv.renderer.borrow().rail_hit_test(device) {
                     let mut renderer = iv.renderer.borrow_mut();
                     let thumb_top = renderer.rail_thumb_rect().map_or(device[1], |(_, y, _, _)| y);
@@ -822,6 +829,7 @@ define_class!(
                         MouseEvent::Press,
                         button_of(event),
                         cell,
+                        location.pixel,
                         modifiers_of(event),
                         now,
                     )
@@ -877,12 +885,14 @@ define_class!(
         fn mouse_dragged(&self, event: &NSEvent) {
             guard("mouseDragged:", || {
                 let iv = self.ivars();
-                let (point, cell) = self.event_grid_location(event);
+                let location = self.event_grid_location(event);
+                let point = location.point;
+                let cell = location.cell;
                 // A thumb drag owns the gesture exclusively — it neither reports to a
                 // child program nor falls through to selection, the same way a
                 // selection drag already in progress does not restart as a fresh one.
                 if let Some(offset) = iv.rail_dragging.get() {
-                    let device = self.device_point(point);
+                    let device = location.device.unwrap_or_else(|| self.device_point(point));
                     iv.renderer
                         .borrow_mut()
                         .rail_drag_to(device[1] - offset, current_time());
@@ -903,7 +913,9 @@ define_class!(
                     {
                         return;
                     }
-                    if let Some(head) = renderer.dock_text_drag_index_at(self.device_point(point)) {
+                    if let Some(head) = renderer.dock_text_drag_index_at(
+                        location.device.unwrap_or_else(|| self.device_point(point)),
+                    ) {
                         renderer.update_dock_selection(head, now);
                     }
                     return;
@@ -919,6 +931,7 @@ define_class!(
                         MouseEvent::Drag,
                         button,
                         cell,
+                        location.pixel,
                         modifiers_of(event),
                         current_time(),
                     );
@@ -1026,7 +1039,8 @@ define_class!(
                     if lines == 0.0 {
                         return;
                     }
-                    let Some(cell) = self.event_grid_location(event).1 else {
+                    let location = self.event_grid_location(event);
+                    let Some(cell) = location.cell else {
                         return;
                     };
                     let button = if lines > 0.0 {
@@ -1038,7 +1052,14 @@ define_class!(
                     let now = current_time();
                     let mut renderer = iv.renderer.borrow_mut();
                     for _ in 0..lines.abs() as u32 {
-                        renderer.report_mouse(MouseEvent::Wheel, button, cell, modifiers, now);
+                        renderer.report_mouse(
+                            MouseEvent::Wheel,
+                            button,
+                            cell,
+                            location.pixel,
+                            modifiers,
+                            now,
+                        );
                     }
                     return;
                 }
@@ -1093,7 +1114,16 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             guard("mouseMoved:", || {
-                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                let tracks_motion = self.ivars().renderer.borrow().tracks_mouse_motion();
+                let location = tracks_motion.then(|| self.event_grid_location(event));
+                let point = location.as_ref().map_or_else(
+                    || self.convertPoint_fromView(event.locationInWindow(), None),
+                    |location| location.point,
+                );
+                let device = location
+                    .as_ref()
+                    .and_then(|location| location.device)
+                    .unwrap_or_else(|| self.device_point(point));
                 // The gear's tracking is deliberately independent of the terminal's own
                 // mouse protocol: a header control must still answer while a program has
                 // enabled pointer reporting for the grid below it.
@@ -1101,7 +1131,7 @@ define_class!(
                     .ivars()
                     .renderer
                     .borrow()
-                    .settings_button_hit_test(self.device_point(point));
+                    .settings_button_hit_test(device);
                 self.ivars()
                     .renderer
                     .borrow_mut()
@@ -1113,19 +1143,23 @@ define_class!(
                     self.ivars()
                         .renderer
                         .borrow_mut()
-                        .overlay_pointer(Some(self.device_point(point)), current_time());
+                        .overlay_pointer(Some(device), current_time());
                 }
-                self.sync_link_hover(
-                    link_hover_armed(event.modifierFlags()),
-                    Some(event.locationInWindow()),
-                );
-                if self.ivars().renderer.borrow().tracks_mouse_motion()
-                    && let Some(cell) = self.event_grid_location(event).1
+                let link_armed = link_hover_armed(event.modifierFlags());
+                if let Some(location) = location.as_ref().filter(|location| location.device.is_some())
+                {
+                    self.sync_link_hover_cell(link_armed, location.cell);
+                } else {
+                    self.sync_link_hover(link_armed, Some(event.locationInWindow()));
+                }
+                if let Some(location) = location
+                    && let Some(cell) = location.cell
                 {
                     self.ivars().renderer.borrow_mut().report_mouse(
                         MouseEvent::Motion,
                         Button::Left,
                         cell,
+                        location.pixel,
                         modifiers_of(event),
                         current_time(),
                     );
@@ -1171,17 +1205,18 @@ define_class!(
                 // no cell under it; the press's own cell stands in rather than the report
                 // being dropped and the button left down forever.
                 let tracking_active = iv.renderer.borrow().mouse_tracking_active();
-                if (tracking_active || owed.is_some())
-                    && let Some(cell) =
-                        release_report_cell(self.event_grid_location(event).1, owed)
-                {
-                    iv.renderer.borrow_mut().report_mouse(
-                        MouseEvent::Release,
-                        button,
-                        cell,
-                        modifiers_of(event),
-                        current_time(),
-                    );
+                if tracking_active || owed.is_some() {
+                    let location = self.event_grid_location(event);
+                    if let Some(cell) = release_report_cell(location.cell, owed) {
+                        iv.renderer.borrow_mut().report_mouse(
+                            MouseEvent::Release,
+                            button,
+                            cell,
+                            location.pixel,
+                            modifiers_of(event),
+                            current_time(),
+                        );
+                    }
                 }
                 iv.selection_origin.set(None);
                 iv.selection_dragging.set(false);

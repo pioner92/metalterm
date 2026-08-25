@@ -1,0 +1,18 @@
+# name	action	button	x	y	mods	any_button_pressed	size	pixel_x	pixel_y	expected_hex
+press-left	press	left	21.25	41.75	-	0	normal	21	42	1b5b3c303b32313b34324d
+release-right	release	right	21.25	41.75	-	0	normal	21	42	1b5b3c323b32313b34326d
+drag-middle	motion	middle	21.25	41.75	-	1	normal	21	42	1b5b3c33333b32313b34324d
+motion-none	motion	-	21.25	41.75	-	0	normal	21	42	1b5b3c33353b32313b34324d
+wheel-up	press	wheel-up	21.25	41.75	-	0	normal	21	42	1b5b3c36343b32313b34324d
+wheel-down-modifiers	press	wheel-down	21.25	41.75	shift+alt+ctrl	0	normal	21	42	1b5b3c39333b32313b34324d
+origin	press	left	0	0	-	0	normal	0	0	1b5b3c303b303b304d
+fractional-origin	press	left	0.25	0.75	-	0	normal	0	1	1b5b3c303b303b314d
+padding-and-chrome	press	left	28.5	52.5	-	0	padded	22	42	1b5b3c303b32323b34324d
+screen-boundary	press	left	20000	20000	-	0	normal	20000	20000	1b5b3c303b32303030303b32303030304d
+large-rounded	press	left	599999.75	599999.75	-	0	large	600000	600000	1b5b3c303b3630303030303b3630303030304d
+large-boundary	press	left	600001	600001	-	0	large	600001	600001	1b5b3c303b3630303030313b3630303030314d
+outside-screen	press	left	65535	65535	-	0	normal	-	-	-
+missing-size	press	left	21.25	41.75	-	0	missing	-	-	-
+zero-cell	press	left	21.25	41.75	-	0	zero-cell	-	-	-
+zero-screen	press	left	21.25	41.75	-	0	zero-screen	-	-	-
+zero-all	press	left	21.25	41.75	-	0	zero-all	-	-	-

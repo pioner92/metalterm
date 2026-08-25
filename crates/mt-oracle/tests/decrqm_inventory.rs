@@ -310,6 +310,23 @@ fn s080_mouse_rows_have_verified_or_accepted_lifecycles() {
 }
 
 #[test]
+fn s081_sgr_pixel_mouse_has_the_verified_ghostty_lifecycle() {
+    let row = MODE_INVENTORY
+        .iter()
+        .find(|row| row.namespace == ModeNamespace::DecPrivate && row.value == 1016)
+        .expect("S081 mode 1016 row must exist");
+    assert_eq!(row.owner, "S081");
+    assert_eq!(row.disposition, ModeDisposition::Supported);
+    assert_eq!(row.divergence, None);
+    assert_eq!(row.ghostty_default, ReportStatus::Reset);
+    assert!(
+        Axis::ALL
+            .into_iter()
+            .all(|axis| axis.check(row).status == LifecycleStatus::Verified)
+    );
+}
+
+#[test]
 fn s013_mode_2027_has_the_verified_ghostty_library_lifecycle() {
     let row = MODE_INVENTORY
         .iter()

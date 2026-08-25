@@ -14,6 +14,8 @@
 //! * **1006** — SGR encoding. Without it a coordinate is a byte with an offset of 32,
 //!   which cannot express a column past 223; with it the report is decimal text and
 //!   the limit is gone. Every program that asks for 1002 asks for 1006 too.
+//! * **1016** — the same SGR envelope and button semantics, with grid-relative device
+//!   pixels in place of one-based cells.
 //!
 //! Reporting suppresses the terminal's own selection and scrollback gestures, which is
 //! why `Tracking::wants` is asked before anything else is done with a pointer event.
@@ -23,9 +25,7 @@ const MODE_NORMAL: u16 = 1 << 1;
 const MODE_BUTTON: u16 = 1 << 2;
 const MODE_ANY: u16 = 1 << 3;
 const MODE_SGR: u16 = 1 << 4;
-// One reported-mode slot remains available without changing the layout. The selector is
-// intentionally wider than today's two formats so the next supported exclusive format does
-// not grow `Tracking` or force a second representation.
+const MODE_SGR_PIXELS: u16 = 1 << 5;
 const EVENT_SHIFT: u32 = 6;
 const EVENT_MASK: u16 = 0b111 << EVENT_SHIFT;
 const FORMAT_SHIFT: u32 = 9;
@@ -44,8 +44,8 @@ enum EventMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 enum Format {
-    Legacy = 0,
     Sgr = 1,
+    SgrPixels = 2,
 }
 
 /// The child's reported mouse mode bits plus the last-selected event and format.
@@ -70,6 +70,7 @@ impl Tracking {
     }
 
     /// Whether this particular event is wanted.
+    #[inline(always)]
     pub const fn wants(self, kind: MouseEvent) -> bool {
         match (self.event_mode(), kind) {
             (EventMode::None, _) => false,
@@ -112,6 +113,15 @@ impl Tracking {
                 }
                 return true;
             }
+            1016 => {
+                if on {
+                    self.0 = (self.0 | MODE_SGR_PIXELS) & !FORMAT_MASK
+                        | ((Format::SgrPixels as u16) << FORMAT_SHIFT);
+                } else {
+                    self.0 &= !(MODE_SGR_PIXELS | FORMAT_MASK);
+                }
+                return true;
+            }
             _ => return false,
         };
         if on {
@@ -130,6 +140,7 @@ impl Tracking {
             1002 => MODE_BUTTON,
             1003 => MODE_ANY,
             1006 => MODE_SGR,
+            1016 => MODE_SGR_PIXELS,
             _ => return None,
         };
         Some(self.0 & bit != 0)
@@ -145,11 +156,9 @@ impl Tracking {
         }
     }
 
-    const fn format(self) -> Format {
-        match (self.0 & FORMAT_MASK) >> FORMAT_SHIFT {
-            1 => Format::Sgr,
-            _ => Format::Legacy,
-        }
+    /// Whether the active format needs grid-relative device pixels from the host.
+    pub const fn sgr_pixels(self) -> bool {
+        self.0 & FORMAT_MASK == (Format::SgrPixels as u16) << FORMAT_SHIFT
     }
 }
 
@@ -211,6 +220,7 @@ pub const LEGACY_MAX: u16 = 223;
 /// Encodes one pointer event, or `None` when the child did not ask for it.
 ///
 /// `col` and `row` are 0-based; the wire format is 1-based.
+#[inline(always)]
 pub fn encode(
     tracking: Tracking,
     kind: MouseEvent,
@@ -223,7 +233,19 @@ pub fn encode(
     if !tracking.wants(kind) {
         return false;
     }
+    encode_tracked(tracking, kind, button, col, row, modifiers, out)
+}
 
+#[inline(never)]
+fn encode_tracked(
+    tracking: Tracking,
+    kind: MouseEvent,
+    button: Button,
+    col: u16,
+    row: u16,
+    modifiers: MouseModifiers,
+    out: &mut Vec<u8>,
+) -> bool {
     // X10 alone has no modifier bits to set — see `Tracking::x10_only`.
     let modifiers = if tracking.x10_only() {
         MouseModifiers::default()
@@ -243,7 +265,7 @@ pub fn encode(
         code += 32;
     }
 
-    if matches!(tracking.format(), Format::Sgr) {
+    if tracking.0 & FORMAT_MASK == (Format::Sgr as u16) << FORMAT_SHIFT {
         // `CSI < code ; col ; row M` for a press, `m` for a release. The final letter is
         // what makes the release's button knowable, which the original encoding cannot
         // express at all.
@@ -260,6 +282,11 @@ pub fn encode(
         push_decimal(out, u32::from(row) + 1);
         out.push(final_byte);
         return true;
+    }
+    // Pixel coordinates are deliberately a separate entry point. A cell-only caller
+    // cannot silently turn 1016 into 1006 or legacy bytes.
+    if tracking.sgr_pixels() {
+        return false;
     }
 
     // The original encoding cannot name a release's button, so every release is 3.
@@ -278,7 +305,65 @@ pub fn encode(
     true
 }
 
+/// Encodes one SGR-pixel event from grid-relative device pixels.
+///
+/// Unlike cell coordinates, pinned Ghostty sends pixels as zero-based rounded device
+/// coordinates: the host performs the one geometry conversion and this function writes the
+/// integers verbatim. A caller without valid pixel metrics must not call this entry point.
+#[inline]
+pub fn encode_pixels(
+    tracking: Tracking,
+    kind: MouseEvent,
+    button: Button,
+    x: u32,
+    y: u32,
+    modifiers: MouseModifiers,
+    out: &mut Vec<u8>,
+) -> bool {
+    if !tracking.wants(kind) || !tracking.sgr_pixels() {
+        return false;
+    }
+
+    let modifiers = if tracking.x10_only() {
+        MouseModifiers::default()
+    } else {
+        modifiers
+    };
+    let base = if kind == MouseEvent::Motion {
+        3
+    } else {
+        button.code()
+    };
+    let mut code = base + modifiers.bits();
+    if matches!(kind, MouseEvent::Drag | MouseEvent::Motion) {
+        code += 32;
+    }
+    let final_byte = if kind == MouseEvent::Release {
+        b'm'
+    } else {
+        b'M'
+    };
+    out.extend_from_slice(b"\x1b[<");
+    push_decimal(out, u32::from(code));
+    out.push(b';');
+    push_decimal(out, x);
+    out.push(b';');
+    push_decimal(out, y);
+    out.push(final_byte);
+    true
+}
+
+#[inline(always)]
 fn push_decimal(out: &mut Vec<u8>, mut value: u32) {
+    if value < 10 {
+        out.push(b'0' + value as u8);
+        return;
+    }
+    if value < 100 {
+        out.push(b'0' + (value / 10) as u8);
+        out.push(b'0' + (value % 10) as u8);
+        return;
+    }
     let mut digits = [0u8; 10];
     let mut len = 0;
     loop {
@@ -289,7 +374,10 @@ fn push_decimal(out: &mut Vec<u8>, mut value: u32) {
             break;
         }
     }
-    out.extend(digits[..len].iter().rev());
+    while len != 0 {
+        len -= 1;
+        out.push(digits[len]);
+    }
 }
 
 #[cfg(test)]
@@ -549,5 +637,76 @@ mod tests {
             "resetting even an inactive tracking mode selects no events"
         );
         assert!(!t.set_mode(2004, true), "not a mouse mode");
+    }
+
+    #[test]
+    fn sgr_pixel_mode_uses_the_reserved_selector_and_keeps_reported_bits_independent() {
+        let mut t = tracking(&[1003, 1006]);
+        assert!(t.set_mode(1016, true));
+        assert_eq!(t.mode(1006), Some(true));
+        assert_eq!(t.mode(1016), Some(true));
+        assert!(t.sgr_pixels(), "the last set format is active");
+
+        assert!(t.set_mode(1016, false));
+        assert_eq!(t.mode(1006), Some(true), "1006's reported bit remains set");
+        assert_eq!(t.mode(1016), Some(false));
+        assert!(
+            !t.sgr_pixels(),
+            "reset selects legacy rather than falling back to 1006"
+        );
+    }
+
+    #[test]
+    fn sgr_pixels_are_zero_based_decimal_coordinates_without_truncation() {
+        let mut t = tracking(&[1003, 1016]);
+        let mut out = Vec::with_capacity(32);
+        assert!(encode_pixels(
+            t,
+            MouseEvent::Press,
+            Button::Left,
+            0,
+            0,
+            MouseModifiers::default(),
+            &mut out,
+        ));
+        assert_eq!(out, b"\x1b[<0;0;0M");
+
+        out.clear();
+        assert!(encode_pixels(
+            t,
+            MouseEvent::Wheel,
+            Button::WheelDown,
+            u32::MAX,
+            600_001,
+            MouseModifiers {
+                shift: true,
+                alt: true,
+                control: true,
+            },
+            &mut out,
+        ));
+        assert_eq!(out, b"\x1b[<93;4294967295;600001M");
+
+        out.clear();
+        assert!(t.set_mode(1006, true));
+        assert!(
+            !encode_pixels(
+                t,
+                MouseEvent::Press,
+                Button::Left,
+                21,
+                42,
+                MouseModifiers::default(),
+                &mut out,
+            ),
+            "a pixel-only caller must not alias the active 1006 format"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn cell_only_encoder_fails_closed_while_sgr_pixels_are_active() {
+        let t = tracking(&[1000, 1016]);
+        assert!(bytes(t, MouseEvent::Press, Button::Left, 2, 4).is_empty());
     }
 }

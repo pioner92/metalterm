@@ -118,6 +118,7 @@ fn the_settings_reset_chord_is_only_claimed_while_that_screen_is_up() {
 use super::STARTUP_GRACE_SECONDS;
 use super::claims_pane_chord;
 use super::divider_position;
+use super::input::{mouse_device_coordinates, rounded_grid_mouse_pixel};
 use super::input_loss_is_audible;
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
@@ -141,6 +142,35 @@ use crate::keys::{Modifiers, vk};
 use mt_core::ChildExit;
 use mt_core::mouse::Tracking;
 use mt_gpu::grid::TITLEBAR_POINTS;
+
+#[test]
+fn sgr_pixel_mouse_rounds_one_fractionally_scaled_device_sample_like_ghostty() {
+    let device = mouse_device_coordinates(10.25, 20.25, 100.0, 1.5);
+    assert_eq!(device, [15.375, 119.625]);
+    assert_eq!(rounded_grid_mouse_pixel(device[0], 7.5), Some(8));
+    assert_eq!(rounded_grid_mouse_pixel(device[1], 9.5), Some(110));
+
+    assert_eq!(rounded_grid_mouse_pixel(0.25, 0.0), Some(0));
+    assert_eq!(rounded_grid_mouse_pixel(0.75, 0.0), Some(1));
+    assert_eq!(rounded_grid_mouse_pixel(21.25, 0.0), Some(21));
+    assert_eq!(rounded_grid_mouse_pixel(41.75, 0.0), Some(42));
+}
+
+#[test]
+fn sgr_pixel_mouse_subtracts_grid_padding_and_fails_closed_outside_u32() {
+    assert_eq!(rounded_grid_mouse_pixel(28.5, 7.0), Some(22));
+    assert_eq!(rounded_grid_mouse_pixel(52.5, 11.0), Some(42));
+    assert_eq!(rounded_grid_mouse_pixel(3.0, 7.0), None);
+    assert_eq!(rounded_grid_mouse_pixel(f64::NAN, 0.0), None);
+    assert_eq!(
+        rounded_grid_mouse_pixel(f64::from(u32::MAX), 0.0),
+        Some(u32::MAX)
+    );
+    assert_eq!(
+        rounded_grid_mouse_pixel(f64::from(u32::MAX) + 1.0, 0.0),
+        None
+    );
+}
 
 /// Inside the grid nothing scrolls — this zero is what ends an autoscroll when the
 /// pointer comes back, and it has to be exactly zero rather than merely small.

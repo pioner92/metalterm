@@ -616,7 +616,7 @@ pub(super) fn dispatch(
                 1 => Some(t.application_cursor),
                 6 => Some(t.origin_mode),
                 7 => Some(t.autowrap),
-                code @ (9 | 1000 | 1002 | 1003 | 1006) => t.mouse.mode(code),
+                code @ (9 | 1000 | 1002 | 1003 | 1006 | 1016) => t.mouse.mode(code),
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),

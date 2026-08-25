@@ -150,14 +150,11 @@ fn unsupported_mouse_modes_remain_truthful_and_unaliased() {
     let mut t = Term::new(20, 5);
     feed(
         &mut t,
-        "\x1b[?1001;1005;1015;1016h\x1b[?1001$p\x1b[?1005$p\x1b[?1015$p\x1b[?1016$p",
+        "\x1b[?1001;1005;1015h\x1b[?1001$p\x1b[?1005$p\x1b[?1015$p",
     );
     assert!(!t.state.mouse.active());
     assert_eq!(t.state.mouse.mode(1005), None);
-    assert_eq!(
-        t.state.reply,
-        b"\x1b[?1001;0$y\x1b[?1005;0$y\x1b[?1015;0$y\x1b[?1016;0$y"
-    );
+    assert_eq!(t.state.reply, b"\x1b[?1001;0$y\x1b[?1005;0$y\x1b[?1015;0$y");
 }
 
 #[test]
@@ -431,8 +428,8 @@ fn decrqm_never_calls_a_mode_we_act_on_unrecognized() {
     assert_eq!(
         answered,
         vec![
-            1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1048, 1049, 2004,
-            2026, 2027, 2031, 2048
+            1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048, 1049,
+            2004, 2026, 2027, 2031, 2048
         ],
         "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
          add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \

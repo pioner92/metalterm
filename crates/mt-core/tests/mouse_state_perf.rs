@@ -11,7 +11,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use mt_core::mouse::{Button, MouseEvent, MouseModifiers, Tracking, encode};
+use mt_core::mouse::{Button, MouseEvent, MouseModifiers, Tracking, encode, encode_pixels};
 use mt_core::term::TermState;
 use mt_core::{Session, Term};
 
@@ -19,6 +19,7 @@ const SAMPLE_COUNT: usize = 7;
 const REJECTION_OPS: usize = 4_000_000;
 const SGR_OPS: usize = 1_000_000;
 const SGR_CORPUS_OPS: usize = 1_000_000;
+const SGR_PIXEL_OPS: usize = 1_000_000;
 const CYCLE_OPS: usize = 50_000;
 const ALLOCATION_OPS: usize = 10_000;
 const MAX_REGRESSION: f64 = 1.02;
@@ -166,6 +167,68 @@ fn encode_sgr_corpus(count: usize, out: &mut Vec<u8>) {
     black_box(out.len());
 }
 
+fn encode_sgr_pixel_corpus(count: usize, out: &mut Vec<u8>) {
+    let mut tracking = Tracking::default();
+    assert!(tracking.set_mode(1002, true));
+    assert!(tracking.set_mode(1016, true));
+    for event in 0..count {
+        let (kind, button, x, y, modifiers) = match event & 3 {
+            0 => (
+                MouseEvent::Press,
+                Button::Left,
+                0,
+                0,
+                MouseModifiers::default(),
+            ),
+            1 => (
+                MouseEvent::Drag,
+                Button::Right,
+                640,
+                359,
+                MouseModifiers {
+                    shift: true,
+                    alt: false,
+                    control: true,
+                },
+            ),
+            2 => (
+                MouseEvent::Release,
+                Button::Middle,
+                12_799,
+                7_199,
+                MouseModifiers {
+                    shift: false,
+                    alt: true,
+                    control: false,
+                },
+            ),
+            _ => (
+                MouseEvent::Wheel,
+                Button::WheelDown,
+                u32::MAX,
+                600_001,
+                MouseModifiers {
+                    shift: true,
+                    alt: true,
+                    control: true,
+                },
+            ),
+        };
+        out.clear();
+        black_box(encode_pixels(
+            black_box(tracking),
+            kind,
+            button,
+            x,
+            y,
+            modifiers,
+            out,
+        ));
+    }
+    assert_eq!(out, b"\x1b[<93;4294967295;600001M");
+    black_box(out.len());
+}
+
 fn transition_query_cycles(term: &mut Term, count: usize) {
     for _ in 0..count {
         term.state.reply.clear();
@@ -229,9 +292,20 @@ fn mouse_state_release_performance_and_ram_contract() {
         });
     }
 
+    encode_sgr_pixel_corpus(10_000, &mut out);
+    let sgr_pixel_allocations =
+        measure_allocations(|| encode_sgr_pixel_corpus(ALLOCATION_OPS, &mut out));
+    let mut sgr_pixel_samples = [0.0; SAMPLE_COUNT];
+    for sample in &mut sgr_pixel_samples {
+        *sample = ns_per_op(SGR_PIXEL_OPS, || {
+            encode_sgr_pixel_corpus(SGR_PIXEL_OPS, &mut out);
+        });
+    }
+
     let rejection_median = median(rejection_samples);
     let sgr_median = median(sgr_samples);
     let sgr_corpus_median = median(sgr_corpus_samples);
+    let sgr_pixel_median = median(sgr_pixel_samples);
     let cycle_median = median(cycle_samples);
     assert_eq!(
         rejection_allocations,
@@ -249,6 +323,11 @@ fn mouse_state_release_performance_and_ram_contract() {
         "preallocated fixed SGR event corpus must allocate neither objects nor bytes"
     );
     assert_eq!(
+        sgr_pixel_allocations,
+        (0, 0),
+        "preallocated SGR-pixel event corpus must allocate neither objects nor bytes"
+    );
+    assert_eq!(
         cycle_allocations,
         (0, 0),
         "mouse set/reset/query cycles must allocate neither objects nor bytes"
@@ -264,6 +343,10 @@ fn mouse_state_release_performance_and_ram_contract() {
     assert!(
         cycle_median <= BASELINE_CYCLE_NS * MAX_REGRESSION,
         "transition/query cycle regressed beyond 2%: {cycle_median:.6} ns"
+    );
+    assert!(
+        sgr_pixel_median <= 25.0,
+        "SGR-pixel fixed event corpus exceeded 25 ns/event: {sgr_pixel_median:.6} ns"
     );
     assert_eq!(size_of::<Tracking>(), 2, "compact mouse state grew");
     assert_eq!(size_of::<TermState>(), 2744, "TermState grew from baseline");
@@ -287,6 +370,12 @@ fn mouse_state_release_performance_and_ram_contract() {
         "mouse_sgr_corpus_median_events_per_second={:.3}",
         1_000_000_000.0 / sgr_corpus_median
     );
+    println!("mouse_sgr_pixel_samples_ns_per_event={sgr_pixel_samples:?}");
+    println!("mouse_sgr_pixel_median_ns_per_event={sgr_pixel_median:.3}");
+    println!(
+        "mouse_sgr_pixel_median_events_per_second={:.3}",
+        1_000_000_000.0 / sgr_pixel_median
+    );
     println!("mouse_transition_query_samples_ns_per_cycle={cycle_samples:?}");
     println!("mouse_transition_query_median_ns_per_cycle={cycle_median:.3}");
     println!(
@@ -296,6 +385,7 @@ fn mouse_state_release_performance_and_ram_contract() {
     println!("mouse_no_tracking_allocations={rejection_allocations:?}");
     println!("mouse_sgr_allocations={sgr_allocations:?}");
     println!("mouse_sgr_corpus_allocations={sgr_corpus_allocations:?}");
+    println!("mouse_sgr_pixel_allocations={sgr_pixel_allocations:?}");
     println!("mouse_transition_query_allocations={cycle_allocations:?}");
     println!("size_of_Tracking={}", size_of::<Tracking>());
     println!("size_of_TermState={}", size_of::<TermState>());
