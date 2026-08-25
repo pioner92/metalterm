@@ -1383,10 +1383,23 @@ impl TermState {
             // codepoint for `char_width`'s own reason — DEC special graphics only remaps
             // printable ASCII, which can never join anything.
             let state = if self.grapheme_clustering {
-                let Some(state) = self.extend_cluster(c) else {
-                    continue;
-                };
-                state
+                if !self.grapheme_state.is_empty()
+                    || width != 1
+                    || crate::width::is_regional_indicator(c)
+                    || crate::width::is_lazy_grapheme_candidate(c)
+                {
+                    let Some(state) = self.extend_cluster(c) else {
+                        continue;
+                    };
+                    state
+                } else if crate::width::is_grapheme_prepend(c) {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    state
+                } else {
+                    GraphemeState::new()
+                }
             } else {
                 GraphemeState::new()
             };
@@ -1413,7 +1426,7 @@ impl TermState {
     /// from the first.
     pub(super) fn print_char(&mut self, c: char) {
         let mut state = GraphemeState::new();
-        if self.grapheme_clustering {
+        if self.grapheme_clustering && crate::width::is_grapheme_prepend(c) {
             let continues = state.continues(c);
             debug_assert!(!continues);
         }
