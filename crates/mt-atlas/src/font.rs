@@ -449,8 +449,8 @@ impl Font {
         let metrics = vertical_metrics(&ct);
         let (ascent, descent, leading) = (metrics.ascent, metrics.descent, metrics.leading);
         // Like Ghostty, the grid is the font's authored line box — ascent, descent and
-        // line gap — rounded once in backing pixels. The old `size × 1.74` rule created
-        // a 26 pt row for a 15 pt JetBrains Mono face whose authored line box is 19.8 pt.
+        // line gap — rounded once in backing pixels. The retired fixed-size rule ignored
+        // the selected face's authored line box and made the grid unnecessarily sparse.
         let face_height = metrics.line_height();
         let base_cell_height_px = (face_height * scale).round().max(1.0);
         let line_height = if line_height.is_finite() {
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(font.cell_height() * font.scale(), expected_px);
         assert!(
             font.cell_height() < 26.0,
-            "the retired 1.74 line-height rule returned"
+            "the retired fixed line-height rule returned"
         );
         assert_eq!(font.cell_width(), 9.0);
         // cellWidth must stay fractional — rounding it makes long lines drift.
