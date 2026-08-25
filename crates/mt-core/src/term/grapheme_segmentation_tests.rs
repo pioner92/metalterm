@@ -210,3 +210,83 @@ fn whole_byte_and_two_utf8_control_chunk_layouts_are_identical() {
     assert_eq!(size_of::<crate::screen::Cell>(), 12);
     assert!(size_of::<crate::source::SourceCell>() <= 40);
 }
+
+#[test]
+fn cursor_roundtrips_cannot_revive_stale_grapheme_state() {
+    let exact_counterexample = "👍\x1b[1Gab\u{200d}💻".as_bytes();
+    let expected_cells = vec![
+        (0, 0, "a".to_string()),
+        (1, 0, "b\u{200d}".to_string()),
+        (2, 0, "💻".to_string()),
+    ];
+
+    for (name, bytes) in [
+        ("CHA with ASCII return", exact_counterexample),
+        ("CR only", "👍\rab\u{200d}💻".as_bytes()),
+        ("CUP", "👍\x1b[2;1H\x1b[1;3H\rab\u{200d}💻".as_bytes()),
+        ("HVP", "👍\x1b[2;1f\x1b[1;3f\rab\u{200d}💻".as_bytes()),
+        ("VPA", "👍\x1b[2d\x1b[1d\rab\u{200d}💻".as_bytes()),
+        ("CUU/CUD", "👍\x1b[1B\x1b[1A\rab\u{200d}💻".as_bytes()),
+        ("CUF/CUB", "👍\x1b[2D\x1b[2C\rab\u{200d}💻".as_bytes()),
+        ("CHT/CBT", "👍\x1b[I\x1b[Zab\u{200d}💻".as_bytes()),
+        (
+            "IND/NEL/RI",
+            "👍\x1bD\x1bM\x1bE\x1bMab\u{200d}💻".as_bytes(),
+        ),
+        ("DECSC/DECRC", "👍\x1b7\r\x1b8\rab\u{200d}💻".as_bytes()),
+        ("SCOSC/SCORC", "👍\x1b[s\r\x1b[u\rab\u{200d}💻".as_bytes()),
+        (
+            "DECSET/DECRST 1048",
+            "👍\x1b[?1048h\r\x1b[?1048l\rab\u{200d}💻".as_bytes(),
+        ),
+    ] {
+        let snapshots: Vec<_> = (0..4)
+            .map(|layout| {
+                let mut term = explicit_2027(8, 3);
+                feed_layout(&mut term, bytes, layout);
+                focused_snapshot(&term)
+            })
+            .collect();
+        for snapshot in &snapshots[1..] {
+            assert_eq!(snapshot, &snapshots[0], "{name}: layout mismatch");
+        }
+        assert_eq!(snapshots[0].cells, expected_cells, "{name}");
+        assert!(
+            snapshots[0]
+                .cells
+                .iter()
+                .all(|cell| cell.2 != "b\u{200d}💻"),
+            "{name}: emoji crossed the overwritten cell boundary"
+        );
+    }
+}
+
+#[test]
+fn screen_edits_cannot_retain_a_destroyed_or_moved_cluster_owner() {
+    let cases = [
+        (
+            "EL destroys owner",
+            "👍\x1b[2K🏽".as_bytes(),
+            vec![(2, 0, "🏽".to_string())],
+        ),
+        (
+            "IL shifts owner",
+            "👍\x1b[1L🏽".as_bytes(),
+            vec![(2, 0, "🏽".to_string()), (0, 1, "👍".to_string())],
+        ),
+    ];
+
+    for (name, bytes, expected_cells) in cases {
+        let snapshots: Vec<_> = (0..4)
+            .map(|layout| {
+                let mut term = explicit_2027(8, 3);
+                feed_layout(&mut term, bytes, layout);
+                focused_snapshot(&term)
+            })
+            .collect();
+        for snapshot in &snapshots[1..] {
+            assert_eq!(snapshot, &snapshots[0], "{name}: layout mismatch");
+        }
+        assert_eq!(snapshots[0].cells, expected_cells, "{name}");
+    }
+}

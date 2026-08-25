@@ -556,6 +556,16 @@ impl TermState {
         self.open_grapheme_at = None;
     }
 
+    /// Ends the stream and forbids owner reconstruction for the next scalar. Screen edits
+    /// use this stronger boundary because the cell before the unchanged cursor may be a
+    /// freshly erased blank or may now belong to a different logical row.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_grapheme_owner(&mut self) {
+        self.grapheme_state.block_resume();
+        self.open_grapheme_at = None;
+    }
+
     /// Extends the grapheme cluster under the cursor with `c`, or reports that `c` starts
     /// one of its own.
     ///
@@ -578,6 +588,9 @@ impl TermState {
                 self.col = open.col.min(self.cols().saturating_sub(1));
                 self.row = open.row.min(self.rows().saturating_sub(1));
             }
+            return false;
+        }
+        if self.grapheme_state.resume_blocked() {
             return false;
         }
         let Some(lead) = self.cluster_lead_col() else {

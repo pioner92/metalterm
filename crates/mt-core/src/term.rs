@@ -367,11 +367,19 @@ impl Perform for Performer<'_> {
         if !t.print_run.is_empty() {
             t.flush_print_run();
         }
-        // CR is the reset paired with nearly every progress-line and benchmark bulk
-        // write. Give it a single comparison instead of routing it through the general
-        // sparse-control dispatch; unlike LF/BS/HT it deliberately preserves the open
-        // grapheme state, matching pinned Ghostty.
+        // CR is paired with nearly every progress-line and benchmark bulk write. Keep
+        // its direct hot arm, but sever the internal streaming state before moving: ASCII
+        // can return to the same column without Unicode transitions, and must not revive
+        // a GB11/RI/Indic prefix owned by the text it overwrote. The observable pinned
+        // Ghostty result remains the same (a following modifier overwrites at column 0).
         if byte == b'\r' {
+            // Ordinary ASCII leaves no open owner, so its CR-heavy steady path pays one
+            // predictable check and no Unicode-state stores. A live Unicode cluster takes
+            // the cold side and clears both pieces of streaming state.
+            if t.open_grapheme_at.is_some() {
+                t.grapheme_state.reset();
+                t.open_grapheme_at = None;
+            }
             t.col = 0;
             t.wrap_pending = false;
             return;
@@ -488,13 +496,86 @@ impl Perform for Performer<'_> {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let term = &mut *self.0;
         term.flush_print_run();
+        let cursor_before = (term.col, term.row);
+        let standard = intermediates.is_empty();
+        let fixed_arity_valid = fixed_arity(action)
+            .map(|arity| params.iter().count() <= arity)
+            .unwrap_or(true);
+        let first_param = params
+            .iter()
+            .next()
+            .and_then(|param| param.first().copied())
+            .unwrap_or(0);
+        let screen_edit = !ignore
+            && standard
+            && fixed_arity_valid
+            && match action {
+                'J' => matches!(first_param, 0..=2),
+                'K' => matches!(first_param, 0..=2),
+                'L' | 'M' => term.row >= term.scroll_top && term.row <= term.scroll_bottom,
+                'P' | '@' | 'X' | 'S' | 'T' => true,
+                _ => false,
+            };
         csi::dispatch(term, params, intermediates, ignore, action);
+        let standard_move = standard
+            && matches!(
+                action,
+                'A' | 'B'
+                    | 'C'
+                    | 'D'
+                    | 'E'
+                    | 'F'
+                    | 'G'
+                    | 'H'
+                    | 'I'
+                    | 'Z'
+                    | '`'
+                    | 'a'
+                    | 'd'
+                    | 'e'
+                    | 'f'
+                    | 'r'
+                    | 'u'
+            );
+        let private_move = intermediates == b"?"
+            && matches!(action, 'h' | 'l')
+            && params
+                .iter()
+                .any(|param| matches!(param.first().copied(), Some(6 | 1048)));
+        // Printable ASCII deliberately does not pay for a Unicode-property transition.
+        // Therefore a movement away from an open cluster must sever its streaming state:
+        // if ordinary text later returns to the same coordinate, the old GB11/RI/Indic
+        // prefix must not become valid merely because the cursor address matches again.
+        // Keep this on the small set of CSI functions that actually moved the cursor;
+        // SGR, DECSTR, control strings, and alternate-screen roundtrips retain Ghostty's
+        // measured preservation policy.
+        if screen_edit || (cursor_before != (term.col, term.row) && (standard_move || private_move))
+        {
+            if screen_edit {
+                term.invalidate_grapheme_owner();
+            } else {
+                term.break_grapheme();
+            }
+        }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         let t = &mut *self.0;
         t.flush_print_run();
+        let cursor_before = (t.col, t.row);
         esc::dispatch(t, intermediates, ignore, byte);
+        // IND/NEL/RI either move or scroll screen content, while DECRC is a cursor move
+        // only when the restored coordinate differs. Leave every other ESC lifecycle
+        // operation, especially alternate-screen roundtrips, on its measured policy.
+        let screen_moved = matches!(byte, b'D' | b'E' | b'M');
+        let cursor_restored = byte == b'8' && cursor_before != (t.col, t.row);
+        if !ignore && intermediates.is_empty() {
+            if screen_moved {
+                t.invalidate_grapheme_owner();
+            } else if cursor_restored {
+                t.break_grapheme();
+            }
+        }
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {

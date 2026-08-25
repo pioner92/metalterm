@@ -57,6 +57,7 @@ const INDIC_SHIFT: u16 = 8;
 const INDIC_MASK: u16 = 0x0003 << INDIC_SHIFT;
 const INDIC_CONSONANT: u16 = 1 << INDIC_SHIFT;
 const INDIC_LINKED: u16 = 2 << INDIC_SHIFT;
+const RESUME_BLOCKED: u16 = 1 << 10;
 
 /// Bounded streaming state for Unicode 17.0.0 extended-grapheme boundaries.
 ///
@@ -78,6 +79,18 @@ impl GraphemeState {
     #[inline]
     pub fn reset(&mut self) {
         self.0 = 0;
+    }
+
+    /// Prevents the terminal seam from reconstructing a continuation from a cell whose
+    /// owner was erased or moved. The next real scalar replaces this marker normally.
+    #[inline]
+    pub(crate) fn block_resume(&mut self) {
+        self.0 = RESUME_BLOCKED;
+    }
+
+    #[inline]
+    pub(crate) const fn resume_blocked(self) -> bool {
+        self.0 & RESUME_BLOCKED != 0
     }
 
     #[inline]
