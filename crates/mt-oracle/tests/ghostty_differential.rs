@@ -1255,3 +1255,540 @@ fn s063_resize_before_and_after_selector_is_exact() {
         );
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct S064Snapshot {
+    columns: u16,
+    rows: u16,
+    cursor: (u32, u32),
+    pending_wrap: bool,
+    wrapped: Vec<bool>,
+    cells: Vec<S064Cell>,
+    history: Vec<(bool, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct S064Cell {
+    row: usize,
+    column: usize,
+    grapheme: String,
+    width: u8,
+    ownership: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum S064Action {
+    Write(&'static [u8]),
+    Repeat(&'static [u8], usize),
+    Resize(u16, u16),
+    Checkpoint(&'static str),
+}
+
+struct S064Case {
+    name: &'static str,
+    family: &'static str,
+    columns: u16,
+    rows: u16,
+    actions: Vec<S064Action>,
+}
+
+fn s064_cases() -> Vec<S064Case> {
+    use S064Action::{Checkpoint as C, Repeat as P, Resize as R, Write as W};
+    let one = |name, family, columns, rows, bytes| S064Case {
+        name,
+        family,
+        columns,
+        rows,
+        actions: vec![W(bytes), C("final")],
+    };
+    vec![
+        one("emoji-family", "emoji_zwj", 12, 3, "👨‍👩‍👧‍👦".as_bytes()),
+        S064Case {
+            name: "emoji-family-lifecycle",
+            family: "emoji_zwj",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc👨‍👩‍👧‍👦".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[@"),
+                C("edited"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one(
+            "emoji-man-technologist-medium-tone",
+            "emoji_zwj",
+            8,
+            3,
+            "👨🏽‍💻".as_bytes(),
+        ),
+        one(
+            "emoji-woman-health-worker-dark-tone",
+            "emoji_zwj",
+            8,
+            3,
+            "👩🏿‍⚕️".as_bytes(),
+        ),
+        one(
+            "emoji-runner-woman-medium-tone",
+            "emoji_zwj",
+            8,
+            3,
+            "🏃🏽‍♀️".as_bytes(),
+        ),
+        S064Case {
+            name: "keycap-hash-lifecycle",
+            family: "keycap",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc#️⃣".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[2X"),
+                C("erased"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one("keycap-one-without-vs", "keycap", 8, 3, "1⃣".as_bytes()),
+        one("keycap-one-vs16", "keycap", 8, 3, "1️⃣".as_bytes()),
+        S064Case {
+            name: "ri-us-lifecycle",
+            family: "regional_indicator",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc🇺🇸".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[P"),
+                C("edited"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one(
+            "ri-odd-triple",
+            "regional_indicator",
+            8,
+            3,
+            "🇺🇸🇬".as_bytes(),
+        ),
+        one(
+            "ri-three-pairs",
+            "regional_indicator",
+            12,
+            3,
+            "🇺🇸🇬🇧🇫🇷".as_bytes(),
+        ),
+        S064Case {
+            name: "tag-scotland-lifecycle",
+            family: "tag_emoji",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc🏴󠁧󠁢󠁳󠁣󠁴󠁿".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[2X"),
+                C("erased"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one("tag-scotland", "tag_emoji", 8, 3, "🏴󠁧󠁢󠁳󠁣󠁴󠁿".as_bytes()),
+        S064Case {
+            name: "vs-heart-lifecycle",
+            family: "variation_selector",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc❤️".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[@"),
+                C("edited"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one("vs-watch-text", "variation_selector", 8, 3, "⌚︎".as_bytes()),
+        one(
+            "vs-invalid-bare-repeated",
+            "variation_selector",
+            8,
+            3,
+            "x️︎️".as_bytes(),
+        ),
+        one(
+            "vs-occupied-neighbor",
+            "variation_selector",
+            4,
+            3,
+            "XY\x1b[1;1H❤️".as_bytes(),
+        ),
+        S064Case {
+            name: "indic-devanagari-conjunct-lifecycle",
+            family: "indic",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abcक्ष".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[K"),
+                C("erased"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one(
+            "indic-devanagari-linker-extend",
+            "indic",
+            8,
+            3,
+            "क़्ष".as_bytes(),
+        ),
+        one(
+            "indic-devanagari-spacing-mark",
+            "indic",
+            8,
+            3,
+            "का".as_bytes(),
+        ),
+        one("indic-bengali-conjunct", "indic", 8, 3, "ক্ষ".as_bytes()),
+        S064Case {
+            name: "hangul-lvt-lifecycle",
+            family: "hangul",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc각".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[2X"),
+                C("erased"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one("hangul-precomposed-plus-t", "hangul", 8, 3, "각".as_bytes()),
+        one("hangul-l-l-v-v-t-t", "hangul", 8, 3, "ᄀ가ᅡᆨᆨ".as_bytes()),
+        S064Case {
+            name: "prepend-lifecycle",
+            family: "prepend",
+            columns: 4,
+            rows: 4,
+            actions: vec![
+                W("abc؀A".as_bytes()),
+                C("wrapped"),
+                W(b"\x1b[2;1H\x1b[K"),
+                C("erased"),
+                R(3, 4),
+                C("resized"),
+            ],
+        },
+        one("prepend-at-origin", "prepend", 8, 3, "؀A".as_bytes()),
+        S064Case {
+            name: "pathological-extend-128",
+            family: "pathological",
+            columns: 8,
+            rows: 3,
+            actions: vec![W(b"a"), P("́".as_bytes(), 128), C("final")],
+        },
+        S064Case {
+            name: "pathological-zwj-64",
+            family: "pathological",
+            columns: 8,
+            rows: 3,
+            actions: vec![
+                W("👩".as_bytes()),
+                P("‍".as_bytes(), 64),
+                W("💻".as_bytes()),
+                C("final"),
+            ],
+        },
+        one(
+            "pathological-ri-nine",
+            "pathological",
+            12,
+            3,
+            "🇦🇧🇨🇩🇪🇫🇬🇭🇮".as_bytes(),
+        ),
+        one(
+            "malformed-four-byte",
+            "malformed_utf8",
+            8,
+            3,
+            b"\xf0\x28\x8c\x28",
+        ),
+        one(
+            "malformed-truncated-before-csi",
+            "malformed_utf8",
+            8,
+            3,
+            b"\xe2\x82\x1b[2JZ",
+        ),
+        S064Case {
+            name: "adversarial-extend-4097-scalars",
+            family: "adversarial",
+            columns: 8,
+            rows: 3,
+            actions: vec![W(b"a"), P("́".as_bytes(), 4096), C("final")],
+        },
+    ]
+}
+
+fn s064_mt_snapshot(term: &Term) -> S064Snapshot {
+    let mut cells = Vec::new();
+    for row in 0..term.rows() {
+        for column in 0..term.cols() {
+            let spacer = term.state.screen.is_wide_spacer(column, row);
+            let Some(cell) = term.cell(column, row) else {
+                if spacer {
+                    cells.push(S064Cell {
+                        row: row.into(),
+                        column: column.into(),
+                        grapheme: String::new(),
+                        width: 0,
+                        ownership: "spacer",
+                    });
+                }
+                continue;
+            };
+            let trail = cell.is_wide_trail();
+            let cluster = GridSource::cluster(term, cell.cluster);
+            let grapheme = if !cluster.is_empty() {
+                cluster.iter().collect()
+            } else if trail || spacer || cell.ch == '\0' {
+                String::new()
+            } else {
+                let mut s = String::from(cell.ch);
+                s.extend(cell.marks.into_iter().filter(|&c| c != '\0'));
+                s
+            };
+            let wide = cell.flags & mt_core::flags::WIDE != 0;
+            if grapheme.is_empty() && !trail && !spacer && !wide {
+                continue;
+            }
+            cells.push(S064Cell {
+                row: row.into(),
+                column: column.into(),
+                grapheme,
+                width: if trail || spacer {
+                    0
+                } else if wide {
+                    2
+                } else {
+                    1
+                },
+                ownership: if trail {
+                    "trail"
+                } else if spacer {
+                    "spacer"
+                } else if wide {
+                    "lead"
+                } else {
+                    "single"
+                },
+            });
+        }
+    }
+    let history = (0..term.screen().scrollback_len())
+        .map(|index| {
+            let line = term.screen().line(index).expect("S064 mt history row");
+            let mut text = String::new();
+            line.write_text(0, line.len(), &mut text);
+            (line.wrapped(), text)
+        })
+        .collect();
+    let (column, row) = term.cursor();
+    S064Snapshot {
+        columns: term.cols(),
+        rows: term.rows(),
+        cursor: (column.into(), row.into()),
+        pending_wrap: term.state.wrap_pending(),
+        wrapped: (0..term.rows())
+            .map(|r| term.state.screen.is_wrapped(r))
+            .collect(),
+        cells,
+        history,
+    }
+}
+
+fn s064_ghostty_snapshot(reader: &mut GhosttySnapshotReader) -> S064Snapshot {
+    let snapshot = reader.snapshot_now();
+    let active = observed(snapshot.screens.active, "S064 active").unwrap();
+    let buffer = if active == ScreenKind::Primary {
+        snapshot.screens.primary
+    } else {
+        snapshot.screens.alternate
+    };
+    let rows = observed(buffer.viewport, "S064 viewport").unwrap();
+    let history_rows = observed(buffer.scrollback, "S064 scrollback").unwrap();
+    let columns = rows.first().map_or(0, |row| {
+        observed(row.cells.clone(), "S064 width").unwrap().len()
+    }) as u16;
+    let mut wrapped = Vec::with_capacity(rows.len());
+    let mut cells = Vec::new();
+    for (row_index, row) in rows.into_iter().enumerate() {
+        wrapped.push(observed(row.wrapped, "S064 wrapped").unwrap());
+        for (column, cell) in observed(row.cells, "S064 cells")
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            let grapheme = observed(cell.grapheme, "S064 grapheme").unwrap();
+            let width = observed(cell.width, "S064 width").unwrap();
+            let spacer = observed(cell.spacer, "S064 spacer").unwrap();
+            let continuation = observed(cell.continuation, "S064 continuation").unwrap();
+            if grapheme.is_empty() && width == 1 && !spacer && !continuation {
+                continue;
+            }
+            cells.push(S064Cell {
+                row: row_index,
+                column,
+                grapheme,
+                width,
+                ownership: if continuation {
+                    "trail"
+                } else if spacer {
+                    "spacer"
+                } else if width == 2 {
+                    "lead"
+                } else {
+                    "single"
+                },
+            });
+        }
+    }
+    let history = history_rows
+        .into_iter()
+        .map(|row| {
+            let wrapped = observed(row.wrapped, "S064 history wrapped").unwrap();
+            let mut text = String::new();
+            for cell in observed(row.cells, "S064 history cells").unwrap() {
+                if !observed(cell.continuation, "S064 history continuation").unwrap()
+                    && !observed(cell.spacer, "S064 history spacer").unwrap()
+                {
+                    text.push_str(&observed(cell.grapheme, "S064 history grapheme").unwrap());
+                }
+            }
+            while text.ends_with(' ') {
+                text.pop();
+            }
+            (wrapped, text)
+        })
+        .collect();
+    let position = observed(snapshot.cursor.position, "S064 cursor").unwrap();
+    S064Snapshot {
+        columns,
+        rows: wrapped.len() as u16,
+        cursor: (position.column, position.row),
+        pending_wrap: observed(snapshot.cursor.pending_wrap, "S064 pending wrap").unwrap(),
+        wrapped,
+        cells,
+        history,
+    }
+}
+
+fn s064_feed<E: ScenarioEngine<Snapshot = DifferentialSnapshot>>(
+    engine: &mut E,
+    bytes: &[u8],
+    layout: S062Layout,
+) {
+    s062_write_layout(engine, bytes, layout);
+}
+
+fn s064_run_mt(case: &S064Case, layout: S062Layout) -> Vec<(&'static str, S064Snapshot)> {
+    let mut term = Term::new(case.columns, case.rows);
+    s064_feed(&mut MtEngineRef(&mut term), b"\x1b[?2027h", layout);
+    let mut out = Vec::new();
+    for action in &case.actions {
+        match action {
+            S064Action::Write(bytes) => s064_feed(&mut MtEngineRef(&mut term), bytes, layout),
+            S064Action::Repeat(bytes, count) => {
+                let data = bytes.repeat(*count);
+                s064_feed(&mut MtEngineRef(&mut term), &data, layout);
+            }
+            S064Action::Resize(cols, rows) => term.resize(*cols, *rows),
+            S064Action::Checkpoint(label) => out.push((*label, s064_mt_snapshot(&term))),
+        }
+    }
+    out
+}
+
+fn s064_run_ghostty(case: &S064Case, layout: S062Layout) -> Vec<(&'static str, S064Snapshot)> {
+    let mut engine = GhosttyEngine::new(case.columns, case.rows);
+    s064_feed(&mut engine, b"\x1b[?2027h", layout);
+    let mut out = Vec::new();
+    for action in &case.actions {
+        match action {
+            S064Action::Write(bytes) => s064_feed(&mut engine, bytes, layout),
+            S064Action::Repeat(bytes, count) => {
+                let data = bytes.repeat(*count);
+                s064_feed(&mut engine, &data, layout);
+            }
+            S064Action::Resize(cols, rows) => engine.resize(*cols, *rows).unwrap(),
+            S064Action::Checkpoint(label) => {
+                out.push((*label, s064_ghostty_snapshot(&mut engine.reader)))
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn s064_exact_reference_subset_matches_under_four_layouts() {
+    const EXACT: &[&str] = &[
+        "emoji-family",
+        "emoji-family-lifecycle",
+        "emoji-man-technologist-medium-tone",
+        "emoji-woman-health-worker-dark-tone",
+        "emoji-runner-woman-medium-tone",
+        "keycap-one-without-vs",
+        "keycap-one-vs16",
+        "ri-three-pairs",
+        "tag-scotland",
+        "vs-heart-lifecycle",
+        "vs-watch-text",
+        "vs-invalid-bare-repeated",
+        "hangul-precomposed-plus-t",
+        "hangul-l-l-v-v-t-t",
+        "pathological-extend-128",
+        "pathological-zwj-64",
+        "malformed-four-byte",
+        "malformed-truncated-before-csi",
+    ];
+    for case in s064_cases()
+        .into_iter()
+        .filter(|case| EXACT.contains(&case.name))
+    {
+        assert!(!case.family.is_empty(), "{} missing family", case.name);
+        let mt = s064_run_mt(&case, S062Layout::Whole);
+        let ghostty = s064_run_ghostty(&case, S062Layout::Whole);
+        assert_eq!(mt, ghostty, "{} whole", case.name);
+        for layout in [S062Layout::Byte, S062Layout::ChunksA, S062Layout::ChunksB] {
+            let candidate_mt = s064_run_mt(&case, layout);
+            let candidate_ghostty = s064_run_ghostty(&case, layout);
+            assert_eq!(candidate_mt, mt, "{} mt-core {layout:?}", case.name);
+            assert_eq!(
+                candidate_ghostty, ghostty,
+                "{} Ghostty {layout:?}",
+                case.name
+            );
+            assert_eq!(
+                candidate_mt, candidate_ghostty,
+                "{} cross-engine {layout:?}",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "pinned Ghostty reference cannot run the 4,097-scalar owner; mt-core coverage is active"]
+fn s064_pinned_ghostty_long_extend_owner_diagnostic() {
+    let case = s064_cases()
+        .into_iter()
+        .find(|case| case.name == "adversarial-extend-4097-scalars")
+        .unwrap();
+    let _ = s064_run_ghostty(&case, S062Layout::Whole);
+}
