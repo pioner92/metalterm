@@ -496,6 +496,11 @@ impl Renderer {
         match Session::spawn_in(self.win_size(), self.theme, cwd.as_deref()) {
             Ok(session) => {
                 self.cursor_source_ready = false;
+                // Reusing a renderer after a failed or explicitly closed session must not
+                // compare the new PTY's revision counter with the old PTY's counter. Both
+                // counters start at zero and can otherwise collide on the first report.
+                self.dock_revision = 0;
+                self.native_suggestion = "";
                 // `MT_INPUT` types a command at startup. Bring-up only: it is how the
                 // input → shell → grid → pixels loop gets verified without driving the
                 // GUI. `\n` in the value becomes a newline.
@@ -574,10 +579,11 @@ impl Renderer {
     /// up to 200 ms of it would land on the main thread inside the very gesture that asked
     /// for the window to go away.
     ///
-    /// Nothing else here is reset, and nothing else needs to be. A close is not a restart:
-    /// the caller (`teardown_window_runtime`) has already invalidated the display link and
-    /// stopped the model pump, so no frame follows, and every reader of `session` is
-    /// already `Option`-shaped rather than assuming one is there. The git watcher goes only
+    /// A close is not normally a restart: the caller (`teardown_window_runtime`) has
+    /// already invalidated the display link and stopped the model pump, so no frame
+    /// follows, and every reader of `session` is `Option`-shaped. The two native-completion
+    /// fields are still reset because they describe this PTY's revision namespace and must
+    /// never survive into a later session if the renderer is reused. The git watcher goes
     /// because it is the session's, not the window's — it polls the shell's `cwd`.
     ///
     /// Idempotent, and it has to be: a pane can be closed and its window closed after it.
@@ -591,6 +597,8 @@ impl Renderer {
         self.inline_agent_raw_streak = 0;
         self.inline_agent_confirmed = false;
         self.session_started = None;
+        self.dock_revision = 0;
+        self.native_suggestion = "";
         // Dropping the watcher drops the `Sender` its thread is parked on, which is the
         // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
         self.git_watcher = None;
@@ -610,6 +618,16 @@ impl Renderer {
     pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) -> bool {
         if bytes.is_empty() {
             return true;
+        }
+        // The edit-line report trails the keystroke that changes it. Do not leave a
+        // candidate computed for the previous revision accept-able in that gap: a fast
+        // `a`, Right sequence against `git st` must not append `atus` to `git sta`.
+        // Shell-owned suggestions are safe because their own ZLE widget validates the
+        // live BUFFER; this cache is terminal-owned and must invalidate eagerly.
+        let native_before_input = self.native_suggestion;
+        if !native_before_input.is_empty() {
+            self.native_suggestion = "";
+            self.chrome_dirty = true;
         }
         // The prediction half of the agent handoff: a learned name gets the dock's rows
         // before the shell can even start it, so the child is born at its final
@@ -646,6 +664,7 @@ impl Renderer {
         }
         let accepted = self.session.as_ref().is_some_and(|s| s.write(bytes));
         if !accepted {
+            self.native_suggestion = native_before_input;
             if predicted {
                 self.inline_agent_dock = InlineAgentDock::Held;
                 self.inline_agent_executable = None;
@@ -672,6 +691,43 @@ impl Renderer {
         self.cursor.note_keystroke(now);
         self.pacer.note_activity(now);
         true
+    }
+
+    /// Inserts the native inline suffix through the PTY, so ZLE remains the single source
+    /// of truth for the editable buffer. Returns false when Right must retain its ordinary
+    /// cursor-movement meaning (including for shell-owned autosuggestions).
+    pub fn accept_native_suggestion(&mut self, now: f64) -> bool {
+        if self.dock_selection.is_some() {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        if !dock_owns_input(session, session.semantic_phase()) {
+            return false;
+        }
+        let Some(line) = session.edit_line() else {
+            return false;
+        };
+        if !line.suggestion().is_empty() {
+            return false;
+        }
+        let Some(suffix) = mt_core::inline_suffix(line.text(), line.cursor()) else {
+            return false;
+        };
+        if suffix != self.native_suggestion {
+            return false;
+        }
+
+        // Hide it immediately. This prevents key repeat from inserting the suffix twice
+        // before the shell's next buffer report arrives.
+        self.native_suggestion = "";
+        self.chrome_dirty = true;
+        let accepted = self.send_input(suffix.as_bytes(), now, false);
+        if !accepted {
+            self.native_suggestion = suffix;
+        }
+        accepted
     }
 
     /// Reports a pointer event to the child, if it asked to see them.

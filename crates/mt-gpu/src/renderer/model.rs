@@ -186,6 +186,11 @@ impl Renderer {
             let dock_revision = session.edit_line_revision();
             if dock_revision != self.dock_revision {
                 self.dock_revision = dock_revision;
+                self.native_suggestion = session
+                    .edit_line()
+                    .filter(|line| line.suggestion().is_empty())
+                    .and_then(|line| mt_core::inline_suffix(line.text(), line.cursor()))
+                    .unwrap_or("");
                 self.chrome_dirty = true;
                 // §4's curves are shader-side, so they need frames to be drawn on, and
                 // nothing else asks for them: a keystroke changes no semantic phase and

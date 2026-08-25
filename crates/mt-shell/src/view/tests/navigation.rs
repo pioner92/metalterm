@@ -129,6 +129,38 @@ fn shift_arrows_arm_dock_selection() {
 }
 
 #[test]
+fn only_plain_right_can_accept_a_native_suggestion() {
+    assert!(native_suggestion_accept_chord(
+        vk::RIGHT,
+        Modifiers::default()
+    ));
+    assert!(!native_suggestion_accept_chord(
+        vk::LEFT,
+        Modifiers::default()
+    ));
+    for mods in [
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        Modifiers {
+            option: true,
+            ..Default::default()
+        },
+        Modifiers {
+            command: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(!native_suggestion_accept_chord(vk::RIGHT, mods));
+    }
+}
+
+#[test]
 fn dock_selection_sends_the_same_motion_as_the_unshifted_chord() {
     for shifted in [
         Modifiers {

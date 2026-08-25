@@ -632,6 +632,13 @@ fn dock_command(session: &Session) -> (&str, usize, &str) {
     }
 }
 
+/// Shell suggestions have first refusal: accepting those may invoke a user-configured
+/// ZLE widget rather than merely inserting text. The native provider only fills the gap
+/// when the shell has no ghost text of its own.
+fn dock_suggestion<'a>(shell: &'a str, native: &'a str) -> &'a str {
+    if shell.is_empty() { native } else { shell }
+}
+
 /// Rows the sparse feed must keep above the dock.
 ///
 /// The terminal cursor is not a content boundary: ZLE draws completion candidates below
@@ -1603,6 +1610,10 @@ pub struct Renderer {
     /// The `Term::edit_line_revision` the dock last drew, so a keystroke repaints it for
     /// a reason rather than as a side effect of bytes having arrived.
     dock_revision: u64,
+    /// Allocation-free native fallback computed when `dock_revision` changes and cleared
+    /// eagerly on input. The text lives in a static command spec; an empty slice means no
+    /// candidate.
+    native_suggestion: &'static str,
     /// The dock's geometry as it was last drawn — where its text, caret and row sit.
     /// `None` whenever the dock is not the input surface, which is what stops the shared
     /// caret from travelling to a position that belongs to a prompt no longer on screen.

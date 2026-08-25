@@ -3,6 +3,100 @@
 use super::*;
 
 #[test]
+fn shell_ghost_text_has_priority_over_the_native_fallback() {
+    assert_eq!(dock_suggestion("atus --short", "atus"), "atus --short");
+    assert_eq!(dock_suggestion("", "atus"), "atus");
+    assert_eq!(dock_suggestion("", ""), "");
+}
+
+#[test]
+fn native_acceptance_is_revision_safe_and_defers_to_zle() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(
+        b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07\x1b]7784;buf;6;git st\x07",
+        0,
+    );
+    renderer.session = Some(session);
+
+    renderer.poll_session(0.0);
+    assert_eq!(
+        renderer.native_suggestion, "atus",
+        "the OSC edit-line revision did not populate the native cache"
+    );
+
+    renderer.native_suggestion = "ash";
+    assert!(
+        !renderer.accept_native_suggestion(0.0),
+        "a candidate for an older buffer revision was accepted"
+    );
+    assert_eq!(renderer.native_suggestion, "ash");
+
+    renderer.native_suggestion = "atus";
+    assert!(renderer.send_input(b"a", 0.0, false));
+    assert_eq!(
+        renderer.native_suggestion, "",
+        "input left a candidate for the preceding ZLE revision accept-able"
+    );
+
+    renderer.native_suggestion = "atus";
+    assert!(renderer.accept_native_suggestion(0.0));
+    assert_eq!(
+        renderer.native_suggestion, "",
+        "key repeat could accept the same suffix before ZLE reported it"
+    );
+
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\x1b]7784;buf;6;git st;atus --short\x07", 0);
+    renderer.poll_session(0.001);
+    assert_eq!(
+        renderer.native_suggestion, "",
+        "shell ghost text did not evict the native cache"
+    );
+    renderer.native_suggestion = "atus";
+    assert!(
+        !renderer.accept_native_suggestion(0.0),
+        "terminal-owned completion overrode the shell's live ZLE suggestion"
+    );
+
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\x1b]7784;buf;15;git worktree li\x07", 0);
+    renderer.poll_session(0.002);
+    assert_eq!(
+        renderer.native_suggestion, "st",
+        "the nested OSC edit line did not populate the native cache"
+    );
+    assert!(
+        renderer.accept_native_suggestion(0.0),
+        "a valid nested suffix did not reach ZLE"
+    );
+
+    renderer.dock_revision = 42;
+    renderer.close_session();
+    assert_eq!(renderer.dock_revision, 0);
+    assert_eq!(renderer.native_suggestion, "");
+    assert!(!renderer.accept_native_suggestion(0.0));
+}
+
+#[test]
 fn the_submitted_executable_is_the_command_word_alone() {
     for (command, executable) in [
         ("codex", Some("codex")),

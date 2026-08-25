@@ -887,6 +887,12 @@ pub(super) fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDir
     }
 }
 
+/// The one physical gesture that accepts terminal-owned ghost text. Everything modified
+/// remains a ZLE/AppKit editing chord and must continue through the ordinary encoder.
+pub(super) fn native_suggestion_accept_chord(key_code: u16, mods: Modifiers) -> bool {
+    key_code == keys::vk::RIGHT && mods == Modifiers::default()
+}
+
 /// Shift-arrow gestures owned by the custom command input.
 ///
 /// Control remains a terminal modifier, and Command+Option is reserved for pane
