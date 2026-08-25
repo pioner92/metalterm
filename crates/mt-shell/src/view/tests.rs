@@ -128,12 +128,12 @@ use super::{
     content_layout_top_inset, display_frame_delta, divider_move, dock_selection_arrow,
     dock_selection_terminal_modifiers, effective_option_mode, equalize_moves, exit_disposition,
     focus_direction, font_size_chord, goto_tab, guard, is_maximize_chord, is_us_input_source_id,
-    legacy_us_dead_key, link_hover_armed, maximize_moves, neighbour_pane, new_pane_slot,
-    option_side_policy, pane_in_direction, pane_owns_caret, pane_owns_header,
-    pane_owns_header_controls, pane_removal, pane_to_focus_after_close, panic_message,
-    release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
-    selection_origin_at, settle_dividers, split_chord, split_placement, tab_step,
-    terminal_modifiers, text_input_owns_key, titlebar_contains_y, wants_mouse_moved,
+    legacy_us_dead_key, link_hover_armed, maximize_moves, native_suggestion_accept_chord,
+    neighbour_pane, new_pane_slot, option_side_policy, pane_in_direction, pane_owns_caret,
+    pane_owns_header, pane_owns_header_controls, pane_removal, pane_to_focus_after_close,
+    panic_message, release_report_cell, scroll_history_key, scroll_page_lines,
+    selection_drag_started, selection_origin_at, settle_dividers, split_chord, split_placement,
+    tab_step, terminal_modifiers, text_input_owns_key, titlebar_contains_y, wants_mouse_moved,
     window_is_opaque,
 };
 use super::{BellAction, bell_action};
