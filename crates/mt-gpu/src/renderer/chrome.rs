@@ -117,15 +117,15 @@ mod settings_button_tests {
             SETTINGS_BUTTON_INK_ALPHA,
         );
         assert!(
-            (settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.085) - 0.53).abs()
+            (settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.125) - 0.53).abs()
                 < 1e-6
         );
         assert_eq!(
-            settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.17),
+            settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.25),
             SETTINGS_BUTTON_HOVER_INK_ALPHA,
         );
         assert_eq!(
-            settings_button_alpha(SETTINGS_BUTTON_HOVER_INK_ALPHA, false, Some(1.0), 1.17),
+            settings_button_alpha(SETTINGS_BUTTON_HOVER_INK_ALPHA, false, Some(1.0), 1.25),
             SETTINGS_BUTTON_INK_ALPHA,
         );
     }
