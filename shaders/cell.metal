@@ -852,10 +852,15 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     // behind would detach from its own word for the length of the animation.
     float rowY = mix(ri.prevY, ri.y, U.reflowP);
     // The overline sits a rule's thickness below the row top, which is where the ascent
-    // ends — not on the row boundary, where it would touch the line above.
+    // ends — not on the row boundary, where it would touch the line above. A font's
+    // authored underline position names the first stroke, but double and curly styles
+    // need a three-stroke band. Clamp that complete band into the row: with a dense
+    // authored line box, growing downward would otherwise paint the following row (and
+    // be clipped outright on the feed's last row).
+    const float underlineY = clamp(U.underlineY, 0.0, max(U.cellH - height, 0.0));
     float y0 = which == 1u ? rowY + U.strikeY
              : which == 2u ? rowY + U.ruleThickness
-                           : rowY + U.underlineY;
+                           : rowY + underlineY;
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 p = float2(x0, y0) + corner * float2(U.cellW, height);

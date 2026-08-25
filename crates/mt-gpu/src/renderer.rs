@@ -1227,7 +1227,7 @@ pub struct Renderer {
     /// in the process.
     ctx: Rc<GpuContext>,
     /// This terminal's atlas and texture. Shared with any terminal at the same family,
-    /// font size and backing scale, which is why it is behind a `RefCell`.
+    /// font size, line height and backing scale, which is why it is behind a `RefCell`.
     atlas_handle: AtlasHandle,
     /// `font.family` as the user typed it, `""` for "no preference".
     ///
@@ -1236,6 +1236,9 @@ pub struct Renderer {
     /// What the request resolved to is `self.atlas().font().family()`, and on an
     /// uninstalled name the two deliberately disagree.
     font_family: String,
+    /// Multiplier over the primary face's authored line box. `1.0` is Ghostty density;
+    /// the shipped Warp-like preference is read from `typography.line_height`.
+    line_height: f64,
     pub pacer: Pacer,
     /// DECSET `?2026`: withholds this pane's frames while the child assembles a screen.
     /// Per-pane, like the pacer and the session it reads — a block in one split must not

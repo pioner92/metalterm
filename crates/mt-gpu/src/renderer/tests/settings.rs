@@ -775,7 +775,7 @@ fn the_close_on_exit_row_reaches_the_value_a_dead_child_is_judged_by() {
     }
 }
 
-/// `Apply::Regrid` is measured here rather than asserted in `mt-core`: both rows
+/// `Apply::Regrid` is measured here rather than asserted in `mt-core`: these rows
 /// re-lay the grid and hand the child a new window, and no `Live` row does.
 ///
 /// This is `R9e-01`'s witness. The row was filed because `Field::apply()` had no
@@ -785,7 +785,7 @@ fn the_close_on_exit_row_reaches_the_value_a_dead_child_is_judged_by() {
 /// only through `resize_session`, on the same call whose `notify_child` reaches
 /// `Pty::resize` and `TIOCSWINSZ`.
 #[test]
-fn both_regrid_rows_move_the_grid_and_no_live_row_does() {
+fn regrid_rows_move_the_grid_and_no_live_row_does() {
     crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
@@ -815,6 +815,7 @@ fn both_regrid_rows_move_the_grid_and_no_live_row_does() {
 
     for (field, value) in [
         (mt_core::Field::FontSize, mt_core::Value::Float(20.0)),
+        (mt_core::Field::LineHeight, mt_core::Value::Float(1.0)),
         (mt_core::Field::UiZoom, mt_core::Value::Float(1.3)),
     ] {
         let before = grid(&renderer);
@@ -832,34 +833,122 @@ fn both_regrid_rows_move_the_grid_and_no_live_row_does() {
         assert_eq!(field.apply(), mt_core::settings::Apply::Regrid);
     }
 
-    // A second `Live` control, and it is the whole reason `FontFamily` is not `Regrid`
-    // (`R9b-05`): it takes the same `regrid_font` path `FontSize` does, but the cell is
-    // `size × CELL_WIDTH_RATIO` by `round(size × LINE_HEIGHT_RATIO)`, both functions of
-    // the size alone — so no family moves a column or a row, and a row tagged "resizes
-    // the grid" would be claiming something the user can check.
-    //
-    // **After the loop, not before it.** The layout above is recomputed for the first
-    // time since `session` was attached, so the first regrid also absorbs the dock band
-    // `chrome_wanted` only now asks for: measured here as 11 rows → 9, which is the
-    // session's chrome and not the font's.
+    // The selected primary face defines the vertical grid metric. A family change must
+    // therefore notify the child through the same regrid path as a size change.
     let before = grid(&renderer);
+    let current_height = renderer.atlas().font().cell_height();
+    let target = mt_atlas::font::installed_monospace_families()
+        .into_iter()
+        .find(|family| {
+            mt_atlas::FontSet::with_family(
+                family,
+                renderer.atlas().font().size(),
+                renderer.atlas().font().scale(),
+            )
+            .is_ok_and(|set| (set.primary().cell_height() - current_height).abs() > f64::EPSILON)
+        });
+    let Some(target) = target else {
+        eprintln!("no second monospace family with different row metrics; skipping family regrid");
+        return;
+    };
     renderer.apply_setting(
         mt_core::Field::FontFamily,
-        &mt_core::Value::Text(String::from("Helvetica")),
+        &mt_core::Value::Text(target.clone()),
     );
-    if renderer.atlas().font().family() == "Helvetica" {
-        assert_eq!(
-            grid(&renderer),
-            before,
-            "a family change moved the grid, so `FontFamily` is a Regrid after all"
-        );
-        assert_eq!(
-            mt_core::Field::FontFamily.apply(),
-            mt_core::settings::Apply::Live
-        );
-    } else {
-        eprintln!("Helvetica unavailable; the family control did not run");
-    }
+    let after = grid(&renderer);
+    assert_eq!(
+        after.2,
+        Some((after.0, after.1)),
+        "FontFamily re-laid the grid and left the child on the old window"
+    );
+    assert_eq!(
+        mt_core::Field::FontFamily.apply(),
+        mt_core::settings::Apply::Regrid
+    );
+    assert_ne!(
+        after, before,
+        "{target} has different row metrics but did not change the grid"
+    );
+    assert_eq!(
+        renderer.atlas().font().line_height(),
+        1.0,
+        "changing the font family discarded the selected line height"
+    );
+}
+
+#[test]
+fn a_pixel_identical_line_height_step_reuses_the_current_atlas() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 1.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.set_font_size(10.0);
+
+    let pair = {
+        let atlas = renderer.atlas();
+        let font = atlas.font();
+        let stops: Vec<f64> = (0..=8).map(|i| 1.0 + f64::from(i) * 0.05).collect();
+        stops.windows(2).find_map(|pair| {
+            (font.cell_height_for_line_height(pair[0]) == font.cell_height_for_line_height(pair[1]))
+                .then_some((pair[0], pair[1]))
+        })
+    };
+    let Some((first, second)) = pair else {
+        eprintln!("this face has no pixel-identical adjacent stops at 10pt @1x; skipping");
+        return;
+    };
+
+    renderer.set_line_height(first);
+    let atlas_before = std::rc::Rc::clone(&renderer.atlas_handle.atlas);
+    let count_before = ctx.atlas_count();
+    renderer.set_line_height(second);
+
+    assert!(std::rc::Rc::ptr_eq(
+        &atlas_before,
+        &renderer.atlas_handle.atlas
+    ));
+    assert_eq!(ctx.atlas_count(), count_before);
+    assert_eq!(renderer.line_height, second);
+}
+
+#[test]
+fn the_last_renderer_to_regrid_releases_the_obsolete_atlas() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut first) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    let Ok(mut second) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no second renderer; skipping");
+        return;
+    };
+    assert_eq!(ctx.atlas_count(), 1, "the initial renderers did not share");
+
+    first.set_line_height(1.0);
+    assert_eq!(
+        ctx.atlas_count(),
+        2,
+        "the atlas still used by the second renderer was released"
+    );
+    second.set_line_height(1.0);
+    assert_eq!(
+        ctx.atlas_count(),
+        1,
+        "the obsolete 1.2× atlas remained resident after the last renderer left it"
+    );
+    assert!(std::rc::Rc::ptr_eq(
+        &first.atlas_handle.atlas,
+        &second.atlas_handle.atlas
+    ));
 }
 
 #[test]
@@ -964,17 +1053,25 @@ fn a_real_drag_leaves_the_settle_nothing_to_travel() {
         "the setup left no history above the bounded window"
     );
     session.resize_model(size, false, mt_core::ViewAnchor::LiveBottom);
-    let settle = session.take_settle().expect("the unbounded pass recorded no settle");
+    let settle = session
+        .take_settle()
+        .expect("the unbounded pass recorded no settle");
     let cols = usize::from(size.cols);
     assert!(
-        settle.prev_row.iter().any(|&from| from != mt_core::screen::NO_PREV),
+        settle
+            .prev_row
+            .iter()
+            .any(|&from| from != mt_core::screen::NO_PREV),
         "the table names no live source at all, so identity below would be vacuous"
     );
-    let identity = settle.prev_row.iter().enumerate().all(|(row, &from)| {
-        from == mt_core::screen::NO_PREV || usize::from(from) == row
-    }) && settle.prev_col.iter().enumerate().all(|(index, &from)| {
-        from == mt_core::screen::NO_PREV || usize::from(from) == index % cols
-    });
+    let identity = settle
+        .prev_row
+        .iter()
+        .enumerate()
+        .all(|(row, &from)| from == mt_core::screen::NO_PREV || usize::from(from) == row)
+        && settle.prev_col.iter().enumerate().all(|(index, &from)| {
+            from == mt_core::screen::NO_PREV || usize::from(from) == index % cols
+        });
     assert!(
         identity,
         "the release still had distance to animate — the drag no longer keeps up"

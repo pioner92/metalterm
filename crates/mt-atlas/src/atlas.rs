@@ -581,7 +581,10 @@ impl Atlas {
         let font = self.face_sets[0].font(resolved.font);
         let index = if colour {
             match self.rasterizer.rasterize_colour_shaped(font, text) {
-                Some(glyph) if !glyph.is_blank() => self.pack_colour(glyph),
+                Some(glyph) if !glyph.is_blank() => {
+                    let glyph = self.centre_colour_in_cell(0, glyph);
+                    self.pack_colour(glyph)
+                }
                 _ => BLANK_INDEX,
             }
         } else {
@@ -610,6 +613,7 @@ impl Atlas {
             if colour.is_blank() {
                 return BLANK_INDEX;
             }
+            let colour = self.centre_colour_in_cell(0, colour);
             return self.pack_colour(colour);
         }
         let Some(raster) = self.rasterizer.rasterize_cluster(&fonts, bucket) else {
@@ -679,11 +683,28 @@ impl Atlas {
             .rasterizer
             .rasterize_colour(self.face_sets[usize::from(set)].font(font), glyph)
         {
-            Some(colour) if !colour.is_blank() => self.pack_colour(colour),
+            Some(colour) if !colour.is_blank() => {
+                let colour = self.centre_colour_in_cell(set, colour);
+                self.pack_colour(colour)
+            }
             _ => BLANK_INDEX,
         };
         self.map.insert(key, index);
         index
+    }
+
+    /// Centres a colour fallback in the primary face's row. Its CTFont was already
+    /// fitted to this height by `FontSet::emoji_face`; this final placement is separate
+    /// because text fallbacks align baselines while emoji align visual centres.
+    fn centre_colour_in_cell(
+        &self,
+        set: u8,
+        mut glyph: crate::raster::ColourGlyph,
+    ) -> crate::raster::ColourGlyph {
+        let primary = self.face_sets[usize::from(set)].primary();
+        let scale = primary.scale();
+        glyph.centre_in_cell(primary.cell_height() * scale, primary.baseline() * scale);
+        glyph
     }
 
     /// Finds a home in the **colour** page for a premultiplied-RGBA picture, opening the
@@ -910,9 +931,9 @@ mod tests;
 /// * a name **nothing on this machine has** — `Font::with_family` rejects CoreText's silent
 ///   substitution, so without the chain behind it there is no face at all, which is the
 ///   blank grid literally;
-/// * a name that **is installed and is not monospaced** — `with_family` succeeds, the
-///   chain never runs, and what saves the grid instead is that the cell comes from
-///   `size × CELL_WIDTH_RATIO` and not from the face.
+/// * a name that **is installed and is not monospaced** — the unrestricted font loader
+///   can open it for fallback work, but the grid-face gate rejects it and continues down
+///   the design chain, so neither column nor row geometry comes from a proportional face.
 ///
 /// `font.rs`'s two tests establish the *faces*. These establish the **pictures**, which is
 /// the level at which a grid is actually blank or not: an entry that packs no ink draws
@@ -953,6 +974,12 @@ mod capacity_question;
 #[cfg(test)]
 #[path = "atlas/tests/colour_glyphs.rs"]
 mod colour_glyphs;
+
+/// Dense font-metric rows must not crop the coverage raster. This matrix checks the
+/// actual transparent guard pixels for ascenders, descenders, CJK and combining marks.
+#[cfg(test)]
+#[path = "atlas/tests/vertical_bounds.rs"]
+mod vertical_bounds;
 
 /// The bytes `R9k-01` owes, counted rather than estimated — `capacity_question`'s method
 /// applied to the colour store.

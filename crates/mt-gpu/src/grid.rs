@@ -494,10 +494,10 @@ pub fn card_band_points(cell_h_points: f64) -> f64 {
     cell_h_points + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS
 }
 
-/// The grid cell height the handoff's chrome numbers were authored at.
+/// The chrome scale reference from the handoff, in points.
 ///
-/// By design the default T is 11.5 pt and the row is
-/// `round(T · 1.74)` — 20 pt at that default.
+/// The terminal grid itself follows the selected face's metrics. This remains the design
+/// reference for chrome proportions, rather than a second line-height rule.
 pub const DESIGN_CELL_H_POINTS: f64 = 20.0;
 
 /// How far the grid's type has been scaled from the size the chrome was drawn at.

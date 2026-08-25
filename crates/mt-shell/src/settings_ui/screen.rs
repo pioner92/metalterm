@@ -183,8 +183,9 @@ pub static TABS: &[Tab] = &[
                 "text is measured in points, chrome in multiples of it",
                 &[
                     Row::Wired(Field::FontSize),
-                    // After the size, by the design's own rule — the size is
-                    // nudged, the family is chosen once. `R9b-05` shipped free text on
+                    Row::Wired(Field::LineHeight),
+                    // After the numeric grid controls — they are nudged, while the
+                    // family is chosen once. `R9b-05` shipped free text on
                     // purpose — a picker needed a list control the Kit did not have —
                     // and a name this machine does not have fell back to the design
                     // chain silently rather than being refused. `R9g-02` decided

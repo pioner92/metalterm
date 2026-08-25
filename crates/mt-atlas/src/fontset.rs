@@ -145,6 +145,18 @@ impl FontSet {
         Self::from_regular(Font::new(size, scale)?, size, scale)
     }
 
+    pub fn new_with_line_height(
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
+        Self::from_regular(
+            Font::new_with_line_height(size, scale, line_height)?,
+            size,
+            scale,
+        )
+    }
+
     /// A set whose regular face is a specific CoreText weight — 0.3 is semibold, the
     /// "weight 600" the design asks for on pill labels and keycaps.
     ///
@@ -163,7 +175,20 @@ impl FontSet {
     /// `font.family` will need. Errors like [`Font::with_family`] when the family is not
     /// installed; it never silently substitutes.
     pub fn with_family(name: &str, size: f64, scale: f64) -> Result<Self, FontError> {
-        Self::from_regular(Font::with_family(name, size, scale)?, size, scale)
+        Self::from_regular(Font::with_grid_family(name, size, scale)?, size, scale)
+    }
+
+    pub fn with_family_and_line_height(
+        name: &str,
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
+        Self::from_regular(
+            Font::with_grid_family_and_line_height(name, size, scale, line_height)?,
+            size,
+            scale,
+        )
     }
 
     /// A set built from a user's `font.family` if that family opens, and from the design
@@ -178,14 +203,32 @@ impl FontSet {
         Self::from_regular(Font::preferred(preferred, size, scale)?, size, scale)
     }
 
+    pub fn preferred_with_line_height(
+        preferred: Option<&str>,
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
+        Self::from_regular(
+            Font::preferred_with_line_height(preferred, size, scale, line_height)?,
+            size,
+            scale,
+        )
+    }
+
     fn from_regular(regular: Font, size: f64, scale: f64) -> Result<Self, FontError> {
-        let faces: Vec<Font> = Style::ALL
-            .iter()
-            .map(|style| styled_face(&regular, *style, size, scale))
+        let variants: Vec<Font> = [Style::Bold, Style::Italic, Style::BoldItalic]
+            .into_iter()
+            .map(|style| styled_face(&regular, style, size, scale))
             .collect();
 
         let cascade = cascade_list_for_languages(regular.ct(), &CFArray::from_CFTypes(&[]));
         let cascade_open = vec![None; cascade.len() as usize];
+        let mut faces = Vec::with_capacity(STYLES);
+        // Keep the original regular wrapper: it alone may carry a user-selected line
+        // height. Re-wrapping its CTFont as a variant would silently reset that to 1.0.
+        faces.push(regular);
+        faces.extend(variants);
 
         let mut set = Self {
             faces,
@@ -341,11 +384,46 @@ impl FontSet {
             .fallback
             .iter()
             .position(|font| font.family() == EMOJI_FAMILY);
+        let grid_height = self.primary().cell_height();
         let found = match existing {
-            Some(slot) => Some((STYLES + slot) as FontId),
+            Some(slot) => {
+                // A text-style cascade walk can have opened Apple Color Emoji before a
+                // later VS16 asks for emoji presentation. Retrofit that cached slot too;
+                // otherwise lookup order decides whether the very same emoji is fitted.
+                let authored = self.fallback[slot].ascent()
+                    + self.fallback[slot].descent()
+                    + self.fallback[slot].leading();
+                if authored > grid_height
+                    && authored > 0.0
+                    && let Ok(font) = Font::with_family(
+                        EMOJI_FAMILY,
+                        self.size * grid_height / authored,
+                        self.scale,
+                    )
+                    && font.is_colour()
+                {
+                    self.fallback[slot] = font;
+                }
+                Some((STYLES + slot) as FontId)
+            }
             None => Font::with_family(EMOJI_FAMILY, self.size, self.scale)
                 .ok()
                 .filter(Font::is_colour)
+                .and_then(|font| {
+                    // Ghostty constrains colour glyphs to the primary grid cell instead
+                    // of letting Apple Color Emoji's own em square dictate their size.
+                    // Open the fallback at a smaller point size only when its authored
+                    // line box is taller; keeping the CTFont at the fitted size lets
+                    // CoreText choose and rasterize the right bitmap strike directly.
+                    let authored = font.ascent() + font.descent() + font.leading();
+                    if authored <= grid_height || authored <= 0.0 {
+                        return Some(font);
+                    }
+                    let fitted_size = self.size * grid_height / authored;
+                    Font::with_family(EMOJI_FAMILY, fitted_size, self.scale)
+                        .ok()
+                        .filter(Font::is_colour)
+                })
                 .map(|font| {
                     self.fallback.push(font);
                     (STYLES + self.fallback.len() - 1) as FontId
@@ -386,9 +464,7 @@ fn ascii_offset(c: char) -> Option<usize> {
 
 /// The family's face for `style`, or the regular face when the family has no such cut.
 fn styled_face(regular: &Font, style: Style, size: f64, scale: f64) -> Font {
-    if style == Style::Regular {
-        return Font::from_variant(regular.ct().clone(), size, scale);
-    }
+    debug_assert!(style != Style::Regular);
     let traits = style.traits();
     let mask = kCTFontBoldTrait | kCTFontItalicTrait;
     match regular.ct().clone_with_symbolic_traits(traits, mask) {
@@ -543,6 +619,32 @@ mod tests {
             usize::from(rocket.font) >= STYLES,
             "emoji came from the monospace family, which does not have it"
         );
+    }
+
+    #[test]
+    fn an_emoji_face_already_opened_by_the_cascade_is_still_fitted_to_the_grid() {
+        let mut s = set();
+        let Ok(raw) = Font::with_family(EMOJI_FAMILY, s.size, s.scale) else {
+            eprintln!("no Apple Color Emoji font; skipping");
+            return;
+        };
+        let raw_height = raw.ascent() + raw.descent() + raw.leading();
+        let grid_height = s.primary().cell_height();
+        if raw_height <= grid_height {
+            eprintln!("emoji face already fits this grid; skipping retrofit case");
+            return;
+        }
+        s.fallback.push(raw);
+        let slot = s.fallback.len() - 1;
+
+        let id = s.emoji_face().expect("cached emoji face disappeared");
+        assert_eq!(usize::from(id), STYLES + slot);
+        let fitted = s.font(id);
+        assert!(
+            fitted.ascent() + fitted.descent() + fitted.leading() <= grid_height + 0.01,
+            "cached emoji face remained taller than the primary grid"
+        );
+        assert!(fitted.size() < s.size, "cached emoji face was not resized");
     }
 
     #[test]

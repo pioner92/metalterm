@@ -198,11 +198,17 @@ impl Renderer {
         // a lookup that usually finds an existing one rather than a rebuild.
         let font_size = self.atlas().font().size();
         if (self.atlas().font().scale() - scale).abs() > f64::EPSILON {
-            match self.ctx.atlas(&self.font_family.clone(), font_size, scale) {
+            match self.ctx.atlas_with_line_height(
+                &self.font_family.clone(),
+                font_size,
+                scale,
+                self.line_height,
+            ) {
                 Ok(handle) => {
                     self.text.set_atlas_texture(handle.texture.clone());
                     self.text.set_colour_texture(handle.colour());
                     self.atlas_handle = handle;
+                    self.ctx.prune_unused_atlases();
                     self.text.reset_glyph_tables();
                     self.needs_warm = true;
                     self.decay.clear();

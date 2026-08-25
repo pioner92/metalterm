@@ -33,6 +33,10 @@ pub const SUBPIXEL_BUCKETS: u8 = 3;
 /// One texel of padding on every side, so linear sampling at the quad edge never
 /// bleeds in a neighbouring glyph.
 const PAD: i32 = 1;
+/// CoreText's typographic bounds can stop one antialiased pixel short above CJK ink
+/// (observed with Menlo's CJK fallback at 12 pt, 1x). Keep one extra row only at the
+/// top; widening every edge would spend atlas capacity without fixing another boundary.
+const EXTRA_TOP_PAD: i32 = 1;
 
 /// A rasterized glyph: coverage bytes plus where the quad sits relative to the pen.
 pub struct RasterGlyph {
@@ -45,6 +49,27 @@ pub struct RasterGlyph {
     /// Quad top edge, device pixels **below** the baseline. Negative for anything with
     /// ink above the baseline, which is nearly everything.
     pub top: i32,
+}
+
+impl RasterGlyph {
+    /// Drops the speculative second top guard when CoreText left both guard rows empty.
+    /// Most Latin glyphs take this path, so the CJK clipping repair does not consume
+    /// atlas height for every picture.
+    fn trim_spare_top_guard(mut self) -> Self {
+        let stride = self.width as usize;
+        if self.height > 2
+            && self.coverage[..stride].iter().all(|&alpha| alpha == 0)
+            && self.coverage[stride..stride * 2]
+                .iter()
+                .all(|&alpha| alpha == 0)
+        {
+            self.coverage.copy_within(stride.., 0);
+            self.coverage.truncate(self.coverage.len() - stride);
+            self.height -= 1;
+            self.top += 1;
+        }
+        self
+    }
 }
 
 impl RasterGlyph {
@@ -77,6 +102,32 @@ impl ColourGlyph {
     /// Blank means every pixel fully transparent — the alpha channel, not the colour.
     pub fn is_blank(&self) -> bool {
         self.pixels.chunks_exact(4).all(|px| px[3] == 0)
+    }
+
+    /// Centres the padded colour quad in a primary terminal cell.
+    ///
+    /// Text fallbacks share the primary baseline. Emoji are pictures rather than
+    /// baseline-bearing text, and Ghostty centres them vertically after constraining
+    /// their size. Keeping the transparent raster padding in the calculation places
+    /// the actual ink one pixel inside each edge when the picture fills the row.
+    pub(crate) fn centre_in_cell(&mut self, cell_height: f64, baseline: f64) {
+        let top_in_cell = ((cell_height - f64::from(self.height)) / 2.0).round();
+        self.top = (top_in_cell - baseline).round() as i32;
+    }
+
+    fn trim_spare_top_guard(mut self) -> Self {
+        let stride = self.width as usize * 4;
+        let row_clear = |row: &[u8]| row.chunks_exact(4).all(|pixel| pixel[3] == 0);
+        if self.height > 2
+            && row_clear(&self.pixels[..stride])
+            && row_clear(&self.pixels[stride..stride * 2])
+        {
+            self.pixels.copy_within(stride.., 0);
+            self.pixels.truncate(self.pixels.len() - stride);
+            self.height -= 1;
+            self.top += 1;
+        }
+        self
     }
 }
 
@@ -188,14 +239,17 @@ impl Rasterizer {
         let stride = width as usize;
         let coverage = ctx.data()[..stride * height as usize].to_vec();
 
-        Some(RasterGlyph {
-            coverage,
-            width,
-            height,
-            left,
-            // `top` is measured up from the baseline; the grid's y runs down.
-            top: -top,
-        })
+        Some(
+            RasterGlyph {
+                coverage,
+                width,
+                height,
+                left,
+                // `top` is measured up from the baseline; the grid's y runs down.
+                top: -top,
+            }
+            .trim_spare_top_guard(),
+        )
     }
 
     /// The union of every part's box, padded, in device pixels.
@@ -226,7 +280,7 @@ impl Rasterizer {
         let left = (min_x * scale).floor() as i32 - PAD;
         let right = (max_x * scale).ceil() as i32 + PAD + 1;
         let bottom = (min_y * scale).floor() as i32 - PAD;
-        let top = (max_y * scale).ceil() as i32 + PAD;
+        let top = (max_y * scale).ceil() as i32 + PAD + EXTRA_TOP_PAD;
 
         let width = (right - left) as u32;
         let height = (top - bottom) as u32;
@@ -292,13 +346,16 @@ impl Rasterizer {
 
         let stride = width as usize;
         let coverage = ctx.data()[..stride * height as usize].to_vec();
-        Some(RasterGlyph {
-            coverage,
-            width,
-            height,
-            left,
-            top: -top,
-        })
+        Some(
+            RasterGlyph {
+                coverage,
+                width,
+                height,
+                left,
+                top: -top,
+            }
+            .trim_spare_top_guard(),
+        )
     }
 
     /// Rasterizes a grapheme cluster as **one shaped glyph**, into premultiplied RGBA.
@@ -349,13 +406,16 @@ impl Rasterizer {
             "CoreGraphics padded the shaped colour bitmap's rows"
         );
         let pixels = ctx.data()[..stride * height as usize].to_vec();
-        Some(ColourGlyph {
-            pixels,
-            width,
-            height,
-            left,
-            top: -top,
-        })
+        Some(
+            ColourGlyph {
+                pixels,
+                width,
+                height,
+                left,
+                top: -top,
+            }
+            .trim_spare_top_guard(),
+        )
     }
 
     /// Lays a grapheme cluster out with CoreText and returns the shaped run's glyphs and pen
@@ -424,7 +484,7 @@ impl Rasterizer {
         let left = (min_x * scale).floor() as i32 - PAD;
         let right = (max_x * scale).ceil() as i32 + PAD + 1;
         let bottom = (min_y * scale).floor() as i32 - PAD;
-        let top = (max_y * scale).ceil() as i32 + PAD;
+        let top = (max_y * scale).ceil() as i32 + PAD + EXTRA_TOP_PAD;
         let (width, height) = ((right - left) as u32, (top - bottom) as u32);
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return None;
@@ -506,13 +566,16 @@ impl Rasterizer {
         );
         let pixels = ctx.data()[..stride * height as usize].to_vec();
 
-        Some(ColourGlyph {
-            pixels,
-            width,
-            height,
-            left,
-            top: -top,
-        })
+        Some(
+            ColourGlyph {
+                pixels,
+                width,
+                height,
+                left,
+                top: -top,
+            }
+            .trim_spare_top_guard(),
+        )
     }
 }
 

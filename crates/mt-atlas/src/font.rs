@@ -127,13 +127,121 @@ pub fn resolved_family_if_different(name: &str) -> Option<String> {
     }
 }
 
-/// The one vertical unit in the feed, by design.
-pub const LINE_HEIGHT_RATIO: f64 = 1.74;
-
 /// JetBrains Mono's authored terminal advance. It deliberately remains fractional;
 /// measuring a fallback face here would let the grid drift when the installed fallback
 /// differs from the bundled design face.
 pub const CELL_WIDTH_RATIO: f64 = 0.60;
+
+/// Vertical font metrics in points, using the same coordinate convention as
+/// CoreText: ascent and leading are positive, and descent is a positive distance below
+/// the baseline.
+#[derive(Clone, Copy, Debug)]
+struct VerticalMetrics {
+    ascent: f64,
+    descent: f64,
+    leading: f64,
+}
+
+impl VerticalMetrics {
+    fn core_text(ct: &CTFont) -> Self {
+        Self {
+            ascent: ct.ascent(),
+            descent: ct.descent(),
+            leading: ct.leading(),
+        }
+    }
+
+    fn line_height(self) -> f64 {
+        self.ascent + self.descent + self.leading
+    }
+}
+
+fn cell_height_for(face_height: f64, scale: f64, line_height: f64) -> f64 {
+    let line_height = if line_height.is_finite() {
+        line_height.max(1.0)
+    } else {
+        1.0
+    };
+    (face_height * line_height * scale).round().max(1.0) / scale
+}
+
+/// Reads the vertical metrics from the OpenType tables with Ghostty's precedence:
+/// `OS/2` typo metrics when requested by the font, otherwise `hhea`, then the remaining
+/// `OS/2` metrics. CoreText's metrics remain the safe fallback for incomplete fonts.
+fn vertical_metrics(ct: &CTFont) -> VerticalMetrics {
+    let fallback = VerticalMetrics::core_text(ct);
+    let units_per_em = ct
+        .get_font_table(u32::from_be_bytes(*b"head"))
+        .or_else(|| ct.get_font_table(u32::from_be_bytes(*b"bhed")))
+        .and_then(|table| read_u16(table.bytes(), 18))
+        .map(f64::from)
+        .unwrap_or_else(|| ct.units_per_em() as f64);
+    if units_per_em <= 0.0 {
+        return fallback;
+    }
+    let scale = ct.pt_size() / units_per_em;
+    let hhea = ct
+        .get_font_table(u32::from_be_bytes(*b"hhea"))
+        .and_then(|table| hhea_metrics(table.bytes(), scale));
+    let os2 = ct
+        .get_font_table(u32::from_be_bytes(*b"OS/2"))
+        .and_then(|table| os2_metrics(table.bytes(), scale));
+
+    match (hhea, os2) {
+        (None, _) => fallback,
+        (Some(hhea), None) => hhea,
+        (Some(_), Some(os2)) if os2.use_typo_metrics => os2.metrics,
+        (Some(hhea), Some(_)) if hhea.ascent != 0.0 || hhea.descent != 0.0 => hhea,
+        (Some(_), Some(os2)) if os2.metrics.ascent != 0.0 || os2.metrics.descent != 0.0 => {
+            os2.metrics
+        }
+        (Some(_), Some(os2)) => os2.windows_metrics,
+    }
+}
+
+fn hhea_metrics(bytes: &[u8], scale: f64) -> Option<VerticalMetrics> {
+    Some(VerticalMetrics {
+        ascent: f64::from(read_i16(bytes, 4)?) * scale,
+        descent: -f64::from(read_i16(bytes, 6)?) * scale,
+        leading: f64::from(read_i16(bytes, 8)?) * scale,
+    })
+}
+
+struct Os2Metrics {
+    use_typo_metrics: bool,
+    metrics: VerticalMetrics,
+    windows_metrics: VerticalMetrics,
+}
+
+fn os2_metrics(bytes: &[u8], scale: f64) -> Option<Os2Metrics> {
+    // The fields through usWinDescent have existed since OS/2 table version 0.
+    let selection = read_u16(bytes, 62)?;
+    Some(Os2Metrics {
+        use_typo_metrics: selection & (1 << 7) != 0,
+        metrics: VerticalMetrics {
+            ascent: f64::from(read_i16(bytes, 68)?) * scale,
+            descent: -f64::from(read_i16(bytes, 70)?) * scale,
+            leading: f64::from(read_i16(bytes, 72)?) * scale,
+        },
+        windows_metrics: VerticalMetrics {
+            ascent: f64::from(read_u16(bytes, 74)?) * scale,
+            descent: f64::from(read_u16(bytes, 76)?) * scale,
+            leading: 0.0,
+        },
+    })
+}
+
+fn read_i16(bytes: &[u8], offset: usize) -> Option<i16> {
+    Some(i16::from_be_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
 
 #[derive(Debug)]
 pub enum FontError {
@@ -159,11 +267,13 @@ pub struct Font {
     family: String,
     size: f64,
     scale: f64,
+    line_height: f64,
     cell_width: f64,
     cell_height: f64,
     baseline: f64,
     ascent: f64,
     descent: f64,
+    leading: f64,
     underline_offset: f64,
     underline_thickness: f64,
     strike_offset: f64,
@@ -178,14 +288,35 @@ impl Font {
         Self::preferred(None, size, scale)
     }
 
+    /// Opens the design-chain face with a multiplier over its authored line box.
+    /// `1.0` is the exact Ghostty-compatible metric; larger values add equal visual
+    /// breathing room above and below while remaining snapped to backing pixels.
+    pub fn new_with_line_height(
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
+        Self::preferred_with_line_height(None, size, scale, line_height)
+    }
+
     /// The first face that opens out of [`preferred_chain`] — a user's `font.family` ahead
     /// of the design chain, and the design chain behind it.
     ///
     /// One walk, not two: [`Self::new`] is this with no preference, so the fallback a
     /// named family falls through to is the same code the default path already ran.
     pub fn preferred(preferred: Option<&str>, size: f64, scale: f64) -> Result<Self, FontError> {
+        Self::preferred_with_line_height(preferred, size, scale, 1.0)
+    }
+
+    pub fn preferred_with_line_height(
+        preferred: Option<&str>,
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
         for name in preferred_chain(preferred) {
-            if let Ok(font) = Self::with_family(name, size, scale) {
+            if let Ok(font) = Self::with_grid_family_and_line_height(name, size, scale, line_height)
+            {
                 return Ok(font);
             }
         }
@@ -247,10 +378,19 @@ impl Font {
             return Err(FontError::NoneAvailable);
         }
 
-        Ok(Self::from_ct(ct, family, size, scale))
+        Ok(Self::from_ct(ct, family, size, scale, 1.0))
     }
 
     pub fn with_family(name: &str, size: f64, scale: f64) -> Result<Self, FontError> {
+        Self::with_family_and_line_height(name, size, scale, 1.0)
+    }
+
+    fn with_family_and_line_height(
+        name: &str,
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
         let ct =
             core_text::font::new_from_name(name, size).map_err(|_| FontError::NoneAvailable)?;
 
@@ -261,7 +401,33 @@ impl Font {
             return Err(FontError::NoneAvailable);
         }
 
-        Ok(Self::from_ct(ct, family, size, scale))
+        Ok(Self::from_ct(ct, family, size, scale, line_height))
+    }
+
+    /// Opens a family only when it is suitable to own terminal-grid metrics.
+    ///
+    /// [`Self::with_family`] deliberately remains the unrestricted primitive used for
+    /// colour and Unicode fallback faces. A primary face is different: its authored
+    /// vertical metrics resize the PTY, so accepting a proportional, symbol or colour
+    /// family here can turn a 15 pt terminal into anything from a 28 px to a 101 px row.
+    /// The picker exposes CoreText's monospace trait. Typed names obey the same boundary,
+    /// with an actual-advance fallback for third-party fonts whose metadata omits it.
+    pub fn with_grid_family(name: &str, size: f64, scale: f64) -> Result<Self, FontError> {
+        Self::with_grid_family_and_line_height(name, size, scale, 1.0)
+    }
+
+    pub fn with_grid_family_and_line_height(
+        name: &str,
+        size: f64,
+        scale: f64,
+        line_height: f64,
+    ) -> Result<Self, FontError> {
+        let font = Self::with_family_and_line_height(name, size, scale, line_height)?;
+        if font.is_grid_suitable() {
+            Ok(font)
+        } else {
+            Err(FontError::NoneAvailable)
+        }
     }
 
     /// Wraps a face that is **not** the metrics authority: a bold or italic cut, or a
@@ -274,20 +440,39 @@ impl Font {
     /// sanctioned source.
     pub fn from_variant(ct: CTFont, size: f64, scale: f64) -> Self {
         let family = ct.family_name();
-        Self::from_ct(ct, family, size, scale)
+        Self::from_ct(ct, family, size, scale, 1.0)
     }
 
-    fn from_ct(ct: CTFont, family: String, size: f64, scale: f64) -> Self {
+    fn from_ct(ct: CTFont, family: String, size: f64, scale: f64, line_height: f64) -> Self {
         // By design col = T · 0.60, never rounded.
         let cell_width = size * CELL_WIDTH_RATIO;
-        let cell_height = (size * LINE_HEIGHT_RATIO).round();
+        let metrics = vertical_metrics(&ct);
+        let (ascent, descent, leading) = (metrics.ascent, metrics.descent, metrics.leading);
+        // Like Ghostty, the grid is the font's authored line box — ascent, descent and
+        // line gap — rounded once in backing pixels. The retired fixed-size rule ignored
+        // the selected face's authored line box and made the grid unnecessarily sparse.
+        let face_height = metrics.line_height();
+        let base_cell_height_px = (face_height * scale).round().max(1.0);
+        let line_height = if line_height.is_finite() {
+            line_height.max(1.0)
+        } else {
+            1.0
+        };
+        let cell_height = cell_height_for(face_height, scale, line_height);
+        let cell_height_px = cell_height * scale;
 
-        let (ascent, descent) = (ct.ascent(), ct.descent());
-        // Centre the font's ink box inside the taller line box, then snap the baseline
-        // to a whole device pixel: baselines live on a fixed grid, which is what lets
-        // the atlas skip vertical subpixel variants.
-        let leading = (cell_height - (ascent + descent)).max(0.0);
-        let baseline = snap(ascent + leading / 2.0, scale);
+        // At 1.0 this is Ghostty's baseline in its pixel-rounded cell. Extra line-height
+        // space is then split around that stable box and the final baseline is rounded in
+        // backing pixels, so Retina rows stay aligned without vertical subpixel variants.
+        let face_baseline_px = (leading / 2.0 + descent) * scale;
+        let base_baseline_from_bottom_px = (face_baseline_px
+            - (base_cell_height_px - face_height * scale) / 2.0)
+            .round()
+            .clamp(0.0, base_cell_height_px);
+        let base_baseline_from_top_px = base_cell_height_px - base_baseline_from_bottom_px;
+        let baseline_px =
+            (base_baseline_from_top_px + (cell_height_px - base_cell_height_px) / 2.0).round();
+        let baseline = baseline_px.clamp(0.0, cell_height_px) / scale;
 
         // CoreText reports the underline position as a negative offset from the
         // baseline; the grid wants a downward offset from the cell top.
@@ -318,11 +503,13 @@ impl Font {
             family,
             size,
             scale,
+            line_height,
             cell_width,
             cell_height,
             baseline,
             ascent,
             descent,
+            leading,
             underline_offset,
             underline_thickness,
             strike_offset,
@@ -338,6 +525,20 @@ impl Font {
         self.colour
     }
 
+    /// Whether this face may define terminal columns and rows.
+    pub fn is_grid_suitable(&self) -> bool {
+        use core_text::font_descriptor::SymbolicTraitAccessors;
+
+        if self.colour {
+            return false;
+        }
+        // The CoreText trait is the zero-cost normal path, but some third-party
+        // monospaced fonts ship without it. Do not silently reject those: prove their
+        // printable-ASCII advances once while opening the atlas. This is deliberately
+        // not part of glyph lookup or rendering.
+        self.ct.symbolic_traits().is_monospace() || has_fixed_printable_ascii_advance(&self.ct)
+    }
+
     pub fn ct(&self) -> &CTFont {
         &self.ct
     }
@@ -350,12 +551,25 @@ impl Font {
     pub fn scale(&self) -> f64 {
         self.scale
     }
+    pub fn line_height(&self) -> f64 {
+        self.line_height
+    }
     /// Fractional by design. Rounding it is what makes long lines drift.
     pub fn cell_width(&self) -> f64 {
         self.cell_width
     }
     pub fn cell_height(&self) -> f64 {
         self.cell_height
+    }
+    /// The physical-pixel-snapped row this face would have at another multiplier.
+    /// Callers can use this to avoid rebuilding an atlas when two adjacent setting
+    /// stops quantize to the exact same row on a low-DPI display.
+    pub fn cell_height_for_line_height(&self, line_height: f64) -> f64 {
+        cell_height_for(
+            self.ascent + self.descent + self.leading,
+            self.scale,
+            line_height,
+        )
     }
     /// Distance from the cell top down to the baseline, in points.
     pub fn baseline(&self) -> f64 {
@@ -368,6 +582,10 @@ impl Font {
     /// Depth of the glyph box below the baseline, in points.
     pub fn descent(&self) -> f64 {
         self.descent
+    }
+    /// Extra authored space between lines, in points.
+    pub fn leading(&self) -> f64 {
+        self.leading
     }
     pub fn underline_offset(&self) -> f64 {
         self.underline_offset
@@ -462,6 +680,19 @@ fn advance_of(ct: &CTFont, c: char) -> Option<f64> {
     (advance[0].width > 0.0).then_some(advance[0].width)
 }
 
+/// Cold-path fallback for monospaced fonts whose descriptor omits the monospace trait.
+/// Requiring every printable ASCII glyph avoids accepting symbol and mostly-proportional
+/// faces based on a lucky sample, while the trait-bearing majority never pays these FFI
+/// calls.
+fn has_fixed_printable_ascii_advance(ct: &CTFont) -> bool {
+    let Some(expected) = advance_of(ct, ' ') else {
+        return false;
+    };
+    let tolerance = (expected.abs() * 1e-4).max(1e-6);
+    ('!'..='~')
+        .all(|c| advance_of(ct, c).is_some_and(|advance| (advance - expected).abs() <= tolerance))
+}
+
 /// Spaces and case folded out, which is the only form these two comparisons agree on:
 /// CoreText normalizes family names, so `JetBrainsMonoNL` comes back as
 /// "JetBrains Mono NL".
@@ -506,13 +737,38 @@ mod tests {
     }
 
     #[test]
-    fn cell_metrics_follow_the_design_tokens() {
+    fn cell_metrics_follow_the_font_line_box_on_the_device_grid() {
         let font = Font::new(15.0, 2.0).unwrap();
-        // row = round(T · 1.74). At 15 pt that is 26.
-        assert_eq!(font.cell_height(), 26.0);
+        let expected_px =
+            ((font.ascent() + font.descent() + font.leading()) * font.scale()).round();
+        assert_eq!(font.cell_height() * font.scale(), expected_px);
+        assert!(
+            font.cell_height() < 26.0,
+            "the retired fixed line-height rule returned"
+        );
         assert_eq!(font.cell_width(), 9.0);
         // cellWidth must stay fractional — rounding it makes long lines drift.
         assert!(font.cell_width() > 0.0 && font.cell_width() < 15.0);
+    }
+
+    #[test]
+    fn line_height_expands_the_authored_box_and_keeps_the_baseline_centred() {
+        for scale in [1.0, 2.0] {
+            let dense = Font::new_with_line_height(14.0, scale, 1.0).unwrap();
+            let roomy = Font::new_with_line_height(14.0, scale, 1.2).unwrap();
+            let expected =
+                ((dense.ascent() + dense.descent() + dense.leading()) * 1.2 * scale).round();
+            assert_eq!(roomy.cell_height() * scale, expected);
+            assert_eq!(roomy.line_height(), 1.2);
+
+            let added = (roomy.cell_height() - dense.cell_height()) * scale;
+            let top_added = (roomy.baseline() - dense.baseline()) * scale;
+            let bottom_added = added - top_added;
+            assert!(
+                (top_added - bottom_added).abs() <= 1.0,
+                "@{scale}x line-height padding is not centred: top {top_added}px, bottom {bottom_added}px"
+            );
+        }
     }
 
     #[test]
@@ -526,6 +782,18 @@ mod tests {
                 "{c:?} advances {a}, but 'M' advances {m} — the font is not monospace"
             );
         }
+    }
+
+    #[test]
+    fn the_ascii_probe_distinguishes_grid_and_proportional_faces() {
+        let grid = Font::new(15.0, 2.0).unwrap();
+        assert!(has_fixed_printable_ascii_advance(grid.ct()));
+
+        let Ok(helvetica) = core_text::font::new_from_name("Helvetica", 15.0) else {
+            eprintln!("Helvetica unavailable; skipping proportional half");
+            return;
+        };
+        assert!(!has_fixed_printable_ascii_advance(&helvetica));
     }
 
     /// `textWidth(label, size, weight)` is what every pill, keycap and caption width in
@@ -576,6 +844,27 @@ mod tests {
                 font.baseline()
             );
         }
+    }
+
+    #[test]
+    fn opentype_metric_precedence_matches_ghostty() {
+        let mut hhea = [0_u8; 10];
+        hhea[4..6].copy_from_slice(&900_i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-300_i16).to_be_bytes());
+        hhea[8..10].copy_from_slice(&80_i16.to_be_bytes());
+        let mut os2 = [0_u8; 78];
+        os2[62..64].copy_from_slice(&(1_u16 << 7).to_be_bytes());
+        os2[68..70].copy_from_slice(&800_i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200_i16).to_be_bytes());
+        os2[72..74].copy_from_slice(&40_i16.to_be_bytes());
+        os2[74..76].copy_from_slice(&1000_u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&250_u16.to_be_bytes());
+        let hhea = hhea_metrics(&hhea, 0.01).unwrap();
+        let os2 = os2_metrics(&os2, 0.01).unwrap();
+        assert!(os2.use_typo_metrics);
+        assert_eq!(os2.metrics.line_height(), 10.4);
+        assert_eq!(hhea.line_height(), 12.8);
+        assert_eq!(os2.windows_metrics.line_height(), 12.5);
     }
 
     #[test]
@@ -683,70 +972,34 @@ mod tests {
         );
     }
 
-    /// **The second failure mode, and it fails differently** (`R9b-05`): a family that is
-    /// really installed and is not monospaced.
-    ///
-    /// `with_family` cannot see it — the family *does* match, so nothing errors and the
-    /// fallback above never runs. What saves the grid is that the cell is not measured
-    /// from the face at all: `from_ct` computes `size × CELL_WIDTH_RATIO`, so a
-    /// proportional family gives a **misaligned** grid rather than a blank or a
-    /// re-flowed one. That is the measured answer to "does this need a monospace check",
-    /// and the answer is no — a check would refuse a face the user asked for in order to
-    /// prevent an effect they can see and undo.
+    /// A typed family goes through the same monospace gate as the picker. Once the face
+    /// owns vertical metrics, accepting a proportional or decorative family is no longer
+    /// merely uneven ink: it can double or halve the PTY's row count.
     #[test]
-    fn a_proportional_family_is_accepted_and_does_not_move_the_cell() {
-        let Ok(proportional) = Font::preferred(Some("Helvetica"), 15.0, 2.0) else {
+    fn a_proportional_family_falls_through_to_the_design_chain() {
+        let Ok(raw) = Font::with_family("Helvetica", 15.0, 2.0) else {
             eprintln!("Helvetica unavailable; skipping");
             return;
         };
-        assert_eq!(
-            proportional.family(),
-            "Helvetica",
-            "a real, installed family was not honoured"
+        assert!(
+            !raw.is_grid_suitable(),
+            "Helvetica unexpectedly became monospace"
         );
+
+        let selected = Font::preferred(Some("Helvetica"), 15.0, 2.0).unwrap();
         let design = Font::new(15.0, 2.0).unwrap();
         assert_eq!(
-            (proportional.cell_width(), proportional.cell_height()),
-            (design.cell_width(), design.cell_height()),
-            "the cell moved with the face — the grid's column width is supposed to be \
-              `size * CELL_WIDTH_RATIO` and nothing else"
-        );
-        assert!(proportional.glyph('M').is_some(), "no ink from Helvetica");
-        println!(
-            "proportional 'Helvetica' -> {} · cell {:.2}x{:.2} pt (design {} · {:.2}x{:.2})",
-            proportional.family(),
-            proportional.cell_width(),
-            proportional.cell_height(),
+            selected.family(),
             design.family(),
-            design.cell_width(),
-            design.cell_height()
+            "typed proportional family bypassed the grid-face gate"
         );
+        assert_eq!(selected.cell_height(), design.cell_height());
     }
 
-    /// What a user actually sees when they name a proportional family, as a number.
-    ///
-    /// The grid draws at `pad_x + col * cell_w` and the cell is a constant ratio of the
-    /// size, so the face's own advances are ignored: Helvetica's `M` is wider than the
-    /// cell and its `i` far narrower, and neither moves the column. That is a
-    /// **misalignment the user can see and undo** — not the blank grid
-    /// `prod-readiness.md:1640` names — and it is why `font.family` ships with a fallback
-    /// and no monospace check: a check would refuse a face they asked for, to prevent an
-    /// effect they can already judge for themselves.
-    ///
-    /// It does falsify one premise [`Font::advance`] rests on. That ASCII short-circuit
-    /// reads "every face in `FALLBACK_CHAIN` is monospaced", which stays true of the
-    /// chain and stops being true of the **resolved grid face** the moment a user names a
-    /// proportional one. Nothing is wrong today, and the reason is a constructor rather
-    /// than a convention: `advance` is what the output-element kit measures pill labels
-    /// and keycaps with, and those faces come from `Atlas::face_set_for`, which opens
-    /// every size class through [`FontSet::new_weighted`](crate::FontSet::new_weighted) —
-    /// the chain, never the preference. The grid's own set is `face_sets[0]` and the kit
-    /// reaches it only through `face_set`'s 257th-class fallback, already documented
-    /// there as a cosmetic wrong. Point the kit at the grid face and this becomes a real
-    /// defect: Helvetica advances `M` 11.66 pt where a layout reserves 8.40.
+    /// The rejection above is backed by a real proportional face, not a name heuristic.
     #[test]
-    fn a_proportional_family_misaligns_the_cell_rather_than_blanking_it() {
-        let Ok(face) = Font::preferred(Some("Helvetica"), 14.0, 2.0) else {
+    fn the_rejected_face_really_has_non_grid_advances() {
+        let Ok(face) = Font::with_family("Helvetica", 14.0, 2.0) else {
             eprintln!("Helvetica unavailable; skipping");
             return;
         };

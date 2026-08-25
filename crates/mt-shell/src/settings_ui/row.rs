@@ -1446,7 +1446,7 @@ impl RowView {
 
     /// A family chosen from the list — by click, or by Return on a highlighted row.
     ///
-    /// Writes through the **same** `Field::FontFamily` path typed text does (`Apply::Live`
+    /// Writes through the **same** `Field::FontFamily` path typed text does (`Apply::Regrid`
     /// → `regrid_font`), never a second commit route. The box then shows the chosen name,
     /// because the draft is dropped and the stored value is what it draws when idle.
     pub(crate) fn commit_picker_value(&self, name: &str) {

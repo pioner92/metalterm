@@ -157,6 +157,80 @@ fn the_emoji_picture_carries_chroma_rather_than_luminance() {
     );
 }
 
+/// Ghostty treats emoji as cell-sized pictures: the fallback's larger em square must
+/// not make the picture cross a terminal-row boundary. Check the actual opaque pixels,
+/// not merely the padded quad, across every requested family that is installed.
+#[test]
+fn emoji_ink_fits_the_primary_row_across_requested_fonts_sizes_and_scales() {
+    let requested = ["JetBrains Mono", "SF Mono", "Menlo", "Fira Code", "Iosevka"];
+    let mut exercised = 0;
+
+    for family in requested {
+        for size in 12..=16 {
+            for scale in [1.0, 2.0] {
+                for line_height in [1.0, 1.2, 1.4] {
+                    let Ok(fonts) = FontSet::with_family_and_line_height(
+                        family,
+                        f64::from(size),
+                        scale,
+                        line_height,
+                    ) else {
+                        continue;
+                    };
+                    let mut a = Atlas::new(fonts);
+                    if colour_face(&mut a, '🔥').is_none() {
+                        eprintln!("no colour emoji face on this machine; skipping matrix");
+                        return;
+                    }
+                    let index = a.index_for('🔥', Style::Regular, 0);
+                    let entry = a.entries()[(index & !COLOUR_BIT) as usize];
+                    let uploads = a.take_colour_uploads();
+                    let upload = uploads.last().expect("emoji produced no colour upload");
+                    let (first, last) = opaque_row_bounds(
+                        &upload.pixels,
+                        upload.width as usize,
+                        upload.height as usize,
+                        3,
+                        4,
+                    )
+                    .expect("emoji upload is transparent");
+                    let primary = a.font();
+                    let baseline = primary.baseline() * scale;
+                    let cell_height = primary.cell_height() * scale;
+                    let top = baseline + f64::from(entry.offset[1]) + first as f64;
+                    let bottom = baseline + f64::from(entry.offset[1]) + (last + 1) as f64;
+                    assert!(
+                        top >= -0.01 && bottom <= cell_height + 0.01,
+                        "{family} {size}pt @{scale}x {line_height:.2}×: emoji ink \
+                         {top:.2}..{bottom:.2}px escapes a {cell_height:.2}px row \
+                         (baseline {baseline:.2}px)"
+                    );
+                    exercised += 1;
+                }
+            }
+        }
+    }
+
+    assert!(exercised > 0, "none of the requested fonts is installed");
+}
+
+fn opaque_row_bounds(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    alpha: usize,
+    stride: usize,
+) -> Option<(usize, usize)> {
+    let row_has_ink = |row: usize| {
+        pixels[row * width * stride..(row + 1) * width * stride]
+            .chunks_exact(stride)
+            .any(|pixel| pixel[alpha] != 0)
+    };
+    let first = (0..height).find(|&row| row_has_ink(row))?;
+    let last = (first..height).rfind(|&row| row_has_ink(row))?;
+    Some((first, last))
+}
+
 /// Lever 2, as a count. Three buckets asked for, one picture stored — the coverage
 /// atlas would have stored three.
 #[test]
