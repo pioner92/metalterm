@@ -8,7 +8,7 @@ use super::*;
 pub(super) const SETTINGS_BUTTON_INK_ALPHA: f32 = 0.34;
 const SETTINGS_BUTTON_HOVER_INK_ALPHA: f32 = 0.72;
 /// Short enough to feel immediate, but long enough to soften a pointer crossing the edge.
-const SETTINGS_BUTTON_HOVER_FADE_SECONDS: f64 = 0.120;
+const SETTINGS_BUTTON_HOVER_FADE_SECONDS: f64 = 0.250;
 const SETTINGS_BUTTON_GLYPH: &str = "\u{2699}";
 /// `⚙`'s visible outline occupies only about 60% of its typographic em square. At 24 pt
 /// that outline, rather than the font's invisible side bearing, matches the 14 pt traffic
@@ -117,15 +117,15 @@ mod settings_button_tests {
             SETTINGS_BUTTON_INK_ALPHA,
         );
         assert!(
-            (settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.06) - 0.53).abs()
+            (settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.085) - 0.53).abs()
                 < 1e-6
         );
         assert_eq!(
-            settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.12),
+            settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.17),
             SETTINGS_BUTTON_HOVER_INK_ALPHA,
         );
         assert_eq!(
-            settings_button_alpha(SETTINGS_BUTTON_HOVER_INK_ALPHA, false, Some(1.0), 1.12),
+            settings_button_alpha(SETTINGS_BUTTON_HOVER_INK_ALPHA, false, Some(1.0), 1.17),
             SETTINGS_BUTTON_INK_ALPHA,
         );
     }
@@ -332,7 +332,7 @@ impl Renderer {
         self.header_controls_visible
     }
 
-    /// Sets the header gear's hover target and arms the finite 120 ms fade.
+    /// Sets the header gear's hover target and arms the finite 170 ms fade.
     pub fn set_settings_button_hovered(&mut self, hovered: bool, now: f64) {
         if self.settings_button_hovered == hovered {
             return;
