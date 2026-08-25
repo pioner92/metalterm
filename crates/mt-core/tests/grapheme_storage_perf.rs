@@ -10,6 +10,13 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[cold]
+#[inline(never)]
+fn require_release_mode() {
+    #[cfg(debug_assertions)]
+    panic!("rerun this harness with --release");
+}
+
 use mt_core::screen::{Screen, ViewAnchor};
 use mt_core::{ClusterId, GridSource, SourceCell, Term};
 
@@ -87,10 +94,38 @@ fn cluster_frame() -> Vec<u8> {
 
 fn populated_ascii_screen() -> Screen {
     let mut screen = Screen::new(COLS, ROWS, FG);
+    populate_ascii(&mut screen);
+    screen
+}
+
+fn populate_ascii(screen: &mut Screen) {
     for row in 0..ROWS {
         for col in 0..COLS {
             screen.put(col, row, 'x', FG, 0, 0, 1);
         }
+    }
+}
+
+fn repeated_cluster_screen() -> Screen {
+    let mut screen = Screen::new(COLS, ROWS, FG);
+    let text: Vec<char> = "👨\u{200d}👩".chars().collect();
+    let id = screen.intern_cluster(&text).unwrap();
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            screen.set_cluster(col, row, id).unwrap();
+        }
+    }
+    screen
+}
+
+fn unique_cluster_screen() -> Screen {
+    let mut screen = Screen::new(COLS, ROWS, FG);
+    for index in 0..CELLS {
+        let text = [char::from_u32(0x1_0000 + index as u32).unwrap(), '\u{200d}'];
+        let id = screen.intern_cluster(&text).unwrap();
+        screen
+            .set_cluster(index as u16 % COLS, index as u16 / COLS, id)
+            .unwrap();
     }
     screen
 }
@@ -98,7 +133,8 @@ fn populated_ascii_screen() -> Screen {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release-only S061 measurement")]
 fn release_sample() {
-    assert!(!cfg!(debug_assertions), "rerun this harness with --release");
+    require_release_mode();
+    assert_eq!(size_of::<ClusterId>(), 4);
     assert!(size_of::<SourceCell>() <= 40);
 
     let ascii = ascii_frame();
@@ -165,9 +201,122 @@ fn release_sample() {
         cluster_ns / (CLUSTER_FRAMES * (CELLS / 2)) as f64,
         cluster_allocs,
         cluster_bytes,
-        screen.cluster_storage_bytes(),
-        screen.cluster_count(),
+        cluster_term.state.screen.cluster_storage_bytes(),
+        cluster_term.state.screen.cluster_count(),
         size_of::<ClusterId>(),
         size_of::<SourceCell>(),
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release-only S061 resource measurement")]
+fn release_storage_resources() {
+    require_release_mode();
+
+    let mut ascii = Screen::new(COLS, ROWS, FG);
+    let (_, ascii_allocs, ascii_bytes, ()) = measure(|| populate_ascii(&mut ascii));
+    assert_eq!((ascii_allocs, ascii_bytes), (0, 0));
+    assert_eq!(ascii.cluster_storage_bytes(), 0);
+    assert_eq!(ascii.cluster_payload_bytes(), 0);
+
+    let repeated = repeated_cluster_screen();
+    assert_eq!(repeated.cluster_storage_bytes(), 40_000);
+    assert_eq!(repeated.cluster_count(), 1);
+    let clone_repetitions = 100;
+    let (repeated_ns, repeated_allocs, repeated_bytes, repeated_sum) = measure(|| {
+        let mut sum = 0usize;
+        for _ in 0..clone_repetitions {
+            let cloned = black_box(repeated.clone());
+            sum += cloned.cluster_count();
+            black_box(cloned);
+        }
+        sum
+    });
+    assert_eq!(repeated_sum, clone_repetitions * repeated.cluster_count());
+
+    let unique = unique_cluster_screen();
+    assert_eq!(unique.cluster_count(), CELLS);
+    let unique_clone_repetitions = 20;
+    let (unique_ns, unique_allocs, unique_bytes, unique_sum) = measure(|| {
+        let mut sum = 0usize;
+        for _ in 0..unique_clone_repetitions {
+            let cloned = black_box(unique.clone());
+            sum += cloned.cluster_count();
+            black_box(cloned);
+        }
+        sum
+    });
+    assert_eq!(
+        unique_sum,
+        unique_clone_repetitions * unique.cluster_count()
+    );
+
+    let mut all_dead = Screen::new(1, 1, FG);
+    for index in 0..10_000u32 {
+        let text = [char::from_u32(0x1_0000 + index).unwrap(), '\u{200d}'];
+        let id = all_dead.intern_cluster(&text).unwrap();
+        all_dead.set_cluster(0, 0, id).unwrap();
+    }
+    all_dead.put(0, 0, 'x', FG, 0, 0, 1);
+    let (all_dead_ns, all_dead_allocs, all_dead_bytes, all_dead_report) =
+        measure(|| all_dead.compact_clusters().unwrap());
+    assert_eq!(
+        (all_dead_report.live_entries, all_dead_report.dead_entries),
+        (0, 10_000)
+    );
+    assert_eq!(
+        (
+            all_dead_report.entries_after,
+            all_dead_report.lane_bytes_after
+        ),
+        (0, 0)
+    );
+
+    let mut mixed = unique_cluster_screen();
+    for index in CELLS / 2..CELLS {
+        mixed.put(index as u16 % COLS, index as u16 / COLS, 'x', FG, 0, 0, 1);
+    }
+    let (mixed_ns, mixed_allocs, mixed_bytes, mixed_report) =
+        measure(|| mixed.compact_clusters().unwrap());
+    assert_eq!(
+        (mixed_report.live_entries, mixed_report.dead_entries),
+        (5_000, 5_000)
+    );
+    assert_eq!(mixed_report.entries_after, 5_000);
+    for index in 0..CELLS / 2 {
+        let id = mixed.cluster_at(index as u16 % COLS, index as u16 / COLS);
+        assert!(mixed.cluster_text(id).is_some());
+    }
+
+    println!(
+        "s061_resources ascii_population_allocs={} ascii_population_bytes={} ascii_cluster_lane_bytes={} ascii_payload_bytes={} repeated_lane_bytes={} repeated_clone_ns_per_clone={:.3} repeated_clone_allocs_per_clone={:.3} repeated_clone_bytes_per_clone={:.3} unique_clone_ns_per_clone={:.3} unique_clone_allocs_per_clone={:.3} unique_clone_bytes_per_clone={:.3} all_dead_compaction_ns={:.3} all_dead_compaction_allocs={} all_dead_compaction_bytes={} all_dead_before_entries={} all_dead_after_entries={} all_dead_before_payload_bytes={} all_dead_after_payload_bytes={} all_dead_before_lane_bytes={} all_dead_after_lane_bytes={} mixed_compaction_ns={:.3} mixed_compaction_allocs={} mixed_compaction_bytes={} mixed_live={} mixed_dead={} mixed_before_payload_bytes={} mixed_after_payload_bytes={} compaction_threshold={}",
+        ascii_allocs,
+        ascii_bytes,
+        ascii.cluster_storage_bytes(),
+        ascii.cluster_payload_bytes(),
+        repeated.cluster_storage_bytes(),
+        repeated_ns / clone_repetitions as f64,
+        repeated_allocs as f64 / clone_repetitions as f64,
+        repeated_bytes as f64 / clone_repetitions as f64,
+        unique_ns / unique_clone_repetitions as f64,
+        unique_allocs as f64 / unique_clone_repetitions as f64,
+        unique_bytes as f64 / unique_clone_repetitions as f64,
+        all_dead_ns,
+        all_dead_allocs,
+        all_dead_bytes,
+        all_dead_report.entries_before,
+        all_dead_report.entries_after,
+        all_dead_report.payload_bytes_before,
+        all_dead_report.payload_bytes_after,
+        all_dead_report.lane_bytes_before,
+        all_dead_report.lane_bytes_after,
+        mixed_ns,
+        mixed_allocs,
+        mixed_bytes,
+        mixed_report.live_entries,
+        mixed_report.dead_entries,
+        mixed_report.payload_bytes_before,
+        mixed_report.payload_bytes_after,
+        mt_core::CLUSTER_COMPACTION_MIN_DEAD,
     );
 }

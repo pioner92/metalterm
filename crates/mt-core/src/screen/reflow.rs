@@ -716,6 +716,10 @@ impl Screen {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.view_offset = 0;
+        // A history clear is a cold owner-exclusive boundary. Allocation failure leaves
+        // the old table and the remaining live lane coherent, so the user-visible clear
+        // still succeeds and a later explicit compaction may retry.
+        let _ = self.compact_clusters_if_needed();
         self.mark_all_dirty();
     }
 
@@ -752,6 +756,9 @@ impl Screen {
         while self.history.len() > self.history_limit {
             self.history.pop_front();
         }
+        // Trimming is the other cold boundary that can make thousands of payloads dead.
+        // The policy's early size test makes the ordinary small-table call allocation-free.
+        let _ = self.compact_clusters_if_needed();
         self.clamp_view();
     }
 

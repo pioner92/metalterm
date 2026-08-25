@@ -502,7 +502,46 @@ impl TermState {
         } else {
             col
         };
+        if self.grapheme_clustering && crate::width::is_combining(mark) {
+            // A printable ASCII bulk run deliberately does not maintain open-cluster
+            // state. Reconstruct only when a zero-width scalar actually arrives, keeping
+            // the ASCII write path byte-for-byte unchanged.
+            if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
+                let Some(cell) = self.screen.cell(col, self.row) else {
+                    return;
+                };
+                self.open_cluster.clear();
+                let id = self.screen.cluster_at(col, self.row);
+                if id == crate::screen::NO_CLUSTER {
+                    self.open_cluster.push(cell.ch);
+                    self.open_cluster
+                        .extend(cell.marks.into_iter().filter(|&part| part != '\0'));
+                } else if let Some(text) = self.screen.cluster_text(id) {
+                    self.open_cluster.extend_from_slice(text);
+                } else {
+                    panic!("lossless grapheme lane contains an invalid owner-local id");
+                }
+                self.open_cluster_at = Some((self.col, self.row));
+            }
+            self.open_cluster.push(mark);
+            let at = self.open_cluster.len() - 1;
+            if cluster_continues(&self.open_cluster, at) {
+                self.store_open_cluster(col);
+                return;
+            }
+            self.open_cluster.pop();
+        }
         self.screen.add_combining(col, self.row, mark);
+    }
+
+    fn store_open_cluster(&mut self, lead: u16) {
+        let id = self
+            .screen
+            .intern_cluster(&self.open_cluster)
+            .unwrap_or_else(|error| panic!("lossless grapheme storage failed: {error}"));
+        self.screen
+            .set_cluster(lead, self.row, id)
+            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
     }
 
     /// Extends the grapheme cluster under the cursor with `c`, or reports that `c` starts
@@ -538,7 +577,12 @@ impl TermState {
         // B5 is actually about: is this one of the families the per-codepoint path draws
         // wrong. An `e` and its acute pass the first and fail the second, which is what
         // leaves them on the `marks` path they have always been drawn correctly by.
-        if !joins_as_emoji(prev, c) {
+        let joins_as_emoji = joins_as_emoji(prev, c);
+        // S061 widens storage, not segmentation: zero-width combining scalars already
+        // reached `add_combining` in this exact branch. In explicit mode 2027 they now
+        // take the existing open-cluster path so storage can preserve the complete text;
+        // S062 still owns every additional UAX #29 rule and streaming state.
+        if !joins_as_emoji && !crate::width::is_combining(c) {
             return false;
         }
         self.open_cluster.push(c);
@@ -565,7 +609,7 @@ impl TermState {
             .screen
             .cell(lead, self.row)
             .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
-        if width == 2 && !already_wide && lead + 1 < self.cols() {
+        if joins_as_emoji && width == 2 && !already_wide && lead + 1 < self.cols() {
             // The flag, and only the flag: the pair has to claim the column the second
             // indicator would otherwise have taken, so the cell is rewritten as a wide one
             // and the cursor advances over the trail. Refused rather than forced when the
@@ -592,12 +636,7 @@ impl TermState {
             }
             self.open_cluster_at = Some((self.col, self.row));
         }
-        // Past the cap the cluster is not stored as one, and the tail spells itself out per
-        // codepoint exactly as it did before B5 — the cell keeps a coherent character
-        // either way, which is why this is a degradation and not a corruption.
-        if let Some(id) = self.screen.intern_cluster(&self.open_cluster) {
-            self.screen.set_cluster(lead, self.row, id);
-        }
+        self.store_open_cluster(lead);
         true
     }
 
@@ -1105,6 +1144,10 @@ impl TermState {
 
         self.print_run = run;
         self.print_run.clear();
+        // A completed print run is the cold storage boundary. This returns after one
+        // integer comparison unless cluster-only replacement churn crossed the measured
+        // threshold; compaction never runs inside the per-character loop above.
+        self.screen.compact_clusters_after_batch_if_needed();
     }
 
     /// Places one printable, already-charset-translated character at the cursor and

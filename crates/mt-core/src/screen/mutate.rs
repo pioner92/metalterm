@@ -81,14 +81,12 @@ impl Screen {
 
     /// Interns a cluster's scalars, handing back the id its cells carry.
     ///
-    /// `None` once [`MAX_CLUSTERS`](crate::inline::MAX_CLUSTERS) distinct clusters have
-    /// been seen; the caller then stores the base character alone and the tail spells
-    /// itself out per codepoint, exactly as this engine did before B5 — degradation, never
-    /// a recycled id pointing a cell at somebody else's text.
-    ///
     /// One hash probe per cluster printed; **one allocation on first sight of that text and
     /// none ever again**, so a `git log` whose every line carries the same emoji pays once.
-    pub fn intern_cluster(&mut self, text: &[char]) -> Option<ClusterId> {
+    pub fn intern_cluster(
+        &mut self,
+        text: &[char],
+    ) -> Result<ClusterId, crate::inline::ClusterStorageError> {
         self.cluster_table.intern(text)
     }
 
@@ -106,24 +104,55 @@ impl Screen {
         self.cluster_table.len()
     }
 
+    /// Scalar payload retained by the owner-local cluster table.
+    #[must_use]
+    pub fn cluster_payload_bytes(&self) -> usize {
+        self.cluster_table.payload_bytes()
+    }
+
+    /// Bytes in history cluster-id lanes; lines without ids contribute zero.
+    #[must_use]
+    pub fn history_cluster_storage_bytes(&self) -> usize {
+        self.history
+            .iter()
+            .filter_map(|line| line.extras.as_ref()?.clusters.as_ref())
+            .map(|ids| ids.len() * size_of::<ClusterId>())
+            .sum()
+    }
+
     /// Marks one cell as showing grapheme cluster `id`, allocating the table on first use.
     ///
     /// [`Self::set_link`]'s shape exactly, and it is called on the same schedule — once
     /// per printed cell — so the common case (no cluster, `id == NO_CLUSTER`, table empty)
     /// costs **one comparison and no branch anything else can see**.
     #[inline]
-    pub fn set_cluster(&mut self, col: u16, row: u16, id: ClusterId) {
+    pub fn set_cluster(
+        &mut self,
+        col: u16,
+        row: u16,
+        id: ClusterId,
+    ) -> Result<(), crate::inline::ClusterStorageError> {
         if id == NO_CLUSTER && self.clusters.is_empty() {
-            return;
+            return Ok(());
+        }
+        if id != NO_CLUSTER && self.cluster_table.text(id).is_none() {
+            return Err(crate::inline::ClusterStorageError::InvalidId);
         }
         let Some(index) = self.index(col, row) else {
-            return;
+            return Ok(());
         };
         self.reach(row, col);
         if self.clusters.is_empty() {
-            self.clusters = vec![NO_CLUSTER; self.cells.len()];
+            self.clusters
+                .try_reserve_exact(self.cells.len())
+                .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+            self.clusters.resize(self.cells.len(), NO_CLUSTER);
+        }
+        if self.clusters[index] != NO_CLUSTER && self.clusters[index] != id {
+            self.cluster_stale_writes = self.cluster_stale_writes.saturating_add(1);
         }
         self.clusters[index] = id;
+        Ok(())
     }
 
     /// The grapheme cluster id under a cell in buffer coordinates, or [`NO_CLUSTER`].
@@ -132,6 +161,163 @@ impl Screen {
         self.index(col, row)
             .and_then(|index| self.clusters.get(index).copied())
             .unwrap_or(NO_CLUSTER)
+    }
+
+    /// Atomically removes unreachable cluster payload and remaps live/history ids.
+    ///
+    /// This is a cold owner-exclusive operation. It allocates and validates a complete
+    /// replacement generation before installing any lane or table, and is never called by
+    /// print, scroll, reflow-copy, snapshot or renderer paths.
+    pub fn compact_clusters(
+        &mut self,
+    ) -> Result<ClusterCompaction, crate::inline::ClusterStorageError> {
+        let live = self.cluster_live_entries()?;
+        self.compact_clusters_with_live(live)
+    }
+
+    /// Applies the cold policy: at least 2,048 dead entries and at least 50% dead.
+    pub fn compact_clusters_if_needed(
+        &mut self,
+    ) -> Result<Option<ClusterCompaction>, crate::inline::ClusterStorageError> {
+        if self.cluster_table.len() < CLUSTER_COMPACTION_MIN_DEAD {
+            return Ok(None);
+        }
+        let live = self.cluster_live_entries()?;
+        let live_count = live.iter().filter(|&&entry| entry).count();
+        let dead_count = live.len() - live_count;
+        if dead_count < CLUSTER_COMPACTION_MIN_DEAD || dead_count < live_count {
+            return Ok(None);
+        }
+        self.compact_clusters_with_live(live).map(Some)
+    }
+
+    /// Runs the exact cold policy only after enough cluster replacements accumulated.
+    pub(crate) fn compact_clusters_after_batch_if_needed(&mut self) {
+        if self.cluster_stale_writes < CLUSTER_COMPACTION_MIN_DEAD {
+            return;
+        }
+        // Failure installs nothing; keeping the old generation is lossless and a later
+        // batch may retry once resources are available.
+        let _ = self.compact_clusters_if_needed();
+    }
+
+    fn cluster_live_entries(&self) -> Result<Vec<bool>, crate::inline::ClusterStorageError> {
+        let mut live = Vec::new();
+        live.try_reserve_exact(self.cluster_table.len())
+            .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+        live.resize(self.cluster_table.len(), false);
+        let mut mark = |id: ClusterId| {
+            if id == NO_CLUSTER {
+                return Ok(());
+            }
+            let index = usize::try_from(id)
+                .ok()
+                .and_then(|id| id.checked_sub(1))
+                .ok_or(crate::inline::ClusterStorageError::InvalidId)?;
+            *live
+                .get_mut(index)
+                .ok_or(crate::inline::ClusterStorageError::InvalidId)? = true;
+            Ok(())
+        };
+        for &id in &self.clusters {
+            mark(id)?;
+        }
+        for line in &self.history {
+            if let Some(ids) = line
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.clusters.as_deref())
+            {
+                for &id in ids {
+                    mark(id)?;
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    fn compact_clusters_with_live(
+        &mut self,
+        live: Vec<bool>,
+    ) -> Result<ClusterCompaction, crate::inline::ClusterStorageError> {
+        let entries_before = self.cluster_table.len();
+        let payload_bytes_before = self.cluster_table.payload_bytes();
+        let lane_bytes_before = self.cluster_storage_bytes() + self.history_cluster_storage_bytes();
+        let live_entries = live.iter().filter(|&&entry| entry).count();
+        let dead_entries = entries_before - live_entries;
+        let (table, remap) = self.cluster_table.compacted(&live)?;
+
+        let remap_lane = |source: &[ClusterId]| {
+            let mut target = Vec::new();
+            target
+                .try_reserve_exact(source.len())
+                .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+            target.extend_from_slice(source);
+            for id in &mut target {
+                if *id == NO_CLUSTER {
+                    continue;
+                }
+                *id = *remap
+                    .get(
+                        usize::try_from(*id)
+                            .map_err(|_| crate::inline::ClusterStorageError::InvalidId)?,
+                    )
+                    .ok_or(crate::inline::ClusterStorageError::InvalidId)?;
+                if *id == NO_CLUSTER {
+                    return Err(crate::inline::ClusterStorageError::InvalidId);
+                }
+            }
+            Ok::<_, crate::inline::ClusterStorageError>(target)
+        };
+
+        let clusters = if self.clusters.iter().any(|&id| id != NO_CLUSTER) {
+            remap_lane(&self.clusters)?
+        } else {
+            Vec::new()
+        };
+
+        let mut history_clusters = Vec::new();
+        history_clusters
+            .try_reserve_exact(self.history.len())
+            .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+        for line in &self.history {
+            let replacement = line
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.clusters.as_deref())
+                .map(&remap_lane)
+                .transpose()?
+                .map(Vec::into_boxed_slice);
+            history_clusters.push(replacement);
+        }
+
+        self.cluster_table = table;
+        self.clusters = clusters;
+        self.cluster_stale_writes = 0;
+        for (line, replacement) in self.history.iter_mut().zip(history_clusters) {
+            let mut empty = false;
+            if let Some(extras) = line.extras.as_mut() {
+                extras.clusters = replacement;
+                empty = extras.marks.is_none()
+                    && extras.links.is_none()
+                    && extras.clusters.is_none()
+                    && extras.ul_colours.is_none();
+            }
+            if empty {
+                line.extras = None;
+            }
+        }
+
+        Ok(ClusterCompaction {
+            entries_before,
+            entries_after: self.cluster_table.len(),
+            live_entries,
+            dead_entries,
+            payload_bytes_before,
+            payload_bytes_after: self.cluster_table.payload_bytes(),
+            lane_bytes_before,
+            lane_bytes_after: self.cluster_storage_bytes() + self.history_cluster_storage_bytes(),
+        })
     }
 
     /// The hyperlink id under a cell, in buffer coordinates, plus the columns the run
@@ -182,6 +368,9 @@ impl Screen {
         // left pointing at a family emoji whose character has been overwritten draws
         // somebody else's text.
         if let Some(slot) = self.clusters.get_mut(index) {
+            if *slot != NO_CLUSTER {
+                self.cluster_stale_writes = self.cluster_stale_writes.saturating_add(1);
+            }
             *slot = NO_CLUSTER;
         }
         // And the underline colour, one axis further over, for the third time the same
