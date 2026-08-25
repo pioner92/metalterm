@@ -41,8 +41,8 @@ impl TermState {
             g1_is_dec_graphics: false,
             shifted_out: false,
             last_printed: None,
-            open_cluster: Vec::new(),
-            open_cluster_at: None,
+            grapheme_state: GraphemeState::new(),
+            open_grapheme_at: None,
             grapheme_clustering: false,
             grapheme_clustering_default: false,
             cursor_visible: true,
@@ -282,6 +282,7 @@ impl TermState {
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
     ) {
+        let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
         let (cols, rows) = (cols.max(1), rows.max(1));
 
         // The stop table is indexed by column, so it has to follow the width. Columns that
@@ -400,6 +401,9 @@ impl TermState {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
+        if open_at_cursor {
+            self.open_grapheme_at = Some(self.current_grapheme_location());
+        }
     }
 
     /// Moves to the next line. `wrapped` records *why*: an autowrap continues the
@@ -502,60 +506,64 @@ impl TermState {
         } else {
             col
         };
-        if crate::width::is_combining(mark) {
-            if !self.grapheme_clustering {
-                let Some((_, marks, written)) = self.screen.cluster_seed(col, self.row) else {
-                    return;
-                };
-                if self.screen.cluster_at(col, self.row) == crate::screen::NO_CLUSTER {
-                    if written {
-                        if marks.contains(&'\0') {
-                            self.screen.add_combining(col, self.row, mark);
-                            return;
-                        }
-                    } else if self.last_printed != Some(' ')
-                        || self.open_cluster_at != Some((self.col, self.row))
-                    {
+        if crate::width::is_combining(mark) && !self.grapheme_clustering {
+            let Some((_, marks, written)) = self.screen.cluster_seed(col, self.row) else {
+                return;
+            };
+            if self.screen.cluster_at(col, self.row) == crate::screen::NO_CLUSTER {
+                if written {
+                    if marks.contains(&'\0') {
                         self.screen.add_combining(col, self.row, mark);
+                        self.grapheme_state.continues(mark);
+                        self.open_grapheme_at = Some(self.current_grapheme_location());
                         return;
                     }
-                }
-            }
-            // A printable ASCII bulk run deliberately does not maintain open-cluster
-            // state. Reconstruct only when a zero-width scalar actually arrives, keeping
-            // the ASCII write path byte-for-byte unchanged.
-            if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
-                let Some((base, marks, _)) = self.screen.cluster_seed(col, self.row) else {
+                } else if self.last_printed != Some(' ')
+                    || self.open_grapheme_at != Some(self.current_grapheme_location())
+                {
+                    self.screen.add_combining(col, self.row, mark);
+                    self.grapheme_state.continues(mark);
+                    self.open_grapheme_at = Some(self.current_grapheme_location());
                     return;
-                };
-                self.open_cluster.clear();
-                let id = self.screen.cluster_at(col, self.row);
-                if id == crate::screen::NO_CLUSTER {
-                    self.open_cluster.push(base);
-                    self.open_cluster
-                        .extend(marks.into_iter().filter(|&part| part != '\0'));
-                } else if let Some(text) = self.screen.cluster_text(id) {
-                    self.open_cluster.extend_from_slice(text);
-                } else {
-                    panic!("lossless grapheme lane contains an invalid owner-local id");
                 }
-                self.open_cluster_at = Some((self.col, self.row));
             }
-            self.open_cluster.push(mark);
-            let at = self.open_cluster.len() - 1;
-            if !self.grapheme_clustering || cluster_continues(&self.open_cluster, at) {
-                self.store_open_cluster(col);
-                return;
-            }
-            self.open_cluster.pop();
+            self.screen
+                .append_growing_cluster(col, self.row, mark)
+                .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+            self.grapheme_state.continues(mark);
+            self.open_grapheme_at = Some(self.current_grapheme_location());
+            return;
         }
         self.screen.add_combining(col, self.row, mark);
     }
 
-    fn store_open_cluster(&mut self, lead: u16) {
-        self.screen
-            .store_growing_cluster(lead, self.row, &self.open_cluster)
-            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+    #[inline]
+    fn current_grapheme_location(&self) -> OpenGraphemeLocation {
+        OpenGraphemeLocation {
+            col: self.col,
+            row: self.row,
+            alternate: self.alternate_active(),
+        }
+    }
+
+    /// Cursor-moving controls are cold relative to printable bulk writes. Keeping this
+    /// pair of stores out of `Perform::execute` preserves its compact CR hot arm while
+    /// still making any later cursor roundtrip a hard grapheme boundary.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn break_grapheme(&mut self) {
+        self.grapheme_state.reset();
+        self.open_grapheme_at = None;
+    }
+
+    /// Ends the stream and forbids owner reconstruction for the next scalar. Screen edits
+    /// use this stronger boundary because the cell before the unchanged cursor may be a
+    /// freshly erased blank or may now belong to a different logical row.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_grapheme_owner(&mut self) {
+        self.grapheme_state.block_resume();
+        self.open_grapheme_at = None;
     }
 
     /// Extends the grapheme cluster under the cursor with `c`, or reports that `c` starts
@@ -566,64 +574,56 @@ impl TermState {
     /// table carries the whole sequence, so a family emoji occupies the two columns every
     /// other engine gives it instead of the eight a per-codepoint walk charges.
     ///
-    /// **The lookback lives here rather than in the run, and that is what answers the
-    /// straddle.** `width::cluster_continues` can only see inside the slice it is handed,
-    /// and a cluster split by an SGR in the middle of it — or by a PTY read boundary —
-    /// arrives as two runs. `open_cluster` holds the current cluster's own scalars, which
-    /// is exactly the window every rule in that predicate needs, so the split case and the
-    /// contiguous case take the same path and there is no second implementation to drift.
-    ///
-    /// `open_cluster_at` is the cursor position `print_char` left behind. Any cursor
-    /// movement, wrap, scroll or write elsewhere moves it, and a continuation that arrives
-    /// against a moved cursor starts a fresh cluster instead of extending a cell that is
-    /// no longer there.
-    ///
-    /// Costs nothing to anything that is not already non-ASCII: the caller reaches this
-    /// only on the per-character path, and the first thing that path did before this
-    /// existed was ask `char_width`.
+    /// The boundary decision uses only [`GraphemeState`]; the full payload is appended
+    /// directly to the owning screen after the decision. A printable-ASCII bulk run keeps
+    /// no Unicode state and reconstructs at most one cell plus its fixed three-mark inline
+    /// prefix only if a joining scalar actually follows it.
     fn extend_cluster(&mut self, c: char) -> bool {
-        if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
+        let location = self.current_grapheme_location();
+        if let Some(open) = self.open_grapheme_at
+            && open.alternate != location.alternate
+        {
+            let mut state = self.grapheme_state;
+            if state.continues(c) {
+                self.col = open.col.min(self.cols().saturating_sub(1));
+                self.row = open.row.min(self.rows().saturating_sub(1));
+            }
             return false;
         }
-        let prev = self.open_cluster[self.open_cluster.len() - 1];
-        // Two questions, and they are different ones. `cluster_continues` answers UAX #29 —
-        // does this scalar belong to the cluster at all — and `joins_as_emoji` answers what
-        // B5 is actually about: is this one of the families the per-codepoint path draws
-        // wrong. An `e` and its acute pass the first and fail the second, which is what
-        // leaves them on the `marks` path they have always been drawn correctly by.
-        let joins_as_emoji = joins_as_emoji(prev, c);
-        // S061 widens storage, not segmentation: zero-width combining scalars already
-        // reached `add_combining` in this exact branch. In explicit mode 2027 they now
-        // take the existing open-cluster path so storage can preserve the complete text;
-        // S062 still owns every additional UAX #29 rule and streaming state.
-        if !joins_as_emoji && !crate::width::is_combining(c) {
-            return false;
-        }
-        self.open_cluster.push(c);
-        let at = self.open_cluster.len() - 1;
-        if !cluster_continues(&self.open_cluster, at) {
-            self.open_cluster.pop();
+        if self.grapheme_state.resume_blocked() {
             return false;
         }
         let Some(lead) = self.cluster_lead_col() else {
-            self.open_cluster.pop();
             return false;
         };
-        // A cluster is worth at most two columns however many scalars it has — the width
-        // the witnesses give it, and `b5_gap_tests`'s own model. The only sequence that
-        // *reaches* two by accumulation is the flag: two regional indicators of one column
-        // each. Every other family starts on a wide base and is already there.
-        let width: u16 = self
-            .open_cluster
-            .iter()
-            .map(|&part| u16::from(char_width(part)))
-            .sum::<u16>()
-            .min(2);
+        let location = self.current_grapheme_location();
+        let mut state =
+            if self.open_grapheme_at == Some(location) && !self.grapheme_state.is_empty() {
+                self.grapheme_state
+            } else {
+                let Some((base, marks, written)) = self.screen.cluster_seed(lead, self.row) else {
+                    return false;
+                };
+                if !written || self.screen.cluster_at(lead, self.row) != crate::screen::NO_CLUSTER {
+                    return false;
+                }
+                let mut state = GraphemeState::new();
+                debug_assert!(!state.continues(base));
+                for mark in marks.into_iter().filter(|&mark| mark != '\0') {
+                    state.continues(mark);
+                }
+                state
+            };
+        if !state.continues(c) {
+            return false;
+        }
+
         let already_wide = self
             .screen
             .cell(lead, self.row)
             .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
-        if joins_as_emoji && width == 2 && !already_wide && lead + 1 < self.cols() {
+        let promote = char_width(c) == 2 || crate::width::is_regional_indicator(c);
+        if promote && !already_wide && lead + 1 < self.cols() {
             // The flag, and only the flag: the pair has to claim the column the second
             // indicator would otherwise have taken, so the cell is rewritten as a wide one
             // and the cursor advances over the trail. Refused rather than forced when the
@@ -631,7 +631,11 @@ impl TermState {
             // where a pair written past the margin corrupts the row.
             let (fg, bg) = self.pen.resolved(&self.theme);
             let (attrs, ext, now) = (self.pen.write_attrs(), self.pen.ext, self.now_ms);
-            let base = self.open_cluster[0];
+            let base = self
+                .screen
+                .cell(lead, self.row)
+                .map(|cell| cell.ch)
+                .unwrap_or(c);
             self.screen
                 .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
             self.screen.set_link(lead, self.row, self.link_id);
@@ -648,9 +652,12 @@ impl TermState {
                 self.col = self.cols().saturating_sub(1);
                 self.wrap_pending = self.autowrap;
             }
-            self.open_cluster_at = Some((self.col, self.row));
         }
-        self.store_open_cluster(lead);
+        self.screen
+            .append_growing_cluster(lead, self.row, c)
+            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+        self.grapheme_state = state;
+        self.open_grapheme_at = Some(self.current_grapheme_location());
         true
     }
 
@@ -1002,17 +1009,37 @@ impl TermState {
             || self.link_id != NO_LINK
             || self.pen.ul_colour != NO_UL_COLOUR
             || self.dec_graphics_active()
+            || (self.grapheme_clustering
+                && (!self.print_run.is_empty() || self.grapheme_state.ascii_continues()))
         {
             return false;
         }
 
         // A partial Unicode/replacement run can precede an ASCII span after malformed
         // input. It must land first; the ordinary fast path starts with an empty buffer.
-        self.flush_print_run();
+        if !self.print_run.is_empty() {
+            self.flush_print_run();
+        }
 
         let (fg, bg) = self.pen.resolved(&self.theme);
         let attrs = self.pen.write_attrs();
         let ext = self.pen.ext;
+
+        // The overwhelmingly common case is one printable span that fits before the
+        // margin. Avoid entering the wrap loop and repeating its bounds arithmetic; the
+        // exact-margin and multi-row cases retain the general path below.
+        if !self.wrap_pending {
+            let room = usize::from(self.cols().saturating_sub(self.col));
+            if bytes.len() < room {
+                let (col, row, now) = (self.col, self.row, self.now_ms);
+                self.screen
+                    .put_ascii_run(col, row, bytes, fg, bg, attrs, ext, now);
+                self.col += bytes.len() as u16;
+                self.last_printed = Some(char::from(bytes[bytes.len() - 1]));
+                return true;
+            }
+        }
+
         let mut offset = 0;
         while offset < bytes.len() {
             self.flush_wrap();
@@ -1091,7 +1118,10 @@ impl TermState {
             // already there, so flushing the wrap first would carry it onto the next row —
             // which is exactly what `a_mark_on_the_last_column_attaches_before_the_pending_wrap`
             // caught here.
-            if plain_state && char_width(run[i]) == 1 {
+            if plain_state
+                && char_width(run[i]) == 1
+                && !(run[i].is_ascii() && self.grapheme_state.ascii_continues())
+            {
                 self.flush_wrap();
                 let room = usize::from(self.cols().saturating_sub(self.col));
                 // **The bulk run pays nothing for the cluster machinery.** For an ASCII
@@ -1124,8 +1154,8 @@ impl TermState {
                     }
                     let last = run[i + span - 1];
                     self.last_printed = Some(last);
-                    self.open_cluster.clear();
-                    self.open_cluster_at = (last == ' ').then_some((self.col, self.row));
+                    self.grapheme_state.reset();
+                    self.open_grapheme_at = (last == ' ').then(|| self.current_grapheme_location());
                     i += span;
                     continue;
                 }
@@ -1249,11 +1279,11 @@ impl TermState {
             self.wrap_pending = self.autowrap;
         }
         self.last_printed = Some(c);
-        // This cell is now the one a continuation would extend. Cleared implicitly by the
-        // position test: anything that moves the cursor makes `open_cluster_at` stale.
-        self.open_cluster.clear();
-        self.open_cluster.push(c);
-        self.open_cluster_at = Some((self.col, self.row));
+        // This cell is now the one a continuation would extend. The full text is owned by
+        // the screen only if a continuation actually arrives.
+        self.grapheme_state.reset();
+        debug_assert!(!self.grapheme_state.continues(c));
+        self.open_grapheme_at = Some(self.current_grapheme_location());
     }
 
     pub(super) fn enter_alternate(&mut self, mode: u16) {
@@ -1281,8 +1311,6 @@ impl TermState {
         alternate.resize_dropping(self.cols(), self.rows(), 0);
         alternate.set_mode(ScreenMode::Alternate);
         self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
-        self.open_cluster.clear();
-        self.open_cluster_at = None;
         self.alternate_cursor = Some((self.col, self.row));
         std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
@@ -1298,8 +1326,6 @@ impl TermState {
         };
         primary.mark_all_dirty();
         let mut alternate = std::mem::replace(&mut self.screen, primary);
-        self.open_cluster.clear();
-        self.open_cluster_at = None;
         if mode == 47 {
             alternate.mark_all_dirty();
             self.inactive_alternate = Some(alternate);

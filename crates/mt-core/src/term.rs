@@ -18,12 +18,19 @@ use crate::screen::{
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
-use crate::width::{bulk_run_takes, char_width, cluster_continues, joins_as_emoji};
+use crate::width::{GraphemeState, bulk_run_takes, char_width};
 
 #[path = "term/model.rs"]
 mod model;
 use model::*;
 pub use model::{CursorShape, KeyboardProtocol, Notification, kitty};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OpenGraphemeLocation {
+    col: u16,
+    row: u16,
+    alternate: bool,
+}
 
 pub struct TermState {
     pub screen: Screen,
@@ -152,23 +159,13 @@ pub struct TermState {
     shifted_out: bool,
     /// The last character `print()` placed, for `REP` (`CSI Ps b`) to repeat.
     last_printed: Option<char>,
-    /// The scalars of the grapheme cluster the cursor's cell is still open to extend.
-    ///
-    /// **Not [`Self::last_printed`], deliberately.** That field is `REP`'s and means "the
-    /// character to repeat"; `add_combining` pointedly does not set it, and overloading it
-    /// would move `rep_repeats_the_last_printed_character` for a reason nobody reading it
-    /// would connect. This one answers a different question — *what has been appended to
-    /// the cell under the cursor* — and it exists for the run straddle: a cluster split by
-    /// an SGR in the middle of it, or by a PTY read boundary, arrives as two print runs,
-    /// and the predicate in `width.rs` can only see inside one.
-    ///
-    /// Cleared by anything that moves the cursor off that cell or writes something else
-    /// there, because a cluster cannot continue across a gap. Reused rather than
-    /// reallocated: it is the one scratch buffer this path keeps.
-    open_cluster: Vec<char>,
-    /// Where the cursor stood when [`Self::open_cluster`] was last written. A continuation
-    /// only extends a cell the cursor has not moved off.
-    open_cluster_at: Option<(u16, u16)>,
+    /// Bounded Unicode boundary history. The complete variable-length payload lives only
+    /// in the active [`Screen`]'s owner-local grapheme storage.
+    grapheme_state: GraphemeState,
+    /// Cursor and screen owner of the cell the boundary state can still extend. Keeping
+    /// the screen bit lets a 1049 roundtrip preserve the primary state without ever
+    /// attaching it to the alternate screen while that screen is active.
+    open_grapheme_at: Option<OpenGraphemeLocation>,
     /// `?2027`, grapheme clustering. On the terminal rather than the grid, so it is
     /// shared by the primary and alternate screens; `RIS` restores it from
     /// [`Self::grapheme_clustering_default`].
@@ -367,9 +364,29 @@ impl Perform for Performer<'_> {
 
     fn execute(&mut self, byte: u8) {
         let t = &mut *self.0;
-        t.flush_print_run();
+        if !t.print_run.is_empty() {
+            t.flush_print_run();
+        }
+        // CR is paired with nearly every progress-line and benchmark bulk write. Keep
+        // its direct hot arm, but sever the internal streaming state before moving: ASCII
+        // can return to the same column without Unicode transitions, and must not revive
+        // a GB11/RI/Indic prefix owned by the text it overwrote. The observable pinned
+        // Ghostty result remains the same (a following modifier overwrites at column 0).
+        if byte == b'\r' {
+            // Ordinary ASCII leaves no open owner, so its CR-heavy steady path pays one
+            // predictable check and no Unicode-state stores. A live Unicode cluster takes
+            // the cold side and clears both pieces of streaming state.
+            if t.open_grapheme_at.is_some() {
+                t.grapheme_state.reset();
+                t.open_grapheme_at = None;
+            }
+            t.col = 0;
+            t.wrap_pending = false;
+            return;
+        }
         match byte {
             b'\n' | 0x0b | 0x0c => {
+                t.break_grapheme();
                 // A control character cancels deferred autowrap. Flushing it first and
                 // then applying LF moved two rows after an exactly full line.
                 t.wrap_pending = false;
@@ -381,10 +398,6 @@ impl Perform for Performer<'_> {
                 }
                 t.line_feed_wrapping(false);
             }
-            b'\r' => {
-                t.col = 0;
-                t.wrap_pending = false;
-            }
             // BS does both, the way xterm's `CursorBack` does: it clears the deferred wrap
             // *and* steps left. The two used to be exclusive, so a backspace arriving at a
             // full row's last column spent itself on the flag and never moved — the next
@@ -393,6 +406,7 @@ impl Perform for Performer<'_> {
             // HT below, and for the same reason: BS is defined to move the cursor left, and
             // the flag must not absorb a movement that was asked for.
             0x08 => {
+                t.break_grapheme();
                 t.wrap_pending = false;
                 if t.col > 0 {
                     t.col -= 1;
@@ -405,7 +419,10 @@ impl Perform for Performer<'_> {
             // character overwrote the one already there. That destroyed a character all
             // three oracles keep — defect D1-a. Tab moves the cursor; it does not decide a
             // wrap that a previous character already committed to.
-            b'\t' => t.col = t.next_tab_stop(t.col),
+            b'\t' => {
+                t.break_grapheme();
+                t.col = t.next_tab_stop(t.col);
+            }
             0x07 => t.bell = true,
             // SO/SI: shift GL onto G1 or back onto G0. See SCS
             // (`ESC ( 0`/`ESC ( B`/`ESC ) 0`/`ESC ) B`) in `esc_dispatch` for what G0
@@ -479,13 +496,86 @@ impl Perform for Performer<'_> {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let term = &mut *self.0;
         term.flush_print_run();
+        let cursor_before = (term.col, term.row);
+        let standard = intermediates.is_empty();
+        let fixed_arity_valid = fixed_arity(action)
+            .map(|arity| params.iter().count() <= arity)
+            .unwrap_or(true);
+        let first_param = params
+            .iter()
+            .next()
+            .and_then(|param| param.first().copied())
+            .unwrap_or(0);
+        let screen_edit = !ignore
+            && standard
+            && fixed_arity_valid
+            && match action {
+                'J' => matches!(first_param, 0..=2),
+                'K' => matches!(first_param, 0..=2),
+                'L' | 'M' => term.row >= term.scroll_top && term.row <= term.scroll_bottom,
+                'P' | '@' | 'X' | 'S' | 'T' => true,
+                _ => false,
+            };
         csi::dispatch(term, params, intermediates, ignore, action);
+        let standard_move = standard
+            && matches!(
+                action,
+                'A' | 'B'
+                    | 'C'
+                    | 'D'
+                    | 'E'
+                    | 'F'
+                    | 'G'
+                    | 'H'
+                    | 'I'
+                    | 'Z'
+                    | '`'
+                    | 'a'
+                    | 'd'
+                    | 'e'
+                    | 'f'
+                    | 'r'
+                    | 'u'
+            );
+        let private_move = intermediates == b"?"
+            && matches!(action, 'h' | 'l')
+            && params
+                .iter()
+                .any(|param| matches!(param.first().copied(), Some(6 | 1048)));
+        // Printable ASCII deliberately does not pay for a Unicode-property transition.
+        // Therefore a movement away from an open cluster must sever its streaming state:
+        // if ordinary text later returns to the same coordinate, the old GB11/RI/Indic
+        // prefix must not become valid merely because the cursor address matches again.
+        // Keep this on the small set of CSI functions that actually moved the cursor;
+        // SGR, DECSTR, control strings, and alternate-screen roundtrips retain Ghostty's
+        // measured preservation policy.
+        if screen_edit || (cursor_before != (term.col, term.row) && (standard_move || private_move))
+        {
+            if screen_edit {
+                term.invalidate_grapheme_owner();
+            } else {
+                term.break_grapheme();
+            }
+        }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         let t = &mut *self.0;
         t.flush_print_run();
+        let cursor_before = (t.col, t.row);
         esc::dispatch(t, intermediates, ignore, byte);
+        // IND/NEL/RI either move or scroll screen content, while DECRC is a cursor move
+        // only when the restored coordinate differs. Leave every other ESC lifecycle
+        // operation, especially alternate-screen roundtrips, on its measured policy.
+        let screen_moved = matches!(byte, b'D' | b'E' | b'M');
+        let cursor_restored = byte == b'8' && cursor_before != (t.col, t.row);
+        if !ignore && intermediates.is_empty() {
+            if screen_moved {
+                t.invalidate_grapheme_owner();
+            } else if cursor_restored {
+                t.break_grapheme();
+            }
+        }
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
@@ -612,3 +702,7 @@ mod resize_tests;
 #[cfg(test)]
 #[path = "term/absolute_line_tests.rs"]
 mod absolute_line_tests;
+
+#[cfg(test)]
+#[path = "term/grapheme_segmentation_tests.rs"]
+mod grapheme_segmentation_tests;

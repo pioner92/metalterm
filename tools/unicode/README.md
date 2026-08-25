@@ -1,9 +1,8 @@
 # Reproducible Unicode property tables
 
-S060 generates compact Rust ranges for the Unicode properties needed by later width and
-extended-grapheme work. The generated module is included by `mt-core` only under
-`cfg(test)`; this session does not change `char_width`, segmentation, storage, or any
-shipped hot path.
+S060 generates compact Rust ranges for Unicode width and extended-grapheme properties.
+S062 ships the grapheme ranges for streaming segmentation while `char_width` continues to
+use `unicode-width`; the width ranges and official boundary corpus remain test-only.
 
 ## Inputs and provenance
 
@@ -41,7 +40,8 @@ rtk python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
 Validation is fail-closed: every input is checksummed and its version header is checked
 before parsing. `--self-test` also proves that a corrupted input and a checksum-valid file
 with a wrong version marker are both rejected, and that two in-process generations are
-byte-identical.
+byte-identical. `--write` and `--check` cover both `unicode_tables.rs` and the generated
+test-only `grapheme_break_tests.rs` corpus.
 
 For the generator RAM gate on macOS:
 
@@ -55,8 +55,8 @@ cover U+0000 through U+10FFFF without a 1,114,112-entry scalar array. Width entr
 East_Asian_Width with Emoji_Presentation; grapheme entries combine
 Grapheme_Cluster_Break, Indic_Conjunct_Break, Extended_Pictographic, and Emoji_Modifier.
 
-The S060 artifact contains 613 width ranges and 2,168 grapheme ranges: 22,248 packed bytes
-and 63,676 bytes of generated Rust source. Generation parses all 766 official
-GraphemeBreakTest cases (1,990 code points and 2,756 boundary markers). Exact measured
-release samples, generator RSS, repeated-regeneration evidence, and gate commands are
-recorded in the S060 session card.
+The artifact contains 613 width ranges and 2,168 grapheme ranges: 22,248 packed bytes in
+the generated source, of which the shipped grapheme payload is 17,344 bytes. Generation
+emits all 766 official GraphemeBreakTest cases (1,990 code points and 2,756 boundary
+markers) into the test-only corpus. Exact S060 generation measurements remain in its
+session card; S062 records shipped table and conformance evidence separately.
