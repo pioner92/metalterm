@@ -579,10 +579,14 @@ fn herdr_outer_terminal_setup_enables_supported_modes_without_overclaiming_kitty
          \x1b[?2031h\x1b[>7u\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?2026h",
     );
 
-    assert!(t.state.mouse.buttons);
-    assert!(t.state.mouse.drag);
-    assert!(t.state.mouse.any_motion);
-    assert!(t.state.mouse.sgr, "1006 must win over ignored 1015");
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
+    assert_eq!(t.state.mouse.mode(1003), Some(true));
+    assert_eq!(
+        t.state.mouse.mode(1006),
+        Some(true),
+        "1006 must win over ignored 1015"
+    );
     assert!(t.state.bracketed_paste);
     assert_eq!(t.state.focus_report(true), Some(&b"\x1b[I"[..]));
     assert_eq!(t.state.color_scheme_report(), Some(&b"\x1b[?997;1n"[..]));

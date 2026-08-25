@@ -1,7 +1,7 @@
 //! Mouse reporting: what the terminal sends the child when a program asks to see the
 //! pointer.
 //!
-//! Four private modes matter, and they are independent of each other:
+//! Tracking mode bits and the event selector are deliberately different state:
 //!
 //! * **9** — X10, the original protocol: a press, and nothing else. No release, no
 //!   motion, no modifier bits. Still asked for by `mc` and other programs written
@@ -10,6 +10,7 @@
 //! * **1000** — report presses and releases.
 //! * **1002** — the above plus motion, but only while a button is held. This is what
 //!   `vim`'s visual drag and `tmux`'s pane resize use.
+//! * **1003** — report all motion, even with no button held.
 //! * **1006** — SGR encoding. Without it a coordinate is a byte with an offset of 32,
 //!   which cannot express a column past 223; with it the report is decimal text and
 //!   the limit is gone. Every program that asks for 1002 asks for 1006 too.
@@ -17,20 +18,43 @@
 //! Reporting suppresses the terminal's own selection and scrollback gestures, which is
 //! why `Tracking::wants` is asked before anything else is done with a pointer event.
 
-/// Which pointer events the child has asked to see.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Tracking {
-    /// DECSET 9: X10, presses only. See [`Self::x10_only`] for what it suppresses.
-    pub x10: bool,
-    /// DECSET 1000: presses and releases.
-    pub buttons: bool,
-    /// DECSET 1002: motion while a button is down.
-    pub drag: bool,
-    /// DECSET 1003: motion always, button or not.
-    pub any_motion: bool,
-    /// DECSET 1006: SGR encoding rather than the 1-byte-per-coordinate original.
-    pub sgr: bool,
+const MODE_X10: u16 = 1 << 0;
+const MODE_NORMAL: u16 = 1 << 1;
+const MODE_BUTTON: u16 = 1 << 2;
+const MODE_ANY: u16 = 1 << 3;
+const MODE_SGR: u16 = 1 << 4;
+// One reported-mode slot remains available without changing the layout. The selector is
+// intentionally wider than today's two formats so the next supported exclusive format does
+// not grow `Tracking` or force a second representation.
+const EVENT_SHIFT: u32 = 6;
+const EVENT_MASK: u16 = 0b111 << EVENT_SHIFT;
+const FORMAT_SHIFT: u32 = 9;
+const FORMAT_MASK: u16 = 0b11 << FORMAT_SHIFT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+enum EventMode {
+    None = 0,
+    X10 = 1,
+    Normal = 2,
+    Button = 3,
+    Any = 4,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+enum Format {
+    Legacy = 0,
+    Sgr = 1,
+}
+
+/// The child's reported mouse mode bits plus the last-selected event and format.
+///
+/// Ghostty exposes 9/1000/1002/1003 as independent DECRQM bits, but outbound encoding uses
+/// the most recent set operation as one mutually-exclusive selector. A reset of any owned
+/// tracking mode selects `None`; it never falls back to another still-set reported bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tracking(u16);
 
 impl Tracking {
     /// Whether the child wants pointer events at all. False is the overwhelmingly
@@ -42,23 +66,22 @@ impl Tracking {
     /// *particular* event. That is [`Self::wants`], and the two stopped being the same
     /// function the moment X10 existed.
     pub const fn active(self) -> bool {
-        self.x10 || self.buttons || self.drag || self.any_motion
+        self.0 & EVENT_MASK != 0
     }
 
     /// Whether this particular event is wanted.
     pub const fn wants(self, kind: MouseEvent) -> bool {
-        match kind {
-            // A wheel notch is a press, and X10 reports presses. Judgment, not
-            // spec — X10 predates the wheel entirely — but the alternative leaves a
-            // program that asked for mode 9 with a dead wheel, and `?1007`'s
-            // alternate-scroll path already yields to whatever `wants(Wheel)` says.
-            MouseEvent::Press | MouseEvent::Wheel => self.active(),
-            // The one event X10 does not have. `active()` would answer true here and
-            // send a report the child never asked for, which lands in its input as
-            // garbage rather than as a release it can ignore.
-            MouseEvent::Release => self.buttons || self.drag || self.any_motion,
-            MouseEvent::Drag => self.drag || self.any_motion,
-            MouseEvent::Motion => self.any_motion,
+        match (self.event_mode(), kind) {
+            (EventMode::None, _) => false,
+            (EventMode::X10, MouseEvent::Press) => true,
+            (EventMode::X10, _) => false,
+            (EventMode::Normal, MouseEvent::Press | MouseEvent::Release | MouseEvent::Wheel) => {
+                true
+            }
+            (EventMode::Normal, _) => false,
+            (EventMode::Button, MouseEvent::Motion) => false,
+            (EventMode::Button, _) => true,
+            (EventMode::Any, _) => true,
         }
     }
 
@@ -70,20 +93,63 @@ impl Tracking {
     /// A child that also asked for 1000 or above is not in this case and gets the
     /// modern encoding, modifiers and all.
     const fn x10_only(self) -> bool {
-        self.x10 && !self.buttons && !self.drag && !self.any_motion
+        matches!(self.event_mode(), EventMode::X10)
     }
 
     /// Applies a DECSET/DECRST. Returns false for a code this does not own.
-    pub fn set_mode(&mut self, code: u16, on: bool) -> bool {
-        match code {
-            9 => self.x10 = on,
-            1000 => self.buttons = on,
-            1002 => self.drag = on,
-            1003 => self.any_motion = on,
-            1006 => self.sgr = on,
+    pub const fn set_mode(&mut self, code: u16, on: bool) -> bool {
+        let (bit, selector) = match code {
+            9 => (MODE_X10, EventMode::X10 as u16),
+            1000 => (MODE_NORMAL, EventMode::Normal as u16),
+            1002 => (MODE_BUTTON, EventMode::Button as u16),
+            1003 => (MODE_ANY, EventMode::Any as u16),
+            1006 => {
+                if on {
+                    self.0 =
+                        (self.0 | MODE_SGR) & !FORMAT_MASK | ((Format::Sgr as u16) << FORMAT_SHIFT);
+                } else {
+                    self.0 &= !(MODE_SGR | FORMAT_MASK);
+                }
+                return true;
+            }
             _ => return false,
+        };
+        if on {
+            self.0 = (self.0 | bit) & !EVENT_MASK | (selector << EVENT_SHIFT);
+        } else {
+            self.0 &= !(bit | EVENT_MASK);
         }
         true
+    }
+
+    /// Returns the independently reported DECRQM bit, or `None` for an unsupported mode.
+    pub const fn mode(self, code: u16) -> Option<bool> {
+        let bit = match code {
+            9 => MODE_X10,
+            1000 => MODE_NORMAL,
+            1002 => MODE_BUTTON,
+            1003 => MODE_ANY,
+            1006 => MODE_SGR,
+            _ => return None,
+        };
+        Some(self.0 & bit != 0)
+    }
+
+    const fn event_mode(self) -> EventMode {
+        match (self.0 & EVENT_MASK) >> EVENT_SHIFT {
+            1 => EventMode::X10,
+            2 => EventMode::Normal,
+            3 => EventMode::Button,
+            4 => EventMode::Any,
+            _ => EventMode::None,
+        }
+    }
+
+    const fn format(self) -> Format {
+        match (self.0 & FORMAT_MASK) >> FORMAT_SHIFT {
+            1 => Format::Sgr,
+            _ => Format::Legacy,
+        }
     }
 }
 
@@ -177,7 +243,7 @@ pub fn encode(
         code += 32;
     }
 
-    if tracking.sgr {
+    if matches!(tracking.format(), Format::Sgr) {
         // `CSI < code ; col ; row M` for a press, `m` for a release. The final letter is
         // what makes the release's button knowable, which the original encoding cannot
         // express at all.
@@ -230,13 +296,16 @@ fn push_decimal(out: &mut Vec<u8>, mut value: u32) {
 mod tests {
     use super::*;
 
-    fn sgr() -> Tracking {
-        Tracking {
-            buttons: true,
-            drag: true,
-            sgr: true,
-            ..Default::default()
+    fn tracking(modes: &[u16]) -> Tracking {
+        let mut tracking = Tracking::default();
+        for &mode in modes {
+            assert!(tracking.set_mode(mode, true));
         }
+        tracking
+    }
+
+    fn sgr() -> Tracking {
+        tracking(&[1000, 1002, 1006])
     }
 
     fn bytes(tracking: Tracking, kind: MouseEvent, button: Button, col: u16, row: u16) -> Vec<u8> {
@@ -268,6 +337,11 @@ mod tests {
     }
 
     #[test]
+    fn tracking_state_stays_within_two_bytes() {
+        assert_eq!(std::mem::size_of::<Tracking>(), 2);
+    }
+
+    #[test]
     fn coordinates_go_out_one_based() {
         let t = sgr();
         assert_eq!(
@@ -291,21 +365,15 @@ mod tests {
             "SGR keeps the button and marks the release with a lowercase final byte"
         );
 
-        let legacy = Tracking {
-            sgr: false,
-            ..sgr()
-        };
+        let mut legacy = sgr();
+        legacy.set_mode(1006, false);
         let out = bytes(legacy, MouseEvent::Release, Button::Right, 3, 4);
         assert_eq!(out[3], 32 + 3, "the legacy release is always button 3");
     }
 
     #[test]
     fn a_drag_is_only_reported_when_the_child_asked_for_motion() {
-        let press_only = Tracking {
-            buttons: true,
-            sgr: true,
-            ..Default::default()
-        };
+        let press_only = tracking(&[1000, 1006]);
         assert_eq!(report(press_only, MouseEvent::Drag, Button::Left, 1, 1), "");
 
         let with_drag = sgr();
@@ -325,7 +393,7 @@ mod tests {
         );
 
         let mut any = sgr();
-        any.any_motion = true;
+        any.set_mode(1003, true);
         assert_eq!(
             report(any, MouseEvent::Motion, Button::Left, 1, 1),
             "\x1b[<35;2;2M",
@@ -370,11 +438,7 @@ mod tests {
     /// would put the click somewhere else entirely, so nothing is sent.
     #[test]
     fn the_legacy_encoding_refuses_a_column_it_cannot_name() {
-        let legacy = Tracking {
-            buttons: true,
-            sgr: false,
-            ..Default::default()
-        };
+        let legacy = tracking(&[1000]);
         let last = LEGACY_MAX - 1;
         assert_eq!(
             bytes(legacy, MouseEvent::Press, Button::Left, last, 0),
@@ -406,6 +470,7 @@ mod tests {
         assert!(bytes(x10, MouseEvent::Release, Button::Left, 0, 0).is_empty());
         assert!(bytes(x10, MouseEvent::Drag, Button::Left, 0, 0).is_empty());
         assert!(bytes(x10, MouseEvent::Motion, Button::Left, 0, 0).is_empty());
+        assert!(bytes(x10, MouseEvent::Wheel, Button::WheelUp, 0, 0).is_empty());
     }
 
     /// X10's button byte has no modifier bits. Sending them anyway would have the child
@@ -441,8 +506,7 @@ mod tests {
         assert_eq!(plain, shifted, "X10 has nowhere to put a modifier");
     }
 
-    /// 1000 on top of 9 is a superset, not a conflict: the child asked for releases, so
-    /// it gets them, modifiers and all.
+    /// 1000 after 9 selects the normal event level while both reported bits remain set.
     #[test]
     fn adding_1000_to_x10_brings_the_release_and_its_modifiers_back() {
         let mut both = Tracking::default();
@@ -466,17 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn the_modes_are_independent_of_each_other() {
+    fn reported_bits_are_independent_while_the_active_selector_is_exclusive() {
         let mut t = Tracking::default();
         assert!(t.set_mode(1000, true));
-        assert!(t.buttons && !t.drag && !t.sgr);
+        assert_eq!(t.mode(1000), Some(true));
+        assert_eq!(t.mode(1002), Some(false));
+        assert_eq!(t.mode(1006), Some(false));
         assert!(t.set_mode(1006, true));
-        assert!(t.sgr);
+        assert_eq!(t.mode(1006), Some(true));
         assert!(t.set_mode(1002, true));
-        assert!(t.drag);
+        assert_eq!(t.mode(1002), Some(true));
+        assert!(t.wants(MouseEvent::Drag));
         assert!(t.set_mode(1000, false));
-        assert!(!t.buttons);
-        assert!(t.drag, "1002 is not switched off by 1000");
+        assert_eq!(t.mode(1000), Some(false));
+        assert_eq!(t.mode(1002), Some(true), "1002's reported bit remains set");
+        assert!(
+            !t.active(),
+            "resetting even an inactive tracking mode selects no events"
+        );
         assert!(!t.set_mode(2004, true), "not a mouse mode");
     }
 }

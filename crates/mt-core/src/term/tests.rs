@@ -1021,10 +1021,10 @@ fn ris_resets_modes_bracketed_paste_and_mouse_tracking() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[?2004h\x1b[?1000h"); // bracketed paste + mouse tracking on
     assert!(t.state.bracketed_paste);
-    assert!(t.state.mouse.buttons);
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
     feed(&mut t, "\x1bc"); // RIS
     assert!(!t.state.bracketed_paste);
-    assert!(!t.state.mouse.buttons);
+    assert_eq!(t.state.mouse.mode(1000), Some(false));
 }
 
 /// A stale DECSC save surviving RIS would let a later `ESC 8` resurrect the exact
@@ -1066,7 +1066,7 @@ fn decstr_soft_resets_modes_without_clearing_the_screen() {
     let mut t = term(20, 5);
     feed(&mut t, "hello\x1b[?1000h");
     feed(&mut t, "\x1b[!p"); // DECSTR
-    assert!(!t.state.mouse.buttons);
+    assert_eq!(t.state.mouse.mode(1000), Some(false));
     assert_eq!(
         t.cell(0, 0).unwrap().ch,
         'h',

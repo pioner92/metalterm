@@ -880,11 +880,11 @@ fn mt_modes(term: &Term) -> Value {
     modes.insert(
         "mouse_tracking",
         json!({
-            "buttons": mouse.buttons,
-            "drag": mouse.drag,
-            "any_motion": mouse.any_motion,
-            "sgr": mouse.sgr,
-            "x10": mouse.x10,
+            "buttons": mouse.mode(1000) == Some(true),
+            "drag": mouse.mode(1002) == Some(true),
+            "any_motion": mouse.mode(1003) == Some(true),
+            "sgr": mouse.mode(1006) == Some(true),
+            "x10": mouse.mode(9) == Some(true),
         }),
     );
     modes.insert(

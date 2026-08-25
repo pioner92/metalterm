@@ -339,13 +339,8 @@ fn asymmetric_option_settings_follow_the_pressed_side() {
 
 #[test]
 fn mouse_dragged_reports_to_the_child_only_when_drag_is_actually_wanted() {
-    let buttons_only = Tracking {
-        buttons: true,
-        drag: false,
-        any_motion: false,
-        sgr: false,
-        ..Tracking::default()
-    };
+    let mut buttons_only = Tracking::default();
+    assert!(buttons_only.set_mode(1000, true));
     assert!(
         !buttons_only.wants(MouseEvent::Drag),
         "button-only tracking (1000 alone) does not want Drag events"
@@ -355,16 +350,11 @@ fn mouse_dragged_reports_to_the_child_only_when_drag_is_actually_wanted() {
         "…while still being active, which is what `mouse_tracking_active()` reported \
          and why the old gate swallowed the drag"
     );
-    for wants_motion in [
-        Tracking {
-            drag: true,
-            ..Tracking::default()
-        },
-        Tracking {
-            any_motion: true,
-            ..Tracking::default()
-        },
-    ] {
+    let mut drag = Tracking::default();
+    assert!(drag.set_mode(1002, true));
+    let mut any_motion = Tracking::default();
+    assert!(any_motion.set_mode(1003, true));
+    for wants_motion in [drag, any_motion] {
         assert!(wants_motion.wants(MouseEvent::Drag));
     }
 }

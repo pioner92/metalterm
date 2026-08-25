@@ -616,17 +616,13 @@ pub(super) fn dispatch(
                 1 => Some(t.application_cursor),
                 6 => Some(t.origin_mode),
                 7 => Some(t.autowrap),
-                9 => Some(t.mouse.x10),
+                code @ (9 | 1000 | 1002 | 1003 | 1006) => t.mouse.mode(code),
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),
                 1048 => Some(t.mode_1048),
                 66 => Some(t.application_keypad),
-                1000 => Some(t.mouse.buttons),
-                1002 => Some(t.mouse.drag),
-                1003 => Some(t.mouse.any_motion),
                 1004 => Some(t.focus_events),
-                1006 => Some(t.mouse.sgr),
                 2031 => Some(t.report_color_scheme),
                 2048 => Some(t.in_band_size_reports),
                 1007 => Some(t.alternate_scroll),
@@ -645,8 +641,11 @@ pub(super) fn dispatch(
                 Some(false) => 2,
                 None => 0,
             };
-            t.reply
-                .extend_from_slice(format!("\x1b[?{mode};{status}$y").as_bytes());
+            t.reply.extend_from_slice(b"\x1b[?");
+            push_num(&mut t.reply, mode);
+            t.reply.push(b';');
+            push_num(&mut t.reply, status);
+            t.reply.extend_from_slice(b"$y");
         }
         // DECRQM, ANSI form: `CSI Pm $ p`. Read back off the same two flags the
         // plain `'h'|'l'` arm above owns, for the reason the private form gives:

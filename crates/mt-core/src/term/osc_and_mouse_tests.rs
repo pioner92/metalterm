@@ -100,21 +100,74 @@ fn term(cols: u16, rows: u16) -> Term {
 }
 
 #[test]
-fn the_three_mouse_modes_are_set_and_cleared_independently() {
+fn mouse_mode_bits_are_independent_while_the_event_selector_is_exclusive() {
     let mut t = Term::new(20, 5);
     assert!(!t.state.mouse.active());
 
     feed(&mut t, "\x1b[?1000h\x1b[?1006h");
-    assert!(t.state.mouse.buttons && t.state.mouse.sgr);
-    assert!(!t.state.mouse.drag);
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert_eq!(t.state.mouse.mode(1002), Some(false));
 
     feed(&mut t, "\x1b[?1002h");
-    assert!(t.state.mouse.drag);
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
 
     feed(&mut t, "\x1b[?1002l");
-    assert!(!t.state.mouse.drag);
-    assert!(t.state.mouse.buttons, "1002l must not clear 1000");
-    assert!(t.state.mouse.sgr);
+    assert_eq!(t.state.mouse.mode(1002), Some(false));
+    assert_eq!(
+        t.state.mouse.mode(1000),
+        Some(true),
+        "1002l must not clear 1000's reported bit"
+    );
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert!(!t.state.mouse.active(), "1002l selects no event reporting");
+}
+
+#[test]
+fn mouse_selector_follows_stream_order_duplicates_and_inactive_resets() {
+    let mut t = Term::new(20, 5);
+    feed(&mut t, "\x1b[?9;1000;1002;1003h");
+    for mode in [9, 1000, 1002, 1003] {
+        assert_eq!(t.state.mouse.mode(mode), Some(true), "reported bit {mode}");
+    }
+    assert!(t.state.mouse.wants(MouseEvent::Motion), "1003 was last");
+
+    feed(&mut t, "\x1b[?1000l\x1b[?1000l");
+    assert_eq!(t.state.mouse.mode(1000), Some(false));
+    assert_eq!(t.state.mouse.mode(1003), Some(true));
+    assert!(
+        !t.state.mouse.active(),
+        "resetting inactive 1000 selects no reporting without clearing 1003's bit"
+    );
+
+    feed(&mut t, "\x1b[?1002h\x1b[?1002h");
+    assert!(t.state.mouse.wants(MouseEvent::Drag));
+    assert!(!t.state.mouse.wants(MouseEvent::Motion));
+}
+
+#[test]
+fn unsupported_mouse_modes_remain_truthful_and_unaliased() {
+    let mut t = Term::new(20, 5);
+    feed(
+        &mut t,
+        "\x1b[?1001;1005;1015;1016h\x1b[?1001$p\x1b[?1005$p\x1b[?1015$p\x1b[?1016$p",
+    );
+    assert!(!t.state.mouse.active());
+    assert_eq!(t.state.mouse.mode(1005), None);
+    assert_eq!(
+        t.state.reply,
+        b"\x1b[?1001;0$y\x1b[?1005;0$y\x1b[?1015;0$y\x1b[?1016;0$y"
+    );
+}
+
+#[test]
+fn alternate_screen_preserves_mouse_bits_and_active_selectors() {
+    let mut t = Term::new(20, 5);
+    feed(&mut t, "\x1b[?1002;1006h\x1b[?1049h\x1b[?1049l");
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert!(t.state.mouse.wants(MouseEvent::Drag));
+    assert!(!t.state.mouse.wants(MouseEvent::Motion));
 }
 
 /// The modes arrive in one sequence in practice, and a private-mode list must not
@@ -123,7 +176,10 @@ fn the_three_mouse_modes_are_set_and_cleared_independently() {
 fn a_combined_mode_sequence_sets_every_mode_in_it() {
     let mut t = Term::new(20, 5);
     feed(&mut t, "\x1b[?1000;1002;1006h");
-    assert!(t.state.mouse.buttons && t.state.mouse.drag && t.state.mouse.sgr);
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert!(t.state.mouse.wants(MouseEvent::Drag));
 }
 
 /// We advertise `TERM=xterm-256color`, which promises an answer. A terminal that
