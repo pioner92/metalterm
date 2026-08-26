@@ -276,11 +276,6 @@ const INK_GHOSTTY_5X3: &[&[&str]] = &[
     &["", "", "", "", ""],
     &["", "", "", "", ""],
 ];
-const INK_MT_5X3: &[&[&str]] = &[
-    &["", "", "", "", ""],
-    &["X", "", "", "", ""],
-    &["", "", "", "", ""],
-];
 
 fn run_single_engine(
     scenario: &Scenario,
@@ -313,11 +308,10 @@ fn assert_pair(
     ghostty: &ScenarioReport<CursorSnapshot>,
     mt: &ScenarioReport<CursorSnapshot>,
     label: &str,
-    ghostty_expected: CursorSnapshot,
-    mt_expected: CursorSnapshot,
+    expected: CursorSnapshot,
 ) {
-    assert_whole(ghostty, label, ghostty_expected);
-    assert_whole(mt, label, mt_expected);
+    assert_whole(ghostty, label, expected.clone());
+    assert_whole(mt, label, expected);
 }
 
 fn assert_reports_exact(
@@ -740,6 +734,7 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
         let scenario = control_scenario(name, bytes, *cols, *rows);
         let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
         let mt = run_single_engine(&scenario, mt_engine(8, 4));
+        assert_reports_exact(&ghostty, &mt);
         match *name {
             "blank-no-margins-no-decom" | "blank-margins-no-decom" => {
                 assert_pair(
@@ -747,20 +742,17 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
                 );
             }
@@ -770,20 +762,17 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
             }
@@ -793,20 +782,17 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_5X4, 2, 3, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_5X4, 2, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
             }
@@ -816,20 +802,17 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X3, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X3, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
             }
@@ -839,21 +822,18 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, INK_GHOSTTY_5X3, 2, 2, false),
-                    literal_snapshot(ScreenKind::Primary, INK_MT_5X3, 4, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
                     literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, INK_8X4, 4, 2, false),
                 );
             }
             other => panic!("unasserted control {other}"),

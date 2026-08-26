@@ -333,19 +333,30 @@ impl TermState {
         }
         let old_cols = self.cols();
 
-        // A blank primary has no emitted cell for the reflow map to follow. Ghostty still
-        // tracks the unclipped cursor pin, so 8x4 (7,3) narrows to 5x3 (2,2) and recovers
-        // to (7,3) when widened. Reuse the otherwise-idle parked-primary cursor slot while
-        // no alternate buffer exists: two register stores, no allocation or layout growth.
-        // A real cursor movement clears the pin in `break_grapheme`; the equality guard
-        // also rejects direct hot-path moves such as CR before the next resize.
-        let blank_cursor_pin = if self.screen.content_rows() == 0
+        // A cursor below the last emitted row has no cell for the reflow map to follow.
+        // Ghostty still tracks its unclipped column, so narrowing consumes whole virtual
+        // rows from that column and widening recovers them. Reuse the otherwise-idle
+        // parked-primary cursor slot while no alternate buffer exists: two register
+        // stores, no allocation or layout growth. A real cursor movement clears the pin
+        // in `break_grapheme`; the equality guard also rejects direct hot-path moves such
+        // as CR before the next resize.
+        let content_rows = self.screen.content_rows();
+        let detached_cursor_pin = if self.row >= content_rows
             && self.saved_primary.is_none()
             && self.inactive_alternate.is_none()
         {
             let current = (self.col, self.row);
             let pin = self.alternate_cursor.filter(|&(col, row)| {
-                (col % self.cols(), row.min(self.rows().saturating_sub(1))) == current
+                let virtual_rows = if self.origin_mode {
+                    col / self.cols()
+                } else {
+                    0
+                };
+                (
+                    col % self.cols(),
+                    row.saturating_add(virtual_rows)
+                        .min(self.rows().saturating_sub(1)),
+                ) == current
             });
             Some(pin.unwrap_or(current))
         } else {
@@ -447,7 +458,32 @@ impl TermState {
                 .saturating_sub(self.screen.scrollback_len() as u64);
             let old_cursor_line = self.viewport_line + u64::from(self.row);
             let old_viewport_line = self.viewport_line;
-            let reflow_cursor = blank_cursor_pin.unwrap_or((self.col, self.row));
+            // For a detached cursor below non-empty content, preserve the gap from the
+            // last emitted row independently of the virtual rows already consumed by a
+            // previous narrow width. The pin keeps the recoverable column; the adjusted
+            // row keeps that gap stable without another persistent register.
+            let reflow_cursor = detached_cursor_pin.map_or((self.col, self.row), |pin| {
+                let previous_virtual_rows = if self.origin_mode {
+                    pin.0 / old_cols
+                } else {
+                    0
+                };
+                let virtual_rows = if self.origin_mode { pin.0 / cols } else { 0 };
+                if content_rows == 0 {
+                    (pin.0 % cols, pin.1.saturating_add(virtual_rows))
+                } else {
+                    let gap = self
+                        .row
+                        .saturating_sub(content_rows - 1)
+                        .saturating_sub(previous_virtual_rows);
+                    (
+                        pin.0 % cols,
+                        (content_rows - 1)
+                            .saturating_add(gap)
+                            .saturating_add(virtual_rows),
+                    )
+                }
+            });
             let out = self
                 .screen
                 .reflow(cols, rows, reflow_cursor, window, first_line, anchor);
@@ -467,7 +503,7 @@ impl TermState {
             // settle would be describing a layout nobody saw.
             self.settle = Some(out.settle);
             self.reflow_map = Some(out.map);
-            if let Some(pin) = blank_cursor_pin {
+            if let Some(pin) = detached_cursor_pin {
                 self.alternate_cursor = (out.cursor != pin).then_some(pin);
             }
         }

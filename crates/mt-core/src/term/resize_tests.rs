@@ -425,6 +425,54 @@ fn blank_cursor_pin_recovers_across_narrow_and_wide_reflows() {
 }
 
 #[test]
+fn detached_decom_cursor_reflows_virtual_rows_and_recovers() {
+    let mut blank = Term::new(8, 4);
+    blank.advance(b"\x1b[2;3r\x1b[?6h\x1b[999;999H", 0);
+    blank.resize(5, 4);
+    assert_eq!(blank.cursor(), (2, 3));
+    blank.resize(8, 4);
+    assert_eq!(blank.cursor(), (7, 2));
+
+    let mut ink = Term::new(8, 4);
+    ink.advance(b"\x1b[2;3r\x1b[?6h\x1b[HX\x1b[999;999H", 0);
+    ink.resize(5, 3);
+    assert_eq!(line(&ink, 0), "X");
+    assert_eq!(ink.cursor(), (2, 2));
+    ink.resize(8, 4);
+    assert_eq!(line(&ink, 0), "");
+    assert_eq!(line(&ink, 1), "X");
+    assert_eq!(ink.cursor(), (7, 2));
+}
+
+#[test]
+fn real_cursor_movement_clears_a_detached_cursor_pin_before_resize() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[D", 0);
+    assert_eq!(t.cursor(), (1, 2));
+    assert_eq!(t.state.alternate_cursor, None);
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (1, 2));
+}
+
+#[test]
+fn alternate_entry_replaces_a_detached_pin_with_the_parked_primary_cursor() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[?1049h", 0);
+    assert_eq!(t.state.alternate_cursor, Some((2, 2)));
+    t.resize(8, 4);
+    t.advance(b"\x1b[?1049l", 0);
+    assert_eq!(t.cursor(), (2, 2));
+}
+
+#[test]
 fn live_and_saved_pending_wrap_follow_narrow_wide_narrow_reflow() {
     let mut t = Term::new(8, 4);
     t.advance(b"\x1b[Habcdefgh\x1b7", 0);
