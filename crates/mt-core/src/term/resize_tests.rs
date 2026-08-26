@@ -379,33 +379,97 @@ fn the_alternate_screen_is_not_rewrapped() {
     assert_eq!(line(&t, 1), "", "a canvas is truncated, not flowed");
 }
 
-/// **A full-screen program's status line is on its last row, so a shrink keeps the bottom**
-/// (R3-09, decision D-01).
-///
-/// This asserted `row0`/`row1` — "the top of the canvas must not move" — on the argument that
-/// a program's row 0 is its own row 0 and that dropping from the top makes the frame before
-/// its repaint look scrolled. Both independent lineages do the opposite: `\e[?1049h` with six
-/// rows shrunk to three leaves `A4 A5 A6` in rio and in wezterm. The frame-before-repaint
-/// cost is real and is what the decision weighed: on MetalTerm a live drag makes that frame
-/// continuously visible, and the row it used to throw away is the densest one on screen.
+/// Pinned Ghostty retains the alternate canvas origin across a width-changing host resize.
+/// Keeping row 0 is observable before repaint and preserves materialized wrap content.
 #[test]
-fn the_alternate_screen_shrinks_from_the_top() {
+fn the_alternate_screen_width_change_keeps_the_canvas_origin() {
+    let mut t = Term::new(10, 4);
+    t.advance(b"\x1b[?1049h", 1000);
+    for i in 0..4u16 {
+        t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
+    }
+    t.resize(5, 2);
+    assert_eq!(
+        line(&t, 0),
+        "row0",
+        "the alternate canvas origin moved during shrink"
+    );
+    assert_eq!(
+        line(&t, 1),
+        "row1",
+        "the alternate canvas was shifted instead of clipped"
+    );
+}
+
+#[test]
+fn the_alternate_screen_rows_only_shrink_keeps_the_bottom() {
     let mut t = Term::new(10, 4);
     t.advance(b"\x1b[?1049h", 1000);
     for i in 0..4u16 {
         t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
     }
     t.resize(10, 2);
-    assert_eq!(
-        line(&t, 0),
-        "row2",
-        "the bottom of the canvas is what survives"
-    );
-    assert_eq!(
-        line(&t, 1),
-        "row3",
-        "including the last row, where a status line lives"
-    );
+    assert_eq!(line(&t, 0), "row2");
+    assert_eq!(line(&t, 1), "row3");
+}
+
+#[test]
+fn blank_cursor_pin_recovers_across_narrow_and_wide_reflows() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    assert_eq!(t.cursor(), (7, 3));
+    t.resize(5, 3);
+    assert_eq!(t.cursor(), (2, 2));
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (7, 3));
+}
+
+#[test]
+fn live_and_saved_pending_wrap_follow_narrow_wide_narrow_reflow() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[Habcdefgh\x1b7", 0);
+    t.resize(5, 3);
+    assert_eq!(t.cursor(), (2, 1));
+    assert!(t.state.wrap_pending());
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (7, 0));
+    assert!(t.state.wrap_pending());
+    t.resize(5, 3);
+    t.advance(b"\x1b8", 0);
+    assert_eq!(t.cursor(), (2, 1));
+    assert!(!t.state.wrap_pending());
+}
+
+#[test]
+fn widening_from_one_column_disarms_the_exposed_pending_wrap() {
+    let mut t = Term::new(2, 3);
+    t.advance("❤️".as_bytes(), 0);
+    t.resize(1, 3);
+    t.resize(2, 3);
+    assert_eq!(t.cursor(), (0, 1));
+    assert!(!t.state.wrap_pending());
+}
+
+#[test]
+fn alternate_resize_preserves_pending_and_materialized_wrap_rows() {
+    let mut pending = Term::new(8, 4);
+    pending.advance(b"\x1b[?1049habcdefgh", 0);
+    pending.resize(8, 4);
+    assert_eq!(line(&pending, 0), "abcdefgh");
+    assert_eq!(pending.cursor(), (7, 0));
+    assert!(pending.state.wrap_pending());
+    pending.resize(5, 3);
+    assert_eq!(line(&pending, 0), "abcde");
+    assert_eq!(pending.cursor(), (4, 0));
+    assert!(pending.state.wrap_pending());
+
+    let mut materialized = Term::new(8, 4);
+    materialized.advance(b"\x1b[?1049h12345678Z", 0);
+    materialized.resize(5, 3);
+    assert_eq!(line(&materialized, 0), "12345");
+    assert_eq!(line(&materialized, 1), "Z");
+    assert_eq!(materialized.cursor(), (1, 1));
+    assert!(!materialized.state.wrap_pending());
 }
 
 /// Narrow the window inside `nvim`, quit, and the shell's history used to come back
