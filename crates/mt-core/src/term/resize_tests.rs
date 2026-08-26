@@ -8,6 +8,30 @@ fn line(t: &Term, row: u16) -> String {
         .to_string()
 }
 
+/// Immutable S020F layout probe. Kept crate-local so it can measure the private cell,
+/// history and saved-register records without widening the production API.
+#[test]
+fn cursor_reflow_residual_layout_contract() {
+    use std::mem::size_of;
+
+    println!("s020f_layout Cell={}", size_of::<crate::screen::Cell>());
+    println!("s020f_layout SourceCell={}", size_of::<crate::SourceCell>());
+    println!(
+        "s020f_layout HistoryLine={}",
+        size_of::<crate::screen::HistoryLine>()
+    );
+    println!("s020f_layout Screen={}", size_of::<Screen>());
+    println!("s020f_layout TermState={}", size_of::<TermState>());
+    println!("s020f_layout Term={}", size_of::<Term>());
+    println!("s020f_layout SavedCursor={}", size_of::<SavedCursor>());
+    println!("s020f_layout ReflowMap={}", size_of::<crate::ReflowMap>());
+    println!("s020f_layout Settle={}", size_of::<crate::screen::Settle>());
+    println!(
+        "s020f_layout Reflowed={}",
+        size_of::<crate::screen::Reflowed>()
+    );
+}
+
 /// The user-visible bug: after shrinking the window, the prompt appeared twice.
 ///
 /// Shrinking used to keep rows 0..n and discard the bottom, which threw away the
@@ -369,33 +393,175 @@ fn the_alternate_screen_is_not_rewrapped() {
     assert_eq!(line(&t, 1), "", "a canvas is truncated, not flowed");
 }
 
-/// **A full-screen program's status line is on its last row, so a shrink keeps the bottom**
-/// (R3-09, decision D-01).
-///
-/// This asserted `row0`/`row1` — "the top of the canvas must not move" — on the argument that
-/// a program's row 0 is its own row 0 and that dropping from the top makes the frame before
-/// its repaint look scrolled. Both independent lineages do the opposite: `\e[?1049h` with six
-/// rows shrunk to three leaves `A4 A5 A6` in rio and in wezterm. The frame-before-repaint
-/// cost is real and is what the decision weighed: on MetalTerm a live drag makes that frame
-/// continuously visible, and the row it used to throw away is the densest one on screen.
+/// Pinned Ghostty retains the alternate canvas origin across a width-changing host resize.
+/// Keeping row 0 is observable before repaint and preserves materialized wrap content.
 #[test]
-fn the_alternate_screen_shrinks_from_the_top() {
+fn the_alternate_screen_width_change_keeps_the_canvas_origin() {
+    let mut t = Term::new(10, 4);
+    t.advance(b"\x1b[?1049h", 1000);
+    for i in 0..4u16 {
+        t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
+    }
+    t.resize(5, 2);
+    assert_eq!(
+        line(&t, 0),
+        "row0",
+        "the alternate canvas origin moved during shrink"
+    );
+    assert_eq!(
+        line(&t, 1),
+        "row1",
+        "the alternate canvas was shifted instead of clipped"
+    );
+}
+
+#[test]
+fn the_alternate_screen_rows_only_shrink_keeps_the_bottom() {
     let mut t = Term::new(10, 4);
     t.advance(b"\x1b[?1049h", 1000);
     for i in 0..4u16 {
         t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
     }
     t.resize(10, 2);
-    assert_eq!(
-        line(&t, 0),
-        "row2",
-        "the bottom of the canvas is what survives"
-    );
-    assert_eq!(
-        line(&t, 1),
-        "row3",
-        "including the last row, where a status line lives"
-    );
+    assert_eq!(line(&t, 0), "row2");
+    assert_eq!(line(&t, 1), "row3");
+}
+
+#[test]
+fn blank_cursor_pin_recovers_across_narrow_and_wide_reflows() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    assert_eq!(t.cursor(), (7, 3));
+    t.resize(5, 3);
+    assert_eq!(t.cursor(), (2, 2));
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (7, 3));
+}
+
+#[test]
+fn detached_decom_cursor_reflows_virtual_rows_and_recovers() {
+    let mut blank = Term::new(8, 4);
+    blank.advance(b"\x1b[2;3r\x1b[?6h\x1b[999;999H", 0);
+    blank.resize(5, 4);
+    assert_eq!(blank.cursor(), (2, 3));
+    blank.resize(8, 4);
+    assert_eq!(blank.cursor(), (7, 2));
+
+    let mut ink = Term::new(8, 4);
+    ink.advance(b"\x1b[2;3r\x1b[?6h\x1b[HX\x1b[999;999H", 0);
+    ink.resize(5, 3);
+    assert_eq!(line(&ink, 0), "X");
+    assert_eq!(ink.cursor(), (2, 2));
+    ink.resize(8, 4);
+    assert_eq!(line(&ink, 0), "");
+    assert_eq!(line(&ink, 1), "X");
+    assert_eq!(ink.cursor(), (7, 2));
+}
+
+#[test]
+fn real_cursor_movement_clears_a_detached_cursor_pin_before_resize() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[D", 0);
+    assert_eq!(t.cursor(), (1, 2));
+    assert_eq!(t.state.alternate_cursor, None);
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (1, 2));
+}
+
+#[test]
+fn same_size_fast_path_rejects_a_pin_cleared_by_cursor_movement() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[D", 0);
+    assert_eq!(t.state.alternate_cursor, None);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, None);
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (1, 2));
+}
+
+#[test]
+fn alternate_entry_replaces_a_detached_pin_with_the_parked_primary_cursor() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[?1049h", 0);
+    assert_eq!(t.state.alternate_cursor, Some((2, 2)));
+    t.resize(8, 4);
+    t.advance(b"\x1b[?1049l", 0);
+    assert_eq!(t.cursor(), (2, 2));
+}
+
+#[test]
+fn same_size_fast_path_preserves_alternate_roundtrip_after_a_blank_resize() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[?1049h", 0);
+    assert_eq!(t.state.alternate_cursor, Some((2, 2)));
+    t.resize(5, 3);
+    t.advance(b"\x1b[?1049l", 0);
+    assert_eq!(t.cursor(), (2, 2));
+    assert_eq!(t.state.alternate_cursor, None);
+}
+
+#[test]
+fn live_and_saved_pending_wrap_follow_narrow_wide_narrow_reflow() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[Habcdefgh\x1b7", 0);
+    t.resize(5, 3);
+    assert_eq!(t.cursor(), (2, 1));
+    assert!(t.state.wrap_pending());
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (7, 0));
+    assert!(t.state.wrap_pending());
+    t.resize(5, 3);
+    t.advance(b"\x1b8", 0);
+    assert_eq!(t.cursor(), (2, 1));
+    assert!(!t.state.wrap_pending());
+}
+
+#[test]
+fn widening_from_one_column_disarms_the_exposed_pending_wrap() {
+    let mut t = Term::new(2, 3);
+    t.advance("❤️".as_bytes(), 0);
+    t.resize(1, 3);
+    t.resize(2, 3);
+    assert_eq!(t.cursor(), (0, 1));
+    assert!(!t.state.wrap_pending());
+}
+
+#[test]
+fn alternate_resize_preserves_pending_and_materialized_wrap_rows() {
+    let mut pending = Term::new(8, 4);
+    pending.advance(b"\x1b[?1049habcdefgh", 0);
+    pending.resize(8, 4);
+    assert_eq!(line(&pending, 0), "abcdefgh");
+    assert_eq!(pending.cursor(), (7, 0));
+    assert!(pending.state.wrap_pending());
+    pending.resize(5, 3);
+    assert_eq!(line(&pending, 0), "abcde");
+    assert_eq!(pending.cursor(), (4, 0));
+    assert!(pending.state.wrap_pending());
+
+    let mut materialized = Term::new(8, 4);
+    materialized.advance(b"\x1b[?1049h12345678Z", 0);
+    materialized.resize(5, 3);
+    assert_eq!(line(&materialized, 0), "12345");
+    assert_eq!(line(&materialized, 1), "Z");
+    assert_eq!(materialized.cursor(), (1, 1));
+    assert!(!materialized.state.wrap_pending());
 }
 
 /// Narrow the window inside `nvim`, quit, and the shell's history used to come back

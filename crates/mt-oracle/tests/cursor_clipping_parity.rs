@@ -276,11 +276,6 @@ const INK_GHOSTTY_5X3: &[&[&str]] = &[
     &["", "", "", "", ""],
     &["", "", "", "", ""],
 ];
-const INK_MT_5X3: &[&[&str]] = &[
-    &["", "", "", "", ""],
-    &["X", "", "", "", ""],
-    &["", "", "", "", ""],
-];
 
 fn run_single_engine(
     scenario: &Scenario,
@@ -313,11 +308,43 @@ fn assert_pair(
     ghostty: &ScenarioReport<CursorSnapshot>,
     mt: &ScenarioReport<CursorSnapshot>,
     label: &str,
-    ghostty_expected: CursorSnapshot,
-    mt_expected: CursorSnapshot,
+    expected: CursorSnapshot,
 ) {
-    assert_whole(ghostty, label, ghostty_expected);
-    assert_whole(mt, label, mt_expected);
+    assert_whole(ghostty, label, expected.clone());
+    assert_whole(mt, label, expected);
+}
+
+fn assert_reports_exact(
+    ghostty: &ScenarioReport<CursorSnapshot>,
+    mt: &ScenarioReport<CursorSnapshot>,
+) {
+    assert_eq!(ghostty.runs().len(), mt.runs().len(), "layout count");
+    for (ghostty_run, mt_run) in ghostty.runs().iter().zip(mt.runs()) {
+        assert_eq!(ghostty_run.layout(), mt_run.layout(), "layout identity");
+        assert_eq!(
+            ghostty_run.checkpoints().len(),
+            mt_run.checkpoints().len(),
+            "checkpoint count for {:?}",
+            ghostty_run.layout()
+        );
+        for (ghostty_checkpoint, mt_checkpoint) in
+            ghostty_run.checkpoints().iter().zip(mt_run.checkpoints())
+        {
+            assert_eq!(
+                ghostty_checkpoint.label(),
+                mt_checkpoint.label(),
+                "checkpoint label for {:?}",
+                ghostty_run.layout()
+            );
+            assert_eq!(
+                ghostty_checkpoint.snapshot(),
+                mt_checkpoint.snapshot(),
+                "cross-engine mismatch for {:?} at {}",
+                ghostty_run.layout(),
+                ghostty_checkpoint.label()
+            );
+        }
+    }
 }
 
 fn compact(snapshot: &CursorSnapshot) -> String {
@@ -498,6 +525,7 @@ fn cursor_clipping_blank_cursor_width_reflow_residual_is_transport_invariant_and
     let mt = run_single_engine(&scenario, mt_engine(8, 4));
     assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
     assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    assert_reports_exact(&ghostty, &mt);
     for label in [
         "blank-before-shrink",
         "blank-after-shrink",
@@ -527,7 +555,7 @@ fn cursor_clipping_blank_cursor_width_reflow_residual_is_transport_invariant_and
     assert_whole(
         &mt,
         "blank-after-shrink",
-        literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
+        literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
     );
     assert_whole(
         &ghostty,
@@ -537,7 +565,7 @@ fn cursor_clipping_blank_cursor_width_reflow_residual_is_transport_invariant_and
     assert_whole(
         &mt,
         "blank-after-grow",
-        literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
+        literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
     );
 }
 
@@ -555,6 +583,7 @@ fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal()
     let mt = run_single_engine(&scenario, mt_engine(8, 4));
     assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
     assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    assert_reports_exact(&ghostty, &mt);
     for label in [
         "live-and-saved-wrap",
         "after-narrow",
@@ -585,7 +614,7 @@ fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal()
     assert_whole(
         &mt,
         "after-narrow",
-        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 2, 1, false),
+        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 2, 1, true),
     );
     assert_whole(
         &ghostty,
@@ -595,7 +624,7 @@ fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal()
     assert_whole(
         &mt,
         "after-wide",
-        literal_snapshot(ScreenKind::Primary, WRAP_8X4, 7, 0, false),
+        literal_snapshot(ScreenKind::Primary, WRAP_8X4, 7, 0, true),
     );
     assert_whole(
         &ghostty,
@@ -605,7 +634,7 @@ fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal()
     assert_whole(
         &mt,
         "saved-wrap-after-second-narrow",
-        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 0, 1, false),
+        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 2, 1, false),
     );
 }
 
@@ -621,6 +650,7 @@ fn cursor_clipping_alternate_reflow_residual_is_transport_invariant_and_literal(
     let scenario = scenario(case);
     let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
     let mt = run_single_engine(&scenario, mt_engine(8, 4));
+    assert_reports_exact(&ghostty, &mt);
     for label in [
         "alternate-pending-wrap",
         "alternate-same-size",
@@ -652,7 +682,7 @@ fn cursor_clipping_alternate_reflow_residual_is_transport_invariant_and_literal(
     assert_whole(
         &mt,
         "alternate-real-reflow",
-        literal_snapshot(ScreenKind::Alternate, BLANK_5X3, 4, 0, true),
+        literal_snapshot(ScreenKind::Alternate, ALT_GHOSTTY_5X3, 4, 0, true),
     );
 }
 
@@ -704,6 +734,7 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
         let scenario = control_scenario(name, bytes, *cols, *rows);
         let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
         let mt = run_single_engine(&scenario, mt_engine(8, 4));
+        assert_reports_exact(&ghostty, &mt);
         match *name {
             "blank-no-margins-no-decom" | "blank-margins-no-decom" => {
                 assert_pair(
@@ -711,21 +742,18 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
                 );
             }
             "blank-decom-margins" => {
@@ -734,21 +762,18 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
                 );
             }
             "blank-decom-margins-width-only" => {
@@ -757,21 +782,18 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_5X4, 2, 3, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_5X4, 4, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
                 );
             }
             "blank-decom-margins-rows-only" => {
@@ -780,20 +802,17 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, BLANK_8X3, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X3, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
-                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                     literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
                 );
             }
@@ -803,21 +822,18 @@ fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
                     &mt,
                     "before-shrink",
                     literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-shrink",
                     literal_snapshot(ScreenKind::Primary, INK_GHOSTTY_5X3, 2, 2, false),
-                    literal_snapshot(ScreenKind::Primary, INK_MT_5X3, 4, 2, false),
                 );
                 assert_pair(
                     &ghostty,
                     &mt,
                     "after-grow",
                     literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
-                    literal_snapshot(ScreenKind::Primary, INK_8X4, 4, 2, false),
                 );
             }
             other => panic!("unasserted control {other}"),
@@ -855,15 +871,21 @@ fn cursor_clipping_zero_dimension_requests_are_typed_not_normalized() {
 
 #[test]
 fn cursor_clipping_materialized_wrap_residual_is_literal_engine_by_engine_evidence() {
-    let bytes = b"\x1b[?1049h12345678Z";
-    let mut ghostty = GhosttyEngine::new(8, 4);
-    ghostty.write(bytes).unwrap();
-    ghostty.resize(5, 3).unwrap();
-    let ghostty_snapshot = ghostty.snapshot().unwrap();
-    let mut mt = MtEngine::new(8, 4);
-    mt.write(bytes).unwrap();
-    mt.resize(5, 3).unwrap();
-    let mt_snapshot = mt.snapshot().unwrap();
+    let scenario = Scenario::explicit(
+        "D-CURSOR-CLIP/alternate-materialized-wrap",
+        vec![
+            Action::bytes(b"\x1b[?1049h12345678Z"),
+            Action::resize(5, 3),
+            Action::checkpoint("materialized-wrap"),
+        ],
+    );
+    let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
+    let mt = run_single_engine(&scenario, mt_engine(8, 4));
+    assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
+    assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    assert_reports_exact(&ghostty, &mt);
+    let ghostty_snapshot = whole_checkpoint(&ghostty, "materialized-wrap");
+    let mt_snapshot = whole_checkpoint(&mt, "materialized-wrap");
     println!("s020e_materialized_wrap ghostty={ghostty_snapshot:#?}");
     println!("s020e_materialized_wrap mt_core={mt_snapshot:#?}");
     assert_eq!(
@@ -886,14 +908,14 @@ fn cursor_clipping_materialized_wrap_residual_is_literal_engine_by_engine_eviden
         literal_snapshot(
             ScreenKind::Alternate,
             &[
+                &["1", "2", "3", "4", "5"],
                 &["Z", "", "", "", ""],
-                &["", "", "", "", ""],
                 &["", "", "", "", ""],
             ],
             1,
-            0,
+            1,
             false,
         ),
-        "mt-core residual snapshot drifted"
+        "mt-core parity snapshot drifted"
     );
 }

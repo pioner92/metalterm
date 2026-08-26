@@ -136,6 +136,22 @@ fn a_cursor_on_a_blank_screen_keeps_its_row() {
 }
 
 #[test]
+fn a_blank_cursor_column_wraps_at_the_new_width() {
+    let mut s = Screen::new(8, 4, FG);
+    let narrow = s.reflow(5, 3, (7, 3), None, 0, ViewAnchor::TopLine);
+    assert_eq!(narrow.cursor, (2, 2));
+    let wide = s.reflow(
+        8,
+        4,
+        (7, 3),
+        None,
+        narrow.viewport_line,
+        ViewAnchor::TopLine,
+    );
+    assert_eq!(wide.cursor, (7, 3));
+}
+
+#[test]
 fn the_reported_viewport_line_counts_the_rewrapped_history() {
     let mut s = wrapped_history();
     // Oldest history row is absolute line 700; the buffer is three rows.
@@ -272,7 +288,11 @@ fn live_bottom_clears_the_offset_where_top_line_keeps_the_line() {
         0,
         "LiveBottom left the fill in the offset, where the next fill adds to it"
     );
-    assert_eq!(line(&bottom, 2), "prompt", "the view did not follow the live bottom");
+    assert_eq!(
+        line(&bottom, 2),
+        "prompt",
+        "the view did not follow the live bottom"
+    );
 
     let mut pinned = full_screen_over_history();
     let watched = line(&pinned, 0);
@@ -282,5 +302,9 @@ fn live_bottom_clears_the_offset_where_top_line_keeps_the_line() {
         2,
         "TopLine did not grow the offset by the row lost"
     );
-    assert_eq!(line(&pinned, 0), watched, "TopLine let go of the line at the top");
+    assert_eq!(
+        line(&pinned, 0),
+        watched,
+        "TopLine let go of the line at the top"
+    );
 }

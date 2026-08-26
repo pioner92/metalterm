@@ -312,13 +312,20 @@ impl Screen {
             // was just cleared away. A screen that merely scrolled everything off is a
             // different thing: there the cursor does continue from the content that left,
             // which is the branch below.
-            (base + out.len() as u64 + u64::from(cursor.1), cursor.0)
+            (
+                base + out.len() as u64 + u64::from(cursor.1),
+                cursor.0 % cols,
+            )
         } else if cursor_below {
             // `gap` counts from the *last* content row, so the new anchor is the last
             // emitted row — not one past it.
             (
                 base + (out.len() as u64).saturating_sub(1) + u64::from(gap),
-                cursor.0,
+                if live_used == 0 {
+                    cursor.0 % cols
+                } else {
+                    cursor.0
+                },
             )
         } else {
             map.point(

@@ -8,7 +8,7 @@
 ## Fixed
 
 - Ended stale synchronized-output blocks when a terminal window is resized, so later terminal updates remain visible.
-- Kept terminal cursor placement, margins, and deferred wrapping stable through window resizes.
+- Kept terminal content, cursor placement, margins, and deferred wrapping stable through window resizes.
 - Made mouse tracking honor the latest requested event level while keeping mode queries accurate.
 - Restored complete cursor state across save/restore sequences and alternate-screen transitions.
 - Kept grapheme clustering enabled in MetalTerm sessions while matching libghostty-vt's standalone mode 2027 defaults and resets.

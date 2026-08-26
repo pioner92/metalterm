@@ -218,12 +218,11 @@ impl TermState {
         self.wrap_pending = false;
     }
 
-    /// Clamps a deferred wrap after a resize. A live cursor parks on the newly reflowed
-    /// insertion point, so widening only disarms its stale wrap; saved registers retain
-    /// their pre-reflow insertion point and apply their one-column advance separately.
-    #[inline(always)]
-    fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, cols: u16) {
-        let last = cols.saturating_sub(1);
+    /// Clamps a saved deferred wrap after a resize. Live pending-wrap is tied to the
+    /// reflowed logical line and survives even when its cell is no longer the last column;
+    /// saved registers instead disarm once their remapped pin is no longer at the margin.
+    #[inline]
+    fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, last: u16) {
         *col = (*col).min(last);
         if *pending_wrap && *col != last {
             *pending_wrap = false;
@@ -299,18 +298,19 @@ impl TermState {
     }
 
     /// Follows Ghostty's tracked saved-cursor pin through a primary-screen reflow. A
-    /// pending wrap denotes the insertion point after the saved last-column cell; when
-    /// reflow gives that cell room, the flag clears and the cursor advances once.
+    /// pending wrap denotes the insertion point after the saved last-column cell. A
+    /// widening that exposes that insertion cell advances once; a narrowing keeps the
+    /// already-remapped pin, matching Ghostty's narrow-wide-narrow register recovery.
     fn remap_saved_cursor(
         saved: &mut SavedCursor,
         map: &crate::ReflowMap,
         viewport_lines: (u64, u64),
         cursors: ((u16, u16), (u16, u16)),
-        dimensions: (u16, u16),
+        dimensions: (u16, u16, u16),
     ) {
         let (old_viewport_line, new_viewport_line) = viewport_lines;
         let (old_cursor, new_cursor) = cursors;
-        let (cols, rows) = dimensions;
+        let (old_cols, cols, rows) = dimensions;
         if (saved.col, saved.row) == old_cursor {
             // `Screen::reflow` has exact cursor-only handling for cleared screens and a
             // cursor below the last content row. Its map deliberately covers emitted
@@ -328,8 +328,8 @@ impl TermState {
         }
         let was_pending_wrap = saved.pending_wrap();
         let mut pending_wrap = was_pending_wrap;
-        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
-        if was_pending_wrap && !pending_wrap {
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols.saturating_sub(1));
+        if cols > old_cols && was_pending_wrap && !pending_wrap {
             saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
         }
         saved.set_pending_wrap(pending_wrap);
@@ -343,15 +343,12 @@ impl TermState {
             .row
             .saturating_sub(drop_top)
             .min(rows.saturating_sub(1));
-        let was_pending_wrap = saved.pending_wrap();
-        let mut pending_wrap = was_pending_wrap;
-        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
-        if was_pending_wrap && !pending_wrap {
-            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
-        }
+        let mut pending_wrap = saved.pending_wrap();
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols.saturating_sub(1));
         saved.set_pending_wrap(pending_wrap);
     }
 
+    #[inline(never)]
     pub fn resize(
         &mut self,
         cols: u16,
@@ -359,8 +356,21 @@ impl TermState {
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
     ) {
-        let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let dimensions = (self.cols(), self.rows());
+        let (cols, rows) = if (cols, rows) != dimensions {
+            if cols != 0 && rows != 0 {
+                self.resize_reflow(cols, rows, window, anchor);
+                return;
+            }
+            let normalized = (cols.max(1), rows.max(1));
+            if normalized != dimensions {
+                self.resize_reflow(normalized.0, normalized.1, window, anchor);
+                return;
+            }
+            normalized
+        } else {
+            (cols, rows)
+        };
 
         // A host can report the same cell grid repeatedly while a window is moving. The
         // old path reflowed an identical canvas and allocated a full identity map on every
@@ -368,13 +378,61 @@ impl TermState {
         // the resize-visible register recovery (margins and origin survive; a parked cursor
         // is repaired)
         // without touching storage, maps, or renderer-facing cells.
-        if (cols, rows) == (self.cols(), self.rows())
+        if self.saved_primary.is_none() && self.inactive_alternate.is_none() {
+            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols - 1);
+            return;
+        }
+
+        self.resize_reflow(cols, rows, window, anchor);
+    }
+
+    /// Keeps the common same-grid host report above independent of the reflow frame.
+    /// A real geometry change is cold next to terminal input, and keeping it out of
+    /// `resize` avoids saving its registers and reserving its scratch stack on every
+    /// no-op window report.
+    #[inline(never)]
+    fn resize_reflow(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        window: Option<usize>,
+        anchor: crate::screen::ViewAnchor,
+    ) {
+        let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
+        let old_cols = self.cols();
+
+        // A cursor below the last emitted row has no cell for the reflow map to follow.
+        // Ghostty still tracks its unclipped column, so narrowing consumes whole virtual
+        // rows from that column and widening recovers them. Reuse the otherwise-idle
+        // parked-primary cursor slot while no alternate buffer exists: two register
+        // stores, no allocation or layout growth. A real cursor movement clears the pin
+        // in `break_grapheme`; the equality guard also rejects direct hot-path moves such
+        // as CR before the next resize.
+        let content_rows = self.screen.content_rows();
+        let detached_cursor_pin = if self.row >= content_rows
             && self.saved_primary.is_none()
             && self.inactive_alternate.is_none()
         {
-            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
-            return;
-        }
+            let current = (self.col, self.row);
+            let pin = self.alternate_cursor.filter(|&(col, row)| {
+                let virtual_rows = if self.origin_mode {
+                    col / self.cols()
+                } else {
+                    0
+                };
+                (
+                    col % self.cols(),
+                    row.saturating_add(virtual_rows)
+                        .min(self.rows().saturating_sub(1)),
+                ) == current
+            });
+            Some(pin.unwrap_or(current))
+        } else {
+            if self.alternate_cursor.is_some() && self.saved_primary.is_none() {
+                self.alternate_cursor = None;
+            }
+            None
+        };
 
         // The stop table is indexed by column, so it has to follow the width. Columns that
         // survive keep whatever the program set on them; columns that appear arrive
@@ -394,15 +452,14 @@ impl TermState {
         // these two branches always holds the primary — the screen whose absolute lines
         // `objects` and `semantic` are keyed on.
         if let Some(mut saved) = self.saved_primary.take() {
-            // **A shrink keeps the bottom rows and drops from the top** (R3-09, decision D-01).
-            // This read `resize_dropping(cols, rows, 0)` on the argument that a canvas's row 0 is
-            // the program's row 0 — coherent, never measured, and both independent lineages do
-            // the opposite: rio and wezterm keep `A4 A5 A6` of a six-row alternate screen shrunk
-            // to three where we kept `A1 A2 A3`. A full-screen program puts its status line on
-            // the **last** row, so keeping the top discards the row the user reads. The program
-            // repaints either way; what changes is the frame before the repaint, and on
-            // MetalTerm a live drag makes that frame continuously visible rather than a flash.
-            let drop_top = self.screen.rows().saturating_sub(rows);
+            // A width-changing Ghostty resize keeps the alternate canvas origin while a
+            // rows-only shrink keeps its bottom rows. The former preserves reflowed wrap
+            // material; the latter preserves a full-screen program's status line.
+            let drop_top = if cols == old_cols {
+                self.screen.rows().saturating_sub(rows)
+            } else {
+                0
+            };
             self.screen.resize_dropping(cols, rows, drop_top);
             Self::resize_saved_cursor_dropping(&mut self.saved_cursor, cols, rows, drop_top);
             self.col = self.col.min(cols - 1);
@@ -435,7 +492,7 @@ impl TermState {
                 &out.map,
                 (old_viewport_line, out.viewport_line),
                 (cursor, out.cursor),
-                (cols, rows),
+                (old_cols, cols, rows),
             );
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             // This map describes a screen nobody can see. Leaving the previous one in
@@ -444,14 +501,15 @@ impl TermState {
             // which only costs it the anchors.
             self.reflow_map = None;
         } else {
-            // The same rule for the alternate screen nobody is looking at: it is the same buffer
-            // and it will be on display again. Applying D-01 to only the visible one would put
-            // the inconsistency between two paths that R2x-02 was made of back into the tree.
-            let inactive_drop_top = self
-                .inactive_alternate
-                .as_ref()
-                .map_or_else(|| self.rows(), Screen::rows)
-                .saturating_sub(rows);
+            // Apply the same width-changing/rows-only distinction to the parked legacy
+            // alternate buffer; it is the same canvas on the next mode-47 entry.
+            let inactive_drop_top = self.inactive_alternate.as_ref().map_or(0, |alternate| {
+                if cols == old_cols {
+                    alternate.rows().saturating_sub(rows)
+                } else {
+                    0
+                }
+            });
             if let Some(alternate) = self.inactive_alternate.as_mut() {
                 alternate.resize_dropping(cols, rows, inactive_drop_top);
             }
@@ -468,9 +526,35 @@ impl TermState {
                 .saturating_sub(self.screen.scrollback_len() as u64);
             let old_cursor_line = self.viewport_line + u64::from(self.row);
             let old_viewport_line = self.viewport_line;
-            let out =
-                self.screen
-                    .reflow(cols, rows, (self.col, self.row), window, first_line, anchor);
+            // For a detached cursor below non-empty content, preserve the gap from the
+            // last emitted row independently of the virtual rows already consumed by a
+            // previous narrow width. The pin keeps the recoverable column; the adjusted
+            // row keeps that gap stable without another persistent register.
+            let reflow_cursor = detached_cursor_pin.map_or((self.col, self.row), |pin| {
+                let previous_virtual_rows = if self.origin_mode {
+                    pin.0 / old_cols
+                } else {
+                    0
+                };
+                let virtual_rows = if self.origin_mode { pin.0 / cols } else { 0 };
+                if content_rows == 0 {
+                    (pin.0 % cols, pin.1.saturating_add(virtual_rows))
+                } else {
+                    let gap = self
+                        .row
+                        .saturating_sub(content_rows - 1)
+                        .saturating_sub(previous_virtual_rows);
+                    (
+                        pin.0 % cols,
+                        (content_rows - 1)
+                            .saturating_add(gap)
+                            .saturating_add(virtual_rows),
+                    )
+                }
+            });
+            let out = self
+                .screen
+                .reflow(cols, rows, reflow_cursor, window, first_line, anchor);
             self.viewport_line = out.viewport_line;
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
             Self::remap_saved_cursor(
@@ -478,7 +562,7 @@ impl TermState {
                 &out.map,
                 (old_viewport_line, out.viewport_line),
                 ((self.col, self.row), out.cursor),
-                (cols, rows),
+                (old_cols, cols, rows),
             );
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             (self.col, self.row) = out.cursor;
@@ -487,10 +571,22 @@ impl TermState {
             // settle would be describing a layout nobody saw.
             self.settle = Some(out.settle);
             self.reflow_map = Some(out.map);
+            if let Some(pin) = detached_cursor_pin {
+                self.alternate_cursor = (out.cursor != pin).then_some(pin);
+            }
         }
 
         self.recover_vertical_margins(rows);
-        Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
+        // Real reflow carries a live deferred wrap with its logical line. A one-column
+        // canvas is the exception: widening exposes the next insertion cell and disarms
+        // the stale wrap. The same-size fast path above repairs it independently.
+        if old_cols == 1 && cols > 1 {
+            Self::recover_pending_wrap(
+                &mut self.col,
+                &mut self.wrap_pending,
+                cols.saturating_sub(1),
+            );
+        }
         if open_at_cursor {
             self.open_grapheme_at = Some(self.current_grapheme_location());
         }
@@ -644,6 +740,9 @@ impl TermState {
     pub(super) fn break_grapheme(&mut self) {
         self.grapheme_state.reset();
         self.open_grapheme_at = None;
+        if self.alternate_cursor.is_some() && self.saved_primary.is_none() {
+            self.alternate_cursor = None;
+        }
     }
 
     /// Ends the stream and forbids owner reconstruction for the next scalar. Screen edits
