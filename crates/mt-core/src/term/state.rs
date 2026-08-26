@@ -180,6 +180,34 @@ impl TermState {
         self.wrap_pending = false;
     }
 
+    /// Restores the insertion point encoded by a deferred wrap after a resize. A pending
+    /// wrap remains meaningful only while its parked cell is still the last column; if a
+    /// wider grid gives that cell room, Ghostty clears the flag and advances once instead
+    /// of making the next printable overwrite it. This is shared with the saved slots so
+    /// live and restored cursors cannot drift under the same recovery rule.
+    #[inline(always)]
+    fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, cols: u16) {
+        let last = cols.saturating_sub(1);
+        *col = (*col).min(last);
+        if *pending_wrap && *col != last {
+            *pending_wrap = false;
+            *col = col.saturating_add(1).min(last);
+        }
+    }
+
+    /// Resizing does not reset Ghostty's vertical region or DECOM. Keep the surviving
+    /// endpoints in their original coordinate space, collapsing an overrun one-row region
+    /// to the edge instead of inventing full-screen margins.
+    #[inline(always)]
+    fn recover_vertical_margins(&mut self, rows: u16) {
+        let last = rows.saturating_sub(1);
+        self.scroll_top = self.scroll_top.min(last);
+        self.scroll_bottom = self.scroll_bottom.min(last);
+        if self.scroll_top > self.scroll_bottom {
+            self.scroll_top = self.scroll_bottom;
+        }
+    }
+
     /// DECSC's save slot. Shared by `ESC 7`, SCOSC (`CSI s`) and `?1048`, the way
     /// xterm shares one: a program may save with one spelling and restore with another,
     /// and two slots would hand it back a cursor it never saved.
@@ -260,10 +288,9 @@ impl TermState {
                 .min(u64::from(rows.saturating_sub(1))) as u16;
             saved.col = col.min(cols.saturating_sub(1));
         }
-        if saved.pending_wrap() && saved.col != cols.saturating_sub(1) {
-            saved.set_pending_wrap(false);
-            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
-        }
+        let mut pending_wrap = saved.pending_wrap();
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
+        saved.set_pending_wrap(pending_wrap);
     }
 
     /// Tracks a saved slot through a canvas resize, where rows are dropped from the top
@@ -274,11 +301,9 @@ impl TermState {
             .row
             .saturating_sub(drop_top)
             .min(rows.saturating_sub(1));
-        saved.col = saved.col.min(cols.saturating_sub(1));
-        if saved.pending_wrap() && saved.col != cols.saturating_sub(1) {
-            saved.set_pending_wrap(false);
-            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
-        }
+        let mut pending_wrap = saved.pending_wrap();
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
+        saved.set_pending_wrap(pending_wrap);
     }
 
     pub fn resize(
@@ -290,6 +315,20 @@ impl TermState {
     ) {
         let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
         let (cols, rows) = (cols.max(1), rows.max(1));
+
+        // A host can report the same cell grid repeatedly while a window is moving. The
+        // old path reflowed an identical canvas and allocated a full identity map on every
+        // report, although Ghostty keeps its cells and cursor registers in place. Preserve
+        // the resize-visible register recovery (margins and origin survive; a parked cursor
+        // is repaired)
+        // without touching storage, maps, or renderer-facing cells.
+        if (cols, rows) == (self.cols(), self.rows())
+            && self.saved_primary.is_none()
+            && self.inactive_alternate.is_none()
+        {
+            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
+            return;
+        }
 
         // The stop table is indexed by column, so it has to follow the width. Columns that
         // survive keep whatever the program set on them; columns that appear arrive
@@ -404,9 +443,8 @@ impl TermState {
             self.reflow_map = Some(out.map);
         }
 
-        self.scroll_top = 0;
-        self.scroll_bottom = rows - 1;
-        self.wrap_pending = false;
+        self.recover_vertical_margins(rows);
+        Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
         if open_at_cursor {
             self.open_grapheme_at = Some(self.current_grapheme_location());
         }

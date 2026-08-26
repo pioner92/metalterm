@@ -10,6 +10,7 @@
 
 ## Fixed
 
+- Kept terminal cursor placement, margins, and deferred wrapping stable through window resizes.
 - Made mouse tracking honor the latest requested event level while keeping mode queries accurate.
 - Restored complete cursor state across save/restore sequences and alternate-screen transitions.
 - Suggested common Git, package, container, cloud, and build-tool subcommands—including nested commands—inline even when they were absent from recent shell history.
