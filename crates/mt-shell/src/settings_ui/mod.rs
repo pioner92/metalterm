@@ -753,6 +753,7 @@ mod tests {
         let colour = palette::swatch_colour(0xffff_ffff);
         for value in [
             "Apple M2 Ultra",
+            "Metal 3.1 shaders",
             "Metal 4 \u{00b7} discrete memory",
             "1024 MB \u{00b7} 12 sizes cached",
         ] {
@@ -764,6 +765,13 @@ mod tests {
                 sc(STUB_W)
             );
         }
+    }
+
+    #[test]
+    fn machine_metadata_distinguishes_renderer_and_gpu_capability() {
+        assert_eq!(machine::Fact::Renderer.label(), "Renderer");
+        assert_eq!(machine::Fact::Renderer.value(), "Metal 3.1 shaders");
+        assert_eq!(machine::Fact::GpuFamily.label(), "GPU family");
     }
 
     /// **A stub's label is drawn in the same column and was checked by nothing.** The test

@@ -15,6 +15,7 @@
 - Kept terminal cursor placement, margins, and deferred wrapping stable through window resizes.
 - Made mouse tracking honor the latest requested event level while keeping mode queries accurate.
 - Restored complete cursor state across save/restore sequences and alternate-screen transitions.
+- Clearly separated the renderer's Metal shader version from the GPU's supported Metal family in renderer settings.
 - Suggested common Git, package, container, cloud, and build-tool subcommands—including nested commands—inline even when they were absent from recent shell history.
 - Kept primary-screen coding agent content stable while the agent streams, repaints, and scrolls its transcript.
 - Kept command gutters uniformly thin, applied theme-correct running and result colours, and stopped them before the empty row separating consecutive commands.

@@ -10,9 +10,9 @@
 //! measurement current means measuring on every frame, and that is a tax every terminal
 //! pays forever for a number that is read for a few seconds a week.
 //!
-//! Every fact resolves to [`UNAVAILABLE`] rather than to a guess. The design draws no
-//! empty state for these rows, so one dash across all three is the smallest bend that
-//! keeps them honest on a machine where the answer cannot be had.
+//! Every device fact resolves to [`UNAVAILABLE`] rather than to a guess. The design draws no
+//! empty state for these rows, so one dash is the smallest bend that keeps them honest on a
+//! machine where the answer cannot be had.
 
 use std::cell::OnceCell;
 
@@ -21,12 +21,12 @@ use objc2_metal::{MTLDevice, MTLGPUFamily};
 thread_local! {
     /// The two device facts, asked of Metal once.
     ///
-    /// `control_width` measures every value in the group so the three share one right
+    /// `control_width` measures every value in the group so the four share one right
     /// edge, so one redraw asks each fact four times — and `MTLDevice::name()` is an
     /// `NSString` allocation per ask. Neither answer can change: the process holds one
     /// device for its whole life, built once in `app::context`.
     static DEVICE_NAME: OnceCell<String> = const { OnceCell::new() };
-    static DEVICE_BACKEND: OnceCell<String> = const { OnceCell::new() };
+    static DEVICE_GPU_FAMILY: OnceCell<String> = const { OnceCell::new() };
 }
 
 /// What a row shows when the fact cannot be had.
@@ -36,17 +36,24 @@ const UNAVAILABLE: &str = "\u{2014}";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fact {
     Gpu,
-    Backend,
+    Renderer,
+    GpuFamily,
     AtlasResidency,
 }
 
 impl Fact {
-    pub(crate) const ALL: &'static [Self] = &[Self::Gpu, Self::Backend, Self::AtlasResidency];
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::Gpu,
+        Self::Renderer,
+        Self::GpuFamily,
+        Self::AtlasResidency,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Gpu => "GPU",
-            Self::Backend => "Backend",
+            Self::Renderer => "Renderer",
+            Self::GpuFamily => "GPU family",
             Self::AtlasResidency => "Atlas residency",
         }
     }
@@ -57,7 +64,7 @@ impl Fact {
     /// alone, so the column it has to fit in can be measured without a device.
     pub(crate) fn note(self) -> &'static str {
         match self {
-            Self::Gpu | Self::Backend => "",
+            Self::Gpu | Self::Renderer | Self::GpuFamily => "",
             Self::AtlasResidency => "glyph pages held on the gpu",
         }
     }
@@ -65,7 +72,8 @@ impl Fact {
     pub(crate) fn value(self) -> String {
         match self {
             Self::Gpu => Self::gpu(),
-            Self::Backend => Self::backend(),
+            Self::Renderer => "Metal 3.1 shaders".to_string(),
+            Self::GpuFamily => Self::gpu_family(),
             Self::AtlasResidency => Self::atlas_residency(),
         }
     }
@@ -96,15 +104,15 @@ impl Fact {
     ///
     /// A device fact, like every other row in the group — not a claim about which API
     /// generation the renderer codes against.
-    fn backend() -> String {
-        DEVICE_BACKEND.with(|cached| {
-            if let Some(backend) = cached.get() {
-                return backend.clone();
+    fn gpu_family() -> String {
+        DEVICE_GPU_FAMILY.with(|cached| {
+            if let Some(family) = cached.get() {
+                return family.clone();
             }
             let Some(ctx) = crate::app::context_if_built() else {
                 return UNAVAILABLE.to_string();
             };
-            let backend = {
+            let family = {
                 let device = &ctx.gpu.device;
                 let family = if device.supportsFamily(MTLGPUFamily::Metal4) {
                     "Metal 4"
@@ -120,8 +128,8 @@ impl Fact {
                 };
                 format!("{family} \u{00b7} {memory}")
             };
-            let _ = cached.set(backend.clone());
-            backend
+            let _ = cached.set(family.clone());
+            family
         })
     }
 
