@@ -318,6 +318,10 @@ impl TermState {
     ) {
         let dimensions = (self.cols(), self.rows());
         let (cols, rows) = if (cols, rows) != dimensions {
+            if cols != 0 && rows != 0 {
+                self.resize_reflow(cols, rows, window, anchor);
+                return;
+            }
             let normalized = (cols.max(1), rows.max(1));
             if normalized != dimensions {
                 self.resize_reflow(normalized.0, normalized.1, window, anchor);
@@ -334,10 +338,7 @@ impl TermState {
         // the resize-visible register recovery (margins and origin survive; a parked cursor
         // is repaired)
         // without touching storage, maps, or renderer-facing cells.
-        if (cols, rows) == dimensions
-            && self.saved_primary.is_none()
-            && self.inactive_alternate.is_none()
-        {
+        if self.saved_primary.is_none() && self.inactive_alternate.is_none() {
             Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
             return;
         }
