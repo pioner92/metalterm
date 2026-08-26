@@ -6,6 +6,7 @@
 //! session for free.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 use vte::{Params, Perform};
 
@@ -19,6 +20,63 @@ use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracke
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
 use crate::width::{bulk_run_takes, char_width, cluster_continues, joins_as_emoji};
+
+/// Sparse OSC 7 timeline. Shells normally emit one entry only after `cd`; 512 entries
+/// retain long sessions while bounding the worst-case heap to a few tens of KiB.
+const CWD_MARKS_MAX: usize = 512;
+const CWD_MARK_BYTES_MAX: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct CwdMark {
+    line: u64,
+    path: String,
+    local: bool,
+}
+
+fn osc_host_is_local(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("localhost.localdomain")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+    {
+        return true;
+    }
+
+    static HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+    let Some(local) = HOSTNAME
+        .get_or_init(|| {
+            let mut bytes = [0u8; 256];
+            // SAFETY: `bytes` is writable for the exact length passed. POSIX permits a
+            // non-NUL-terminated result when it fills the buffer, which the length scan
+            // below handles.
+            (unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } == 0).then(|| {
+                let len = bytes
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(bytes.len());
+                String::from_utf8_lossy(&bytes[..len]).into_owned()
+            })
+        })
+        .as_deref()
+        .map(|name| name.trim_end_matches('.'))
+    else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case(local) {
+        return true;
+    }
+    // A shell often reports a short hostname while gethostname(3) returns its qualified
+    // form (or vice versa). Only relax the comparison when at least one side is actually
+    // short; two different qualified domains sharing a first label are not the same host.
+    (host.find('.').is_none() || local.find('.').is_none())
+        && host
+            .split_once('.')
+            .map_or(host, |(short, _)| short)
+            .eq_ignore_ascii_case(local.split_once('.').map_or(local, |(short, _)| short))
+}
 
 #[path = "term/model.rs"]
 mod model;
@@ -233,6 +291,10 @@ pub struct TermState {
     pub cursor_colour: Option<u32>,
     /// Working directory last reported by OSC 7.
     pub cwd: Option<String>,
+    cwd_local: bool,
+    /// Directory that applies to historical output, recorded only when it changes.
+    cwd_marks: VecDeque<CwdMark>,
+    cwd_mark_bytes: usize,
     /// The shell's line-editor buffer, as it last reported it (see [`crate::editline`]).
     ///
     /// `None` means *no shell has ever reported one* — an uninstrumented shell, or bash
@@ -1398,9 +1460,9 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
-            // OSC 7: the shell reports its working directory as a file URL. Only the
-            // path is kept — the host is the shell's own idea of where it is, and over
-            // ssh it names a machine whose paths mean nothing here.
+            // OSC 7: the shell reports its working directory as a file URL. Keep the
+            // path and whether its host is this machine: over ssh the same path names a
+            // different filesystem and must never become a local open target.
             b"7" => {
                 let Some(raw) = params.get(1) else { return };
                 let Ok(text) = std::str::from_utf8(raw) else {
@@ -1409,7 +1471,10 @@ impl Perform for Performer<'_> {
                 if let Some(rest) = text.strip_prefix("file://")
                     && let Some(slash) = rest.find('/')
                 {
-                    t.cwd = Some(percent_decode(&rest[slash..]));
+                    t.record_cwd(
+                        percent_decode(&rest[slash..]),
+                        osc_host_is_local(&rest[..slash]),
+                    );
                 }
             }
             b"8" => {

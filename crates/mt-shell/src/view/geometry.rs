@@ -157,6 +157,14 @@ pub(super) fn link_hover_armed(flags: NSEventModifierFlags) -> bool {
     flags.contains(NSEventModifierFlags::Command)
 }
 
+/// The full affordance predicate: the chord is inert unless this terminal window owns
+/// keyboard focus. `mouseMoved:` can still be delivered to an inactive window because
+/// the Settings gear keeps that event stream enabled, so modifier state alone is not a
+/// sufficient guard.
+pub(super) fn link_interaction_armed(flags: NSEventModifierFlags, window_key: bool) -> bool {
+    window_key && link_hover_armed(flags)
+}
+
 /// Half-open on the far edges, the way `NSMouseInRect` is: two panes share a boundary, and
 /// a point on it has to belong to exactly one of them.
 pub(super) fn rect_contains(rect: NSRect, point: NSPoint) -> bool {

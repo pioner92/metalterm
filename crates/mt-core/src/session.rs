@@ -16,6 +16,16 @@ use crate::source::{GridSource, RowSemantic, SourceCell};
 use crate::term::Term;
 use crate::theme::{Theme, default_theme};
 
+/// Filesystem context for text on one terminal row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathBase<'a> {
+    /// No OSC 7 has described this output. Absolute paths remain safe to resolve.
+    Unknown,
+    Local(&'a str),
+    /// The OSC 7 host is not this machine; opening any path locally would be misleading.
+    Remote,
+}
+
 /// Main-thread budget for one parser pump. A byte cap does not bound work: UTF-8 and
 /// escape-heavy streams can cost very different amounts per byte.
 /// This remains the floor for interactive and shallow-queue work.
@@ -934,6 +944,22 @@ impl Session {
 
     pub fn cwd(&self) -> Option<&str> {
         self.term.state.cwd.as_deref()
+    }
+
+    /// Working directory that was active when the output on `row` was produced.
+    /// Alternate-screen programs use the live directory because their transient grid
+    /// does not share the primary scrollback's absolute-line history.
+    pub fn path_base_at_row(&self, row: u16) -> PathBase<'_> {
+        let context = if self.term.is_alternate_screen() {
+            self.term.state.current_cwd()
+        } else {
+            self.term.state.cwd_at_line(self.line_at_row(row))
+        };
+        match context {
+            Some((path, true)) => PathBase::Local(path),
+            Some((_, false)) => PathBase::Remote,
+            None => PathBase::Unknown,
+        }
     }
 
     /// The OSC 8 hyperlink under a viewport cell: the columns it spans on that row, and

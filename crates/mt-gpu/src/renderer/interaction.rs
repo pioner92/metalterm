@@ -1,5 +1,7 @@
 use super::*;
 
+type PathContext<'a> = ((u16, u16, u16), Option<&'a str>);
+
 impl Renderer {
     /// Scrolls the way a finger does: the gesture has already done the animating, so
     /// the viewport lands exactly where the delta says, fractional lines and all.
@@ -236,51 +238,28 @@ impl Renderer {
         self.apply_scroll(self.clock.now());
     }
 
-    /// The URL or path under a cell, resolved to something openable.
+    /// The target promised by the current ⌘-hover underline.
     ///
-    /// A path is checked against the filesystem **here**, not during detection: touching
-    /// the disk on a scan would put I/O on the output path. A path that does not exist
-    /// simply is not a link, and the click falls through.
-    ///
-    /// Scans the clicked row on the spot rather than reading a table the rebuild filled.
-    /// It costs the two scratch buffers this `&self` cannot borrow — once per ⌘-click,
-    /// against a screen scan that used to run on every rebuild.
+    /// Filesystem validation never happens here: the worker has already produced an
+    /// absolute path before it allowed the underline to appear. OSC 8 and URLs retain a
+    /// scratch-buffer fallback for a click delivered before the first mouse move.
     #[must_use]
-    pub fn link_target(&self, cell: (u16, u16)) -> Option<String> {
-        let session = self.session.as_ref()?;
-        // An OSC 8 first, and unconditionally: the program named the target, so there is
-        // nothing to detect and nothing to check on disk. It also outranks a scanned URL
-        // deliberately — the *visible* text of an explicit link need not be an address at
-        // all, and where both exist the program's own answer is the right one.
-        if let Some((.., uri)) = session.link_at(cell.0, cell.1) {
-            return Some(uri.to_owned());
-        }
-        let (mut chars, mut found) = (Vec::new(), Vec::new());
-        detect::links_in_row(session, cell.1, &mut chars, &mut found);
-        let link = detect::link_at(&found, cell.0, cell.1)?;
-        let text: String = (link.first_col..=link.last_col)
-            .filter_map(|col| session.cell(col, link.row).map(|c| c.ch))
-            .collect();
-        match link.kind {
-            detect::LinkKind::Url => Some(text),
-            detect::LinkKind::Path => {
-                // `src/render.rs:42:18` names a file at a line. The suffix is not part of
-                // the path, and leaving it on makes every compiler location unopenable.
-                let bare = text.split(':').next().unwrap_or(&text);
-                let expanded = match bare.strip_prefix("~/") {
-                    Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
-                    // A relative path is relative to the **shell's** directory, which OSC
-                    // 7 reports, not to whatever the app was launched from. Resolving it
-                    // against the process cwd made `./src/main.rs` a link that never
-                    // opened, or — worse — opened a same-named file somewhere else.
-                    None if !bare.starts_with('/') => PathBuf::from(session.cwd()?).join(bare),
-                    None => PathBuf::from(bare),
-                };
-                expanded
-                    .exists()
-                    .then(|| expanded.to_string_lossy().into_owned())
+    pub fn link_target(&mut self, cell: (u16, u16)) -> Option<String> {
+        if let Some(link) = self
+            .hover_link
+            .filter(|link| link.row == cell.1 && (link.first_col..=link.last_col).contains(&cell.0))
+        {
+            // Output can arrive between the frame that painted the underline and the
+            // mouse-down event. Re-read text/cwd on the rare click path so a stale span
+            // can never open the target that used to occupy these cells.
+            if link.kind == detect::LinkKind::Path
+                && self.current_path_fingerprint(cell) != self.path_scan_fingerprint
+            {
+                return None;
             }
+            return self.hover_target.clone();
         }
+        self.immediate_link_under(cell).map(|(_, target)| target)
     }
 
     /// Where the ⌘-hover is, and the only thing that ever underlines a link.
@@ -294,6 +273,9 @@ impl Renderer {
     /// program underlined itself the mark is deliberately left alone (see
     /// [`detect::mark_hover_link`]), so the cursor is the whole affordance there.
     pub fn set_link_hover(&mut self, cell: Option<(u16, u16)>, now: f64) -> bool {
+        // A direct pointer event is newer than an async cursor answer left by the 20 Hz
+        // background model pump. Do not let the next display tick apply that stale state.
+        self.link_cursor_update = None;
         // A pointer sitting still still samples, and most samples that do move land on the
         // cell the last one did. The row scan is for the samples that actually changed
         // cell; whether the row's *content* changed under a still pointer is
@@ -302,34 +284,205 @@ impl Renderer {
             return self.hover_link.is_some();
         }
         self.hover_cell = cell;
-        let found = cell.and_then(|cell| self.link_under(cell));
-        if found != self.hover_link {
-            self.paint_hover_link(found);
-            // The mark lands on cells that are already uploaded; without this the pacer can
-            // stay idle and the underline appears whenever something else asks for a frame.
-            self.pacer.note_activity(now);
+        let Some(cell) = cell else {
+            return self.clear_resolved_link(now);
+        };
+
+        // Movement inside a resolved span cannot change the answer. This is the common
+        // case while the hand travels across a path, and costs only three integer tests.
+        if self.hover_link.is_some_and(|link| {
+            link.row == cell.1 && (link.first_col..=link.last_col).contains(&cell.0)
+        }) {
+            return true;
         }
-        found.is_some()
+
+        self.resolve_link_hover(cell, now, false)
     }
 
-    /// The link under a cell, scanning that row and no other.
+    /// Re-evaluates the pointer after output/reflow changed the cells beneath it.
+    pub(super) fn refresh_link_hover(&mut self, now: f64) {
+        let Some(cell) = self.hover_cell else { return };
+        let over_link = self.resolve_link_hover(cell, now, true);
+        // No mouse event accompanies output changing beneath a stationary pointer.
+        self.link_cursor_update = Some(over_link);
+    }
+
+    fn resolve_link_hover(&mut self, cell: (u16, u16), now: f64, force: bool) -> bool {
+        if let Some((link, target)) = self.immediate_link_under(cell) {
+            if let Some(resolver) = &mut self.path_link_resolver {
+                resolver.cancel();
+            }
+            self.path_scan_boundary = None;
+            self.path_scan_fingerprint = None;
+            self.hover_target = Some(target);
+            if force || self.hover_link != Some(link) {
+                self.paint_hover_link(Some(link));
+                self.pacer.note_activity(now);
+            }
+            return true;
+        }
+
+        let Some((boundary, cwd)) = self.path_context_at(cell) else {
+            return self.clear_resolved_link(now);
+        };
+        if !force && self.path_scan_boundary == Some(boundary) {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return self.clear_resolved_link(now);
+        };
+        let fingerprint = crate::path_link::fingerprint_at(session, cell.1, boundary, cwd);
+        if force && self.path_scan_fingerprint == Some(fingerprint) {
+            if self
+                .hover_link
+                .is_some_and(|link| link.kind == detect::LinkKind::Path)
+            {
+                self.paint_hover_link(self.hover_link);
+                self.pacer.note_activity(now);
+                return true;
+            }
+            return false;
+        }
+
+        // Own the path only for a request that will actually cross to the worker. The
+        // force-refresh fingerprint path above remains allocation-free for cwd.
+        let cwd = cwd.map(str::to_owned);
+        let Some(scan) = self
+            .session
+            .as_ref()
+            .and_then(|session| crate::path_link::candidates_at(session, cell.1, cell.0))
+        else {
+            return self.clear_resolved_link(now);
+        };
+        debug_assert_eq!(scan.boundary, boundary);
+        if !self
+            .path_link_resolver
+            .get_or_insert_with(PathLinkResolver::new)
+            .request(cwd.as_deref(), scan)
+        {
+            return self.clear_resolved_link(now);
+        }
+        self.path_scan_boundary = Some(boundary);
+        self.path_scan_fingerprint = Some(fingerprint);
+        self.hover_target = None;
+        if self.hover_link.is_some() {
+            self.paint_hover_link(None);
+            self.pacer.note_activity(now);
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(super) fn path_scan_at(&self, cell: (u16, u16)) -> Option<(PathScan, Option<&str>)> {
+        let (_, cwd) = self.path_context_at(cell)?;
+        let session = self.session.as_ref()?;
+        let scan = crate::path_link::candidates_at(session, cell.1, cell.0)?;
+        Some((scan, cwd))
+    }
+
+    pub(super) fn current_path_fingerprint(&self, cell: (u16, u16)) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        let (boundary, cwd) = self.path_context_at(cell)?;
+        Some(crate::path_link::fingerprint_at(
+            session, cell.1, boundary, cwd,
+        ))
+    }
+
+    fn path_context_at(&self, cell: (u16, u16)) -> Option<PathContext<'_>> {
+        let session = self.session.as_ref()?;
+        let cwd = match session.path_base_at_row(cell.1) {
+            mt_core::PathBase::Unknown => None,
+            mt_core::PathBase::Local(path) => Some(path),
+            mt_core::PathBase::Remote => return None,
+        };
+        let boundary = crate::path_link::boundary_at(session, cell.1, cell.0)?;
+        Some((boundary, cwd))
+    }
+
+    fn clear_resolved_link(&mut self, now: f64) -> bool {
+        if let Some(resolver) = &mut self.path_link_resolver {
+            resolver.cancel();
+        }
+        self.path_scan_boundary = None;
+        self.path_scan_fingerprint = None;
+        self.hover_target = None;
+        if self.hover_link.is_some() {
+            self.paint_hover_link(None);
+            self.pacer.note_activity(now);
+        }
+        false
+    }
+
+    /// OSC 8 and URLs need no filesystem work, so they remain synchronous.
     ///
     /// An OSC 8 short-circuits the scan entirely: the model already knows the span, so
     /// this costs one array index instead of a row of text. It takes precedence for the
     /// same reason [`Self::link_target`] does — and it is expressed as a `detect::Link`
     /// so the hover underline, the cursor and the click all keep the one code path.
-    pub(super) fn link_under(&mut self, cell: (u16, u16)) -> Option<detect::Link> {
+    fn immediate_link_under(&mut self, cell: (u16, u16)) -> Option<(detect::Link, String)> {
         let session = self.session.as_ref()?;
-        if let Some((first_col, last_col, _)) = session.link_at(cell.0, cell.1) {
-            return Some(detect::Link {
-                row: cell.1,
-                first_col,
-                last_col,
-                kind: detect::LinkKind::Url,
-            });
+        if let Some((first_col, last_col, uri)) = session.link_at(cell.0, cell.1) {
+            return Some((
+                detect::Link {
+                    row: cell.1,
+                    first_col,
+                    last_col,
+                    kind: detect::LinkKind::Url,
+                },
+                uri.to_owned(),
+            ));
         }
         detect::links_in_row(session, cell.1, &mut self.link_chars, &mut self.link_scan);
-        detect::link_at(&self.link_scan, cell.0, cell.1)
+        let link = detect::link_at(&self.link_scan, cell.0, cell.1)?;
+        if link.kind != detect::LinkKind::Url {
+            return None;
+        }
+        let target = (link.first_col..=link.last_col)
+            .filter_map(|col| session.cell(col, link.row).map(|cell| cell.ch))
+            .collect();
+        Some((link, target))
+    }
+
+    /// Applies completed filesystem work on the display-link tick.
+    pub(super) fn poll_path_link(&mut self, now: f64) {
+        let Some(answer) = self
+            .path_link_resolver
+            .as_ref()
+            .and_then(PathLinkResolver::poll)
+        else {
+            return;
+        };
+        if answer.is_some()
+            && self
+                .hover_cell
+                .and_then(|cell| self.current_path_fingerprint(cell))
+                != self.path_scan_fingerprint
+        {
+            // The PTY changed this row after the worker request but before its answer.
+            // `refresh_link_hover` will issue the request for the replacement content.
+            self.clear_resolved_link(now);
+            self.link_cursor_update = Some(false);
+            return;
+        }
+        let found = answer.filter(|found| {
+            self.hover_cell.is_some_and(|cell| {
+                found.link.row == cell.1
+                    && (found.link.first_col..=found.link.last_col).contains(&cell.0)
+            })
+        });
+        let next = found.as_ref().map(|found| found.link);
+        let cursor = next.is_some();
+        self.hover_target = found.map(|found| found.absolute_path);
+        if self.hover_link != next {
+            self.paint_hover_link(next);
+            self.pacer.note_activity(now);
+        }
+        self.link_cursor_update = Some(cursor);
+    }
+
+    /// Cursor result produced asynchronously since the previous frame.
+    pub fn take_link_cursor_update(&mut self) -> Option<bool> {
+        self.link_cursor_update.take()
     }
 
     /// Moves the hover underline from wherever it is to `next`, unconditionally.

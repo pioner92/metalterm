@@ -319,10 +319,14 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
         "the decoration pass runs for a screen with nothing decorated on it"
     );
 
+    // A model-pump answer may be waiting for the display tick; this direct pointer
+    // sample is newer and must supersede it.
+    renderer.link_cursor_update = Some(false);
     assert!(
         renderer.set_link_hover(Some((6, 0)), 0.0),
         "the pointer is on the URL, so the cursor has to be told"
     );
+    assert_eq!(renderer.take_link_cursor_update(), None);
     assert_eq!(
         underlined(&renderer),
         span,
@@ -337,6 +341,7 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
     // Output arriving under a held ⌘ rebuilds the row and writes fresh flags over the
     // mark; the post-pass has to put it back.
     renderer.rebuild_grid();
+    assert_eq!(renderer.take_link_cursor_update(), Some(true));
     assert_eq!(
         underlined(&renderer),
         span,
@@ -347,6 +352,7 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
         !renderer.set_link_hover(None, 0.0),
         "nothing is under the pointer once ⌘ is released"
     );
+    assert_eq!(renderer.take_link_cursor_update(), None);
     assert!(
         underlined(&renderer).is_empty(),
         "the underline outlived the hover"
@@ -360,6 +366,66 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
         None,
         "`see` is not a link, whatever the row also holds"
     );
+}
+
+#[test]
+fn path_hover_rejects_remote_context_and_a_stale_click() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session
+        .term_mut()
+        .advance(b"\x1b]7;file://remote.invalid/tmp\x07Cargo.toml", 0);
+    renderer.session = Some(session);
+    assert!(
+        renderer.path_scan_at((3, 0)).is_none(),
+        "remote output must not resolve against the local filesystem"
+    );
+    assert!(!renderer.set_link_hover(Some((3, 0)), 0.0));
+    assert!(
+        renderer.path_link_resolver.is_none(),
+        "a remote hover allocated a filesystem resolver it can never use"
+    );
+    renderer.set_link_hover(None, 0.0);
+
+    let session = renderer.session.as_mut().unwrap();
+    session
+        .term_mut()
+        .advance(b"\r\x1b[2K\x1b]7;file://localhost/tmp\x07Cargo.toml", 0);
+    let link = crate::detect::Link {
+        row: 0,
+        first_col: 0,
+        last_col: 9,
+        kind: crate::detect::LinkKind::Path,
+    };
+    renderer.hover_link = Some(link);
+    renderer.hover_target = Some("/tmp/Cargo.toml".to_owned());
+    renderer.path_scan_fingerprint = renderer.current_path_fingerprint((3, 0));
+    assert_eq!(
+        renderer.link_target((3, 0)).as_deref(),
+        Some("/tmp/Cargo.toml")
+    );
+
+    // No renderer rebuild between the PTY write and click: this is the narrow race the
+    // click-side fingerprint check exists to close.
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\r\x1b[2Knot-a-file", 0);
+    assert_eq!(renderer.link_target((3, 0)), None);
 }
 
 /// B4, end to end: an OSC 8 hyperlink is clickable and hoverable.

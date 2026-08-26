@@ -570,6 +570,7 @@ impl Renderer {
         // started with — a line that arrived above is already history by the time the
         // scan reaches it.
         self.advance_search(now);
+        self.poll_path_link(now);
     }
 
     /// Everything is stale: resize, first paint, a new glyph table.
@@ -1258,10 +1259,7 @@ impl Renderer {
         // Last, because the rebuild that brought us here wrote fresh flags over the mark —
         // and because what is under the pointer may have scrolled away since. One row's
         // scan, and only while ⌘ is down over the grid; nothing at all otherwise.
-        if let Some(cell) = self.hover_cell {
-            let found = self.link_under(cell);
-            self.paint_hover_link(found);
-        }
+        self.refresh_link_hover(self.clock.now());
         self.frames != self.frames_previous
     }
 

@@ -819,6 +819,18 @@ define_class!(
                     }
                     return;
                 }
+                // Command-click belongs to Metalterm even when a full-screen child has
+                // enabled mouse reporting. The underline is our promise that the target
+                // is openable, so let it outrank the synthetic terminal press.
+                if self.window().is_some_and(|window| {
+                    link_interaction_armed(event.modifierFlags(), window.isKeyWindow())
+                })
+                    && let Some(cell) = cell
+                    && let Some(target) = iv.renderer.borrow_mut().link_target(cell)
+                {
+                    open_target(&target);
+                    return;
+                }
                 // A program running the mouse owns the pointer: reporting the press and
                 // also starting a selection would have the terminal fighting it.
                 //
@@ -844,20 +856,6 @@ define_class!(
                         .mark_pressed(button_of(event), cell);
                     iv.selection_origin
                         .set(selection_origin_at([point.x, point.y], Some(cell)));
-                    return;
-                }
-                // ⌘-click opens a recognised URL or path. Behind ⌘ deliberately: a
-                // plain click in a terminal starts a selection, and a link that stole it
-                // would make ordinary dragging unpredictable wherever output happens to
-                // contain a path.
-                //
-                // The same predicate the underline is drawn from, so the affordance can
-                // never promise a click this branch then declines.
-                if link_hover_armed(event.modifierFlags())
-                    && let Some(cell) = cell
-                    && let Some(target) = iv.renderer.borrow().link_target(cell)
-                {
-                    open_target(&target);
                     return;
                 }
                 iv.selection_origin

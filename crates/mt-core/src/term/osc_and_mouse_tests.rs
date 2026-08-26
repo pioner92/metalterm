@@ -654,6 +654,44 @@ fn osc_7_decodes_percent_escapes() {
 }
 
 #[test]
+fn osc_7_keeps_the_directory_for_historical_lines() {
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b]7;file://localhost/one\x07old output\r\n");
+    feed(&mut t, "\x1b]7;file://localhost/two\x07new prompt");
+    assert_eq!(t.state.cwd_at_line(0), Some(("/one", true)));
+    assert_eq!(t.state.cwd_at_line(1), Some(("/two", true)));
+}
+
+#[test]
+fn osc_7_distinguishes_local_and_remote_filesystems() {
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b]7;file://localhost/local\x07");
+    assert_eq!(t.state.cwd_at_line(0), Some(("/local", true)));
+    feed(&mut t, "\x1b]7;file://definitely-remote.invalid/remote\x07");
+    assert_eq!(t.state.cwd_at_line(0), Some(("/remote", false)));
+}
+
+#[test]
+fn a_changed_osc_7_damages_its_row_but_a_duplicate_does_not() {
+    let mut t = term(80, 24);
+    t.state.screen.take_dirty_rows();
+    feed(&mut t, "\x1b]7;file://localhost/one\x07");
+    assert_eq!(t.state.screen.take_dirty_rows(), vec![0]);
+    feed(&mut t, "\x1b]7;file://localhost/one\x07");
+    assert!(t.state.screen.take_dirty_rows().is_empty());
+}
+
+#[test]
+fn cwd_history_has_a_hard_byte_budget() {
+    let mut t = term(80, 24);
+    let oversized = "/".repeat(CWD_MARK_BYTES_MAX + 1);
+    t.state.record_cwd(oversized.clone(), true);
+    assert_eq!(t.state.cwd.as_deref(), Some(oversized.as_str()));
+    assert_eq!(t.state.cwd_at_line(0), None);
+    assert_eq!(t.state.cwd_mark_bytes, 0);
+}
+
+#[test]
 fn osc_7_ignores_something_that_is_not_a_file_url() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b]7;https://example.com/x\x07");

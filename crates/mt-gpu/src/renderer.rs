@@ -6,7 +6,6 @@
 //! time. The offscreen target and composite arrive at S6.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -42,6 +41,9 @@ use crate::grid::{
 use crate::hud::{FrameStats, Hud};
 use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
 use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
+use crate::path_link::PathLinkResolver;
+#[cfg(test)]
+use crate::path_link::PathScan;
 use crate::scroll::ScrollAnimator;
 use crate::shape::{ShapeInstance, ShapeUniforms, corners};
 use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
@@ -1401,6 +1403,18 @@ pub struct Renderer {
     /// The link currently wearing the hover underline, so the mark can be taken off again
     /// without re-scanning to find out where it was.
     hover_link: Option<detect::Link>,
+    /// Openable target paired with `hover_link`. Paths arrive from the worker already
+    /// absolute; URLs and OSC 8 targets are copied only for the single active hover.
+    hover_target: Option<String>,
+    /// The one filesystem request that may be outstanding for this pane. The boundary
+    /// suppresses repeat submissions while the pointer moves inside the same fragment.
+    /// Lazy so a pane that never sees a ⌘-path hover owns no channel or atomic allocation.
+    path_link_resolver: Option<PathLinkResolver>,
+    path_scan_boundary: Option<(u16, u16, u16)>,
+    path_scan_fingerprint: Option<u64>,
+    /// A worker result can change the cursor without a mouse event. The AppKit view takes
+    /// this after `poll_session`, keeping cursor APIs out of the renderer.
+    link_cursor_update: Option<bool>,
     /// Whether the pointer is inside the header Settings button's hit target.
     settings_button_hovered: bool,
     /// Alpha the Settings gear was showing when its hover target last changed.
