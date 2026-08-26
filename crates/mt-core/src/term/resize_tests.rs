@@ -459,6 +459,21 @@ fn real_cursor_movement_clears_a_detached_cursor_pin_before_resize() {
 }
 
 #[test]
+fn same_size_fast_path_rejects_a_pin_cleared_by_cursor_movement() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[D", 0);
+    assert_eq!(t.state.alternate_cursor, None);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, None);
+    t.resize(8, 4);
+    assert_eq!(t.cursor(), (1, 2));
+}
+
+#[test]
 fn alternate_entry_replaces_a_detached_pin_with_the_parked_primary_cursor() {
     let mut t = Term::new(8, 4);
     t.advance(b"\x1b[999;999H", 0);
@@ -470,6 +485,21 @@ fn alternate_entry_replaces_a_detached_pin_with_the_parked_primary_cursor() {
     t.resize(8, 4);
     t.advance(b"\x1b[?1049l", 0);
     assert_eq!(t.cursor(), (2, 2));
+}
+
+#[test]
+fn same_size_fast_path_preserves_alternate_roundtrip_after_a_blank_resize() {
+    let mut t = Term::new(8, 4);
+    t.advance(b"\x1b[999;999H", 0);
+    t.resize(5, 3);
+    assert_eq!(t.state.alternate_cursor, Some((7, 3)));
+
+    t.advance(b"\x1b[?1049h", 0);
+    assert_eq!(t.state.alternate_cursor, Some((2, 2)));
+    t.resize(5, 3);
+    t.advance(b"\x1b[?1049l", 0);
+    assert_eq!(t.cursor(), (2, 2));
+    assert_eq!(t.state.alternate_cursor, None);
 }
 
 #[test]

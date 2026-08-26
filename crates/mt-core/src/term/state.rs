@@ -331,6 +331,24 @@ impl TermState {
             Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
             return;
         }
+
+        self.resize_reflow(cols, rows, window, anchor, open_at_cursor);
+    }
+
+    /// Keeps the common same-grid host report above independent of the reflow frame.
+    /// A real geometry change is cold next to terminal input, and keeping it out of
+    /// `resize` avoids saving its registers and reserving its scratch stack on every
+    /// no-op window report.
+    #[cold]
+    #[inline(never)]
+    fn resize_reflow(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        window: Option<usize>,
+        anchor: crate::screen::ViewAnchor,
+        open_at_cursor: bool,
+    ) {
         let old_cols = self.cols();
 
         // A cursor below the last emitted row has no cell for the reflow map to follow.
