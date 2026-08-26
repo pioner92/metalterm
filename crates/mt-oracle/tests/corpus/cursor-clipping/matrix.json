@@ -23,15 +23,15 @@
       ]
     },
     {
-      "name": "decom-preexisting-vertical-margins-shrink-grow",
+      "name": "blank-primary-cup-width-shrink-grow",
       "classification": "residual",
       "actions": [
-        { "kind": "bytes", "hex": "1b5b323b33721b5b3f36681b5b3939393b39393948" },
-        { "kind": "checkpoint", "label": "margins-before-shrink" },
+        { "kind": "bytes", "hex": "1b5b3939393b39393948" },
+        { "kind": "checkpoint", "label": "blank-before-shrink" },
         { "kind": "resize", "cols": 5, "rows": 3 },
-        { "kind": "checkpoint", "label": "margins-after-shrink" },
+        { "kind": "checkpoint", "label": "blank-after-shrink" },
         { "kind": "resize", "cols": 8, "rows": 4 },
-        { "kind": "checkpoint", "label": "margins-after-grow" }
+        { "kind": "checkpoint", "label": "blank-after-grow" }
       ]
     },
     {

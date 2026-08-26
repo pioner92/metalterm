@@ -485,49 +485,60 @@ fn cursor_clipping_matrix_matches_pinned_ghostty_whole_byte_and_chunked() {
 }
 
 #[test]
-fn cursor_clipping_decom_margin_residual_is_transport_invariant_and_literal() {
+fn cursor_clipping_blank_cursor_width_reflow_residual_is_transport_invariant_and_literal() {
     let corpus: Corpus = serde_json::from_str(MATRIX).expect("valid S020E corpus");
     let case = corpus
         .cases
         .iter()
-        .find(|case| case.name == "decom-preexisting-vertical-margins-shrink-grow")
-        .expect("DECOM margin residual corpus case");
+        .find(|case| case.name == "blank-primary-cup-width-shrink-grow")
+        .expect("blank cursor width reflow residual corpus case");
     assert_eq!(case.classification, CaseClassification::Residual);
     let scenario = scenario(case);
     let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
     let mt = run_single_engine(&scenario, mt_engine(8, 4));
     assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
     assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    for label in [
+        "blank-before-shrink",
+        "blank-after-shrink",
+        "blank-after-grow",
+    ] {
+        println!(
+            "s020e_blank_cursor checkpoint={label} ghostty={}",
+            compact(&whole_checkpoint(&ghostty, label))
+        );
+        println!(
+            "s020e_blank_cursor checkpoint={label} mt_core={}",
+            compact(&whole_checkpoint(&mt, label))
+        );
+    }
+    for report in [&ghostty, &mt] {
+        assert_whole(
+            report,
+            "blank-before-shrink",
+            literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
+        );
+    }
     assert_whole(
         &ghostty,
-        "margins-after-shrink",
+        "blank-after-shrink",
         literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
     );
     assert_whole(
         &mt,
-        "margins-after-shrink",
+        "blank-after-shrink",
         literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
     );
     assert_whole(
         &ghostty,
-        "margins-after-grow",
-        literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+        "blank-after-grow",
+        literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
     );
     assert_whole(
         &mt,
-        "margins-after-grow",
+        "blank-after-grow",
         literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
     );
-    for label in ["margins-after-shrink", "margins-after-grow"] {
-        println!(
-            "s020e_decom_margin checkpoint={label} ghostty={}",
-            compact(&whole_checkpoint(&ghostty, label))
-        );
-        println!(
-            "s020e_decom_margin checkpoint={label} mt_core={}",
-            compact(&whole_checkpoint(&mt, label))
-        );
-    }
 }
 
 #[test]
@@ -544,6 +555,21 @@ fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal()
     let mt = run_single_engine(&scenario, mt_engine(8, 4));
     assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
     assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    for label in [
+        "live-and-saved-wrap",
+        "after-narrow",
+        "after-wide",
+        "saved-wrap-after-second-narrow",
+    ] {
+        println!(
+            "s020e_live_saved checkpoint={label} ghostty={}",
+            compact(&whole_checkpoint(&ghostty, label))
+        );
+        println!(
+            "s020e_live_saved checkpoint={label} mt_core={}",
+            compact(&whole_checkpoint(&mt, label))
+        );
+    }
     for report in [&ghostty, &mt] {
         assert_whole(
             report,
@@ -581,21 +607,6 @@ fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal()
         "saved-wrap-after-second-narrow",
         literal_snapshot(ScreenKind::Primary, WRAP_5X3, 0, 1, false),
     );
-    for label in [
-        "live-and-saved-wrap",
-        "after-narrow",
-        "after-wide",
-        "saved-wrap-after-second-narrow",
-    ] {
-        println!(
-            "s020e_live_saved checkpoint={label} ghostty={}",
-            compact(&whole_checkpoint(&ghostty, label))
-        );
-        println!(
-            "s020e_live_saved checkpoint={label} mt_core={}",
-            compact(&whole_checkpoint(&mt, label))
-        );
-    }
 }
 
 #[test]
@@ -610,6 +621,20 @@ fn cursor_clipping_alternate_reflow_residual_is_transport_invariant_and_literal(
     let scenario = scenario(case);
     let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
     let mt = run_single_engine(&scenario, mt_engine(8, 4));
+    for label in [
+        "alternate-pending-wrap",
+        "alternate-same-size",
+        "alternate-real-reflow",
+    ] {
+        println!(
+            "s020e_alternate checkpoint={label} ghostty={}",
+            compact(&whole_checkpoint(&ghostty, label))
+        );
+        println!(
+            "s020e_alternate checkpoint={label} mt_core={}",
+            compact(&whole_checkpoint(&mt, label))
+        );
+    }
     for label in ["alternate-pending-wrap", "alternate-same-size"] {
         for report in [&ghostty, &mt] {
             assert_whole(
@@ -629,20 +654,6 @@ fn cursor_clipping_alternate_reflow_residual_is_transport_invariant_and_literal(
         "alternate-real-reflow",
         literal_snapshot(ScreenKind::Alternate, BLANK_5X3, 4, 0, true),
     );
-    for label in [
-        "alternate-pending-wrap",
-        "alternate-same-size",
-        "alternate-real-reflow",
-    ] {
-        println!(
-            "s020e_alternate checkpoint={label} ghostty={}",
-            compact(&whole_checkpoint(&ghostty, label))
-        );
-        println!(
-            "s020e_alternate checkpoint={label} mt_core={}",
-            compact(&whole_checkpoint(&mt, label))
-        );
-    }
 }
 
 fn control_scenario(name: &str, bytes: &[u8], shrink_cols: u16, shrink_rows: u16) -> Scenario {
