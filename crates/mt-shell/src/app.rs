@@ -8,9 +8,9 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationLaunchIsDefaultLaunchKey, NSApplicationLaunchUserNotificationKey, NSScreen,
-    NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
-    NSWindowTitleVisibility,
+    NSApplicationLaunchIsDefaultLaunchKey, NSApplicationLaunchUserNotificationKey, NSMenu,
+    NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString,
@@ -73,6 +73,14 @@ define_class!(
             // no windows" — so the fallback is spelled out instead, matching the answer
             // the body gives.
             guard_with("applicationShouldTerminateAfterLastWindowClosed:", true, || true)
+        }
+
+        /// Supplies the contextual menu shown on Metalterm's Dock icon.
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn application_dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
+            guard_with("applicationDockMenu:", None, || {
+                MainThreadMarker::new().map(crate::menu::dock_menu)
+            })
         }
     }
 

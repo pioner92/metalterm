@@ -390,6 +390,7 @@ impl FontSet {
                 // A text-style cascade walk can have opened Apple Color Emoji before a
                 // later VS16 asks for emoji presentation. Retrofit that cached slot too;
                 // otherwise lookup order decides whether the very same emoji is fitted.
+                let cached_size = self.fallback[slot].size();
                 let authored = self.fallback[slot].ascent()
                     + self.fallback[slot].descent()
                     + self.fallback[slot].leading();
@@ -397,7 +398,7 @@ impl FontSet {
                     && authored > 0.0
                     && let Ok(font) = Font::with_family(
                         EMOJI_FAMILY,
-                        self.size * grid_height / authored,
+                        cached_size * grid_height / authored,
                         self.scale,
                     )
                     && font.is_colour()
@@ -624,16 +625,21 @@ mod tests {
     #[test]
     fn an_emoji_face_already_opened_by_the_cascade_is_still_fitted_to_the_grid() {
         let mut s = set();
-        let Ok(raw) = Font::with_family(EMOJI_FAMILY, s.size, s.scale) else {
+        // Make the cached face unconditionally taller than the grid. Comparing two fonts
+        // opened at the same point size was an accidental OS-metrics probe: on systems
+        // where Apple Color Emoji already fits, this test returned without exercising the
+        // retrofit branch and made the release gate incomplete.
+        let raw_size = s.size * 4.0;
+        let Ok(raw) = Font::with_family(EMOJI_FAMILY, raw_size, s.scale) else {
             eprintln!("no Apple Color Emoji font; skipping");
             return;
         };
         let raw_height = raw.ascent() + raw.descent() + raw.leading();
         let grid_height = s.primary().cell_height();
-        if raw_height <= grid_height {
-            eprintln!("emoji face already fits this grid; skipping retrofit case");
-            return;
-        }
+        assert!(
+            raw_height > grid_height,
+            "the deliberately oversized emoji face ({raw_height}) still fits the grid ({grid_height})"
+        );
         s.fallback.push(raw);
         let slot = s.fallback.len() - 1;
 
@@ -644,7 +650,10 @@ mod tests {
             fitted.ascent() + fitted.descent() + fitted.leading() <= grid_height + 0.01,
             "cached emoji face remained taller than the primary grid"
         );
-        assert!(fitted.size() < s.size, "cached emoji face was not resized");
+        assert!(
+            fitted.size() < raw_size,
+            "cached emoji face was not resized"
+        );
     }
 
     #[test]
