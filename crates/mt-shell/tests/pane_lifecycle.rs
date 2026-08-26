@@ -164,6 +164,8 @@ fn main() {
         }
         return;
     }
+    mt_core::set_shell_settings(mt_core::ShellSettings::Defaults);
+    mt_gpu::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);

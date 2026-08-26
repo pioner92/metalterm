@@ -1,6 +1,7 @@
 ## What's new
 
 - Added SGR-pixel mouse reporting for applications that request precise device-pixel coordinates.
+- Added “New Metalterm Tab Here” and “New Metalterm Window Here” to Finder Services for opening selected folders in an exact terminal working directory.
 - Added configurable status-bar transitions: sliding path changes, odometer or drop motion for Git counters, and shared horizontal reflow.
 
 ## Changed

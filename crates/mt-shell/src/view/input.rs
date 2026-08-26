@@ -705,13 +705,26 @@ impl TerminalView {
     /// The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current. `None`
     /// falls back to `$HOME` — see [`mt_gpu::Renderer::start_session_in`].
     pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
+        self.prepare_session_start();
+        self.ivars().renderer.borrow_mut().start_session_in(cwd);
+        self.start_model_pump();
+    }
+
+    fn prepare_session_start(&self) {
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.start_clock(now);
         renderer.motion_enabled = !reduce_motion();
         renderer.pacer.note_activity(now);
-        drop(renderer);
-        self.ivars().renderer.borrow_mut().start_session_in(cwd);
+    }
+
+    /// As [`Self::start_clock_in`], but the directory is an explicit external target.
+    ///
+    /// Finder Services promise “Here”, so the renderer must not reinterpret this path
+    /// through the `shell.working_directory` policy used by ordinary new tabs.
+    pub fn start_clock_at(&self, cwd: &std::path::Path) {
+        self.prepare_session_start();
+        self.ivars().renderer.borrow_mut().start_session_at(cwd);
         self.start_model_pump();
     }
 

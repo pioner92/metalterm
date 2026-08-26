@@ -1290,6 +1290,50 @@ fn usage_descriptions() -> String {
     .collect()
 }
 
+/// The Finder-facing Services implemented by `mt_shell::services`.
+///
+/// `NSSendFileTypes` is the modern file-selection contract used by Terminal.app;
+/// `NSFilenamesPboardType` keeps Finder compatibility with the established Services
+/// pasteboard, and `public.plain-text` supports `NSPerformService` callers. The runtime
+/// reader accepts all three representations and reduces them to absolute directories.
+fn finder_service(menu_item: &str, message: &str) -> String {
+    format!(
+        r#"        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key><string>{menu_item}</string>
+            </dict>
+            <key>NSMessage</key><string>{message}</string>
+            <key>NSRequiredContext</key>
+            <dict>
+                <key>NSTextContent</key><string>FilePath</string>
+            </dict>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.directory</string>
+                <string>com.apple.resolvable</string>
+            </array>
+            <key>NSSendTypes</key>
+            <array>
+                <string>NSFilenamesPboardType</string>
+                <string>public.plain-text</string>
+            </array>
+        </dict>
+"#
+    )
+}
+
+fn finder_services() -> String {
+    format!(
+        r#"    <key>NSServices</key>
+    <array>
+{tab}{window}    </array>
+"#,
+        tab = finder_service("New Metalterm Tab Here", "openTab"),
+        window = finder_service("New Metalterm Window Here", "openWindow"),
+    )
+}
+
 fn info_plist(build: &str, version: &str, number: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1308,12 +1352,13 @@ fn info_plist(build: &str, version: &str, number: &str) -> String {
     <key>LSMinimumSystemVersion</key><string>{MACOS_MIN}</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-{sparkle}{usage}</dict>
+{services}{sparkle}{usage}</dict>
 </plist>
 "#,
         version = version,
         build = build,
         number = number,
+        services = finder_services(),
         sparkle = sparkle_keys(),
         usage = usage_descriptions()
     )
@@ -1353,6 +1398,27 @@ mod tests {
         );
         assert!(dotted_version("MT_BUNDLE_VERSION", "0.1").is_err());
         assert!(dotted_version("MT_BUNDLE_VERSION", "0.1.<3>").is_err());
+    }
+
+    #[test]
+    fn the_bundle_advertises_folder_to_tab_and_window_services() {
+        let plist = info_plist("abc123", "0.1.6", "629");
+        assert_eq!(plist.matches("<key>NSServices</key>").count(), 1);
+        assert_eq!(plist.matches("New Metalterm Tab Here").count(), 1);
+        assert_eq!(plist.matches("New Metalterm Window Here").count(), 1);
+        assert_eq!(plist.matches("<string>openTab</string>").count(), 1);
+        assert_eq!(plist.matches("<string>openWindow</string>").count(), 1);
+        for contract in [
+            "<string>public.directory</string>",
+            "<string>com.apple.resolvable</string>",
+            "<string>NSFilenamesPboardType</string>",
+            "<string>public.plain-text</string>",
+        ] {
+            assert!(
+                plist.matches(contract).count() == 2,
+                "each Service must advertise contract {contract}"
+            );
+        }
     }
 
     #[test]
