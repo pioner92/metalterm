@@ -8,6 +8,30 @@ fn line(t: &Term, row: u16) -> String {
         .to_string()
 }
 
+/// Immutable S020F layout probe. Kept crate-local so it can measure the private cell,
+/// history and saved-register records without widening the production API.
+#[test]
+fn cursor_reflow_residual_layout_contract() {
+    use std::mem::size_of;
+
+    println!("s020f_layout Cell={}", size_of::<crate::screen::Cell>());
+    println!("s020f_layout SourceCell={}", size_of::<crate::SourceCell>());
+    println!(
+        "s020f_layout HistoryLine={}",
+        size_of::<crate::screen::HistoryLine>()
+    );
+    println!("s020f_layout Screen={}", size_of::<Screen>());
+    println!("s020f_layout TermState={}", size_of::<TermState>());
+    println!("s020f_layout Term={}", size_of::<Term>());
+    println!("s020f_layout SavedCursor={}", size_of::<SavedCursor>());
+    println!("s020f_layout ReflowMap={}", size_of::<crate::ReflowMap>());
+    println!("s020f_layout Settle={}", size_of::<crate::screen::Settle>());
+    println!(
+        "s020f_layout Reflowed={}",
+        size_of::<crate::screen::Reflowed>()
+    );
+}
+
 /// The user-visible bug: after shrinking the window, the prompt appeared twice.
 ///
 /// Shrinking used to keep rows 0..n and discard the bottom, which threw away the
