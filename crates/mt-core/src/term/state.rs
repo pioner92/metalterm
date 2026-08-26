@@ -316,7 +316,17 @@ impl TermState {
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
     ) {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let dimensions = (self.cols(), self.rows());
+        let (cols, rows) = if (cols, rows) != dimensions {
+            let normalized = (cols.max(1), rows.max(1));
+            if normalized != dimensions {
+                self.resize_reflow(normalized.0, normalized.1, window, anchor);
+                return;
+            }
+            normalized
+        } else {
+            (cols, rows)
+        };
 
         // A host can report the same cell grid repeatedly while a window is moving. The
         // old path reflowed an identical canvas and allocated a full identity map on every
@@ -324,7 +334,7 @@ impl TermState {
         // the resize-visible register recovery (margins and origin survive; a parked cursor
         // is repaired)
         // without touching storage, maps, or renderer-facing cells.
-        if (cols, rows) == (self.cols(), self.rows())
+        if (cols, rows) == dimensions
             && self.saved_primary.is_none()
             && self.inactive_alternate.is_none()
         {
