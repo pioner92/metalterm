@@ -183,9 +183,8 @@ impl TermState {
     /// Clamps a saved deferred wrap after a resize. Live pending-wrap is tied to the
     /// reflowed logical line and survives even when its cell is no longer the last column;
     /// saved registers instead disarm once their remapped pin is no longer at the margin.
-    #[inline(always)]
-    fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, cols: u16) {
-        let last = cols.saturating_sub(1);
+    #[inline]
+    fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, last: u16) {
         *col = (*col).min(last);
         if *pending_wrap && *col != last {
             *pending_wrap = false;
@@ -288,7 +287,7 @@ impl TermState {
         }
         let was_pending_wrap = saved.pending_wrap();
         let mut pending_wrap = was_pending_wrap;
-        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols.saturating_sub(1));
         if cols > old_cols && was_pending_wrap && !pending_wrap {
             saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
         }
@@ -304,7 +303,7 @@ impl TermState {
             .saturating_sub(drop_top)
             .min(rows.saturating_sub(1));
         let mut pending_wrap = saved.pending_wrap();
-        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols.saturating_sub(1));
         saved.set_pending_wrap(pending_wrap);
     }
 
@@ -339,7 +338,7 @@ impl TermState {
         // is repaired)
         // without touching storage, maps, or renderer-facing cells.
         if self.saved_primary.is_none() && self.inactive_alternate.is_none() {
-            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
+            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols - 1);
             return;
         }
 
@@ -350,7 +349,6 @@ impl TermState {
     /// A real geometry change is cold next to terminal input, and keeping it out of
     /// `resize` avoids saving its registers and reserving its scratch stack on every
     /// no-op window report.
-    #[cold]
     #[inline(never)]
     fn resize_reflow(
         &mut self,
@@ -542,7 +540,11 @@ impl TermState {
         // canvas is the exception: widening exposes the next insertion cell and disarms
         // the stale wrap. The same-size fast path above repairs it independently.
         if old_cols == 1 && cols > 1 {
-            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols);
+            Self::recover_pending_wrap(
+                &mut self.col,
+                &mut self.wrap_pending,
+                cols.saturating_sub(1),
+            );
         }
         if open_at_cursor {
             self.open_grapheme_at = Some(self.current_grapheme_location());
