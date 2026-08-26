@@ -12,7 +12,7 @@
 ## Fixed
 
 - Ended stale synchronized-output blocks when a terminal window is resized, so later terminal updates remain visible.
-- Kept terminal cursor placement, margins, and deferred wrapping stable through window resizes.
+- Kept terminal content, cursor placement, margins, and deferred wrapping stable through window resizes.
 - Made mouse tracking honor the latest requested event level while keeping mode queries accurate.
 - Restored complete cursor state across save/restore sequences and alternate-screen transitions.
 - Clearly separated the renderer's Metal shader version from the GPU's supported Metal family in renderer settings.
