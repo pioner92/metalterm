@@ -10,6 +10,7 @@
 
 ## Fixed
 
+- Kept native terminal tabs in sync with the selected light or dark terminal theme instead of the macOS appearance.
 - Clearly separated the renderer's Metal shader version from the GPU's supported Metal family in renderer settings.
 - Suggested common Git, package, container, cloud, and build-tool subcommands—including nested commands—inline even when they were absent from recent shell history.
 

@@ -10,6 +10,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboard,
     NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient,
@@ -41,6 +42,14 @@ static CONTENT_LAYOUT_CONTEXT: u8 = 0;
 
 fn content_layout_context() -> *mut c_void {
     std::ptr::addr_of!(CONTENT_LAYOUT_CONTEXT).cast_mut().cast()
+}
+
+fn window_appearance_is_current(
+    applied: Option<(usize, bool)>,
+    window: usize,
+    dark: bool,
+) -> bool {
+    applied == Some((window, dark))
 }
 
 /// Posts a desktop notification a program asked for with `OSC 9` or `OSC 777` (J9).
@@ -365,6 +374,10 @@ pub struct Ivars {
     /// `window.opacity`, mirrored out of the renderer because `isOpaque` is asked on
     /// AppKit's schedule and must not borrow a `RefCell` the frame may already hold.
     window_opacity: Cell<f64>,
+    /// Last AppKit appearance applied to the window this pane belongs to. The native tab bar
+    /// inherits this appearance, while the Metal surface follows `Renderer::theme`; caching
+    /// keeps unrelated settings broadcasts from causing titlebar relayouts.
+    window_appearance: Cell<Option<(usize, bool)>>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
     /// Presses reported to the child that have not been matched by a release yet.
@@ -1363,12 +1376,15 @@ define_class!(
                 self.resize_drawable();
                 // The window is new to this pane and knows nothing about the setting the
                 // renderer already read out of the file.
-                let opacity = self
+                let (opacity, dark) = self
                     .ivars()
                     .renderer
                     .try_borrow()
-                    .map_or(1.0, |renderer| renderer.window_opacity());
+                    .map_or((1.0, true), |renderer| {
+                        (renderer.window_opacity(), renderer.theme.is_dark())
+                    });
                 self.sync_window_opacity(opacity);
+                self.sync_window_appearance(dark);
                 self.sync_resize_increments();
                 self.observe_window();
                 // On the broadcast list for as long as it is on screen, so a settings

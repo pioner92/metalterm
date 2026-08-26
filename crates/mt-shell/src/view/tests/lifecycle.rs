@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::view::window_appearance_is_current;
 
 #[test]
 fn display_delta_tracks_60_and_120_hz_ticks() {
@@ -44,6 +45,15 @@ fn a_panicking_callback_returns_the_default_instead_of_unwinding() {
     let value: u32 = guard("test", || panic!("boom"));
     std::panic::set_hook(hook);
     assert_eq!(value, 0);
+}
+
+#[test]
+fn native_window_appearance_cache_is_scoped_to_the_window_and_palette() {
+    let window = 17usize;
+    let applied = Some((window, true));
+    assert!(window_appearance_is_current(applied, window, true));
+    assert!(!window_appearance_is_current(applied, window, false));
+    assert!(!window_appearance_is_current(applied, window + 1, true));
 }
 
 #[test]

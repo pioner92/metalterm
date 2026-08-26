@@ -1007,6 +1007,7 @@ impl TerminalView {
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.adopt_all_settings();
         let opacity = renderer.window_opacity();
+        let dark = renderer.theme.is_dark();
         // `wake_once`, not `note_activity`: the settings window is key while this one is
         // being changed, so every terminal here is unfocused and `Suspended` — it would
         // note the change, render nothing, and hold the old theme until clicked.
@@ -1016,6 +1017,7 @@ impl TerminalView {
         // After the borrow is dropped: this reaches `sync_layer_background`, which reads
         // the renderer's theme.
         self.sync_window_opacity(opacity);
+        self.sync_window_appearance(dark);
         // Font size and interface scale both move the cell, and the window's resize
         // lattice is measured in cells.
         self.sync_resize_increments();
