@@ -308,6 +308,7 @@ impl TermState {
         saved.set_pending_wrap(pending_wrap);
     }
 
+    #[inline(never)]
     pub fn resize(
         &mut self,
         cols: u16,
@@ -315,7 +316,6 @@ impl TermState {
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
     ) {
-        let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
         let (cols, rows) = (cols.max(1), rows.max(1));
 
         // A host can report the same cell grid repeatedly while a window is moving. The
@@ -332,7 +332,7 @@ impl TermState {
             return;
         }
 
-        self.resize_reflow(cols, rows, window, anchor, open_at_cursor);
+        self.resize_reflow(cols, rows, window, anchor);
     }
 
     /// Keeps the common same-grid host report above independent of the reflow frame.
@@ -347,8 +347,8 @@ impl TermState {
         rows: u16,
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
-        open_at_cursor: bool,
     ) {
+        let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
         let old_cols = self.cols();
 
         // A cursor below the last emitted row has no cell for the reflow map to follow.
