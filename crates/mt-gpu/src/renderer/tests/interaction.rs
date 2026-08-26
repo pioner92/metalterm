@@ -588,6 +588,7 @@ fn a_blinking_run_draws_on_a_clock_and_costs_nothing_without_one() {
 /// perfectly good session behind too.
 #[test]
 fn a_session_started_in_a_directory_opens_there() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
@@ -635,6 +636,61 @@ fn a_session_started_in_a_directory_opens_there() {
     assert!(
         found,
         "the shell started somewhere other than {want}; the screen read:\n{shown}"
+    );
+}
+
+/// A Finder Service names an exact destination; the ordinary new-tab policy must not
+/// rewrite “Here” to Home (or to a repository ancestor).
+#[test]
+fn an_exact_external_directory_bypasses_the_new_tab_policy() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.settings.borrow_mut().set(
+        mt_core::Field::ShellWorkingDirectory,
+        &mt_core::Value::Text(String::from("home")),
+    );
+
+    let dir = std::env::temp_dir().join(format!("mt-gpu-exact-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("could not make the exact service directory");
+    let want = std::fs::canonicalize(&dir)
+        .expect("could not resolve the exact service directory")
+        .to_string_lossy()
+        .into_owned();
+
+    renderer.start_session_at(&dir);
+    let Some(session) = renderer.session.as_mut() else {
+        eprintln!("no shell; skipping");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    session.write(b"/bin/pwd\r");
+    let screen = |session: &mt_core::Session| {
+        (0..session.rows())
+            .flat_map(|row| (0..session.cols()).map(move |col| (col, row)))
+            .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
+            .collect::<String>()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut found = false;
+    while std::time::Instant::now() < deadline && !found {
+        session.pump(0);
+        found = screen(session).contains(&want);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shown = screen(session);
+    renderer.close_session();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        found,
+        "the explicit Service path was replaced by shell.working_directory; screen:\n{shown}"
     );
 }
 

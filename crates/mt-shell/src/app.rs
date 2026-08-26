@@ -1,6 +1,6 @@
 //! Application bootstrap: window, view, and the startup failure path.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use objc2::rc::Retained;
@@ -8,10 +8,13 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWindowTitleVisibility,
+    NSApplicationLaunchIsDefaultLaunchKey, NSApplicationLaunchUserNotificationKey, NSScreen,
+    NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+    NSWindowTitleVisibility,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSBundle, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString,
+};
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 
@@ -34,6 +37,28 @@ define_class!(
     unsafe impl NSObjectProtocol for AppDelegate {}
 
     unsafe impl NSApplicationDelegate for AppDelegate {
+        /// Records why LaunchServices started the process. A Service launch is deliberately
+        /// not a default launch: `run` uses this bit to avoid creating a throwaway Home tab
+        /// before the request supplies its exact directory.
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn application_did_finish_launching(&self, notification: &NSNotification) {
+            guard("applicationDidFinishLaunching:", || {
+                let is_default = launch_notification_bool(
+                    notification,
+                    unsafe { NSApplicationLaunchIsDefaultLaunchKey },
+                )
+                .unwrap_or(true);
+                let from_notification = launch_notification_has_key(
+                    notification,
+                    unsafe { NSApplicationLaunchUserNotificationKey },
+                );
+                LAUNCH_CONTEXT.set(Some(LaunchContext {
+                    is_default,
+                    from_notification,
+                }));
+            });
+        }
+
         /// Ghostty's behaviour, and the owner's call: closing the last window ends the
         /// process, rather than leaving the macOS convention's menu bar over nothing.
         ///
@@ -52,6 +77,18 @@ define_class!(
     }
 
     impl AppDelegate {
+        /// Opens the ordinary launch window only if no Service request won the first
+        /// run-loop turn and created an exact-directory window of its own.
+        #[unsafe(method(openInitialWindow))]
+        fn open_initial_window(&self) {
+            guard("openInitialWindow", || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                open_initial_window(mtm);
+            });
+        }
+
         /// Starts Sparkle's background schedule, off the launch path. See
         /// [`schedule_updater_start`] for why it is not called inline.
         #[unsafe(method(startUpdater))]
@@ -93,6 +130,27 @@ fn schedule_updater_start(mtm: MainThreadMarker) {
     }
 }
 
+/// Defers the ordinary first window to the first run-loop turn.
+///
+/// `NSPerformService` launches the provider and delivers its request as the run loop
+/// starts. Scheduling rather than constructing the Home window inline lets that request
+/// create the one exact-directory window first; this selector then observes it and does
+/// nothing. A normal launch pays no timer interval — only one queue turn.
+fn schedule_initial_window(mtm: MainThreadMarker) {
+    let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
+        open_initial_window(mtm);
+        return;
+    };
+    unsafe {
+        let _: () = msg_send![
+            &*delegate,
+            performSelector: sel!(openInitialWindow),
+            withObject: std::ptr::null::<AnyObject>(),
+            afterDelay: 0.0f64,
+        ];
+    }
+}
+
 thread_local! {
     /// The app delegate. AppKit does not retain a delegate, so this is what keeps it alive
     /// for the life of the process.
@@ -115,6 +173,67 @@ thread_local! {
     /// underline anywhere in the process — and the pane that lit it is not always the pane
     /// that sees ⌘ come back up, because `flagsChanged:` reaches only the keyboard's pane.
     static HOVER_PANE: RefCell<Option<Retained<TerminalView>>> = const { RefCell::new(None) };
+
+    /// Set by `applicationDidFinishLaunching:` before launch policy is evaluated. The
+    /// provider may arrive earlier, but it does not read this cell; `Cell` is sufficient
+    /// because launch and every AppKit callback are main-thread-only.
+    static LAUNCH_CONTEXT: Cell<Option<LaunchContext>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct LaunchContext {
+    is_default: bool,
+    from_notification: bool,
+}
+
+fn launch_notification_bool(notification: &NSNotification, key: &NSString) -> Option<bool> {
+    let info = notification.userInfo()?;
+    let key: &AnyObject = key;
+    info.objectForKey(key)?
+        .downcast::<NSNumber>()
+        .ok()
+        .map(|value| value.boolValue())
+}
+
+fn launch_notification_has_key(notification: &NSNotification, key: &NSString) -> bool {
+    let Some(info) = notification.userInfo() else {
+        return false;
+    };
+    let key: &AnyObject = key;
+    info.objectForKey(key).is_some()
+}
+
+/// Whether this launch needs the ordinary first Home window.
+///
+/// LaunchServices marks a Service launch as non-default. In that case the provider owns
+/// creating the first window, with the requested directory. Unbundled development runs,
+/// the explicit bring-up harness, and the internal restart keep their historical window.
+fn launch_wants_initial_window() -> bool {
+    let launch = LAUNCH_CONTEXT.get().unwrap_or(LaunchContext {
+        is_default: true,
+        from_notification: false,
+    });
+    launch_needs_initial_window(
+        launch,
+        has_terminal_window(),
+        std::env::var_os("MT_FORCE_ACTIVE").is_some()
+            || std::env::var_os("MT_RUN_SECONDS").is_some()
+            || std::env::var_os("MT_SETTINGS_WINDOW").is_some()
+            || std::env::var_os("MT_SPLITS").is_some(),
+        std::env::args_os().any(|arg| arg == "--mt-restart-activate"),
+        NSBundle::mainBundle().bundleIdentifier().is_some(),
+    )
+}
+
+fn launch_needs_initial_window(
+    launch: LaunchContext,
+    has_terminal: bool,
+    bring_up: bool,
+    restarting: bool,
+    is_bundled: bool,
+) -> bool {
+    !has_terminal
+        && (launch.is_default || launch.from_notification || bring_up || restarting || !is_bundled)
 }
 
 /// Adds a view to the broadcast list. Identity is the pointer: `viewDidMoveToWindow` can
@@ -261,11 +380,8 @@ pub fn run() {
     schedule_updater_start(mtm);
 
     // Startup failures are reported and exit non-zero; they never panic (spec §6).
-    // The window is not on screen yet, so take the main screen's scale; the view
-    // re-creates the atlas if it lands on a display with a different one.
-    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
-    let ctx = match try_context() {
-        Ok(ctx) => ctx,
+    match try_context() {
+        Ok(_) => {}
         Err(error) => {
             // `try_context` has already named the stage and the error. What start-up adds is the
             // environment, and it goes to the log rather than the alert: it is what a bug report
@@ -292,7 +408,29 @@ pub fn run() {
             );
             return;
         }
-    };
+    }
+    // Register only after the GPU is ready, but before `finishLaunching`: pbs may deliver
+    // the pending Service during launch completion, and the exact-directory window should
+    // win before the ordinary bootstrap is queued. Calling `finishLaunching` explicitly
+    // also gives the delegate the documented launch-reason bit; `run` does not finish twice.
+    crate::services::install(mtm, &app);
+    app.finishLaunching();
+
+    if launch_wants_initial_window() {
+        schedule_initial_window(mtm);
+    }
+    app.run();
+}
+
+/// Builds the ordinary first window after the run loop has offered a pending Service
+/// request the chance to create its exact-directory window first.
+fn open_initial_window(mtm: MainThreadMarker) {
+    if has_terminal_window() {
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
+    let Some(ctx) = context() else { return };
     let renderer = match Renderer::new(ctx, scale) {
         Ok(r) => r,
         Err(e) => {
@@ -387,8 +525,6 @@ pub fn run() {
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
-
-    app.run();
 }
 
 /// Gives the application the delegate that lets the last window close take the process
@@ -572,16 +708,25 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
     (window, saved)
 }
 
+enum TabDirectory<'a> {
+    Inherit,
+    Exact(&'a std::path::Path),
+}
+
 pub(crate) fn open_tab(parent: &NSWindow) {
+    let _ = open_tab_starting(parent, TabDirectory::Inherit);
+}
+
+fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
-        return;
+        return false;
     };
-    let Some(ctx) = context() else { return };
+    let Some(ctx) = context() else { return false };
     let renderer = match Renderer::new(ctx, parent.backingScaleFactor()) {
         Ok(renderer) => renderer,
         Err(error) => {
             eprintln!("metalterm: cannot open tab: {error}");
-            return;
+            return false;
         }
     };
     let frame = parent.frame();
@@ -597,18 +742,24 @@ pub(crate) fn open_tab(parent: &NSWindow) {
     // The first responder, not the content view: in a split window the content view is an
     // `NSSplitView` and the downcast would quietly fail, leaving the new tab in `/` with
     // nothing to show for it.
-    let inherited = parent
-        .firstResponder()
-        .and_then(|responder| responder.downcast::<TerminalView>().ok())
-        .or_else(|| {
-            parent
-                .contentView()
-                .and_then(|content| content.downcast::<TerminalView>().ok())
-        })
-        .and_then(|pane| pane.session_cwd());
-    view.start_clock_in(inherited.as_deref().map(std::path::Path::new));
+    match directory {
+        TabDirectory::Inherit => {
+            let inherited = parent
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<TerminalView>().ok())
+                .or_else(|| {
+                    parent
+                        .contentView()
+                        .and_then(|content| content.downcast::<TerminalView>().ok())
+                })
+                .and_then(|pane| pane.session_cwd());
+            view.start_clock_in(inherited.as_deref().map(std::path::Path::new));
+        }
+        TabDirectory::Exact(directory) => view.start_clock_at(directory),
+    }
     view.start_display_link();
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
+    true
 }
 
 /// The window a menu-driven "New Tab" should join.
@@ -621,9 +772,12 @@ pub(crate) fn open_tab(parent: &NSWindow) {
 fn tab_parent_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     let app = NSApplication::sharedApplication(mtm);
     if let Some(main) = app.mainWindow()
-        && main
-            .contentView()
-            .is_some_and(|view| view.downcast_ref::<TerminalView>().is_some())
+        && LIVE_VIEWS.with_borrow(|views| {
+            views.iter().any(|view| {
+                view.window()
+                    .is_some_and(|window| std::ptr::eq(&*window, &*main))
+            })
+        })
     {
         return Some(main);
     }
@@ -652,13 +806,20 @@ pub(crate) fn has_terminal_window() -> bool {
 /// app is already running, one window failing to open is not a reason to take the rest of
 /// it down. Works with zero windows on screen, since nothing here reads an existing window.
 pub(crate) fn open_window(mtm: MainThreadMarker) {
-    let Some(ctx) = context() else { return };
+    let _ = open_window_starting(mtm, None);
+}
+
+fn open_window_starting(
+    mtm: MainThreadMarker,
+    directory: Option<&std::path::Path>,
+) -> Option<Retained<NSWindow>> {
+    let ctx = context()?;
     let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
     let renderer = match Renderer::new(ctx, scale) {
         Ok(renderer) => renderer,
         Err(error) => {
             eprintln!("metalterm: cannot open window: {error}");
-            return;
+            return None;
         }
     };
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
@@ -679,11 +840,74 @@ pub(crate) fn open_window(mtm: MainThreadMarker) {
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     window.makeKeyAndOrderFront(None);
     window.setTabbingMode(NSWindowTabbingMode::Preferred);
-    view.start_clock();
+    if let Some(directory) = directory {
+        view.start_clock_at(directory);
+    } else {
+        view.start_clock();
+    }
     view.start_display_link();
     // Same reasoning as `open_tab`: AppKit's own retain of an on-screen window is not
     // something this code wants to depend on to keep it alive across the FFI boundary.
-    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
+    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
+    Some(window)
+}
+
+/// Opens every directory from one Finder Service request.
+///
+/// With an existing terminal, every destination joins its native tab group. On a cold
+/// Service launch there is deliberately no bootstrap window, so the first destination
+/// becomes a window and the remainder become tabs in it. The explicit path route bypasses
+/// the ordinary new-tab working-directory policy.
+pub(crate) fn open_service_tabs(mtm: MainThreadMarker, directories: &[std::path::PathBuf]) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    let mut parent = tab_parent_window(mtm);
+    let mut opened = false;
+    for directory in directories {
+        let success = if let Some(parent) = parent.as_deref() {
+            open_tab_starting(parent, TabDirectory::Exact(directory))
+        } else if let Some(window) = open_window_starting(mtm, Some(directory)) {
+            parent = Some(window);
+            true
+        } else {
+            false
+        };
+        if !success {
+            if opened {
+                app.activate();
+            }
+            return false;
+        }
+        opened = true;
+    }
+    if opened {
+        app.activate();
+    }
+    opened
+}
+
+/// Opens every directory from one Finder Service request in its own native window.
+///
+/// This deliberately uses the same independent-window path as ⌘N, including AppKit's
+/// automatic-tab opt-out, while preserving the exact directory supplied by Finder.
+pub(crate) fn open_service_windows(
+    mtm: MainThreadMarker,
+    directories: &[std::path::PathBuf],
+) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    let mut opened = false;
+    for directory in directories {
+        if open_window_starting(mtm, Some(directory)).is_none() {
+            if opened {
+                app.activate();
+            }
+            return false;
+        }
+        opened = true;
+    }
+    if opened {
+        app.activate();
+    }
+    opened
 }
 
 /// `⌥⇧⌘W` — Close All Windows. Every window this app has on screen, tabs included.
@@ -723,4 +947,59 @@ fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
     alert.setInformativeText(&NSString::from_str(detail));
     alert.runModal();
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchContext, launch_needs_initial_window};
+
+    #[test]
+    fn a_cold_service_launch_waits_for_its_exact_directory() {
+        let service = LaunchContext {
+            is_default: false,
+            from_notification: false,
+        };
+        assert!(!launch_needs_initial_window(
+            service, false, false, false, true
+        ));
+        assert!(
+            !launch_needs_initial_window(service, true, false, false, true),
+            "a provider that already opened its window must never get a second one"
+        );
+    }
+
+    #[test]
+    fn ordinary_direct_notification_and_restart_launches_keep_a_window() {
+        let ordinary = LaunchContext {
+            is_default: true,
+            from_notification: false,
+        };
+        let external = LaunchContext {
+            is_default: false,
+            from_notification: false,
+        };
+        let notification = LaunchContext {
+            is_default: false,
+            from_notification: true,
+        };
+        assert!(launch_needs_initial_window(
+            ordinary, false, false, false, true
+        ));
+        assert!(launch_needs_initial_window(
+            external, false, true, false, true
+        ));
+        assert!(launch_needs_initial_window(
+            external, false, false, false, false
+        ));
+        assert!(launch_needs_initial_window(
+            notification,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(launch_needs_initial_window(
+            external, false, false, true, true
+        ));
+    }
 }

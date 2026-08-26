@@ -489,10 +489,23 @@ impl Renderer {
     /// [`Self::session_start_dir`]'s answer; this method only hands the result to the
     /// spawn.
     pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
+        let cwd = self.session_start_dir(cwd);
+        self.start_session_resolved(cwd);
+    }
+
+    /// Starts a shell in an exact externally requested directory.
+    ///
+    /// Finder's “New Metalterm … Here” Services name a destination, rather than a directory
+    /// inherited from another pane. Applying `shell.working_directory = home|repo` to it
+    /// would make “Here” untrue, so this path deliberately bypasses that new-tab policy.
+    pub fn start_session_at(&mut self, cwd: &std::path::Path) {
+        self.start_session_resolved(Some(cwd.to_path_buf()));
+    }
+
+    fn start_session_resolved(&mut self, cwd: Option<std::path::PathBuf>) {
         if self.session.is_some() {
             return;
         }
-        let cwd = self.session_start_dir(cwd);
         match Session::spawn_in(self.win_size(), self.theme, cwd.as_deref()) {
             Ok(session) => {
                 self.cursor_source_ready = false;
