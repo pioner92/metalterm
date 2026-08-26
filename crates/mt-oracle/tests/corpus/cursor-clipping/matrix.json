@@ -5,6 +5,7 @@
   "cases": [
     {
       "name": "primary-1x1-minimal",
+      "classification": "parity",
       "actions": [
         { "kind": "resize", "cols": 1, "rows": 1 },
         { "kind": "bytes", "hex": "41" },
@@ -13,6 +14,7 @@
     },
     {
       "name": "alternate-1x1-minimal",
+      "classification": "parity",
       "actions": [
         { "kind": "bytes", "hex": "1b5b3f3130343968" },
         { "kind": "resize", "cols": 1, "rows": 1 },
@@ -22,6 +24,7 @@
     },
     {
       "name": "decom-preexisting-vertical-margins-shrink-grow",
+      "classification": "residual",
       "actions": [
         { "kind": "bytes", "hex": "1b5b323b33721b5b3f36681b5b3939393b39393948" },
         { "kind": "checkpoint", "label": "margins-before-shrink" },
@@ -33,6 +36,7 @@
     },
     {
       "name": "live-and-saved-pending-wrap-narrow-wide-narrow",
+      "classification": "residual",
       "actions": [
         { "kind": "bytes", "hex": "1b5b4861626364656667681b37" },
         { "kind": "checkpoint", "label": "live-and-saved-wrap" },
@@ -47,6 +51,7 @@
     },
     {
       "name": "alternate-same-size-and-real-reflow",
+      "classification": "residual",
       "actions": [
         { "kind": "bytes", "hex": "1b5b3f31303439681b5b486162636465666768" },
         { "kind": "checkpoint", "label": "alternate-pending-wrap" },

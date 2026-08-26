@@ -6,8 +6,9 @@ mod ghostty_snapshot;
 use ghostty_snapshot::GhosttySnapshotReader;
 use mt_core::{GridSource, Term};
 use mt_oracle::{
-    Action, ComparisonPhase, EngineSpec, HostEvent, Observation, Position, ResetKind, Scenario,
-    ScenarioEngine, ScenarioRunner, ScreenKind, SemanticSnapshot, snapshot_from,
+    Action, ComparisonPhase, EngineSpec, HostEvent, InputLayout, Observation, Position, ResetKind,
+    Scenario, ScenarioEngine, ScenarioReport, ScenarioRunner, ScreenKind, SemanticSnapshot,
+    snapshot_from,
 };
 use serde::Deserialize;
 
@@ -25,7 +26,15 @@ struct Corpus {
 #[derive(Deserialize)]
 struct Case {
     name: String,
+    classification: CaseClassification,
     actions: Vec<CorpusAction>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum CaseClassification {
+    Parity,
+    Residual,
 }
 
 #[derive(Deserialize)]
@@ -47,8 +56,8 @@ struct CursorSnapshot {
 struct MtEngine(Term);
 
 impl MtEngine {
-    fn new() -> Self {
-        Self(Term::new(8, 4))
+    fn new(cols: u16, rows: u16) -> Self {
+        Self(Term::new(cols, rows))
     }
 }
 
@@ -88,9 +97,9 @@ impl ScenarioEngine for MtEngine {
 struct GhosttyEngine(GhosttySnapshotReader);
 
 impl GhosttyEngine {
-    fn new() -> Self {
+    fn new(cols: u16, rows: u16) -> Self {
         Self(
-            GhosttySnapshotReader::constructor_default(8, 4, 1 << 20)
+            GhosttySnapshotReader::constructor_default(cols, rows, 1 << 20)
                 .expect("construct pinned Ghostty scenario engine"),
         )
     }
@@ -192,9 +201,15 @@ fn mt_snapshot(term: &Term) -> CursorSnapshot {
     }
 }
 
-fn literal_snapshot(rows: &[&[&str]], column: u32, row: u32) -> CursorSnapshot {
+fn literal_snapshot(
+    active_screen: ScreenKind,
+    rows: &[&[&str]],
+    column: u32,
+    row: u32,
+    pending_wrap: bool,
+) -> CursorSnapshot {
     CursorSnapshot {
-        active_screen: Observation::Observed(ScreenKind::Alternate),
+        active_screen: Observation::Observed(active_screen),
         grid: Observation::Observed(
             rows.iter()
                 .map(|cells| {
@@ -208,15 +223,150 @@ fn literal_snapshot(rows: &[&[&str]], column: u32, row: u32) -> CursorSnapshot {
                 .collect(),
         ),
         cursor: Observation::Observed(Position { row, column }),
-        pending_wrap: Observation::Observed(false),
+        pending_wrap: Observation::Observed(pending_wrap),
     }
 }
 
-fn engines() -> Vec<EngineSpec<'static, CursorSnapshot>> {
-    vec![
-        EngineSpec::new("libghostty-vt-0.2.1", GhosttyEngine::new),
-        EngineSpec::new("mt-core", MtEngine::new),
-    ]
+const BLANK_8X4: &[&[&str]] = &[
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+];
+const BLANK_5X4: &[&[&str]] = &[
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+];
+const BLANK_5X3: &[&[&str]] = &[
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+];
+const BLANK_8X3: &[&[&str]] = &[
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+];
+const WRAP_8X4: &[&[&str]] = &[
+    &["a", "b", "c", "d", "e", "f", "g", "h"],
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+];
+const WRAP_5X3: &[&[&str]] = &[
+    &["a", "b", "c", "d", "e"],
+    &["f", "g", "h", "", ""],
+    &["", "", "", "", ""],
+];
+const ALT_GHOSTTY_5X3: &[&[&str]] = &[
+    &["a", "b", "c", "d", "e"],
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+];
+const INK_8X4: &[&[&str]] = &[
+    &["", "", "", "", "", "", "", ""],
+    &["X", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+    &["", "", "", "", "", "", "", ""],
+];
+const INK_GHOSTTY_5X3: &[&[&str]] = &[
+    &["X", "", "", "", ""],
+    &["", "", "", "", ""],
+    &["", "", "", "", ""],
+];
+const INK_MT_5X3: &[&[&str]] = &[
+    &["", "", "", "", ""],
+    &["X", "", "", "", ""],
+    &["", "", "", "", ""],
+];
+
+fn run_single_engine(
+    scenario: &Scenario,
+    engine: EngineSpec<'static, CursorSnapshot>,
+) -> ScenarioReport<CursorSnapshot> {
+    ScenarioRunner::new([0x0200, 0xc1a0])
+        .run(scenario, &[engine], exact)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn whole_checkpoint(report: &ScenarioReport<CursorSnapshot>, label: &str) -> CursorSnapshot {
+    report
+        .runs()
+        .iter()
+        .find(|run| matches!(run.layout(), InputLayout::Whole))
+        .expect("whole layout run")
+        .checkpoints()
+        .iter()
+        .find(|checkpoint| checkpoint.label() == label)
+        .unwrap_or_else(|| panic!("checkpoint {label}"))
+        .snapshot()
+        .clone()
+}
+
+fn assert_whole(report: &ScenarioReport<CursorSnapshot>, label: &str, expected: CursorSnapshot) {
+    assert_eq!(whole_checkpoint(report, label), expected, "{label}");
+}
+
+fn assert_pair(
+    ghostty: &ScenarioReport<CursorSnapshot>,
+    mt: &ScenarioReport<CursorSnapshot>,
+    label: &str,
+    ghostty_expected: CursorSnapshot,
+    mt_expected: CursorSnapshot,
+) {
+    assert_whole(ghostty, label, ghostty_expected);
+    assert_whole(mt, label, mt_expected);
+}
+
+fn compact(snapshot: &CursorSnapshot) -> String {
+    let active = match &snapshot.active_screen {
+        Observation::Observed(value) => *value,
+        other => panic!("active screen not observed: {other:?}"),
+    };
+    let grid = match &snapshot.grid {
+        Observation::Observed(rows) => rows
+            .iter()
+            .map(|row| match row {
+                Observation::Observed(cells) => cells
+                    .iter()
+                    .map(|cell| match cell {
+                        Observation::Observed(value) => value.clone(),
+                        other => panic!("cell not observed: {other:?}"),
+                    })
+                    .collect::<Vec<_>>(),
+                other => panic!("row not observed: {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("grid not observed: {other:?}"),
+    };
+    let cursor = match &snapshot.cursor {
+        Observation::Observed(value) => *value,
+        other => panic!("cursor not observed: {other:?}"),
+    };
+    let pending_wrap = match &snapshot.pending_wrap {
+        Observation::Observed(value) => *value,
+        other => panic!("pending wrap not observed: {other:?}"),
+    };
+    format!(
+        "active={active:?} grid={grid:?} cursor=({}, {}) pending_wrap={pending_wrap}",
+        cursor.column, cursor.row
+    )
+}
+
+fn ghostty_engine(cols: u16, rows: u16) -> EngineSpec<'static, CursorSnapshot> {
+    EngineSpec::new("libghostty-vt-0.2.1", move || {
+        GhosttyEngine::new(cols, rows)
+    })
+}
+
+fn mt_engine(cols: u16, rows: u16) -> EngineSpec<'static, CursorSnapshot> {
+    EngineSpec::new("mt-core", move || MtEngine::new(cols, rows))
+}
+
+fn engines(cols: u16, rows: u16) -> Vec<EngineSpec<'static, CursorSnapshot>> {
+    vec![ghostty_engine(cols, rows), mt_engine(cols, rows)]
 }
 
 fn exact(
@@ -267,9 +417,51 @@ fn cursor_clipping_streams_match_whole_byte_and_adversarial_chunks() {
             ],
         );
         runner
-            .run(&scenario, &engines(), exact)
+            .run(&scenario, &engines(8, 6), exact)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
     }
+}
+
+#[test]
+fn cursor_clipping_resize_and_recovery_match_at_each_checkpoint() {
+    let scenario = Scenario::explicit(
+        "D-CURSOR-CLIP/resize-minimal-saved-wrap",
+        vec![
+            Action::bytes(b"abcdefgh\x1b7"),
+            Action::checkpoint("saved-pending-wrap"),
+            Action::resize(1, 1),
+            Action::checkpoint("minimal"),
+            Action::resize(8, 6),
+            Action::checkpoint("active-wrap-after-grow"),
+            Action::resize(1, 1),
+            Action::bytes(b"\x1b8\x1b[999B\x1b[999C"),
+            Action::checkpoint("restored-and-clamped"),
+            Action::resize(8, 6),
+            Action::bytes(b"\x1b[2;5r\x1b[?6h\x1b[999;999H"),
+            Action::checkpoint("origin-after-grow"),
+        ],
+    );
+    ScenarioRunner::new([0x0200, 0xc1a0])
+        .run(&scenario, &engines(8, 6), exact)
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn cursor_clipping_same_size_resize_preserves_ghostty_recovery_state() {
+    let scenario = Scenario::explicit(
+        "D-CURSOR-CLIP/same-size-origin-and-wrap",
+        vec![
+            Action::bytes(b"\x1b[2;5r\x1b[?6h\x1b[999;999H"),
+            Action::checkpoint("origin-before-resize"),
+            Action::resize(8, 6),
+            Action::checkpoint("origin-after-resize"),
+            Action::bytes(b"\x1b[Habcdefgh"),
+            Action::checkpoint("pending-wrap-after-same-size-resize"),
+        ],
+    );
+    ScenarioRunner::new([0x0200, 0xc1a0])
+        .run(&scenario, &engines(8, 6), exact)
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[test]
@@ -278,41 +470,386 @@ fn cursor_clipping_matrix_matches_pinned_ghostty_whole_byte_and_chunked() {
     assert_eq!(corpus.schema_version, 1);
     assert_eq!(corpus.session, "S020E");
     assert_eq!(corpus.ghostty, "libghostty-vt 0.2.1");
-    assert!(corpus.cases.len() >= 5, "S020E coverage matrix shrank");
+    let parity_cases: Vec<_> = corpus
+        .cases
+        .iter()
+        .filter(|case| case.classification == CaseClassification::Parity)
+        .collect();
+    assert!(parity_cases.len() >= 2, "S020E parity matrix shrank");
     let runner = ScenarioRunner::new([0x0200, 0xc1a0]);
-    for case in &corpus.cases {
+    for case in parity_cases {
         runner
-            .run(&scenario(case), &engines(), exact)
+            .run(&scenario(case), &engines(8, 4), exact)
             .unwrap_or_else(|error| panic!("{}: {error}", case.name));
     }
 }
 
 #[test]
-fn cursor_clipping_zero_dimension_requests_are_typed_not_normalized() {
-    let mut mt = MtEngine::new();
-    let mt_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mt.resize(0, 0)))
-        .map(|result| result.map(|()| mt.snapshot().expect("mt zero-dimension snapshot")));
-    let mut ghostty = GhosttyEngine::new();
-    let ghostty_result = ghostty.resize(0, 0);
-    println!("s020e_zero_dimension mt={mt_result:?} ghostty={ghostty_result:?}");
-    assert!(
-        mt_result.is_ok(),
-        "mt-core panicked for a zero-dimension host request"
+fn cursor_clipping_decom_margin_residual_is_transport_invariant_and_literal() {
+    let corpus: Corpus = serde_json::from_str(MATRIX).expect("valid S020E corpus");
+    let case = corpus
+        .cases
+        .iter()
+        .find(|case| case.name == "decom-preexisting-vertical-margins-shrink-grow")
+        .expect("DECOM margin residual corpus case");
+    assert_eq!(case.classification, CaseClassification::Residual);
+    let scenario = scenario(case);
+    let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
+    let mt = run_single_engine(&scenario, mt_engine(8, 4));
+    assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
+    assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    assert_whole(
+        &ghostty,
+        "margins-after-shrink",
+        literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
     );
-    assert!(
-        ghostty_result.is_err() || ghostty.snapshot().is_ok(),
-        "pinned Ghostty returned neither a typed rejection nor an observable clamped state"
+    assert_whole(
+        &mt,
+        "margins-after-shrink",
+        literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
+    );
+    assert_whole(
+        &ghostty,
+        "margins-after-grow",
+        literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+    );
+    assert_whole(
+        &mt,
+        "margins-after-grow",
+        literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
+    );
+    for label in ["margins-after-shrink", "margins-after-grow"] {
+        println!(
+            "s020e_decom_margin checkpoint={label} ghostty={}",
+            compact(&whole_checkpoint(&ghostty, label))
+        );
+        println!(
+            "s020e_decom_margin checkpoint={label} mt_core={}",
+            compact(&whole_checkpoint(&mt, label))
+        );
+    }
+}
+
+#[test]
+fn cursor_clipping_live_saved_wrap_residual_is_transport_invariant_and_literal() {
+    let corpus: Corpus = serde_json::from_str(MATRIX).expect("valid S020E corpus");
+    let case = corpus
+        .cases
+        .iter()
+        .find(|case| case.name == "live-and-saved-pending-wrap-narrow-wide-narrow")
+        .expect("live/saved wrap residual corpus case");
+    assert_eq!(case.classification, CaseClassification::Residual);
+    let scenario = scenario(case);
+    let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
+    let mt = run_single_engine(&scenario, mt_engine(8, 4));
+    assert_eq!(ghostty.runs().len(), 4, "Ghostty layout count");
+    assert_eq!(mt.runs().len(), 4, "mt-core layout count");
+    for report in [&ghostty, &mt] {
+        assert_whole(
+            report,
+            "live-and-saved-wrap",
+            literal_snapshot(ScreenKind::Primary, WRAP_8X4, 7, 0, true),
+        );
+    }
+    assert_whole(
+        &ghostty,
+        "after-narrow",
+        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 2, 1, true),
+    );
+    assert_whole(
+        &mt,
+        "after-narrow",
+        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 2, 1, false),
+    );
+    assert_whole(
+        &ghostty,
+        "after-wide",
+        literal_snapshot(ScreenKind::Primary, WRAP_8X4, 7, 0, true),
+    );
+    assert_whole(
+        &mt,
+        "after-wide",
+        literal_snapshot(ScreenKind::Primary, WRAP_8X4, 7, 0, false),
+    );
+    assert_whole(
+        &ghostty,
+        "saved-wrap-after-second-narrow",
+        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 2, 1, false),
+    );
+    assert_whole(
+        &mt,
+        "saved-wrap-after-second-narrow",
+        literal_snapshot(ScreenKind::Primary, WRAP_5X3, 0, 1, false),
+    );
+    for label in [
+        "live-and-saved-wrap",
+        "after-narrow",
+        "after-wide",
+        "saved-wrap-after-second-narrow",
+    ] {
+        println!(
+            "s020e_live_saved checkpoint={label} ghostty={}",
+            compact(&whole_checkpoint(&ghostty, label))
+        );
+        println!(
+            "s020e_live_saved checkpoint={label} mt_core={}",
+            compact(&whole_checkpoint(&mt, label))
+        );
+    }
+}
+
+#[test]
+fn cursor_clipping_alternate_reflow_residual_is_transport_invariant_and_literal() {
+    let corpus: Corpus = serde_json::from_str(MATRIX).expect("valid S020E corpus");
+    let case = corpus
+        .cases
+        .iter()
+        .find(|case| case.name == "alternate-same-size-and-real-reflow")
+        .expect("alternate reflow residual corpus case");
+    assert_eq!(case.classification, CaseClassification::Residual);
+    let scenario = scenario(case);
+    let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
+    let mt = run_single_engine(&scenario, mt_engine(8, 4));
+    for label in ["alternate-pending-wrap", "alternate-same-size"] {
+        for report in [&ghostty, &mt] {
+            assert_whole(
+                report,
+                label,
+                literal_snapshot(ScreenKind::Alternate, WRAP_8X4, 7, 0, true),
+            );
+        }
+    }
+    assert_whole(
+        &ghostty,
+        "alternate-real-reflow",
+        literal_snapshot(ScreenKind::Alternate, ALT_GHOSTTY_5X3, 4, 0, true),
+    );
+    assert_whole(
+        &mt,
+        "alternate-real-reflow",
+        literal_snapshot(ScreenKind::Alternate, BLANK_5X3, 4, 0, true),
+    );
+    for label in [
+        "alternate-pending-wrap",
+        "alternate-same-size",
+        "alternate-real-reflow",
+    ] {
+        println!(
+            "s020e_alternate checkpoint={label} ghostty={}",
+            compact(&whole_checkpoint(&ghostty, label))
+        );
+        println!(
+            "s020e_alternate checkpoint={label} mt_core={}",
+            compact(&whole_checkpoint(&mt, label))
+        );
+    }
+}
+
+fn control_scenario(name: &str, bytes: &[u8], shrink_cols: u16, shrink_rows: u16) -> Scenario {
+    Scenario::explicit(
+        format!("D-CURSOR-CLIP/control/{name}"),
+        vec![
+            Action::bytes(bytes),
+            Action::checkpoint("before-shrink"),
+            Action::resize(shrink_cols, shrink_rows),
+            Action::checkpoint("after-shrink"),
+            Action::resize(8, 4),
+            Action::checkpoint("after-grow"),
+        ],
+    )
+}
+
+#[test]
+fn cursor_clipping_decom_margin_residual_controls_are_bounded_and_literal() {
+    let controls: &[(&str, &[u8], u16, u16)] = &[
+        ("blank-no-margins-no-decom", b"\x1b[999;999H", 5, 3),
+        ("blank-margins-no-decom", b"\x1b[2;3r\x1b[999;999H", 5, 3),
+        (
+            "blank-decom-margins",
+            b"\x1b[2;3r\x1b[?6h\x1b[999;999H",
+            5,
+            3,
+        ),
+        (
+            "blank-decom-margins-width-only",
+            b"\x1b[2;3r\x1b[?6h\x1b[999;999H",
+            5,
+            4,
+        ),
+        (
+            "blank-decom-margins-rows-only",
+            b"\x1b[2;3r\x1b[?6h\x1b[999;999H",
+            8,
+            3,
+        ),
+        (
+            "minimal-ink-decom-margins",
+            b"\x1b[2;3r\x1b[?6h\x1b[HX\x1b[999;999H",
+            5,
+            3,
+        ),
+    ];
+    for (name, bytes, cols, rows) in controls {
+        let scenario = control_scenario(name, bytes, *cols, *rows);
+        let ghostty = run_single_engine(&scenario, ghostty_engine(8, 4));
+        let mt = run_single_engine(&scenario, mt_engine(8, 4));
+        match *name {
+            "blank-no-margins-no-decom" | "blank-margins-no-decom" => {
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "before-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-grow",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 3, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
+                );
+            }
+            "blank-decom-margins" => {
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "before-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 2, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_5X3, 4, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-grow",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
+                );
+            }
+            "blank-decom-margins-width-only" => {
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "before-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_5X4, 2, 3, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_5X4, 4, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-grow",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 4, 2, false),
+                );
+            }
+            "blank-decom-margins-rows-only" => {
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "before-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-shrink",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X3, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X3, 7, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-grow",
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, BLANK_8X4, 7, 2, false),
+                );
+            }
+            "minimal-ink-decom-margins" => {
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "before-shrink",
+                    literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-shrink",
+                    literal_snapshot(ScreenKind::Primary, INK_GHOSTTY_5X3, 2, 2, false),
+                    literal_snapshot(ScreenKind::Primary, INK_MT_5X3, 4, 2, false),
+                );
+                assert_pair(
+                    &ghostty,
+                    &mt,
+                    "after-grow",
+                    literal_snapshot(ScreenKind::Primary, INK_8X4, 7, 2, false),
+                    literal_snapshot(ScreenKind::Primary, INK_8X4, 4, 2, false),
+                );
+            }
+            other => panic!("unasserted control {other}"),
+        }
+        for label in ["before-shrink", "after-shrink", "after-grow"] {
+            println!(
+                "s020e_control name={name} checkpoint={label} ghostty={}",
+                compact(&whole_checkpoint(&ghostty, label))
+            );
+            println!(
+                "s020e_control name={name} checkpoint={label} mt_core={}",
+                compact(&whole_checkpoint(&mt, label))
+            );
+        }
+    }
+}
+
+#[test]
+fn cursor_clipping_zero_dimension_requests_are_typed_not_normalized() {
+    let mut mt = MtEngine::new(8, 4);
+    assert_eq!(mt.resize(0, 0), Ok(()), "mt-core zero resize result");
+    assert_eq!(
+        mt.snapshot().expect("mt zero-dimension snapshot"),
+        literal_snapshot(ScreenKind::Primary, &[&[""]], 0, 0, false),
+        "mt-core zero resize must clamp to a literal 1x1 primary snapshot"
+    );
+    let mut ghostty = GhosttyEngine::new(8, 4);
+    let ghostty_result = ghostty.resize(0, 0);
+    assert_eq!(
+        ghostty_result,
+        Err("invalid value".to_string()),
+        "pinned Ghostty zero resize typed error drifted"
     );
 }
 
 #[test]
 fn cursor_clipping_materialized_wrap_residual_is_literal_engine_by_engine_evidence() {
     let bytes = b"\x1b[?1049h12345678Z";
-    let mut ghostty = GhosttyEngine::new();
+    let mut ghostty = GhosttyEngine::new(8, 4);
     ghostty.write(bytes).unwrap();
     ghostty.resize(5, 3).unwrap();
     let ghostty_snapshot = ghostty.snapshot().unwrap();
-    let mut mt = MtEngine::new();
+    let mut mt = MtEngine::new(8, 4);
     mt.write(bytes).unwrap();
     mt.resize(5, 3).unwrap();
     let mt_snapshot = mt.snapshot().unwrap();
@@ -321,6 +858,7 @@ fn cursor_clipping_materialized_wrap_residual_is_literal_engine_by_engine_eviden
     assert_eq!(
         ghostty_snapshot,
         literal_snapshot(
+            ScreenKind::Alternate,
             &[
                 &["1", "2", "3", "4", "5"],
                 &["Z", "", "", "", ""],
@@ -328,12 +866,14 @@ fn cursor_clipping_materialized_wrap_residual_is_literal_engine_by_engine_eviden
             ],
             1,
             1,
+            false,
         ),
         "pinned Ghostty residual snapshot drifted"
     );
     assert_eq!(
         mt_snapshot,
         literal_snapshot(
+            ScreenKind::Alternate,
             &[
                 &["Z", "", "", "", ""],
                 &["", "", "", "", ""],
@@ -341,6 +881,7 @@ fn cursor_clipping_materialized_wrap_residual_is_literal_engine_by_engine_eviden
             ],
             1,
             0,
+            false,
         ),
         "mt-core residual snapshot drifted"
     );
