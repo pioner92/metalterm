@@ -10,6 +10,7 @@
 
 ## Fixed
 
+- Clearly separated the renderer's Metal shader version from the GPU's supported Metal family in renderer settings.
 - Suggested common Git, package, container, cloud, and build-tool subcommands—including nested commands—inline even when they were absent from recent shell history.
 
 - Kept primary-screen coding agent content stable while the agent streams, repaints, and scrolls its transcript.

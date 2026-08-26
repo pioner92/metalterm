@@ -505,7 +505,7 @@ pub static TABS: &[Tab] = &[
         groups: &[
             group(
                 "FRAME",
-                "metal 3 \u{00b7} one pass for text, one for ambient light",
+                "Metal 3.1 shaders \u{00b7} one pass for text, one for ambient light",
                 &[
                     Row::Wired(Field::FrameCap),
                     Row::Wired(Field::EnergySaving),
@@ -537,7 +537,8 @@ pub static TABS: &[Tab] = &[
                 "",
                 &[
                     Row::Machine(Fact::Gpu),
-                    Row::Machine(Fact::Backend),
+                    Row::Machine(Fact::Renderer),
+                    Row::Machine(Fact::GpuFamily),
                     // The design's `Frame budget` row is deliberately absent. A frame time
                     // is only current if something measures it every frame, and that is a
                     // cost every terminal pays for as long as it runs, whether or not this

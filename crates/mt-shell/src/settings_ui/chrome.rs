@@ -734,7 +734,7 @@ impl SidebarView {
         // this binary was built at would make the line decoration.
         let rows = [
             ("version", env!("CARGO_PKG_VERSION"), palette.tier(0.58)),
-            ("renderer", "metal 3", palette.accent.clone()),
+            ("renderer", "Metal 3.1 shaders", palette.accent.clone()),
         ];
         for (index, (label, value, ink)) in rows.into_iter().enumerate() {
             let y = if index == 0 { version_y } else { renderer_y };
