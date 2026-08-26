@@ -104,6 +104,12 @@ impl Term {
         anchor: crate::screen::ViewAnchor,
     ) {
         self.state.resize(cols, rows, window, anchor);
+        // libghostty-vt gives up on an open synchronized-output block for every resize,
+        // including a same-grid report. A window event is an external presentation boundary,
+        // so preserving the bit would let a stale child block suppress all later frames.
+        // This remains the compact O(1) state transition: one existing boolean store after
+        // the resize work, with no scan, allocation, or renderer interaction.
+        self.state.end_synchronized_output();
     }
 
     pub fn cursor(&self) -> (u16, u16) {

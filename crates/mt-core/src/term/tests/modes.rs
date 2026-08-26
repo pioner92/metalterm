@@ -545,6 +545,36 @@ fn decrqm_reports_synchronized_output() {
     );
 }
 
+/// A window event ends the bracket even when the grid dimensions are unchanged. This is a
+/// presentation boundary rather than a parser reset: the content and cursor still follow the
+/// ordinary resize path, but a child cannot leave future frames held after the host has redrawn.
+#[test]
+fn every_resize_closes_synchronized_output_and_reports_it_reset() {
+    for (name, cols, rows) in [("same-size", 20, 5), ("reflow", 13, 3)] {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2026h\x1b[?2026h");
+        t.resize(cols, rows);
+        assert!(
+            !t.state.synchronized_output(),
+            "{name}: resize left the synchronized-output block open"
+        );
+        feed(&mut t, "\x1b[?2026$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2026;2$y",
+            "{name}: DECRQM did not expose the resize-forced reset"
+        );
+
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2026l\x1b[?2026l");
+        t.resize(cols, rows);
+        assert!(
+            !t.state.synchronized_output(),
+            "{name}: repeated reset changed the disabled state"
+        );
+    }
+}
+
 // --- resets cover the modes added above ---
 
 /// `?1007` is deliberately not asserted here: it is the one mode in both resets whose
