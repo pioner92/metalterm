@@ -180,18 +180,15 @@ impl TermState {
         self.wrap_pending = false;
     }
 
-    /// Restores the insertion point encoded by a deferred wrap after a resize. A pending
-    /// wrap remains meaningful only while its parked cell is still the last column; if a
-    /// wider grid gives that cell room, Ghostty clears the flag and advances once instead
-    /// of making the next printable overwrite it. This is shared with the saved slots so
-    /// live and restored cursors cannot drift under the same recovery rule.
+    /// Clamps a deferred wrap after a resize. A live cursor parks on the newly reflowed
+    /// insertion point, so widening only disarms its stale wrap; saved registers retain
+    /// their pre-reflow insertion point and apply their one-column advance separately.
     #[inline(always)]
     fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, cols: u16) {
         let last = cols.saturating_sub(1);
         *col = (*col).min(last);
         if *pending_wrap && *col != last {
             *pending_wrap = false;
-            *col = col.saturating_add(1).min(last);
         }
     }
 
@@ -288,8 +285,12 @@ impl TermState {
                 .min(u64::from(rows.saturating_sub(1))) as u16;
             saved.col = col.min(cols.saturating_sub(1));
         }
-        let mut pending_wrap = saved.pending_wrap();
+        let was_pending_wrap = saved.pending_wrap();
+        let mut pending_wrap = was_pending_wrap;
         Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
+        if was_pending_wrap && !pending_wrap {
+            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
+        }
         saved.set_pending_wrap(pending_wrap);
     }
 
@@ -301,8 +302,12 @@ impl TermState {
             .row
             .saturating_sub(drop_top)
             .min(rows.saturating_sub(1));
-        let mut pending_wrap = saved.pending_wrap();
+        let was_pending_wrap = saved.pending_wrap();
+        let mut pending_wrap = was_pending_wrap;
         Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols);
+        if was_pending_wrap && !pending_wrap {
+            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
+        }
         saved.set_pending_wrap(pending_wrap);
     }
 
