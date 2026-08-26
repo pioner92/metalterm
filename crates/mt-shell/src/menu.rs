@@ -864,6 +864,32 @@ pub fn install(mtm: MainThreadMarker, app: &NSApplication) {
     app.setHelpMenu(Some(&spotlight_help_menu));
 }
 
+/// The short menu shown when the user right-clicks Metalterm in the Dock.
+///
+/// It intentionally reuses the File menu's selectors and explicit targets: the Dock has
+/// no terminal responder chain, so `newWindow:` and `newTab:` must reach `MenuTarget` in
+/// exactly the same way as their menu-bar counterparts. Dock items do not advertise key
+/// equivalents; the shortcuts remain available through the File menu.
+pub fn dock_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Metalterm"));
+    for item in &FILE[..2] {
+        let selector = selector_of(item.selector).expect("Dock menu item has a selector");
+        let entry = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(item.title),
+                Some(selector),
+                &NSString::from_str(""),
+            )
+        };
+        // The Dock is outside a window's responder chain. Both actions are application
+        // actions, and their target also supplies New Tab's enabled/disabled state.
+        unsafe { entry.setTarget(Some(&menu_target(mtm))) };
+        menu.addItem(&entry);
+    }
+    menu
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

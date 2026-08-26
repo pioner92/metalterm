@@ -169,6 +169,15 @@ fn command_arms_the_link_hover() {
     assert!(link_hover_armed(NSEventModifierFlags::Command));
 }
 
+#[test]
+fn link_interaction_requires_the_terminal_window_to_be_focused() {
+    assert!(link_interaction_armed(NSEventModifierFlags::Command, true));
+    assert!(!link_interaction_armed(
+        NSEventModifierFlags::Command,
+        false
+    ));
+}
+
 /// The state the terminal spends its life in. Detection is not free, and neither is
 /// the event stream that would have to feed it.
 #[test]

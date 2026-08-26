@@ -62,6 +62,9 @@ impl TermState {
             cursor_colour: None,
             cursor_blink: None,
             cwd: None,
+            cwd_local: false,
+            cwd_marks: VecDeque::new(),
+            cwd_mark_bytes: 0,
             edit_line: None,
             edit_line_revision: 0,
             links: LinkTable::default(),
@@ -133,6 +136,41 @@ impl TermState {
             line: self.viewport_line + u64::from(self.row),
             col: self.col,
         }
+    }
+
+    pub(super) fn record_cwd(&mut self, path: String, local: bool) {
+        if self.cwd.as_deref() == Some(path.as_str()) && self.cwd_local == local {
+            return;
+        }
+        self.cwd = Some(path.clone());
+        self.cwd_local = local;
+        // OSC 7 carries metadata, not a glyph write. Damage the marker's row explicitly
+        // so a held path hover refreshes even when no printable byte follows the report.
+        self.screen.mark_row_dirty(self.row);
+        self.cwd_mark_bytes = self.cwd_mark_bytes.saturating_add(path.len());
+        self.cwd_marks.push_back(CwdMark {
+            line: self.semantic_point().line,
+            path,
+            local,
+        });
+        while self.cwd_marks.len() > CWD_MARKS_MAX || self.cwd_mark_bytes > CWD_MARK_BYTES_MAX {
+            let Some(expired) = self.cwd_marks.pop_front() else {
+                break;
+            };
+            self.cwd_mark_bytes = self.cwd_mark_bytes.saturating_sub(expired.path.len());
+        }
+    }
+
+    pub(crate) fn cwd_at_line(&self, line: u64) -> Option<(&str, bool)> {
+        self.cwd_marks
+            .iter()
+            .rev()
+            .find(|mark| mark.line <= line)
+            .map(|mark| (mark.path.as_str(), mark.local))
+    }
+
+    pub(crate) fn current_cwd(&self) -> Option<(&str, bool)> {
+        self.cwd.as_deref().map(|path| (path, self.cwd_local))
     }
 
     pub(super) fn cols(&self) -> u16 {
@@ -252,6 +290,9 @@ impl TermState {
     ) {
         self.objects.remap(map);
         self.semantic.remap(map);
+        for mark in &mut self.cwd_marks {
+            mark.line = map.point(mark.line, 0).0;
+        }
         let ahead = self.high_line.saturating_sub(old_cursor_line);
         self.high_line = new_cursor_line.saturating_add(ahead);
         self.objects_trimmed_to = map.point(self.objects_trimmed_to, 0).0;

@@ -37,7 +37,7 @@ pub use screen::{
     NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor, ext_flags, flags,
 };
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
-pub use session::{ChildExit, Session};
+pub use session::{ChildExit, PathBase, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};
 pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};
 pub use term::{CursorShape, Notification, Term};

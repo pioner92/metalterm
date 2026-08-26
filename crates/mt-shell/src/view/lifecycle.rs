@@ -104,6 +104,7 @@ impl TerminalView {
             exit_close_scheduled: Cell::new(false),
             kept_for_failed_start: Cell::new(false),
             window_opacity: Cell::new(1.0),
+            window_appearance: Cell::new(None),
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
@@ -353,6 +354,33 @@ impl TerminalView {
             window.invalidateShadow();
         }
         self.setNeedsDisplay(true);
+    }
+
+    /// Makes AppKit chrome follow the terminal palette, not the macOS-wide appearance.
+    ///
+    /// Metal renders the terminal itself and already takes its colours from `Renderer::theme`,
+    /// but native tabs, traffic lights, and titlebar accessories are AppKit views. Pinning the
+    /// owning terminal window to Aqua or Dark Aqua makes those two surfaces agree. The cache is
+    /// keyed by the window pointer as well as the dark bit: a pane can move to another window,
+    /// whose inherited appearance may be different even when its theme is not.
+    pub(super) fn sync_window_appearance(&self, dark: bool) {
+        let Some(window) = self.window() else { return };
+        let key = (Retained::as_ptr(&window) as usize, dark);
+        if window_appearance_is_current(self.ivars().window_appearance.get(), key.0, key.1) {
+            return;
+        }
+        let name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        let Some(appearance) = NSAppearance::appearanceNamed(name) else {
+            return;
+        };
+        window.setAppearance(Some(&appearance));
+        self.ivars().window_appearance.set(Some(key));
     }
 
     /// Performs a ring the session made, if the row asked for one.

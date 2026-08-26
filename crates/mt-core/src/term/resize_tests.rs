@@ -298,6 +298,20 @@ fn the_reflow_map_follows_an_anchor_through_a_rewrap() {
     );
 }
 
+#[test]
+fn a_reflow_keeps_historical_cwd_on_the_output_it_describes() {
+    let mut t = Term::new(10, 4);
+    t.advance(b"\x1b]7;file://localhost/one\x07abcdefghij\r\n", 0);
+    t.advance(b"\x1b]7;file://localhost/two\x07second", 0);
+    assert_eq!(t.state.cwd_at_line(0), Some(("/one", true)));
+    assert_eq!(t.state.cwd_at_line(1), Some(("/two", true)));
+
+    t.resize(5, 4);
+    assert_eq!(t.state.cwd_at_line(0), Some(("/one", true)));
+    assert_eq!(t.state.cwd_at_line(1), Some(("/one", true)));
+    assert_eq!(t.state.cwd_at_line(2), Some(("/two", true)));
+}
+
 /// The same bargain as `take_settle`: whoever asks first gets it. A second caller
 /// taking the same map would move anchors that have already been moved.
 #[test]

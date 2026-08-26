@@ -14,9 +14,9 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
                 }
             }
         }
-        // OSC 7: the shell reports its working directory as a file URL. Only the
-        // path is kept — the host is the shell's own idea of where it is, and over
-        // ssh it names a machine whose paths mean nothing here.
+        // OSC 7: the shell reports its working directory as a file URL. Keep the
+        // path and whether its host is this machine: over ssh the same path names a
+        // different filesystem and must never become a local open target.
         b"7" => {
             let Some(raw) = params.get(1) else { return };
             let Ok(text) = std::str::from_utf8(raw) else {
@@ -25,7 +25,10 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
             if let Some(rest) = text.strip_prefix("file://")
                 && let Some(slash) = rest.find('/')
             {
-                t.cwd = Some(percent_decode(&rest[slash..]));
+                t.record_cwd(
+                    percent_decode(&rest[slash..]),
+                    osc_host_is_local(&rest[..slash]),
+                );
             }
         }
         b"8" => {

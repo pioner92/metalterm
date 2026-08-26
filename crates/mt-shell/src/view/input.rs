@@ -30,7 +30,7 @@ impl TerminalView {
         let panel = self.ivars().renderer.borrow().overlay_has_focus();
         // Asked of the system rather than tracked in an ivar: `flagsChanged:` reaches only
         // the pane holding the keyboard, and every pane in the window needs the answer.
-        let armed = link_hover_armed(NSEvent::modifierFlags_class()) && window.isKeyWindow();
+        let armed = link_interaction_armed(NSEvent::modifierFlags_class(), window.isKeyWindow());
         let terminal_motion = self.ivars().renderer.borrow().tracks_mouse_motion();
         let wanted = wants_mouse_moved(panel, armed, terminal_motion, true);
         if self.ivars().mouse_moved_enabled.replace(Some(wanted)) != Some(wanted) {
@@ -61,6 +61,11 @@ impl TerminalView {
     /// on the pointer-motion path.
     pub(super) fn sync_link_hover(&self, armed: bool, at: Option<NSPoint>) {
         let Some(window) = self.window() else { return };
+        // Defensive at the operation boundary, not only at the callers. The Settings
+        // button keeps mouse-move delivery alive for inactive windows, and a stale event
+        // must clear the old underline rather than re-arm it behind another application.
+        let armed =
+            armed && window.isKeyWindow() && !self.ivars().renderer.borrow().overlay_has_focus();
         let target = armed
             .then(|| {
                 let in_window =
@@ -1231,7 +1236,13 @@ impl TerminalView {
         }
 
         renderer.poll_session(now);
+        let link_cursor_update = renderer.take_link_cursor_update();
         self.close_if_child_exited(&renderer);
+        drop(renderer);
+        if let Some(over_link) = link_cursor_update {
+            self.set_link_cursor(over_link);
+        }
+        let mut renderer = iv.renderer.borrow_mut();
         // OSC 52: the child asked for something to be put on the pasteboard. Only a
         // write is honoured — `mt-core` never answers a read, so nothing here can leak
         // the clipboard back to a program that merely has the tty.

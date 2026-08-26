@@ -1687,6 +1687,14 @@ impl Screen {
         self.touch_rows(0, self.rows);
     }
 
+    /// Marks one live row dirty for model metadata that changes how a renderer
+    /// interprets its cells without rewriting the cells themselves.
+    pub(crate) fn mark_row_dirty(&mut self, row: u16) {
+        if row < self.rows {
+            self.touch_row(row);
+        }
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
         let mut rows = Vec::new();
         self.take_dirty_rows_into(&mut rows);
