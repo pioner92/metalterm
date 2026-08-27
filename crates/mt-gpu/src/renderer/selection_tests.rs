@@ -142,6 +142,91 @@ fn search_selection_seeds_and_opens_find() {
     assert_eq!(renderer.selected_text().as_deref(), Some(chosen.as_str()));
 }
 
+/// Closing Find ends the search session regardless of which supported gesture closes
+/// the card. These paths used to diverge: Escape removed the renderer's highlights but
+/// retained the field, while a repeated `⌘F` and an outside click retained both.
+#[test]
+fn every_find_close_clears_the_field_and_highlights() {
+    for close in ["escape", "toggle", "outside click"] {
+        let Some(mut renderer) = renderer_with_history(30) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        renderer.toggle_overlay(overlay::Kind::Find, 1.0);
+        renderer.overlay_paste("line", 1.1);
+        renderer.advance_search(1.2);
+
+        assert_eq!(renderer.find_panel().query(), "line");
+        assert_eq!(renderer.search_query, "line");
+        assert!(renderer.scan.is_some(), "{close}: no active search");
+        assert!(
+            !renderer.matches_in_view.is_empty(),
+            "{close}: fixture produced no visible highlight"
+        );
+
+        match close {
+            "escape" => {
+                let (outcome, _) = renderer.overlay_key(Key::Escape, Mods::default(), 1.3);
+                assert_eq!(outcome, KeyOutcome::Consumed);
+            }
+            "toggle" => renderer.toggle_overlay(overlay::Kind::Find, 1.3),
+            "outside click" => {
+                // Find records its hit-test bounds while drawing. The left edge of the
+                // terminal is outside the top-right card.
+                renderer.rebuild_overlay_layer(1.3);
+                renderer.overlay_click([0.0, renderer.layout.viewport[1] - 1.0], 1.3);
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(!renderer.overlay_has_focus(), "{close}: Find stayed open");
+        assert_eq!(renderer.find_panel().query(), "", "{close}: field survived");
+        assert_eq!(renderer.search_query, "", "{close}: query survived");
+        assert!(renderer.scan.is_none(), "{close}: scan survived");
+        assert!(
+            renderer.matches_in_view.is_empty(),
+            "{close}: highlight survived"
+        );
+        assert_eq!(
+            renderer.current_match, None,
+            "{close}: current hit survived"
+        );
+    }
+}
+
+/// `⌘E` is offered to an open Find first, then to the session when Find declines it.
+/// The first half starts the closing fade, whose `kind` remains `Find`; the second half
+/// must cancel that fade and show the selected-text search rather than leave hidden
+/// matches behind a panel that finishes closing.
+#[test]
+fn search_selection_reopens_find_during_its_closing_fade() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    let chosen = row_text(&renderer, 1);
+    assert!(renderer.select_line((0, 1), 0.0));
+    renderer.toggle_overlay(overlay::Kind::Find, 1.0);
+
+    let command = Mods {
+        command: true,
+        ..Mods::default()
+    };
+    let (outcome, _) = renderer.overlay_key(Key::Char('e'), command, 1.1);
+    assert_eq!(outcome, KeyOutcome::PassThrough);
+    assert!(!renderer.overlay_has_focus(), "Find did not start closing");
+
+    assert!(renderer.search_selection(1.1));
+    assert!(
+        renderer.overlay_has_focus(),
+        "selected-text search stayed hidden"
+    );
+    assert_eq!(renderer.overlay_kind(), overlay::Kind::Find);
+    assert_eq!(renderer.find_panel().query(), chosen);
+    assert_eq!(renderer.search_query, chosen);
+    assert!(renderer.scan.is_some());
+}
+
 /// What the row currently reads, so an assertion can name the text rather than a
 /// coordinate — the coordinate is exactly the thing under test.
 fn row_text(renderer: &Renderer, row: u16) -> String {
