@@ -1,0 +1,223 @@
+# libghostty-vt 0.2.1 public key encoder evidence
+key	0	Unidentified	-
+key	1	Backquote	-
+key	2	Backslash	-
+key	3	BracketLeft	-
+key	4	BracketRight	-
+key	5	Comma	-
+key	6	Digit0	-
+key	7	Digit1	-
+key	8	Digit2	-
+key	9	Digit3	-
+key	10	Digit4	-
+key	11	Digit5	-
+key	12	Digit6	-
+key	13	Digit7	-
+key	14	Digit8	-
+key	15	Digit9	-
+key	16	Equal	-
+key	17	IntlBackslash	-
+key	18	IntlRo	-
+key	19	IntlYen	-
+key	20	A	-
+key	21	B	-
+key	22	C	-
+key	23	D	-
+key	24	E	-
+key	25	F	-
+key	26	G	-
+key	27	H	-
+key	28	I	-
+key	29	J	-
+key	30	K	-
+key	31	L	-
+key	32	M	-
+key	33	N	-
+key	34	O	-
+key	35	P	-
+key	36	Q	-
+key	37	R	-
+key	38	S	-
+key	39	T	-
+key	40	U	-
+key	41	V	-
+key	42	W	-
+key	43	X	-
+key	44	Y	-
+key	45	Z	-
+key	46	Minus	-
+key	47	Period	-
+key	48	Quote	-
+key	49	Semicolon	-
+key	50	Slash	-
+key	51	AltLeft	-
+key	52	AltRight	-
+key	53	Backspace	7f
+key	54	CapsLock	-
+key	55	ContextMenu	-
+key	56	ControlLeft	-
+key	57	ControlRight	-
+key	58	Enter	0d
+key	59	MetaLeft	-
+key	60	MetaRight	-
+key	61	ShiftLeft	-
+key	62	ShiftRight	-
+key	63	Space	-
+key	64	Tab	09
+key	65	Convert	-
+key	66	KanaMode	-
+key	67	NonConvert	-
+key	68	Delete	1b5b337e
+key	69	End	1b5b46
+key	70	Help	-
+key	71	Home	1b5b48
+key	72	Insert	1b5b327e
+key	73	PageDown	1b5b367e
+key	74	PageUp	1b5b357e
+key	75	ArrowDown	1b5b42
+key	76	ArrowLeft	1b5b44
+key	77	ArrowRight	1b5b43
+key	78	ArrowUp	1b5b41
+key	79	NumLock	-
+key	80	Numpad0	-
+key	81	Numpad1	-
+key	82	Numpad2	-
+key	83	Numpad3	-
+key	84	Numpad4	-
+key	85	Numpad5	-
+key	86	Numpad6	-
+key	87	Numpad7	-
+key	88	Numpad8	-
+key	89	Numpad9	-
+key	90	NumpadAdd	-
+key	91	NumpadBackspace	-
+key	92	NumpadClear	-
+key	93	NumpadClearEntry	-
+key	94	NumpadComma	-
+key	95	NumpadDecimal	-
+key	96	NumpadDivide	-
+key	97	NumpadEnter	0d
+key	98	NumpadEqual	-
+key	99	NumpadMemoryAdd	-
+key	100	NumpadMemoryClear	-
+key	101	NumpadMemoryRecall	-
+key	102	NumpadMemoryStore	-
+key	103	NumpadMemorySubtract	-
+key	104	NumpadMultiply	-
+key	105	NumpadParenLeft	-
+key	106	NumpadParenRight	-
+key	107	NumpadSubtract	-
+key	108	NumpadSeparator	-
+key	109	NumpadUp	1b5b41
+key	110	NumpadDown	1b5b42
+key	111	NumpadRight	1b5b43
+key	112	NumpadLeft	1b5b44
+key	113	NumpadBegin	1b5b45
+key	114	NumpadHome	1b5b48
+key	115	NumpadEnd	1b5b46
+key	116	NumpadInsert	1b5b327e
+key	117	NumpadDelete	1b5b337e
+key	118	NumpadPageUp	1b5b357e
+key	119	NumpadPageDown	1b5b367e
+key	120	Escape	1b
+key	121	F1	1b4f50
+key	122	F2	1b4f51
+key	123	F3	1b4f52
+key	124	F4	1b4f53
+key	125	F5	1b5b31357e
+key	126	F6	1b5b31377e
+key	127	F7	1b5b31387e
+key	128	F8	1b5b31397e
+key	129	F9	1b5b32307e
+key	130	F10	1b5b32317e
+key	131	F11	1b5b32337e
+key	132	F12	1b5b32347e
+key	133	F13	-
+key	134	F14	-
+key	135	F15	-
+key	136	F16	-
+key	137	F17	-
+key	138	F18	-
+key	139	F19	-
+key	140	F20	-
+key	141	F21	-
+key	142	F22	-
+key	143	F23	-
+key	144	F24	-
+key	145	F25	-
+key	146	Fn	-
+key	147	FnLock	-
+key	148	PrintScreen	-
+key	149	ScrollLock	-
+key	150	Pause	-
+key	151	BrowserBack	-
+key	152	BrowserFavorites	-
+key	153	BrowserForward	-
+key	154	BrowserHome	-
+key	155	BrowserRefresh	-
+key	156	BrowserSearch	-
+key	157	BrowserStop	-
+key	158	Eject	-
+key	159	LaunchApp1	-
+key	160	LaunchApp2	-
+key	161	LaunchMail	-
+key	162	MediaPlayPause	-
+key	163	MediaSelect	-
+key	164	MediaStop	-
+key	165	MediaTrackNext	-
+key	166	MediaTrackPrevious	-
+key	167	Power	-
+key	168	Sleep	-
+key	169	AudioVolumeDown	-
+key	170	AudioVolumeMute	-
+key	171	AudioVolumeUp	-
+key	172	WakeUp	-
+key	173	Copy	-
+key	174	Cut	-
+key	175	Paste	-
+case	ascii-plain	Press	A	0000	0000	false	some:61	97	-	61
+case	ascii-ctrl	Press	C	0002	0000	false	some:63	99	-	03
+case	ascii-alt	Press	B	0004	0000	false	some:62	98	-	62
+case	ascii-alt-ctrl	Press	A	0006	0000	false	some:61	97	-	1b01
+case	ascii-shift-consumed	Press	A	0001	0001	false	some:41	97	-	41
+case	unicode-latin	Press	E	0000	0000	false	some:c3a9	101	-	c3a9
+case	unicode-cjk	Press	Unidentified	0000	0000	false	some:e697a5e69cac	0	-	e697a5e69cac
+case	unicode-composed	Press	E	0000	0000	true	some:65cc81	101	-	-
+case	utf8-absent	Press	Enter	0000	0000	false	none	0	-	0d
+case	utf8-empty	Press	A	0000	0000	false	some:-	97	-	-
+case	utf8-nul	Press	A	0000	0000	false	some:00	97	-	00
+case	unshifted-uppercase	Press	A	0001	0000	false	some:41	97	1b5b3e3575	1b5b39373a36353b3275
+case	unshifted-non-latin	Press	Unidentified	0002	0000	false	some:d0a4	1092	1b5b3e3575	1b5b313039323b3575
+case	enter	Press	Enter	0000	0000	false	none	0	-	0d
+case	backspace	Press	Backspace	0000	0000	false	none	0	-	7f
+case	delete	Press	Delete	0000	0000	false	none	0	-	1b5b337e
+case	arrow-normal	Press	ArrowUp	0000	0000	false	none	0	-	1b5b41
+case	arrow-application	Press	ArrowUp	0000	0000	false	none	0	1b5b3f3168	1b4f41
+case	keypad-numeric	Press	Numpad0	0000	0000	false	some:30	48	-	30
+case	keypad-application	Press	Numpad0	0000	0000	false	some:30	48	1b3d	30
+case	keypad-application-no-text	Press	Numpad0	0000	0000	false	none	48	1b3d	-
+case	keypad-decnkm-no-text	Press	Numpad0	0000	0000	false	none	48	1b5b3f363668	-
+case	keypad-num-lock	Press	Numpad0	0020	0000	false	some:30	48	1b3d	30
+case	keypad-ignore-num-lock	Press	Numpad0	0020	0000	false	none	48	1b3d1b5b3f3130333568	-
+case	keypad-enter-application	Press	NumpadEnter	0000	0000	false	none	0	1b3d	0d
+case	function-f1	Press	F1	0000	0000	false	none	0	-	1b4f50
+case	function-f5-ctrl	Press	F5	0002	0000	false	none	0	-	1b5b31353b357e
+case	function-f25	Press	F25	0000	0000	false	none	0	-	-
+case	kitty-press	Press	A	0002	0000	false	some:61	97	1b5b3e3375	1b5b39373b3575
+case	kitty-repeat	Repeat	A	0002	0000	false	some:61	97	1b5b3e3375	1b5b39373b353a3275
+case	kitty-release	Release	A	0002	0000	false	some:61	97	1b5b3e3375	1b5b39373b353a3375
+case	kitty-release-disabled	Release	A	0002	0000	false	some:61	97	1b5b3e3175	-
+case	kitty-report-all	Press	A	0000	0000	false	some:61	97	1b5b3e3975	1b5b393775
+case	kitty-associated	Press	A	0002	0000	false	some:61	97	1b5b3e323575	1b5b39373b3575
+case	kitty-associated-plain	Press	A	0000	0000	false	some:61	97	1b5b3e323575	1b5b39373b3b393775
+case	mode-alt-prefix	Press	B	0004	0000	false	some:62	98	1b5b3f3130333668	62
+case	modify-other-keys	Press	A	0002	0000	false	some:61	97	1b5b3e343b326d	01
+case	mods-shift-side	Press	A	0041	0000	false	some:41	97	1b5b3e3975	1b5b39373b3275
+case	mods-alt-side	Press	A	0104	0000	false	some:61	97	1b5b3e3975	1b5b39373b3375
+case	mods-ctrl-side	Press	A	0082	0000	false	some:61	97	1b5b3e3975	1b5b39373b3575
+case	mods-super-side	Press	A	0208	0000	false	some:61	97	1b5b3e3975	1b5b39373b3975
+case	mods-locks	Press	A	0030	0000	false	some:41	97	1b5b3e3975	1b5b39373b31393375
+case	mods-all	Press	A	03ff	0000	false	some:41	97	1b5b3e3975	1b5b39373b32303875
+case	consumed-shift	Press	A	0003	0001	false	some:41	97	1b5b3e3975	1b5b39373b3675
+case	consumed-alt-side	Press	A	0106	0104	false	some:61	97	1b5b3e3975	1b5b39373b3775
+case	composing-kitty	Press	E	0004	0000	true	some:c3a9	101	1b5b3e3975	-
