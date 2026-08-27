@@ -428,8 +428,8 @@ fn decrqm_never_calls_a_mode_we_act_on_unrecognized() {
     assert_eq!(
         answered,
         vec![
-            1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1048, 1049,
-            2004, 2026, 2027, 2031, 2048
+            1, 6, 7, 9, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1045, 1047,
+            1048, 1049, 2004, 2026, 2027, 2031, 2048
         ],
         "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
          add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \
