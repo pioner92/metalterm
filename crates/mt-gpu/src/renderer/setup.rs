@@ -254,16 +254,10 @@ impl Renderer {
 
     /// `⌘⇧P` and `⌘,`. Both are toggles, and opening one while the other is up is a swap.
     pub fn toggle_overlay(&mut self, kind: overlay::Kind, now: f64) {
+        let find_was_open = self.overlay.kind() == overlay::Kind::Find && self.overlay.has_focus();
         self.overlay.toggle(kind);
-        // Reopening the find panel restores the highlight for the query it still holds.
-        // `esc` drops the *renderer's* query so the matches stop being marked, but the
-        // panel keeps its text — every find bar returns you to what you last looked for —
-        // and without this the two would disagree until the next keystroke.
-        if kind == overlay::Kind::Find
-            && self.overlay.kind() == overlay::Kind::Find
-            && !self.overlay.find.query().is_empty()
-        {
-            self.apply_find(overlay::find::FindAction::Requery, now);
+        if find_was_open && !self.overlay.has_focus() {
+            self.reset_find(now);
         }
         self.pacer.note_activity(now);
     }
@@ -278,7 +272,11 @@ impl Renderer {
         if !self.overlay.find.replace_query(&text) {
             return false;
         }
-        if self.overlay.kind() != overlay::Kind::Find {
+        // `kind` remains `Find` during the closing fade, after the card has already
+        // returned the keyboard. `⌘E` reaches this method through exactly that state:
+        // Find declines the chord, closes, then the session action searches the selected
+        // text. Reopen here so the new query cannot outlive an invisible panel.
+        if self.overlay.kind() != overlay::Kind::Find || !self.overlay.has_focus() {
             self.overlay.toggle(overlay::Kind::Find);
         }
         self.apply_find(overlay::find::FindAction::Requery, now);
@@ -297,6 +295,7 @@ impl Renderer {
         mods: Mods,
         now: f64,
     ) -> (KeyOutcome, Option<ShellAction>) {
+        let find_was_open = self.overlay.kind() == overlay::Kind::Find && self.overlay.has_focus();
         let (outcome, action) = self.overlay.key(key, mods, now);
         self.pacer.note_activity(now);
         // §7.2's band now eases in the vertex stage, so it never reports itself as
@@ -305,6 +304,9 @@ impl Renderer {
         let wake = self.overlay.wake_for(now);
         if wake > 0.0 {
             self.pacer.note_animation(now, wake);
+        }
+        if find_was_open && !self.overlay.has_focus() {
+            self.reset_find(now);
         }
         let shell = action.and_then(|action| self.perform(action, now));
         (outcome, shell)
@@ -324,6 +326,7 @@ impl Renderer {
 
     /// A click in the overlay, in device pixels. Outside the panel it dismisses.
     pub fn overlay_click(&mut self, point: [f64; 2], now: f64) -> Option<ShellAction> {
+        let find_was_open = self.overlay.kind() == overlay::Kind::Find && self.overlay.has_focus();
         let viewport = self.layout.viewport;
         let action = self.overlay.click(
             point,
@@ -332,6 +335,9 @@ impl Renderer {
             now,
         );
         self.pacer.note_activity(now);
+        if find_was_open && !self.overlay.has_focus() {
+            self.reset_find(now);
+        }
         action.and_then(|action| self.perform(action, now))
     }
 
@@ -448,12 +454,20 @@ impl Renderer {
                 // current — so there is nothing to put back, and writing the column here
                 // would be theatre: `encode_frame` re-syncs the caret from the session
                 // every frame anyway.
-                self.set_search_query("", now);
-                self.current_match = None;
-                self.report_find(now);
+                self.reset_find(now);
                 self.overlay.close();
             }
         }
+    }
+
+    /// Clears both owners of Find state whenever the panel gives the session back its
+    /// keyboard. Keeping this at the renderer boundary makes Escape, a repeated `⌘F`, a
+    /// surface swap, an outside click and an implicit close all end the same session.
+    fn reset_find(&mut self, now: f64) {
+        self.overlay.find.dismissed();
+        self.set_search_query("", now);
+        self.current_match = None;
+        self.report_find(now);
     }
 
     /// Writes one setting through to the file. There is no Save button (§1.1).

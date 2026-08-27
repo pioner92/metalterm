@@ -136,9 +136,20 @@ impl FindUi {
         self.options
     }
 
-    /// Called as the panel opens. The query survives a close so `⌘F` twice returns to
-    /// what was being searched for, which is the behaviour every find bar has.
+    /// Called as the panel opens.
     pub fn opened(&mut self) {}
+
+    /// Ends the current search session.
+    ///
+    /// Closing Find is a boundary, not merely a visibility change: the next open starts
+    /// with a blank field, and no stale count from the previous query can flash during
+    /// the opening fade. Search options are preferences, so they deliberately survive.
+    pub(crate) fn dismissed(&mut self) {
+        self.query.clear();
+        self.total = 0;
+        self.current = None;
+        self.complete = true;
+    }
 
     /// The renderer's answer to the last search, for the counter.
     ///

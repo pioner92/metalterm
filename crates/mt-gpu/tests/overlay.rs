@@ -513,7 +513,7 @@ fn the_find_panel_searches_and_esc_puts_the_caret_back() {
         "esc left the panel holding the keyboard"
     );
     assert_eq!(r.cursor_cell(), before, "the find panel moved the caret");
-    // The panel keeps its text — every find bar returns you to what you last looked
-    // for — while the renderer drops its own copy so the matches stop being marked.
-    assert_eq!(r.find_panel().query(), "the", "esc threw the query away");
+    // Closing ends the search session: the next `⌘F` starts with a blank field, and the
+    // renderer has no query left whose matches could remain highlighted behind the card.
+    assert_eq!(r.find_panel().query(), "", "esc kept the old query");
 }
