@@ -284,6 +284,24 @@ fn s010_modes_1048_and_1049_have_verified_lifecycles() {
 }
 
 #[test]
+fn s015_reverse_wrap_rows_have_verified_owned_lifecycles() {
+    for value in [7, 45, 1045] {
+        let row = MODE_INVENTORY
+            .iter()
+            .find(|row| row.namespace == ModeNamespace::DecPrivate && row.value == value)
+            .expect("S015 mode row must exist");
+        assert_eq!(row.owner, "S015");
+        assert_eq!(row.disposition, ModeDisposition::Supported);
+        assert_eq!(row.divergence, None);
+        assert!(
+            Axis::ALL
+                .into_iter()
+                .all(|axis| axis.check(row).status == LifecycleStatus::Verified)
+        );
+    }
+}
+
+#[test]
 fn s080_mouse_rows_have_verified_or_accepted_lifecycles() {
     for value in [1000, 1002, 1003, 1006, 1007] {
         let row = MODE_INVENTORY
