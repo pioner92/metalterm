@@ -547,7 +547,7 @@ impl Renderer {
         let rewrapped = std::mem::take(&mut self.rewrapped);
         let displacement = (origin - previous) / self.layout.cell_h;
         // §2's degradation, sized by what the lift can smooth rather than by a row count.
-        let streaming = displacement.abs() > FEED_SMOOTH_LINES;
+        let streaming = displacement.abs() > crate::scroll::FEED_SMOOTH_LINES;
         // Only at the live bottom. Scrolled back, output arriving takes `follow_history`,
         // whose whole job is to hold the content the user is *reading* perfectly still.
         // **`follow_history` has no production call site today** — `scroll.rs:256`, its own

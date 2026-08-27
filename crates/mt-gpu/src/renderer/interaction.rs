@@ -98,7 +98,22 @@ impl Renderer {
         // A returning wheel glide stops at that far edge so it never animates through an
         // interval where only the clip changes; fold it back before deriving model rows.
         self.scroll.normalize_dead_zone(self.anchor_gap().0);
-        let placement = self.scroll.placement(self.layout.cell_h);
+        let placement = self.scroll.viewport_placement(self.layout.cell_h);
+        let feed = self.scroll.feed_offset();
+        // A positive feed means content was displaced upward. The model has already
+        // moved the rows above the viewport into history, so translating only its new
+        // viewport downward leaves the top `feed` rows with no instances to draw — the
+        // visible blank band reported on multi-line output. Ask for those history rows
+        // as transient overscan instead. At an integer offset they reproduce the old
+        // frame exactly; between integers the ordinary negative sub-line remainder
+        // carries them through the top clip before the model drops one whole row.
+        //
+        // Not every upward displacement has history behind it. A sparse screen giving
+        // up bottom-anchor blank space is the counterexample. `feed_history_lines`
+        // therefore counts only rows the model actually supplied; the unsupported
+        // remainder stays a positive picture translation and preserves the intentional
+        // blank space that was above the sparse feed already.
+        let requested_feed_lines = feed.max(0.0).ceil() as usize;
         let previous_shift = self.scroll_shift;
         // The rows history fills under §5's anchor are view lines like any other: the
         // model shows them above the live screen, and every consumer of
@@ -112,18 +127,36 @@ impl Renderer {
         // putting the fill back here landed on the same `applied_scroll_lines` as before,
         // so nothing was rebuilt: `git` then `pwd` on a full screen drew neither until a
         // keystroke. Either side moving means every visible row changed.
-        let (reached, model_moved) = match &mut self.session {
+        let (reached, model_moved, feed_history_lines) = match &mut self.session {
             Some(session) => {
                 let held = session.view_offset();
-                let reached = session.set_view_lines(placement.lines + fill);
-                (reached, reached != held)
+                let base = placement.lines.saturating_add(fill);
+                if requested_feed_lines == 0 {
+                    // The overwhelmingly common quiet-frame path: retain the original
+                    // single O(1) model write and do not query scrollback a second time.
+                    let reached = session.set_view_lines(base);
+                    (reached, reached != held, 0)
+                } else {
+                    let base_reached = base.min(session.scrollback_len());
+                    let reached = session.set_view_lines(base.saturating_add(requested_feed_lines));
+                    (
+                        reached,
+                        reached != held,
+                        reached.saturating_sub(base_reached),
+                    )
+                }
             }
-            None => (0, false),
+            None => (0, false, 0),
         };
         let lines_changed = reached != self.applied_scroll_lines || model_moved;
         self.applied_scroll_lines = reached;
-        self.scroll_shift = placement.shift;
-
+        self.applied_feed_lines = feed_history_lines;
+        // Model overscan contributes one positive row of visual displacement per line.
+        // The shift supplies exactly what remains: a negative fraction when history
+        // covers the feed, the old positive translate when it does not, and the signed
+        // picture-only path for downward feed motion.
+        self.scroll_shift =
+            placement.shift + (feed - feed_history_lines as f64) * self.layout.cell_h;
         // The rail reads `applied_scroll_lines`/`scroll_shift` straight from `self`
         // rather than tracking its own copy (see `draw_rail`), so it needs telling
         // separately from `grid_dirty` whenever either moves — including the sub-line
@@ -205,7 +238,14 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let offset = session.view_offset();
+        // `apply_scroll` may have selected whole history rows solely to cover a New line
+        // lift. They belong to the transient picture, not to the user's viewport. If a
+        // reflow or a content update asks us to adopt the model while that lift is live,
+        // treating them as scroll state strands the terminal above its live bottom after
+        // the animation ends.
+        let offset = session
+            .view_offset()
+            .saturating_sub(self.applied_feed_lines);
         let fill = self.anchor_gap().1;
         let animator_lines = offset.saturating_sub(fill);
         let fraction = fraction

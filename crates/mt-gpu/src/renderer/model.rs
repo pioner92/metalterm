@@ -8,6 +8,9 @@ use super::*;
 pub(super) struct ParkedPrimary {
     /// The sub-line scroll position, rejoined on the way out.
     pub(super) fraction: f64,
+    /// Renderer-only history rows covering a lift when the primary was parked. The
+    /// terminal model preserves them in its offset, so they must be removed on restore.
+    pub(super) feed_lines: usize,
     /// Whether the view was at its live bottom. A resize behind the program rewraps the
     /// parked buffer — so does the chrome flip on the way out, which runs before the
     /// animator is handed the primary back — and the animator, jumped to zero for the
@@ -233,6 +236,7 @@ impl Renderer {
         if !alternate_before && alternate_now {
             self.parked_primary = Some(ParkedPrimary {
                 fraction: self.scroll.position().fract(),
+                feed_lines: self.applied_feed_lines,
                 anchor: self.view_anchor(),
             });
         }
@@ -302,7 +306,15 @@ impl Renderer {
                 // `Screen` restored the primary buffer and its whole-line viewport.
                 // Rejoin the parked visual remainder without manufacturing another
                 // sparse-feed fill or a one-frame jump through the live bottom.
-                let fraction = self.parked_primary.take().map(|parked| parked.fraction);
+                let parked = self.parked_primary.take();
+                if let Some(feed_lines) = parked.map(|parked| parked.feed_lines)
+                    && feed_lines > 0
+                    && let Some(session) = self.session.as_mut()
+                {
+                    let base = session.view_offset().saturating_sub(feed_lines);
+                    session.set_view_lines(base);
+                }
+                let fraction = parked.map(|parked| parked.fraction);
                 self.sync_scroll_to_view_with_fraction(fraction);
             }
         }

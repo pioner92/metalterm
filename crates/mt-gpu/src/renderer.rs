@@ -825,26 +825,6 @@ fn recolour_matches(
     }
 }
 
-/// The largest displacement §2's lift can actually smooth, in lines.
-///
-/// Not a taste: §2 gives the translate **one row's** height over 250 ms, and this
-/// renderer lifts a whole batch at once rather than staggering rows the way §7.1 does. The
-/// span is stretched with the distance to compensate (`ScrollAnimator::note_feed`), but
-/// only so far — and past this the travel is a buffer being replaced rather than moved.
-/// `scroll::the_lift_stays_under_a_row_per_frame_up_to_its_limit` pins what the curve does
-/// across that whole range.
-///
-/// Thirty rather than a screenful: a completion list half a window tall is a *movement*,
-/// and the reported symptom was exactly that it teleported — measured at 17 rows in one
-/// frame with no lift under it. A `cat`, or a burst that replaces more than a screen and a
-/// half, still degrades.
-///
-/// Above it the arrival takes §2's degradation — "skip the entrance entirely" — and the
-/// content simply scrolls: a `cat`, a `clear` emptying the screen, a burst bigger than the
-/// window. There is nothing left on screen for the eye to follow through those, and a
-/// partial lift is worse than none, because it slides part of the way and cuts the rest.
-const FEED_SMOOTH_LINES: f64 = 30.0;
-
 /// Quads the caret's motion variants can put behind it: the animator's eight trail
 /// instances, plus `Beam`'s single leading edge.
 const CURSOR_GHOST_MAX: usize = crate::motion::TRAIL_MAX + 1;
@@ -1533,6 +1513,10 @@ pub struct Renderer {
     scroll: ScrollAnimator,
     scroll_shift: f64,
     applied_scroll_lines: usize,
+    /// Whole history rows selected only to cover a positive New line lift. They are part
+    /// of the picture, but never user scroll state and must be removed before a reflow or
+    /// an alternate-screen round trip adopts the model's `view_offset`.
+    applied_feed_lines: usize,
     /// The auto-hiding scroll rail (`rail::Rail`) — "Scroll Indicator.dc.html" 12a.
     rail: crate::rail::Rail,
     /// Bring-up only, like `MT_SCROLL_TEST`: `MT_RAIL=0` keeps `rail.note_scroll`
