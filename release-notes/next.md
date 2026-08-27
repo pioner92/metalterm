@@ -7,6 +7,7 @@
 
 ## Fixed
 
+- Cleared terminal selections with Escape, typed input, ordinary navigation keys, and IME composition while preserving keyboard selection and each key's normal terminal action.
 - Cleared the query and all match highlights whenever Find is closed.
 - Kept terminal history continuous during animated multi-line and repeated output instead of briefly opening a blank band at the top of the window.
 - Made trackpad and precise-mouse history scrolling update smoothly at the display refresh rate, settle consistently at the live bottom, stop promptly after momentum ends, and restore zero-frame idle.

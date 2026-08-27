@@ -308,6 +308,12 @@ impl Renderer {
         if find_was_open && !self.overlay.has_focus() {
             self.reset_find(now);
         }
+        // Escape belongs to an open panel first, so it never reaches `send_input`. It
+        // still has its universal local meaning: close the panel and dismiss any terminal
+        // selection in the same gesture, without leaking an Escape byte to the session.
+        if key == Key::Escape && outcome == KeyOutcome::Consumed {
+            self.clear_selection(now);
+        }
         let shell = action.and_then(|action| self.perform(action, now));
         (outcome, shell)
     }
