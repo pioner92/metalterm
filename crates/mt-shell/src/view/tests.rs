@@ -122,7 +122,7 @@ use super::input::{mouse_device_coordinates, rounded_grid_mouse_pixel};
 use super::input_loss_is_audible;
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
-    EffectiveOptionMode, ExitDisposition, FocusDirection, FontSizeChord, MouseEvent,
+    EffectiveOptionMode, ExitDisposition, FocusDirection, FontSizeChord, Ivars, MouseEvent,
     NSEventModifierFlags, PaneRect, PaneRemoval, RESIZE_SPLIT_STEP_POINTS, ReleaseOwed,
     ScrollHistoryKey, SplitAxis, SplitPlacement, SplitSide, TabTarget, autoscroll_lines_per_second,
     content_layout_top_inset, display_frame_delta, divider_move, dock_selection_arrow,
@@ -141,7 +141,48 @@ use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title
 use crate::keys::{Modifiers, vk};
 use mt_core::ChildExit;
 use mt_core::mouse::Tracking;
+use mt_gpu::Renderer;
 use mt_gpu::grid::TITLEBAR_POINTS;
+
+#[test]
+fn s082_mouse_layout_baseline_is_visible() {
+    let renderer = std::mem::size_of::<Renderer>();
+    let release_owed = std::mem::size_of::<ReleaseOwed>();
+    let ivars = std::mem::size_of::<Ivars>();
+    assert_eq!(
+        renderer, 10_224,
+        "Renderer layout changed from S082 baseline"
+    );
+    assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");
+    assert!(ivars <= 10_728, "view ivars grew from S082 baseline");
+    println!("s082_size_Renderer={renderer}");
+    println!("s082_size_ReleaseOwed={release_owed}");
+    println!("s082_size_Ivars={ivars}");
+}
+
+#[inline(always)]
+fn s082_baseline_button_mapping(button_number: isize) -> Button {
+    match button_number {
+        1 => Button::Right,
+        2 => Button::Middle,
+        _ => Button::Left,
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release-only S082 host mapping baseline")]
+fn s082_mouse_host_mapping_release_sample() {
+    const OPS: usize = 20_000_000;
+    for index in 0..100_000 {
+        std::hint::black_box(s082_baseline_button_mapping((index % 11) as isize));
+    }
+    let started = std::time::Instant::now();
+    for index in 0..OPS {
+        std::hint::black_box(s082_baseline_button_mapping((index % 11) as isize));
+    }
+    let ns = started.elapsed().as_secs_f64() * 1_000_000_000.0 / OPS as f64;
+    println!("s082_host_button_mapping_ns_per_op={ns:.9}");
+}
 
 #[test]
 fn sgr_pixel_mouse_rounds_one_fractionally_scaled_device_sample_like_ghostty() {
