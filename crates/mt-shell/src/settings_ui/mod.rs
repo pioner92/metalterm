@@ -596,6 +596,44 @@ mod tests {
         );
     }
 
+    /// Every stop has to fit between the stepper buttons. Values are drawn without a
+    /// clipping rect, so measuring only the default would let an endpoint overlap `−/+`.
+    #[test]
+    fn every_stepper_value_fits_between_its_buttons() {
+        use mt_core::settings::{Control, control_of, format_value, range, stepper_stops};
+
+        let font = palette::fonts::body(palette::fonts::VALUE_PT);
+        let colour = palette::swatch_colour(0xffff_ffff);
+        for field in Field::ALL
+            .into_iter()
+            .filter(|field| control_of(*field) == Control::Stepper)
+        {
+            let values = stepper_stops(field).map_or_else(
+                || {
+                    let (min, max, step) = range(field);
+                    let stops = ((max - min) / step).round() as usize;
+                    (0..=stops)
+                        .map(|index| min + index as f64 * step)
+                        .collect::<Vec<_>>()
+                },
+                <[f64]>::to_vec,
+            );
+            for number in values {
+                let value = match field.default_value() {
+                    Value::Int(_) => Value::Int(number.round() as i64),
+                    _ => Value::Float(number),
+                };
+                let text = format_value(field, &value);
+                let width = text_width(&text, &font, &colour);
+                assert!(
+                    width <= sc(STEPPER_VALUE_W),
+                    "{field:?} draws {text:?} at {width:.0} pt in a {:.0} pt value slot",
+                    sc(STEPPER_VALUE_W)
+                );
+            }
+        }
+    }
+
     /// §3: one document in section order, every field once.
     #[test]
     fn the_document_holds_every_field_in_section_order() {

@@ -147,6 +147,11 @@ impl Renderer {
             cursor_source_ready: false,
             flags_mask: fx::ALL,
             intensity: crate::grid::DEFAULT_INTENSITY,
+            command_duration_threshold_ms: mt_core::settings::command_duration_threshold_ms(
+                mt_core::settings::COMMAND_DURATION_DEFAULT_SECONDS,
+            ),
+            running_status_tick: RunningStatusTick::default(),
+            running_status_painted: false,
             motion_enabled: true,
             cursor_shape: std::env::var("MT_CURSOR")
                 .ok()
@@ -559,6 +564,21 @@ impl Renderer {
                 // whole of it. `SurfaceReacts` below deliberately does not, because
                 // turning reactivity off is a request for nothing to move.
                 self.mark_dirty();
+            }
+            Field::CommandDuration => {
+                let threshold_ms = mt_core::settings::command_duration_threshold_ms(
+                    value
+                        .as_float()
+                        .unwrap_or(mt_core::settings::COMMAND_DURATION_DEFAULT_SECONDS),
+                );
+                if threshold_ms != self.command_duration_threshold_ms {
+                    self.command_duration_threshold_ms = threshold_ms;
+                    // Duration labels are renderer-owned cells, so rebuilding the grid
+                    // both adds newly eligible labels and removes labels hidden by a
+                    // higher threshold (including Off) on the very next frame.
+                    self.mark_dirty();
+                    self.pacer.note_activity(self.clock.now());
+                }
             }
             Field::CommandGutter => {
                 flag(

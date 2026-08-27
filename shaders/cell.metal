@@ -93,6 +93,8 @@ struct Uniforms {
     uint   gutterRunning;
     uint   gutterSuccess;
     uint   gutterError;
+    uint   commandStatusPulse;
+    uint   commandStatusPulseStartedMs;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -103,6 +105,9 @@ constant ushort CF_OVERLINE    = 1 << 14;
 constant ushort CF_ULSTYLE     = 0x7 << 11;
 // SGR 5. The model carries it in the cell's spare byte; `fill_row` puts it here.
 constant ushort CF_BLINK       = 1 << 15;
+// Renderer-owned live command point. `prevCol` has one spare sentinel, so this costs no
+// per-cell memory and cannot be triggered by terminal output.
+constant ushort COMMAND_STATUS_PULSE = 0xFFFE;
 
 // SGR 4:x. The numbers are the sub-parameter itself.
 constant ushort UL_SINGLE = 1;
@@ -324,7 +329,9 @@ static inline float penX(constant Uniforms& U, uint col) {
 /// the glyph jitter between subpixel buckets as it travels.
 static inline float2 settlePen(constant Uniforms& U, RowInfo ri, CellInstance ci, uint col) {
     float toX = U.padX + float(col) * U.cellW;
-    float fromX = ci.prevCol == 0xFFFF ? toX : U.padX + float(ci.prevCol) * U.cellW;
+    float fromX = ci.prevCol >= COMMAND_STATUS_PULSE
+        ? toX
+        : U.padX + float(ci.prevCol) * U.cellW;
     float x = mix(fromX, toX, U.reflowP);
     return float2(floor(round(x * 3.0) / 3.0), mix(ri.prevY, ri.y, U.reflowP));
 }
@@ -1112,6 +1119,19 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // what leaves the row's shape still standing.
     if (ci.flags & CF_BLINK) {
         fg.a *= U.blinkAlpha;
+    }
+    // A slow cosine breath: zero velocity at both extrema, so the point never snaps.
+    // Only the renderer can emit the sentinel and only while the matching badge is live.
+    if (ci.prevCol == COMMAND_STATUS_PULSE && U.commandStatusPulse != 0u) {
+        // Reduce in integer milliseconds before converting to float. A growing f32 phase
+        // loses sub-frame precision during very long commands; modulo keeps every cycle
+        // exact across the renderer clock's full 49-day range and its u32 wrap.
+        const uint pulseMs = (U.timeMs - U.commandStatusPulseStartedMs) % 1600u;
+        const float phase = float(pulseMs) * (2.0 * M_PI_F / 1600.0);
+        // Begin at the static point's full opacity and zero velocity. Enabling the
+        // animation therefore changes neither pixel nor slope on its first frame.
+        const float breath = 0.5 + 0.5 * cos(phase);
+        fg.a *= mix(0.42, 1.0, breath);
     }
     // §4 `Heat`: `#ffd0a2` → the cell's own colour, held for the first 20 % and eased
     // out over 460 ms. Mixed in linear, like the UI pass does, so the two surfaces reach

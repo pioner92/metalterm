@@ -1,9 +1,9 @@
 //! Three-state present pacing.
 //!
 //! Burning 120 fps to redraw an unchanged grid is indefensible on a laptop. Frames are
-//! submitted only when something is actually moving, and every effect has a known
-//! finite duration, so "something is moving" is a timestamp comparison rather than a
-//! guess.
+//! submitted only when something is actually moving. Bounded effects use an end
+//! timestamp; the few continuous effects own an explicit transition or throttled
+//! cadence instead of keeping the display-native loop alive by accident.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cadence {
@@ -33,19 +33,28 @@ const IDLE_AFTER: f64 = 0.400;
 /// as live, while a flood costs one sixth of a 120 Hz foreground window.
 const BACKGROUND_FRAME_INTERVAL: f64 = 0.050;
 
+/// Smooth enough for a tiny opacity breath without paying display-native 60/120 FPS.
+const COMMAND_STATUS_FRAME_INTERVAL: f64 = 1.0 / 30.0;
+
 pub struct Pacer {
     dirty: bool,
     last_activity: f64,
     animations_live_until: f64,
-    /// Next scheduled cursor-blink transition. The blink is the only unbounded
-    /// animator, so on an otherwise idle terminal we wake for its two transition
-    /// instants rather than rendering continuously.
+    /// Next scheduled cursor-blink transition. On an otherwise idle terminal we wake
+    /// only for its two transition instants rather than rendering continuously.
     next_blink: Option<f64>,
     /// Next scheduled SGR 5 transition, kept apart from the caret's because the two
     /// stop for different reasons: the caret gives up after ten idle seconds
     /// (`BLINK_IDLE_STOP`), while blinking text blinks for as long as it is on screen.
     /// Sharing one slot let whichever was written second silence the other.
     next_cell_blink: Option<f64>,
+    /// A visible renderer-owned running point is breathing in the shader. Unlike bounded
+    /// effects it has no end timestamp, so it receives an explicit, throttled cadence.
+    command_status_pulse: bool,
+    /// Renderer-clock origin of the current pulse run. Restarting from full opacity when
+    /// the point appears or resumes prevents a static frame from jumping into mid-cycle.
+    command_status_pulse_started_ms: u32,
+    last_command_status_frame: f64,
     occluded: bool,
     key: bool,
     /// Whether idle and background presentation are allowed to save power. Disabling it
@@ -90,6 +99,9 @@ impl Pacer {
             animations_live_until: 0.0,
             next_blink: None,
             next_cell_blink: None,
+            command_status_pulse: false,
+            command_status_pulse_started_ms: 0,
+            last_command_status_frame: f64::NEG_INFINITY,
             occluded: false,
             key: true,
             // `Renderer::apply_all_settings` replaces this before the first frame. A bare
@@ -163,10 +175,37 @@ impl Pacer {
         // has not been presented yet — the command palette closing behind `open settings`
         // is the case that found this — and a window suspended on the spot holds that
         // stale frame until something makes it key again.
-        if self.key && !key && self.dirty {
+        // A live point also owes its static resting frame. Without it the unfocused
+        // window freezes at an arbitrary pulse opacity, then visibly jumps to the full
+        // restart value when it becomes key again.
+        if self.key && !key && (self.dirty || self.command_status_pulse) {
             self.owed = true;
         }
         self.key = key;
+    }
+
+    /// Whether a time-only visual may spend CPU updating right now. Terminal output is
+    /// still pumped while hidden; this gate is only for cosmetic live animation.
+    pub fn allows_live_animation(&self) -> bool {
+        self.key && !self.occluded
+    }
+
+    /// Enables the 30 FPS shader-only breath for the single visible command-status point.
+    pub fn set_command_status_pulse(&mut self, active: bool, now_ms: u32) {
+        if self.command_status_pulse != active {
+            self.command_status_pulse = active;
+            if active {
+                self.command_status_pulse_started_ms = now_ms;
+            }
+            // One frame applies or removes the animated alpha immediately.
+            self.dirty = true;
+        }
+    }
+
+    /// The stable shader phase origin while the pulse is active.
+    pub fn command_status_pulse_started_ms(&self) -> Option<u32> {
+        self.command_status_pulse
+            .then_some(self.command_status_pulse_started_ms)
     }
 
     /// Something changed that this window must show even though it is not key.
@@ -223,6 +262,8 @@ impl Pacer {
             || now - self.last_activity < IDLE_AFTER
             || self.next_blink.is_some_and(|t| now >= t)
             || self.next_cell_blink.is_some_and(|t| now >= t)
+            || self.command_status_pulse
+                && now - self.last_command_status_frame >= COMMAND_STATUS_FRAME_INTERVAL
         {
             Cadence::Active
         } else {
@@ -236,6 +277,9 @@ impl Pacer {
         if render {
             self.dirty = false;
             self.owed = false;
+            if self.command_status_pulse {
+                self.last_command_status_frame = now;
+            }
             if !self.key && self.energy_saving {
                 self.last_background_frame = now;
                 // Keep one final frame owed until a bounded animation has landed at its
@@ -382,6 +426,84 @@ mod tests {
         p.should_render(1.0);
         assert_eq!(p.cadence(2.5), Cadence::Active);
         assert_eq!(p.cadence(3.5), Cadence::Idle, "animation has expired");
+    }
+
+    #[test]
+    fn a_zero_duration_animation_buys_exactly_one_frame() {
+        let mut p = Pacer::new();
+        assert!(p.should_render(0.0), "initial frame was not presented");
+        assert_eq!(p.cadence(1.0), Cadence::Idle);
+
+        p.note_animation(1.0, 0.0);
+        assert!(p.should_render(1.0), "time-only change did not wake once");
+        assert_eq!(
+            p.cadence(1.001),
+            Cadence::Idle,
+            "zero-duration wake leaked into the 400 ms activity window"
+        );
+    }
+
+    #[test]
+    fn command_status_pulse_is_smooth_but_capped_at_thirty_frames_per_second() {
+        let mut p = Pacer::new();
+        assert!(p.should_render(0.0));
+        p.set_command_status_pulse(true, 1_000);
+        assert_eq!(p.command_status_pulse_started_ms(), Some(1_000));
+        assert!(p.should_render(1.0), "enabling the pulse did not wake it");
+        assert_eq!(p.cadence(1.02), Cadence::Idle, "pulse exceeded 30 FPS");
+        assert_eq!(
+            p.cadence(1.034),
+            Cadence::Active,
+            "next smooth-pulse frame was not scheduled"
+        );
+        assert!(p.should_render(1.034));
+        p.set_command_status_pulse(true, 2_000);
+        assert_eq!(
+            p.command_status_pulse_started_ms(),
+            Some(1_000),
+            "ordinary frames restarted the smooth phase"
+        );
+
+        p.set_command_status_pulse(false, 1_035);
+        assert!(p.should_render(1.035), "static alpha was not presented");
+        assert_eq!(p.cadence(1.1), Cadence::Idle);
+        p.set_command_status_pulse(true, 3_000);
+        assert_eq!(
+            p.command_status_pulse_started_ms(),
+            Some(3_000),
+            "a resumed pulse kept its stale phase"
+        );
+    }
+
+    #[test]
+    fn command_status_pulse_never_wakes_an_occluded_window() {
+        let mut p = Pacer::new();
+        p.should_render(0.0);
+        p.set_command_status_pulse(true, 1_000);
+        p.should_render(1.0);
+        p.set_occluded(true);
+        assert_eq!(p.cadence(2.0), Cadence::Suspended);
+    }
+
+    #[test]
+    fn resigning_key_presents_one_static_pulse_frame_before_suspending() {
+        let mut p = Pacer::new();
+        p.should_render(0.0);
+        p.set_command_status_pulse(true, 1_000);
+        p.should_render(1.0);
+
+        p.set_key(false);
+        p.set_command_status_pulse(false, 1_100);
+        assert!(
+            p.should_render(1.1),
+            "the last animated opacity was left frozen in the background"
+        );
+        assert_eq!(p.cadence(1.2), Cadence::Suspended);
+
+        p.set_key(true);
+        p.set_command_status_pulse(true, 1_200);
+        assert_eq!(p.command_status_pulse_started_ms(), Some(1_200));
+        assert!(p.should_render(1.2), "the smooth restart was not presented");
     }
 
     #[test]

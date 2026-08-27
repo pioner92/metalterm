@@ -26,6 +26,10 @@ pub struct CellInstance {
 
 pub const NO_PREV_COL: u16 = 0xFFFF;
 
+/// Renderer-owned running-status point. This spare reflow sentinel lets the cell shader
+/// identify exactly one glyph without growing the 20-byte instance shared by every cell.
+pub const COMMAND_STATUS_PULSE_PREV_COL: u16 = 0xFFFE;
+
 /// `Uniforms::typed_row` when no batch on screen is a keystroke echo. Row 0 is a real
 /// row, so absence has to be spelled with the impossible value rather than with zero.
 pub const NO_TYPED_ROW: u32 = u32::MAX;
@@ -395,6 +399,10 @@ pub struct Uniforms {
     pub gutter_running: u32,
     pub gutter_success: u32,
     pub gutter_error: u32,
+    /// Non-zero only while the visible running-status point may animate.
+    pub command_status_pulse: u32,
+    /// Renderer-clock origin of the current pulse run.
+    pub command_status_pulse_started_ms: u32,
 }
 
 /// Inspector pass toggles — by design each live pass has one, default on.

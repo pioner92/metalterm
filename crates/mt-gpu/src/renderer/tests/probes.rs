@@ -33,6 +33,22 @@ pub(super) fn rows_drawn_from_a_stale_view(renderer: &Renderer) -> Vec<u16> {
         &mut expected,
         &mut expected_ul,
     );
+    paint_command_durations(
+        &mut atlas.borrow_mut(),
+        &layout,
+        session,
+        &DurationPaintOptions {
+            buckets: &renderer.column_buckets,
+            dim_colour: renderer.theme.dim,
+            running_colour: renderer.theme.accent,
+            success_colour: renderer.theme.gutter_success(),
+            failure_colour: renderer.theme.gutter_error(),
+            threshold_ms: renderer.command_duration_threshold_ms,
+            now_ms: renderer.clock.time_ms(),
+            only_rows: None,
+        },
+        &mut expected,
+    );
     let cols = usize::from(layout.cols);
     rows.into_iter()
         .filter(|&row| {

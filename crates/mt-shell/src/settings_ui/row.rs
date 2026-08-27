@@ -109,8 +109,9 @@ pub struct RowIvars {
     hits: RefCell<Vec<(NSRect, Value)>>,
     /// The slider's track from the last draw, for the same reason.
     track: Cell<Option<NSRect>>,
-    /// The stepper's two buttons: minus, then plus.
-    steps: RefCell<Vec<(NSRect, f64)>>,
+    /// The stepper's two buttons: minus, then plus. The value is direction, not a numeric
+    /// delta, because some steppers deliberately use non-uniform stops.
+    steps: RefCell<Vec<(NSRect, i8)>>,
     /// Where the toggle's knob is, 0 off … 1 on, and where it is heading.
     ///
     /// The design animates it — `transition:left .18s ease, background .18s ease` — and a
@@ -1019,14 +1020,19 @@ impl RowView {
     fn draw_stepper(&self, x: f64, centre: f64, width: f64) {
         let Some(field) = self.wired() else { return };
         let value = read(field);
-        let (_, _, step) = range(field);
+        let (min, _, _) = range(field);
+        let now = value.as_float().unwrap_or(min);
+        let can_minus = mt_core::settings::can_nudge_stepper_value(field, now, -1);
+        let can_plus = mt_core::settings::can_nudge_stepper_value(field, now, 1);
         let palette = self.ivars().palette.borrow();
         let font = fonts::body(fonts::VALUE_PT);
         let text = format_value(field, &value);
 
-        let mut steps = Vec::with_capacity(2);
-        let button = |rect: NSRect, glyph: &str, palette: &Palette| {
-            palette.tier(0.06).setFill();
+        let mut steps = self.ivars().steps.borrow_mut();
+        steps.clear();
+        steps.reserve_exact(2);
+        let button = |rect: NSRect, glyph: &str, enabled: bool, palette: &Palette| {
+            palette.tier(if enabled { 0.06 } else { 0.025 }).setFill();
             unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0) }
                 .fill();
             let font = fonts::body(fonts::VALUE_PT);
@@ -1038,7 +1044,7 @@ impl RowView {
                     rect.origin.y + (rect.size.height - fonts::VALUE_PT) / 2.0 - 2.0,
                 ),
                 &font,
-                &palette.tier(0.72),
+                &palette.tier(if enabled { 0.72 } else { 0.24 }),
             );
         };
 
@@ -1046,8 +1052,10 @@ impl RowView {
             NSPoint::new(x, centre - sc(STEPPER_BUTTON) / 2.0),
             NSSize::new(sc(STEPPER_BUTTON), sc(STEPPER_BUTTON)),
         );
-        button(minus, "\u{2212}", &palette);
-        steps.push((minus, -step));
+        button(minus, "\u{2212}", can_minus, &palette);
+        if can_minus {
+            steps.push((minus, -1));
+        }
 
         let plus = NSRect::new(
             NSPoint::new(
@@ -1056,8 +1064,10 @@ impl RowView {
             ),
             NSSize::new(sc(STEPPER_BUTTON), sc(STEPPER_BUTTON)),
         );
-        button(plus, "+", &palette);
-        steps.push((plus, step));
+        button(plus, "+", can_plus, &palette);
+        if can_plus {
+            steps.push((plus, 1));
+        }
 
         let w = text_width(&text, &font, &palette.fg);
         draw_text(
@@ -1067,7 +1077,6 @@ impl RowView {
             &palette.tier(0.92),
         );
         drop(palette);
-        self.ivars().steps.replace(steps);
     }
 
     // ---- `Control::Text`: the typed row ------------------------------------------
@@ -1895,10 +1904,10 @@ impl RowView {
             .borrow()
             .iter()
             .find(|(rect, _)| inside(rect))
-            .map(|(_, delta)| *delta);
-        if let Some(delta) = step {
+            .map(|(_, direction)| *direction);
+        if let Some(direction) = step {
             if commit {
-                self.nudge(delta);
+                self.nudge(direction);
             }
             return true;
         }
@@ -2028,11 +2037,11 @@ impl RowView {
         self.changed();
     }
 
-    fn nudge(&self, delta: f64) {
+    fn nudge(&self, direction: i8) {
         let Some(field) = self.wired() else { return };
-        let (min, max, _) = range(field);
+        let (min, _, _) = range(field);
         let now = read(field).as_float().unwrap_or(min);
-        let next = (now + delta).clamp(min, max);
+        let next = mt_core::settings::nudge_stepper_value(field, now, direction);
         let value = match field.default_value() {
             Value::Int(_) => Value::Int(next.round() as i64),
             _ => Value::Float((next * 100.0).round() / 100.0),

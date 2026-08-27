@@ -1770,6 +1770,8 @@ mod probes;
 use probes::rows_drawn_from_a_stale_view;
 #[path = "tests/animation.rs"]
 mod animation;
+#[path = "tests/duration.rs"]
+mod duration;
 #[path = "tests/feed.rs"]
 mod feed;
 #[path = "tests/interaction.rs"]
