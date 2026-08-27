@@ -60,7 +60,7 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.bracketed_paste = false;
             t.mouse = Tracking::default();
             t.application_cursor = false;
-            t.mode_1048 = false;
+            t.private_modes = PrivateModeBits::DEFAULT;
             t.insert_mode = false;
             t.newline_mode = false;
             t.focus_events = false;

@@ -90,6 +90,40 @@ struct OpenGraphemeLocation {
     alternate: bool,
 }
 
+/// Related DEC private mode lifecycles in one explicitly owned byte.
+///
+/// Keeping the bits together avoids making every terminal carry alignment padding for
+/// two more `bool` fields. All state transitions go through the methods below, so the
+/// unused bits are never state and are not borrowed as implicit spare storage.
+#[derive(Clone, Copy)]
+struct PrivateModeBits(u8);
+
+impl PrivateModeBits {
+    const MODE_1048: u8 = 1 << 0;
+    const REVERSE: u8 = 1 << 1;
+    const EXTENDED: u8 = 1 << 2;
+    const DEFAULT: Self = Self(0);
+
+    #[inline(always)]
+    const fn contains(self, mode: u8) -> bool {
+        self.0 & mode != 0
+    }
+
+    #[inline(always)]
+    fn set(&mut self, mode: u8, enabled: bool) {
+        if enabled {
+            self.0 |= mode;
+        } else {
+            self.0 &= !mode;
+        }
+    }
+
+    #[inline(always)]
+    fn soft_reset(&mut self) {
+        self.0 &= Self::EXTENDED;
+    }
+}
+
 pub struct TermState {
     pub screen: Screen,
     /// Inline objects placed in this session's output.
@@ -147,9 +181,9 @@ pub struct TermState {
     /// The DECSC slot belonging to the screen that is not active. Ghostty keeps one slot
     /// per primary/alternate screen even when `1047`/`1049` clears the alternate grid.
     inactive_saved_cursor: SavedCursor,
-    /// DECRQM-visible lifecycle of DEC private mode 1048. ESC 7/8 and CSI s/u share the
-    /// same saved slot but do not toggle this mode bit.
-    mode_1048: bool,
+    /// DECRQM-visible lifecycles of DEC private modes 45, 1045 and 1048. ESC 7/8 and
+    /// CSI s/u share 1048's saved slot but do not toggle its bit.
+    private_modes: PrivateModeBits,
     /// Parked primary cursor followed through reflow while the alternate screen is active.
     /// The actual 1049 restoration comes from the primary screen's complete DECSC slot.
     alternate_cursor: Option<(u16, u16)>,
@@ -469,9 +503,10 @@ impl Perform for Performer<'_> {
             // the flag must not absorb a movement that was asked for.
             0x08 => {
                 t.break_grapheme();
-                t.wrap_pending = false;
-                if t.col > 0 {
+                if !t.wrap_pending && t.col > 0 {
                     t.col -= 1;
+                } else {
+                    t.cursor_left(1);
                 }
             }
             // HT leaves a deferred wrap **armed** — unlike every other control above, which

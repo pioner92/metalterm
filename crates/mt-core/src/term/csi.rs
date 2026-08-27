@@ -1,5 +1,54 @@
 use super::*;
 
+#[inline(always)]
+fn reverse_wrap_mode_fast_path(
+    t: &mut TermState,
+    params: &Params,
+    intermediates: &[u8],
+    action: char,
+) -> bool {
+    if intermediates.first() != Some(&b'?') {
+        return false;
+    }
+
+    let mut params = params.iter();
+    let mode = params
+        .next()
+        .and_then(|param| param.first().copied())
+        .unwrap_or(0);
+    if params.next().is_some() {
+        return false;
+    }
+
+    let mode_bit = match mode {
+        45 => PrivateModeBits::REVERSE,
+        1045 => PrivateModeBits::EXTENDED,
+        _ => return false,
+    };
+
+    match action {
+        'h' | 'l' if intermediates == b"?" => {
+            t.private_modes.set(mode_bit, action == 'h');
+        }
+        'p' if intermediates == b"?$" => {
+            t.reply.extend_from_slice(b"\x1b[?");
+            push_num(&mut t.reply, mode);
+            t.reply.push(b';');
+            push_num(
+                &mut t.reply,
+                if t.private_modes.contains(mode_bit) {
+                    1
+                } else {
+                    2
+                },
+            );
+            t.reply.extend_from_slice(b"$y");
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Handles one CSI after the `Perform` edge has preserved printable-run order.
 pub(super) fn dispatch(
     t: &mut TermState,
@@ -13,6 +62,9 @@ pub(super) fn dispatch(
     // unsupported protocol probes into real screen mutations, so the parser's
     // classification is authoritative.
     if ignore {
+        return;
+    }
+    if reverse_wrap_mode_fast_path(t, params, intermediates, action) {
         return;
     }
     // **A surplus parameter makes it a different control function — `R4c-01`.** `CUP`
@@ -197,8 +249,12 @@ pub(super) fn dispatch(
             t.wrap_pending = false;
         }
         'D' if standard => {
-            t.col = t.col.saturating_sub(arg(0, 1));
-            t.wrap_pending = false;
+            let count = arg(0, 1);
+            if !t.wrap_pending && count <= t.col {
+                t.col -= count;
+            } else {
+                t.cursor_left(count);
+            }
         }
         // CNL/CPL: CUD/CUU with the carriage returned. Ink-family programs (Claude
         // Code among them) repaint their frame with these. They share `set_row` with
@@ -484,6 +540,7 @@ pub(super) fn dispatch(
                         t.wrap_pending = false;
                     }
                     7 => t.autowrap = set,
+                    45 => t.private_modes.set(PrivateModeBits::REVERSE, set),
                     // AT&T 610 / xterm cursor-blink mode. `None` means the user's
                     // setting still owns the cursor; once an application sends the
                     // mode, the renderer follows that explicit value.
@@ -545,13 +602,14 @@ pub(super) fn dispatch(
                     // round-trips, and it must be listed before the screen-switch
                     // arm below rather than folded into it.
                     1048 => {
-                        t.mode_1048 = set;
+                        t.private_modes.set(PrivateModeBits::MODE_1048, set);
                         if set {
                             t.save_cursor();
                         } else {
                             t.restore_cursor();
                         }
                     }
+                    1045 => t.private_modes.set(PrivateModeBits::EXTENDED, set),
                     // `47`/`1047` are screen-buffer switches without the DECSC half.
                     //
                     // `1049` is "save the cursor *and* switch": it overwrites the
@@ -616,11 +674,13 @@ pub(super) fn dispatch(
                 1 => Some(t.application_cursor),
                 6 => Some(t.origin_mode),
                 7 => Some(t.autowrap),
+                45 => Some(t.private_modes.contains(PrivateModeBits::REVERSE)),
                 code @ (9 | 1000 | 1002 | 1003 | 1006 | 1016) => t.mouse.mode(code),
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),
-                1048 => Some(t.mode_1048),
+                1048 => Some(t.private_modes.contains(PrivateModeBits::MODE_1048)),
+                1045 => Some(t.private_modes.contains(PrivateModeBits::EXTENDED)),
                 66 => Some(t.application_keypad),
                 1004 => Some(t.focus_events),
                 2031 => Some(t.report_color_scheme),
@@ -689,7 +749,6 @@ pub(super) fn dispatch(
             // `the_alt_screen_does_not_save_and_restore_mouse_tracking`.
             t.mouse = Tracking::default();
             t.application_cursor = false;
-            t.mode_1048 = false;
             // IRM back to replace is named explicitly in DECSTR's own list; the rest
             // are here for the reason the whole sequence exists — a program that died
             // holding a mode must not leave it on.
@@ -716,7 +775,10 @@ pub(super) fn dispatch(
             // until the renderer's deadline fires. Both resets exist to unstick
             // exactly this, so neither may leave it holding.
             t.synchronized_output = false;
+            // Pinned Ghostty's DECSTR clears classic reverse wrap but preserves
+            // the extended mode; RIS clears both in `esc_dispatch`.
             t.autowrap = true;
+            t.private_modes.soft_reset();
             t.cursor_visible = true;
             t.scroll_top = 0;
             t.scroll_bottom = t.rows().saturating_sub(1);
