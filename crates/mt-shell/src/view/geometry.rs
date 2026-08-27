@@ -399,7 +399,6 @@ pub(super) fn selection_origin_at(
 
 /// Where a release is reported: under the pointer, or — once the pointer has left the
 /// grid — wherever the child last saw the button.
-#[cfg(test)]
 pub(super) fn release_report_cell(
     current: Option<(u16, u16)>,
     owed: Option<(u16, u16)>,

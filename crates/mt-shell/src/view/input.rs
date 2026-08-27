@@ -11,7 +11,6 @@ pub(super) fn mouse_device_coordinates(x: f64, y: f64, bounds_height: f64, scale
     [x * scale, (bounds_height - y) * scale]
 }
 
-#[cfg(test)]
 pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32> {
     let pixel = (position - origin).round();
     (pixel.is_finite() && pixel >= 0.0 && pixel <= f64::from(u32::MAX)).then_some(pixel as u32)
