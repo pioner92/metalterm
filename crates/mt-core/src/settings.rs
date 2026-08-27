@@ -121,6 +121,7 @@ pub enum Field {
     ShellStartupCommand,
     Scrollback,
     WindowCloseOnExit,
+    WindowConfirmClose,
     WindowOpacity,
     Bell,
     ClipboardOsc52,
@@ -195,7 +196,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -233,6 +234,7 @@ impl Field {
         Self::ShellStartupCommand,
         Self::Scrollback,
         Self::WindowCloseOnExit,
+        Self::WindowConfirmClose,
         Self::Bell,
         Self::ClipboardOsc52,
         Self::LeftOption,
@@ -284,6 +286,7 @@ impl Field {
             // happens to a session. The two partitions have not been the same one since
             // `[clipboard] osc52` landed in the shell section (§3.1).
             Self::WindowCloseOnExit => ("window", "close_on_exit"),
+            Self::WindowConfirmClose => ("window", "confirm_close"),
             Self::WindowOpacity => ("window", "opacity"),
             // `[window]`, because both modes this build implements are things the window
             // does — it beeps, it asks the Dock for attention, or it flashes the window's
@@ -345,6 +348,7 @@ impl Field {
             | Self::ShellStartupCommand
             | Self::Scrollback
             | Self::WindowCloseOnExit
+            | Self::WindowConfirmClose
             | Self::Bell
             | Self::ClipboardOsc52 => Section::Shell,
             Self::LeftOption | Self::RightOption => Section::Keys,
@@ -500,6 +504,10 @@ impl Field {
             // (`ShellWorkingDirectory`, `ClipboardOsc52`), so the deviation is recorded
             // rather than shipped: `R9e-03` files the inversion as a decision for Alex.
             Self::WindowCloseOnExit => Value::Bool(true),
+            // Match Ghostty's useful default: ask when a foreground command would be
+            // interrupted or one window would discard multiple native tabs. `always`
+            // and `never` remain explicit alternatives.
+            Self::WindowConfirmClose => Value::Text(String::from("running")),
             // Fully opaque, which is byte for byte what this build did before the row:
             // `isOpaque` returned a hard-coded `true` under a comment giving the reason —
             // "translucency makes the compositor blend the whole window every frame and
@@ -563,6 +571,7 @@ impl Field {
             Self::Bell => "Bell",
             Self::WindowOpacity => "Opacity",
             Self::WindowCloseOnExit => "Close on exit",
+            Self::WindowConfirmClose => "Confirm close",
             Self::ClipboardOsc52 => "Clipboard writes",
             Self::LeftOption => "Left Option",
             Self::RightOption => "Right Option",
@@ -623,6 +632,7 @@ impl Field {
             Self::Bell => "when a program rings it",
             Self::WindowOpacity => "the desktop behind the window",
             Self::WindowCloseOnExit => "the pane goes with its shell",
+            Self::WindowConfirmClose => "running processes or multiple tabs",
             Self::ClipboardOsc52 => "programs setting your clipboard",
             Self::LeftOption | Self::RightOption => "characters or terminal Alt",
             Self::EnergySaving => "background and idle frame throttling",
@@ -711,6 +721,27 @@ pub enum BellMode {
     /// A ~200 ms accent flash around the window's edge, drawn by the renderer rather than
     /// performed by AppKit (`R9h-01`). The one mode that is silent and needs no Dock.
     Visual,
+}
+
+/// When an explicit close asks before destroying terminal sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmCloseMode {
+    Never,
+    #[default]
+    Running,
+    Always,
+}
+
+impl ConfirmCloseMode {
+    /// Unknown values preserve the safe shipped default.
+    #[must_use]
+    pub fn parse(value: &Value) -> Self {
+        match value.as_text() {
+            Some("never") => Self::Never,
+            Some("always") => Self::Always,
+            _ => Self::Running,
+        }
+    }
 }
 
 impl BellMode {
@@ -1060,6 +1091,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::ReduceMotion
         | Field::CursorShape
         | Field::FrameCap
+        | Field::WindowConfirmClose
         | Field::LeftOption
         | Field::RightOption => Control::Chips,
         Field::Intensity | Field::Duration | Field::Scrollback | Field::WindowOpacity => {
@@ -1177,6 +1209,9 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
         Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
         Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
         Field::FrameCap => vec![text("display"), text("60"), text("120")],
+        Field::WindowConfirmClose => {
+            vec![text("never"), text("running"), text("always")]
+        }
         // §4: a mode row's first chip is a real, tested `off`. Two chips and no more —
         // `read` is refused, not unbuilt, and is not offered.
         Field::ClipboardOsc52 => vec![text("off"), text("write")],

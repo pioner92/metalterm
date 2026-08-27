@@ -31,3 +31,7 @@ harness = false
 [[test]]
 name = "tab_title"
 harness = false
+
+[[test]]
+name = "close_confirmation"
+harness = false

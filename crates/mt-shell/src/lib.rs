@@ -4,6 +4,7 @@
 //! nothing about windows.
 
 pub mod app;
+mod close;
 pub mod diag;
 pub mod keys;
 pub mod menu;

@@ -47,6 +47,14 @@ fn pump(seconds: f64) {
 }
 
 fn main() {
+    // This probe verifies teardown, not alert UI. Keep its five idle shells on the direct
+    // path even though the shipped default now protects multi-tab window closes.
+    let mut settings = mt_core::settings::Settings::default();
+    settings.set(
+        mt_core::Field::WindowConfirmClose,
+        &mt_core::Value::Text(String::from("never")),
+    );
+    mt_gpu::settings_store::replace_for_tests(settings);
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);

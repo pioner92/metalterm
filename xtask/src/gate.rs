@@ -188,9 +188,10 @@ const STEPS: &[Step] = &[
     },
     Step {
         name: "appkit",
-        what: "real windows, real panes, real selectors — the only tests that put a TerminalView in an NSWindow",
+        what: "real windows, panes, selectors and close sheets — the tests that put a TerminalView in an NSWindow",
         needs: &[Cap::Gpu, Cap::Shell],
-        cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --no-fail-fast -- --nocapture",
+        cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --test tab_title \
+              --test close_confirmation --no-fail-fast -- --nocapture",
     },
     Step {
         // **Its own step, and `--test-threads=1` is why.** These tests read process-wide

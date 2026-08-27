@@ -1750,6 +1750,9 @@ pub struct Renderer {
     /// [`Self::close_on_exit`]. `true` is the behaviour that shipped before there was a
     /// row (`R9e-03`).
     close_on_exit: bool,
+    /// `window.confirm_close`, cached with the rest of the live settings so a close never
+    /// reparses the settings file or allocates merely to discover its policy.
+    confirm_close: mt_core::settings::ConfirmCloseMode,
     /// Whether this pane holds the window's keyboard focus. `true` until something says
     /// otherwise, so a renderer nobody tells anything — every unsplit window — draws
     /// exactly what it drew before this existed.
