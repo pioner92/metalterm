@@ -761,7 +761,7 @@ impl Renderer {
         kind: MouseEvent,
         button: Button,
         cell: (u16, u16),
-        pixel: Option<(u32, u32)>,
+        pixel: Option<(i32, i32)>,
         modifiers: MouseModifiers,
         now: f64,
     ) -> bool {
@@ -777,7 +777,7 @@ impl Renderer {
         let sent = if tracking.sgr_pixels() {
             match pixel {
                 Some((x, y)) => {
-                    mouse::encode_pixels(tracking, kind, button, x, y, modifiers, &mut out)
+                    mouse::encode_pixels_signed(tracking, kind, button, x, y, modifiers, &mut out)
                 }
                 None => false,
             }

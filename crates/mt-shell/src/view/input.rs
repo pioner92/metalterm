@@ -3,7 +3,7 @@ use super::*;
 pub(super) struct EventGridLocation {
     pub(super) point: NSPoint,
     pub(super) cell: Option<(u16, u16)>,
-    pub(super) pixel: Option<(u32, u32)>,
+    pub(super) pixel: Option<(i32, i32)>,
     pub(super) device: Option<[f64; 2]>,
 }
 
@@ -14,6 +14,62 @@ pub(super) fn mouse_device_coordinates(x: f64, y: f64, bounds_height: f64, scale
 pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32> {
     let pixel = (position - origin).round();
     (pixel.is_finite() && pixel >= 0.0 && pixel <= f64::from(u32::MAX)).then_some(pixel as u32)
+}
+
+pub(super) fn rounded_grid_mouse_pixel_signed(position: f64, origin: f64) -> Option<i32> {
+    let pixel = (position - origin).round();
+    (pixel.is_finite() && pixel >= f64::from(i32::MIN) && pixel <= f64::from(i32::MAX))
+        .then_some(pixel as i32)
+}
+
+pub(super) fn clamped_grid_mouse_cell(
+    device: [f64; 2],
+    pad: [f64; 2],
+    cell: [f64; 2],
+    size: [u16; 2],
+) -> Option<(u16, u16)> {
+    if !device[0].is_finite()
+        || !device[1].is_finite()
+        || !pad[0].is_finite()
+        || !pad[1].is_finite()
+        || !cell[0].is_finite()
+        || !cell[1].is_finite()
+        || cell[0] <= 0.0
+        || cell[1] <= 0.0
+        || size[0] == 0
+        || size[1] == 0
+    {
+        return None;
+    }
+    let axis = |position: f64, origin: f64, extent: f64, count: u16| {
+        let value = (position - origin) / extent;
+        let last = count - 1;
+        if value <= 0.0 {
+            0
+        } else if value >= f64::from(last) {
+            last
+        } else {
+            value.floor() as u16
+        }
+    };
+    Some((
+        axis(device[0], pad[0], cell[0], size[0]),
+        axis(device[1], pad[1], cell[1], size[1]),
+    ))
+}
+
+pub(super) fn mouse_viewport_contains(
+    device: [f64; 2],
+    viewport_width: f64,
+    chrome_top: f64,
+    screen_bottom: f64,
+) -> bool {
+    device[0].is_finite()
+        && device[1].is_finite()
+        && device[0] >= 0.0
+        && device[1] >= chrome_top
+        && device[0] <= viewport_width
+        && device[1] <= screen_bottom
 }
 
 impl TerminalView {
@@ -164,18 +220,56 @@ impl TerminalView {
         let device = mouse_device_coordinates(point.x, point.y, bounds.size.height, scale);
         let renderer = self.ivars().renderer.borrow();
         let cell = renderer.grid_cell_at(device[0], device[1]);
-        let pixel = cell.and_then(|_| {
-            Some((
-                rounded_grid_mouse_pixel(device[0], renderer.layout().pad_x)?,
-                rounded_grid_mouse_pixel(device[1], renderer.layout().pad_y)?,
-            ))
-        });
+        let pixel = rounded_grid_mouse_pixel_signed(device[0], renderer.layout().pad_x).zip(
+            rounded_grid_mouse_pixel_signed(device[1], renderer.layout().pad_y),
+        );
         EventGridLocation {
             point,
             cell,
             pixel,
             device: Some(device),
         }
+    }
+
+    pub(super) fn mouse_report_cell(&self, location: &EventGridLocation) -> Option<(u16, u16)> {
+        if location.cell.is_some() {
+            return location.cell;
+        }
+        let device = location
+            .device
+            .unwrap_or_else(|| self.device_point(location.point));
+        let renderer = self.ivars().renderer.borrow();
+        let layout = renderer.layout();
+        clamped_grid_mouse_cell(
+            device,
+            [layout.pad_x, layout.pad_y],
+            [layout.cell_w, layout.cell_h],
+            [layout.cols, layout.rows],
+        )
+    }
+
+    /// Clamps padding and the inclusive far screen edge, while rejecting a pointer that
+    /// has truly left the surface. Pinned Ghostty performs this viewport test before its
+    /// grid conversion; release and held drag use [`Self::mouse_report_cell`] instead.
+    pub(super) fn mouse_viewport_cell(&self, location: &EventGridLocation) -> Option<(u16, u16)> {
+        if location.cell.is_some() {
+            return location.cell;
+        }
+        let device = location
+            .device
+            .unwrap_or_else(|| self.device_point(location.point));
+        let renderer = self.ivars().renderer.borrow();
+        let layout = renderer.layout();
+        let screen_bottom = layout.pad_y + f64::from(layout.rows) * layout.cell_h;
+        if !mouse_viewport_contains(device, layout.viewport[0], layout.chrome_top, screen_bottom) {
+            return None;
+        }
+        clamped_grid_mouse_cell(
+            device,
+            [layout.pad_x, layout.pad_y],
+            [layout.cell_w, layout.cell_h],
+            [layout.cols, layout.rows],
+        )
     }
 
     /// The grid cell under a point in this view's own coordinates, or `None` when the
@@ -197,28 +291,74 @@ impl TerminalView {
     /// the grid would otherwise leave button 2 down in the child's model.
     pub(super) fn report_button(&self, event: &NSEvent, kind: MouseEvent) {
         let iv = self.ivars();
-        let button = button_of(event);
+        let Some(button) = button_of(event) else {
+            return;
+        };
         let owed = if kind == MouseEvent::Release {
             iv.release_owed.borrow_mut().take_owed(button)
         } else {
             None
         };
         let location = self.event_grid_location(event);
-        if let Some(cell) = release_report_cell(location.cell, owed) {
+        let cell = match kind {
+            MouseEvent::Release | MouseEvent::Drag => self.mouse_report_cell(&location),
+            _ => self.mouse_viewport_cell(&location),
+        }
+        .or_else(|| owed.map(|owed| owed.0));
+        let pixel = location.pixel.or_else(|| owed.and_then(|owed| owed.1));
+        if let Some(cell) = cell {
             let reported = iv.renderer.borrow_mut().report_mouse(
                 kind,
                 button,
                 cell,
-                location.pixel,
+                pixel,
                 modifiers_of(event),
                 current_time(),
             );
             if reported {
                 match kind {
-                    MouseEvent::Press => iv.release_owed.borrow_mut().mark_pressed(button, cell),
-                    MouseEvent::Drag => iv.release_owed.borrow_mut().note_drag(button, cell),
+                    MouseEvent::Press => iv
+                        .release_owed
+                        .borrow_mut()
+                        .mark_pressed(button, cell, pixel),
+                    MouseEvent::Drag => iv.release_owed.borrow_mut().note_drag(button, cell, pixel),
                     _ => {}
                 }
+            }
+        }
+    }
+
+    /// Completes every accepted press before this view loses its AppKit capture surface.
+    /// One shared latest position is deliberate: all held buttons leave through the same
+    /// pointer, while the bitset keeps their release identities collision-free.
+    pub(super) fn release_captured_mouse(&self) {
+        const BUTTONS: [Button; 9] = [
+            Button::Left,
+            Button::Middle,
+            Button::Right,
+            Button::WheelUp,
+            Button::WheelDown,
+            Button::WheelRight,
+            Button::WheelLeft,
+            Button::Back,
+            Button::Forward,
+        ];
+        let (mask, (cell, pixel)) = self.ivars().release_owed.borrow_mut().take_all();
+        if mask == 0 {
+            return;
+        }
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        for button in BUTTONS {
+            if mask & button_bit(button) != 0 {
+                renderer.report_mouse(
+                    MouseEvent::Release,
+                    button,
+                    cell,
+                    pixel,
+                    MouseModifiers::default(),
+                    now,
+                );
             }
         }
     }

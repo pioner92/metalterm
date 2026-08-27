@@ -174,25 +174,27 @@ pub enum MouseEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Button {
-    Left,
-    Middle,
-    Right,
-    WheelUp,
-    WheelDown,
+    Left = 0,
+    Middle = 1,
+    Right = 2,
+    WheelUp = 64,
+    WheelDown = 65,
+    WheelRight = 66,
+    WheelLeft = 67,
+    Back = 128,
+    Forward = 129,
 }
 
 impl Button {
     /// The button's bits in the report's button byte.
     const fn code(self) -> u8 {
-        match self {
-            Self::Left => 0,
-            Self::Middle => 1,
-            Self::Right => 2,
-            // Wheel buttons live in a separate bank, bit 6 set.
-            Self::WheelUp => 64,
-            Self::WheelDown => 65,
-        }
+        self as u8
+    }
+
+    const fn x10(self) -> bool {
+        matches!(self, Self::Left | Self::Middle | Self::Right)
     }
 }
 
@@ -248,6 +250,9 @@ fn encode_tracked(
 ) -> bool {
     // X10 alone has no modifier bits to set — see `Tracking::x10_only`.
     let modifiers = if tracking.x10_only() {
+        if kind != MouseEvent::Motion && !button.x10() {
+            return false;
+        }
         MouseModifiers::default()
     } else {
         modifiers
@@ -320,11 +325,68 @@ pub fn encode_pixels(
     modifiers: MouseModifiers,
     out: &mut Vec<u8>,
 ) -> bool {
+    encode_pixels_inner(tracking, kind, button, x, y, modifiers, out)
+}
+
+/// Encodes one SGR-pixel event from signed grid-relative device pixels.
+///
+/// A pointer can leave the viewport while a held button still owns motion or its release.
+/// Pinned Ghostty keeps those terminal-space coordinates signed and writes them verbatim;
+/// this entry point preserves that domain without weakening [`encode_pixels`]'s full-`u32`
+/// contract.
+#[inline]
+pub fn encode_pixels_signed(
+    tracking: Tracking,
+    kind: MouseEvent,
+    button: Button,
+    x: i32,
+    y: i32,
+    modifiers: MouseModifiers,
+    out: &mut Vec<u8>,
+) -> bool {
+    encode_pixels_inner(tracking, kind, button, x, y, modifiers, out)
+}
+
+trait PixelCoordinate: Copy {
+    fn push(self, out: &mut Vec<u8>);
+}
+
+impl PixelCoordinate for u32 {
+    #[inline(always)]
+    fn push(self, out: &mut Vec<u8>) {
+        push_decimal(out, self);
+    }
+}
+
+impl PixelCoordinate for i32 {
+    #[inline(always)]
+    fn push(self, out: &mut Vec<u8>) {
+        if self < 0 {
+            out.push(b'-');
+            push_decimal(out, self.unsigned_abs());
+        } else {
+            push_decimal(out, self as u32);
+        }
+    }
+}
+
+#[inline(always)]
+fn encode_pixels_inner<C: PixelCoordinate>(
+    tracking: Tracking,
+    kind: MouseEvent,
+    button: Button,
+    x: C,
+    y: C,
+    modifiers: MouseModifiers,
+    out: &mut Vec<u8>,
+) -> bool {
     if !tracking.wants(kind) || !tracking.sgr_pixels() {
         return false;
     }
-
     let modifiers = if tracking.x10_only() {
+        if kind != MouseEvent::Motion && !button.x10() {
+            return false;
+        }
         MouseModifiers::default()
     } else {
         modifiers
@@ -346,9 +408,9 @@ pub fn encode_pixels(
     out.extend_from_slice(b"\x1b[<");
     push_decimal(out, u32::from(code));
     out.push(b';');
-    push_decimal(out, x);
+    x.push(out);
     out.push(b';');
-    push_decimal(out, y);
+    y.push(out);
     out.push(final_byte);
     true
 }
@@ -361,6 +423,12 @@ fn push_decimal(out: &mut Vec<u8>, mut value: u32) {
     }
     if value < 100 {
         out.push(b'0' + (value / 10) as u8);
+        out.push(b'0' + (value % 10) as u8);
+        return;
+    }
+    if value < 1_000 {
+        out.push(b'0' + (value / 100) as u8);
+        out.push(b'0' + (value / 10 % 10) as u8);
         out.push(b'0' + (value % 10) as u8);
         return;
     }
@@ -500,6 +568,34 @@ mod tests {
             report(t, MouseEvent::Wheel, Button::WheelDown, 0, 0),
             "\x1b[<65;1;1M"
         );
+        assert_eq!(
+            report(t, MouseEvent::Wheel, Button::WheelRight, 0, 0),
+            "\x1b[<66;1;1M"
+        );
+        assert_eq!(
+            report(t, MouseEvent::Wheel, Button::WheelLeft, 0, 0),
+            "\x1b[<67;1;1M"
+        );
+    }
+
+    #[test]
+    fn sgr_reports_back_and_forward_buttons() {
+        let t = sgr();
+        assert_eq!(
+            report(t, MouseEvent::Press, Button::Back, 4, 5),
+            "\x1b[<128;5;6M"
+        );
+        assert_eq!(
+            report(t, MouseEvent::Release, Button::Forward, 4, 5),
+            "\x1b[<129;5;6m"
+        );
+        let mut any = t;
+        any.set_mode(1003, true);
+        assert_eq!(
+            report(any, MouseEvent::Motion, Button::Left, 4, 5),
+            "\x1b[<35;5;6M",
+            "no-button motion ignores the placeholder button"
+        );
     }
 
     #[test]
@@ -543,6 +639,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_reports_extended_buttons_without_wrapping_the_wire_byte() {
+        let legacy = tracking(&[1000]);
+        assert_eq!(
+            bytes(legacy, MouseEvent::Press, Button::Back, 0, 0),
+            vec![0x1b, b'[', b'M', 160, 33, 33]
+        );
+        assert_eq!(
+            bytes(legacy, MouseEvent::Press, Button::Forward, 0, 0),
+            vec![0x1b, b'[', b'M', 161, 33, 33]
+        );
+        assert_eq!(
+            bytes(legacy, MouseEvent::Release, Button::Back, 0, 0),
+            vec![0x1b, b'[', b'M', 35, 33, 33],
+            "legacy releases remain button 3"
+        );
+    }
+
     /// X10 (`?9`) is the original protocol and the only one that reports a press and
     /// nothing else. A release it never asked for arrives in its input as garbage —
     /// which is why `wants` cannot keep answering `active()` for every button event.
@@ -559,6 +673,7 @@ mod tests {
         assert!(bytes(x10, MouseEvent::Drag, Button::Left, 0, 0).is_empty());
         assert!(bytes(x10, MouseEvent::Motion, Button::Left, 0, 0).is_empty());
         assert!(bytes(x10, MouseEvent::Wheel, Button::WheelUp, 0, 0).is_empty());
+        assert!(bytes(x10, MouseEvent::Press, Button::Back, 0, 0).is_empty());
     }
 
     /// X10's button byte has no modifier bits. Sending them anyway would have the child
@@ -702,6 +817,34 @@ mod tests {
             "a pixel-only caller must not alias the active 1006 format"
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn sgr_signed_pixels_preserve_negative_and_i32_boundary_values() {
+        let t = tracking(&[1003, 1016]);
+        let mut out = Vec::with_capacity(64);
+        assert!(encode_pixels_signed(
+            t,
+            MouseEvent::Release,
+            Button::Back,
+            i32::MIN,
+            -1,
+            MouseModifiers::default(),
+            &mut out,
+        ));
+        assert_eq!(out, b"\x1b[<128;-2147483648;-1m");
+
+        out.clear();
+        assert!(encode_pixels_signed(
+            t,
+            MouseEvent::Wheel,
+            Button::WheelRight,
+            i32::MAX,
+            0,
+            MouseModifiers::default(),
+            &mut out,
+        ));
+        assert_eq!(out, b"\x1b[<66;2147483647;0M");
     }
 
     #[test]

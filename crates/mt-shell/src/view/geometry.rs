@@ -137,14 +137,26 @@ pub(crate) fn display_frame_delta(previous: f64, now: f64, nominal: f64) -> f64 
     }
 }
 
-/// Which button an event names. AppKit reports it as a number; the protocol wants a
-/// name, and anything past the third is not expressible in a report.
-pub(super) fn button_of(event: &NSEvent) -> Button {
-    match event.buttonNumber() {
-        1 => Button::Right,
-        2 => Button::Middle,
-        _ => Button::Left,
+/// Which button an event names. This is Ghostty's AppKit mapping, including the two
+/// extended banks used by SGR mouse reports.
+#[inline(always)]
+pub(super) const fn button_for_number(number: isize) -> Option<Button> {
+    match number {
+        0 => Some(Button::Left),
+        1 => Some(Button::Right),
+        2 => Some(Button::Middle),
+        3 => Some(Button::Back),
+        4 => Some(Button::Forward),
+        5 => Some(Button::WheelRight),
+        6 => Some(Button::WheelLeft),
+        7 => Some(Button::WheelUp),
+        8 => Some(Button::WheelDown),
+        _ => None,
     }
+}
+
+pub(super) fn button_of(event: &NSEvent) -> Option<Button> {
+    button_for_number(event.buttonNumber())
 }
 
 /// Whether this modifier state means the link affordance is live.
@@ -394,15 +406,19 @@ pub(super) fn release_report_cell(
     current.or(owed)
 }
 
-/// Slot for a button in `ReleaseOwed`. A match rather than `as usize`, so a new variant
-/// is a compile error here instead of an out-of-range index at runtime.
-pub(super) const fn button_index(button: Button) -> usize {
+/// Bit for a reportable physical button. Wheel directions also name AppKit buttons 5-8;
+/// scroll-wheel events never enter the release-debt path.
+pub(super) const fn button_bit(button: Button) -> u16 {
     match button {
-        Button::Left => 0,
-        Button::Middle => 1,
-        Button::Right => 2,
-        Button::WheelUp => 3,
-        Button::WheelDown => 4,
+        Button::Left => 1 << 0,
+        Button::Middle => 1 << 1,
+        Button::Right => 1 << 2,
+        Button::WheelUp => 1 << 3,
+        Button::WheelDown => 1 << 4,
+        Button::WheelRight => 1 << 5,
+        Button::WheelLeft => 1 << 6,
+        Button::Back => 1 << 7,
+        Button::Forward => 1 << 8,
     }
 }
 
@@ -413,28 +429,109 @@ pub(super) const fn button_index(button: Button) -> usize {
 /// there is no cell under it to report, so the release was dropped and the child went on
 /// believing the button was down. The remembered cell is what the release falls back to.
 ///
-/// Fixed size, no allocation: five slots of `Option<(u16, u16)>`, touched twice a click.
-#[derive(Default)]
-pub(super) struct ReleaseOwed([Option<(u16, u16)>; 5]);
+/// Fixed size, no allocation. The bitset distinguishes simultaneous buttons while one
+/// shared latest pointer position is sufficient for a capture-loss release of all of
+/// them. The horizontal wheel's fractional carry occupies otherwise spare bytes so both
+/// wheel axes retain independent `f64` state without growing this type or the view ivars.
+pub(super) struct ReleaseOwed {
+    mask: u16,
+    cell: [u16; 2],
+    pixel_x: [u8; 4],
+    pixel_y: [u8; 4],
+    pixel_valid: bool,
+    horizontal_carry: [u8; 8],
+    _reserved: [u8; 7],
+}
+
+impl Default for ReleaseOwed {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            cell: [0; 2],
+            pixel_x: [0; 4],
+            pixel_y: [0; 4],
+            pixel_valid: false,
+            horizontal_carry: 0.0f64.to_ne_bytes(),
+            _reserved: [0; 7],
+        }
+    }
+}
 
 impl ReleaseOwed {
-    pub(super) fn mark_pressed(&mut self, button: Button, cell: (u16, u16)) {
-        self.0[button_index(button)] = Some(cell);
+    fn update_position(&mut self, cell: (u16, u16), pixel: Option<(i32, i32)>) {
+        self.cell = [cell.0, cell.1];
+        if let Some((x, y)) = pixel {
+            self.pixel_x = x.to_ne_bytes();
+            self.pixel_y = y.to_ne_bytes();
+            self.pixel_valid = true;
+        } else {
+            self.pixel_valid = false;
+        }
+    }
+
+    fn position(&self) -> ((u16, u16), Option<(i32, i32)>) {
+        let pixel = self.pixel_valid.then(|| {
+            (
+                i32::from_ne_bytes(self.pixel_x),
+                i32::from_ne_bytes(self.pixel_y),
+            )
+        });
+        ((self.cell[0], self.cell[1]), pixel)
+    }
+
+    pub(super) fn mark_pressed(
+        &mut self,
+        button: Button,
+        cell: (u16, u16),
+        pixel: Option<(i32, i32)>,
+    ) {
+        let bit = button_bit(button);
+        if bit == 0 {
+            return;
+        }
+        self.mask |= bit;
+        self.update_position(cell, pixel);
     }
 
     /// Keeps the fallback coordinate current while the button is down. Deliberately does
     /// not create a debt: tracking switched on mid-gesture would otherwise owe a release
     /// for a press the child never saw.
-    pub(super) fn note_drag(&mut self, button: Button, cell: (u16, u16)) {
-        let slot = &mut self.0[button_index(button)];
-        if slot.is_some() {
-            *slot = Some(cell);
+    pub(super) fn note_drag(
+        &mut self,
+        button: Button,
+        cell: (u16, u16),
+        pixel: Option<(i32, i32)>,
+    ) {
+        if self.mask & button_bit(button) != 0 {
+            self.update_position(cell, pixel);
         }
     }
 
     /// Clears the debt as it hands it over, so one press can force at most one release.
-    pub(super) fn take_owed(&mut self, button: Button) -> Option<(u16, u16)> {
-        self.0[button_index(button)].take()
+    pub(super) fn take_owed(&mut self, button: Button) -> Option<((u16, u16), Option<(i32, i32)>)> {
+        let bit = button_bit(button);
+        if bit == 0 || self.mask & bit == 0 {
+            return None;
+        }
+        self.mask &= !bit;
+        Some(self.position())
+    }
+
+    pub(super) fn take_all(&mut self) -> (u16, ((u16, u16), Option<(i32, i32)>)) {
+        let mask = std::mem::take(&mut self.mask);
+        (mask, self.position())
+    }
+
+    pub(super) fn horizontal_carry(&self) -> f64 {
+        f64::from_ne_bytes(self.horizontal_carry)
+    }
+
+    pub(super) fn set_horizontal_carry(&mut self, carry: f64) {
+        self.horizontal_carry = carry.to_ne_bytes();
+    }
+
+    pub(super) fn reset_horizontal_carry(&mut self) {
+        self.horizontal_carry = 0.0f64.to_ne_bytes();
     }
 }
 
