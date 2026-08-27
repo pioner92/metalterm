@@ -37,6 +37,8 @@ impl TermState {
             scroll_bottom: rows.saturating_sub(1),
             origin_mode: false,
             wrap_pending: false,
+            reverse_wrap: false,
+            reverse_wrap_extended: false,
             settle: None,
             reflow_map: None,
             autowrap: true,
@@ -653,6 +655,87 @@ impl TermState {
             self.screen.scroll_down(top, bottom, 1, bg);
         } else if self.row > 0 {
             self.row -= 1;
+        }
+    }
+
+    /// Moves left with DEC reverse-wrap semantics. The overwhelmingly common
+    /// non-boundary path is kept at the BS/CUB call sites; this handles only a
+    /// pending wrap or a move that can reach column zero.
+    pub(super) fn cursor_left(&mut self, requested: u16) {
+        let mut count = requested.max(1);
+        let reverse = self.autowrap && self.reverse_wrap;
+        let extended = self.autowrap && self.reverse_wrap_extended;
+
+        if !reverse && !extended {
+            self.col = self.col.saturating_sub(count);
+            self.wrap_pending = false;
+            return;
+        }
+
+        if self.wrap_pending {
+            count -= 1;
+            self.wrap_pending = false;
+        }
+
+        let top = self.scroll_top;
+        let bottom = self.scroll_bottom;
+        let width = u32::from(self.cols());
+
+        if extended {
+            let distance = u32::from(count);
+            if self.row < top {
+                let position = u32::from(self.row) * width + u32::from(self.col);
+                let target = position.saturating_sub(distance);
+                self.row = (target / width) as u16;
+                self.col = (target % width) as u16;
+                return;
+            }
+
+            if self.row > bottom {
+                let distance_to_bottom = u32::from(self.row - bottom) * width + u32::from(self.col);
+                if distance <= distance_to_bottom {
+                    let target = distance_to_bottom - distance;
+                    self.row = bottom + (target / width) as u16;
+                    self.col = (target % width) as u16;
+                    return;
+                }
+                count -= distance_to_bottom as u16;
+                self.row = bottom;
+                self.col = 0;
+            }
+
+            let height = u32::from(bottom - top) + 1;
+            let span = width * height;
+            let position = u32::from(self.row - top) * width + u32::from(self.col);
+            let distance = u32::from(count) % span;
+            let target = if distance <= position {
+                position - distance
+            } else {
+                span - (distance - position)
+            };
+            self.row = top + (target / width) as u16;
+            self.col = (target % width) as u16;
+            return;
+        }
+
+        if self.col == 0 && self.row <= top {
+            self.row = top;
+            return;
+        }
+
+        loop {
+            let amount = count.min(self.col);
+            self.col -= amount;
+            count -= amount;
+            if count == 0 || self.row == top || self.row == 0 {
+                return;
+            }
+            if !self.screen.is_wrapped(self.row - 1) {
+                return;
+            }
+            self.row -= 1;
+            self.col = self.cols() - 1;
+            count -= 1;
         }
     }
 

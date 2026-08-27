@@ -79,6 +79,8 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             // exactly this, so neither may leave it holding.
             t.synchronized_output = false;
             t.autowrap = true;
+            t.reverse_wrap = false;
+            t.reverse_wrap_extended = false;
             t.cursor_visible = true;
             t.scroll_top = 0;
             t.scroll_bottom = t.rows().saturating_sub(1);

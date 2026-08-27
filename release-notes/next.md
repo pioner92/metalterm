@@ -7,6 +7,7 @@
 
 ## Fixed
 
+- Matched reverse-wrap behavior for backspace and backward cursor movement across lines.
 - Ended stale synchronized-output blocks when a terminal window is resized, so later terminal updates remain visible.
 - Kept terminal content, cursor placement, margins, and deferred wrapping stable through window resizes.
 - Made mouse tracking honor the latest requested event level while keeping mode queries accurate.

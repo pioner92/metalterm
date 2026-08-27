@@ -197,8 +197,12 @@ pub(super) fn dispatch(
             t.wrap_pending = false;
         }
         'D' if standard => {
-            t.col = t.col.saturating_sub(arg(0, 1));
-            t.wrap_pending = false;
+            let count = arg(0, 1);
+            if !t.wrap_pending && count <= t.col {
+                t.col -= count;
+            } else {
+                t.cursor_left(count);
+            }
         }
         // CNL/CPL: CUD/CUU with the carriage returned. Ink-family programs (Claude
         // Code among them) repaint their frame with these. They share `set_row` with
@@ -484,6 +488,7 @@ pub(super) fn dispatch(
                         t.wrap_pending = false;
                     }
                     7 => t.autowrap = set,
+                    45 => t.reverse_wrap = set,
                     // AT&T 610 / xterm cursor-blink mode. `None` means the user's
                     // setting still owns the cursor; once an application sends the
                     // mode, the renderer follows that explicit value.
@@ -552,6 +557,7 @@ pub(super) fn dispatch(
                             t.restore_cursor();
                         }
                     }
+                    1045 => t.reverse_wrap_extended = set,
                     // `47`/`1047` are screen-buffer switches without the DECSC half.
                     //
                     // `1049` is "save the cursor *and* switch": it overwrites the
@@ -616,11 +622,13 @@ pub(super) fn dispatch(
                 1 => Some(t.application_cursor),
                 6 => Some(t.origin_mode),
                 7 => Some(t.autowrap),
+                45 => Some(t.reverse_wrap),
                 code @ (9 | 1000 | 1002 | 1003 | 1006 | 1016) => t.mouse.mode(code),
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),
                 1048 => Some(t.mode_1048),
+                1045 => Some(t.reverse_wrap_extended),
                 66 => Some(t.application_keypad),
                 1004 => Some(t.focus_events),
                 2031 => Some(t.report_color_scheme),
@@ -717,6 +725,9 @@ pub(super) fn dispatch(
             // exactly this, so neither may leave it holding.
             t.synchronized_output = false;
             t.autowrap = true;
+            // Pinned Ghostty's DECSTR clears classic reverse wrap but preserves
+            // the extended mode; RIS clears both in `esc_dispatch`.
+            t.reverse_wrap = false;
             t.cursor_visible = true;
             t.scroll_top = 0;
             t.scroll_bottom = t.rows().saturating_sub(1);

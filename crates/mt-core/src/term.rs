@@ -169,6 +169,10 @@ pub struct TermState {
     /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
     /// character arrives, which is what stops a full-width line from scrolling early.
     wrap_pending: bool,
+    /// DEC reverse-wrap modes. They are adjacent to the other cursor booleans so the
+    /// existing struct padding absorbs both without growing `TermState`.
+    reverse_wrap: bool,
+    reverse_wrap_extended: bool,
     /// Where the visible grid's cells were before the last rewrap, for the settle.
     ///
     /// Drained by the renderer on the frame after a resize. Held as an `Option` rather
@@ -469,9 +473,10 @@ impl Perform for Performer<'_> {
             // the flag must not absorb a movement that was asked for.
             0x08 => {
                 t.break_grapheme();
-                t.wrap_pending = false;
-                if t.col > 0 {
+                if !t.wrap_pending && t.col > 0 {
                     t.col -= 1;
+                } else {
+                    t.cursor_left(1);
                 }
             }
             // HT leaves a deferred wrap **armed** — unlike every other control above, which
