@@ -207,7 +207,7 @@ impl Pen {
 }
 
 /// A designation that can occupy one ISO 2022 graphical-character-set slot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Clone, Copy, Debug, Eq, PartialEq))]
 #[cfg_attr(not(test), allow(dead_code))]
 #[repr(u8)]
 pub(super) enum Charset {
@@ -218,8 +218,8 @@ pub(super) enum Charset {
 }
 
 /// One of the four graphical-character-set slots.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 #[repr(u8)]
 pub(super) enum CharsetSlot {
     G0,
@@ -232,7 +232,7 @@ pub(super) enum CharsetSlot {
 ///
 /// S050 mutates designations and mirrors the established G0/G1 GL path. S051 owns the
 /// sequences and translation semantics that invoke G2/G3, GR, or a single shift.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(test, derive(Clone, Copy, Debug, Eq, PartialEq))]
 #[repr(transparent)]
 pub(super) struct CharsetState(u16);
 
@@ -270,7 +270,7 @@ impl CharsetState {
 
     #[inline(always)]
     pub(super) fn designate_raw(&mut self, slot: u8, charset: u8) {
-        debug_assert!(slot < 4);
+        debug_assert!(slot <= CharsetSlot::G3 as u8);
         debug_assert!(charset < 4);
         let shift = u32::from(slot) * 2;
         self.0 = (self.0 & !(Self::FIELD_MASK << shift)) | (u16::from(charset) << shift);

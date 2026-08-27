@@ -1483,7 +1483,7 @@ impl TermState {
     pub(super) fn set_gl(&mut self, slot: CharsetSlot) {
         debug_assert!(matches!(slot, CharsetSlot::G0 | CharsetSlot::G1));
         self.charset.set_gl(slot);
-        self.shifted_out = slot == CharsetSlot::G1;
+        self.shifted_out = slot as u8 == CharsetSlot::G1 as u8;
     }
 
     #[inline]
