@@ -899,10 +899,33 @@ impl Renderer {
         self.apply_scroll(now);
         self.note_feed_displacement(now);
 
+        // AppKit can deliver precise trackpad samples at 60 Hz while this display link
+        // runs at 120 Hz. Drain only the distance that belongs to this frame: there is no
+        // easing or extrapolation, and every received sample is still applied exactly.
+        let precise_delta = self.precise_scroll.advance(dt);
+        if precise_delta != 0.0 && !self.scroll_precise_step(precise_delta, now) {
+            // The viewport hit its top or bottom. Keeping unreachable distance queued
+            // would spend frames after the picture had already stopped moving.
+            self.precise_scroll.cancel();
+        }
+        if self.precise_scroll.is_pending() {
+            self.pacer.note_animation(now, 0.016);
+        }
+
         // An eased scroll is an animation like any other: advanced on the frame clock so
         // it takes the same time whatever the display is doing.
         if self.scroll.advance(dt) {
             self.apply_scroll(now);
+            let precise_bottom_settle = self
+                .scroll
+                .is_settling_to_visible_bottom(self.anchor_gap().0);
+            if precise_bottom_settle {
+                // Background panes ignore ordinary animation deadlines by design, but
+                // AppKit can deliver trackpad input to a visible non-key window. Refresh
+                // a short pointer-owned horizon while its bounded boundary exit is live;
+                // 50 ms covers both a 60 Hz display tick and the background frame cap.
+                self.pacer.note_input_animation(now, 0.050);
+            }
             // `is_animating` is the *gesture*, which is a different animation from §2's
             // lift — a feed sliding with no scroll target to reach answered `false` and
             // was left without frames.

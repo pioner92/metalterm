@@ -83,6 +83,10 @@ pub struct Pacer {
     /// the hover-scroll every other terminal gets for free from AppKit's own
     /// event delivery.
     input_last_activity: f64,
+    /// Renderer-owned continuation of direct pointer input. Separate from
+    /// `animations_live_until`: PTY/content animation must not wake a background pane,
+    /// while a bounded trackpad boundary exit must be allowed to present its endpoint.
+    input_animations_live_until: f64,
 }
 
 impl Default for Pacer {
@@ -113,6 +117,7 @@ impl Pacer {
             owed: false,
             sync_block: false,
             input_last_activity: 0.0,
+            input_animations_live_until: 0.0,
         }
     }
 
@@ -135,6 +140,16 @@ impl Pacer {
     pub fn note_input_activity(&mut self, now: f64) {
         self.note_activity(now);
         self.input_last_activity = now;
+    }
+
+    /// Keeps a bounded pointer-owned animation drawing in a visible non-key window.
+    /// Callers refresh this with a short horizon only while motion is still active, so
+    /// cancellation costs at most that horizon rather than the original animation span.
+    pub fn note_input_animation(&mut self, now: f64, duration: f64) {
+        self.dirty = true;
+        self.input_animations_live_until = self
+            .input_animations_live_until
+            .max(now + duration.max(0.0));
     }
 
     /// Called when an effect is enqueued. `duration` is the effect's known length.
@@ -250,6 +265,7 @@ impl Pacer {
                 && now - self.last_background_frame >= BACKGROUND_FRAME_INTERVAL;
             return if self.owed
                 || now - self.input_last_activity < IDLE_AFTER
+                || now < self.input_animations_live_until
                 || background_frame_due
             {
                 Cadence::Active
@@ -663,11 +679,10 @@ mod tests {
     }
 
     /// The wake is bounded by the gesture, not extended by the frames it buys.
-    /// `prepare_frame_unpaced` runs `apply_scroll` on every frame it draws, and
-    /// `apply_scroll` ends in a plain `note_activity` — so a `!key` branch that
-    /// honoured `dirty` instead of `input_last_activity` would render forever after
-    /// one scroll, not for one `IDLE_AFTER` window. Reproduces that per-frame
-    /// `note_activity` call here to prove the bound holds against it.
+    /// `apply_scroll` once emitted generic activity on every prepared frame. Reproduce
+    /// that former caller behaviour here as the hostile case: the `!key` branch still
+    /// has to honour `input_last_activity`, or one scroll would render forever instead
+    /// of for one `IDLE_AFTER` window.
     #[test]
     fn one_scroll_on_an_unfocused_window_buys_a_bounded_number_of_frames() {
         let mut p = Pacer::new();
@@ -690,6 +705,29 @@ mod tests {
         );
         assert!(last - 1.0 <= IDLE_AFTER + 1.0 / 120.0);
         assert_eq!(p.cadence(now), Cadence::Suspended);
+    }
+
+    #[test]
+    fn a_bounded_pointer_animation_finishes_in_an_unfocused_window_then_sleeps() {
+        let mut p = Pacer::new();
+        p.should_render(0.0);
+        p.set_key(false);
+        p.should_render(0.0);
+        p.note_input_activity(1.0);
+
+        // Model a 600 ms boundary exit refreshed once per 60 Hz frame. Fifty
+        // milliseconds is longer than either a 60 Hz tick or the background frame cap,
+        // so the endpoint cannot fall through a cadence crack.
+        for frame in 0..=36 {
+            let now = 1.0 + f64::from(frame) / 60.0;
+            assert_eq!(p.cadence(now), Cadence::Active, "frame {frame} slept");
+            assert!(p.should_render(now));
+            if frame < 36 {
+                p.note_input_animation(now, 0.050);
+            }
+        }
+
+        assert_eq!(p.cadence(1.66), Cadence::Suspended);
     }
 
     /// A change made in another window reaches this one even while it is unfocused.

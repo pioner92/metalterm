@@ -19,3 +19,4 @@
 - Applied valid Unicode emoji variation selectors to grapheme width without losing styling, links, or neighboring text.
 - Kept family and other ZWJ emoji in one grapheme in optimized release builds.
 - Kept terminal history continuous during animated multi-line and repeated output instead of briefly opening a blank band at the top of the window.
+- Made trackpad and precise-mouse history scrolling update smoothly at the display refresh rate, settle consistently at the live bottom, stop promptly after momentum ends, and restore zero-frame idle.

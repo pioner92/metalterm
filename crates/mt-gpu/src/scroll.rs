@@ -12,6 +12,13 @@
 //!   offset follows it exactly — easing here would just be latency.
 //! * A **wheel notch** is a discrete event with no journey of its own, so the offset
 //!   eases toward it. Without that a notch is a jump.
+//!
+//! AppKit's precise-scroll events are not guaranteed to arrive at the display cadence.
+//! In particular, a 60 Hz event stream shown on a 120 Hz panel otherwise changes only
+//! every second frame. [`PreciseScrollResampler`] linearly fills those display samples
+//! without inventing distance or easing past the latest position reported by the device.
+
+use std::collections::VecDeque;
 
 /// How fast an eased scroll closes the distance to its target.
 ///
@@ -24,6 +31,209 @@ const TAU: f64 = 0.055;
 /// Below this the animation has arrived; carrying on would burn frames redrawing
 /// sub-pixel differences nobody can see.
 const EPSILON: f64 = 0.001;
+
+/// Initial duration represented by one AppKit precise-scroll sample.
+///
+/// A 60 Hz default makes the first sample of a gesture occupy two 120 Hz frames and one
+/// 60 Hz frame. As soon as a second sample arrives its timestamp replaces this estimate.
+const PRECISE_SAMPLE_SECONDS: f64 = 1.0 / 60.0;
+
+/// Treat a later sample as a new gesture even when AppKit supplied no phase markers.
+/// Magic Mouse events commonly have phase `None`; the gap is their only boundary.
+const PRECISE_RESET_GAP: f64 = 0.100;
+
+/// Plausible bounds for event coalescing. They prevent duplicate timestamps or a paused
+/// main thread from turning one sample into either an impulse or a many-frame crawl.
+const PRECISE_MIN_SAMPLE_SECONDS: f64 = 1.0 / 240.0;
+const PRECISE_MAX_SAMPLE_SECONDS: f64 = 1.0 / 30.0;
+const PRECISE_TIME_EPSILON: f64 = 1e-9;
+
+/// Most of a boundary-crossing precise step is still the finger's movement and must be
+/// shown in that frame. Retaining one final row gives the stop enough visible distance to
+/// decelerate; retaining the whole reachable distance made a fast crossing crawl through
+/// many rows after the fingers had already finished.
+const PRECISE_BOTTOM_SETTLE_MAX_LINES: f64 = 1.0;
+
+/// A tiny remainder should not occupy the full Motion duration while moving less than a
+/// pixel. Scale with the square root of distance, but retain a short quarter-duration
+/// floor so the last visible pixels do not become a cut.
+const PRECISE_BOTTOM_SETTLE_MIN_SPAN_FRACTION: f64 = 0.25;
+
+/// Converts irregular precise-scroll input samples into one bounded delta per display
+/// frame. It is deliberately not an animator: it never extrapolates beyond input already
+/// received, and draining it always sums to the exact reported distance.
+#[derive(Debug, Clone, Copy)]
+struct PreciseScrollSegment {
+    remaining_lines: f64,
+    remaining_seconds: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreciseScrollResampler {
+    segments: VecDeque<PreciseScrollSegment>,
+    last_event_at: Option<f64>,
+    urgent_lines: f64,
+}
+
+impl Default for PreciseScrollResampler {
+    fn default() -> Self {
+        Self {
+            // Normal operation keeps at most one input interval queued. Reserve a few
+            // slots up front so the event and frame paths never allocate in that case.
+            segments: VecDeque::with_capacity(8),
+            last_event_at: None,
+            urgent_lines: 0.0,
+        }
+    }
+}
+
+impl PreciseScrollResampler {
+    pub(crate) fn begin(&mut self) {
+        self.last_event_at = None;
+        self.finish_queued_on_next_frame();
+    }
+
+    pub(crate) fn push(&mut self, delta_lines: f64, event_at: f64) {
+        if !delta_lines.is_finite() || delta_lines.abs() <= f64::EPSILON {
+            return;
+        }
+
+        let elapsed = self.last_event_at.map(|previous| event_at - previous);
+        let continues_gesture = elapsed.is_some_and(|elapsed| {
+            elapsed.is_finite() && elapsed > 0.0 && elapsed <= PRECISE_RESET_GAP
+        });
+        if elapsed.is_some_and(|elapsed| elapsed.is_finite() && elapsed > PRECISE_RESET_GAP) {
+            self.finish_queued_on_next_frame();
+        }
+        let sample_seconds = elapsed
+            .filter(|_| continues_gesture)
+            .map_or(PRECISE_SAMPLE_SECONDS, |elapsed| {
+                elapsed.clamp(PRECISE_MIN_SAMPLE_SECONDS, PRECISE_MAX_SAMPLE_SECONDS)
+            });
+        // Keep each timestamp interval separate. In particular, never apply the newest
+        // (and during momentum, progressively slower) rate to distance left from an
+        // older sample: doing so turns one frame of interpolation latency into a visible
+        // one-to-two-second crawl after the fingers have stopped.
+        self.push_segment(delta_lines, sample_seconds);
+        self.last_event_at = Some(event_at);
+    }
+
+    fn push_segment(&mut self, mut lines: f64, mut seconds: f64) {
+        // Unshown movement in the old direction is not a position the display has to
+        // visit after the finger has already reversed. Net it against the newest sample,
+        // retaining each side's original rate for whatever distance survives.
+        if self.urgent_lines != 0.0 && self.urgent_lines.signum() != lines.signum() {
+            let urgent_abs = self.urgent_lines.abs();
+            let incoming_abs = lines.abs();
+            if urgent_abs <= incoming_abs {
+                let surviving_fraction = (incoming_abs - urgent_abs) / incoming_abs;
+                lines += self.urgent_lines;
+                seconds *= surviving_fraction;
+                self.urgent_lines = 0.0;
+            } else {
+                self.urgent_lines += lines;
+                return;
+            }
+            if lines.abs() <= f64::EPSILON {
+                return;
+            }
+        }
+
+        while let Some(previous) = self.segments.back_mut() {
+            if previous.remaining_lines.signum() == lines.signum() {
+                break;
+            }
+
+            let previous_abs = previous.remaining_lines.abs();
+            let incoming_abs = lines.abs();
+            if previous_abs <= incoming_abs {
+                let surviving_fraction = (incoming_abs - previous_abs) / incoming_abs;
+                lines += previous.remaining_lines;
+                seconds *= surviving_fraction;
+                self.segments.pop_back();
+            } else {
+                let surviving_fraction = (previous_abs - incoming_abs) / previous_abs;
+                previous.remaining_lines += lines;
+                previous.remaining_seconds *= surviving_fraction;
+                return;
+            }
+
+            if lines.abs() <= f64::EPSILON {
+                return;
+            }
+        }
+
+        self.segments.push_back(PreciseScrollSegment {
+            remaining_lines: lines,
+            remaining_seconds: seconds,
+        });
+    }
+
+    pub(crate) fn end(&mut self) {
+        // Keep the exact final distance, but finish it on the next display frame. With
+        // normal delivery this is at most one input interval; the explicit flush also
+        // prevents a stalled main thread from replaying old momentum after the gesture.
+        self.last_event_at = None;
+        self.finish_queued_on_next_frame();
+    }
+
+    fn finish_queued_on_next_frame(&mut self) {
+        self.urgent_lines += self
+            .segments
+            .drain(..)
+            .map(|segment| segment.remaining_lines)
+            .sum::<f64>();
+        if self.urgent_lines.abs() <= f64::EPSILON {
+            self.urgent_lines = 0.0;
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        // Retain the small startup allocation: ordinary wheel input and boundary hits
+        // cancel this path, and neither should allocate on the next trackpad gesture.
+        self.segments.clear();
+        self.last_event_at = None;
+        self.urgent_lines = 0.0;
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.urgent_lines != 0.0 || !self.segments.is_empty()
+    }
+
+    /// Returns this display frame's part of the latest received input position.
+    pub(crate) fn advance(&mut self, frame_dt: f64) -> f64 {
+        if !self.is_pending() || !frame_dt.is_finite() || frame_dt <= 0.0 {
+            return 0.0;
+        }
+
+        if self.urgent_lines != 0.0 {
+            let displayed = self.urgent_lines;
+            self.urgent_lines = 0.0;
+            return displayed;
+        }
+
+        let mut frame_left = frame_dt;
+        let mut displayed = 0.0;
+        while frame_left > PRECISE_TIME_EPSILON {
+            let Some(segment) = self.segments.front_mut() else {
+                break;
+            };
+            if segment.remaining_seconds <= frame_left + PRECISE_TIME_EPSILON {
+                displayed += segment.remaining_lines;
+                frame_left = (frame_left - segment.remaining_seconds).max(0.0);
+                self.segments.pop_front();
+            } else {
+                let fraction = frame_left / segment.remaining_seconds;
+                let step = segment.remaining_lines * fraction;
+                displayed += step;
+                segment.remaining_lines -= step;
+                segment.remaining_seconds -= frame_left;
+                frame_left = 0.0;
+            }
+        }
+        displayed
+    }
+}
 
 /// The New line variant: a line is appended and the feed translates up by the new
 /// line's height, `translateY(h) → 0` over 250 ms, in **every** variant including `Off` —
@@ -61,6 +271,12 @@ pub(crate) const FEED_SMOOTH_LINES: f64 = 30.0;
 pub struct ScrollAnimator {
     current: f64,
     target: f64,
+    /// A trackpad crossing the live-bottom edge gets one explicit, bounded exit. Unlike
+    /// the ordinary wheel's exponential approach, this has a fixed deadline: the Motion
+    /// duration can make the stop easy to inspect without recreating an invisible tail.
+    bottom_settle_from: f64,
+    bottom_settle_elapsed: f64,
+    bottom_settle_span: f64,
     /// How far the feed still has to travel, in lines. Positive means the grid is pushed
     /// down and is sliding back up to zero.
     feed_from: f64,
@@ -113,7 +329,7 @@ impl ScrollAnimator {
     }
 
     fn decode_visible(encoded: f64, dead_zone: f64) -> f64 {
-        if encoded <= dead_zone + EPSILON {
+        if encoded <= dead_zone {
             0.0
         } else {
             encoded - dead_zone
@@ -121,7 +337,7 @@ impl ScrollAnimator {
     }
 
     fn encode_visible(visible: f64, dead_zone: f64) -> f64 {
-        if visible <= EPSILON {
+        if visible <= 0.0 {
             0.0
         } else {
             dead_zone + visible
@@ -152,15 +368,27 @@ impl ScrollAnimator {
     }
 
     pub fn is_at_bottom(&self) -> bool {
-        self.current <= EPSILON && self.target <= EPSILON
+        !self.bottom_settle_is_active() && self.current <= EPSILON && self.target <= EPSILON
     }
 
     pub fn is_animating(&self) -> bool {
-        (self.target - self.current).abs() > EPSILON
+        self.bottom_settle_is_active() || (self.target - self.current).abs() > EPSILON
+    }
+
+    fn bottom_settle_is_active(&self) -> bool {
+        self.bottom_settle_span > 0.0
+            && self.bottom_settle_elapsed + PRECISE_TIME_EPSILON < self.bottom_settle_span
+    }
+
+    fn cancel_bottom_settle(&mut self) {
+        self.bottom_settle_from = 0.0;
+        self.bottom_settle_elapsed = 0.0;
+        self.bottom_settle_span = 0.0;
     }
 
     /// A trackpad gesture: the finger has already done the animating.
     pub fn drag(&mut self, delta_lines: f64, max: f64) {
+        self.cancel_bottom_settle();
         self.current = (self.current + delta_lines).clamp(0.0, max);
         self.target = self.current;
     }
@@ -178,16 +406,60 @@ impl ScrollAnimator {
         let visible_max = (encoded_max - dead_zone).max(0.0);
         let before = Self::decode_visible(self.current, dead_zone);
         let after = (before + delta_lines).clamp(0.0, visible_max);
-        if (after - before).abs() <= EPSILON {
+        // Physical input can legitimately be smaller than the animator's visual
+        // completion epsilon, especially after a 120 Hz frame splits a slow sample.
+        // Keep it in the fractional position so repeated micro-deltas accumulate.
+        if after == before {
             return false;
         }
+        self.cancel_bottom_settle();
         self.current = Self::encode_visible(after, dead_zone);
         self.target = self.current;
         true
     }
 
+    /// Converts a precise-scroll step that would cross the live bottom into a short
+    /// monotonic settle. The finger path remains exact everywhere else; only the
+    /// unreachable part beyond zero is replaced by the same frame-clocked decay an
+    /// ordinary wheel uses.
+    pub(crate) fn settle_precise_bottom_crossing(
+        &mut self,
+        delta_lines: f64,
+        dead_zone: f64,
+        duration: f64,
+    ) -> bool {
+        if delta_lines >= 0.0 || !duration.is_finite() || duration <= 0.0 {
+            return false;
+        }
+        let dead_zone = dead_zone.max(0.0);
+        let visible = Self::decode_visible(self.current, dead_zone);
+        if visible <= EPSILON || visible + delta_lines > 0.0 {
+            return false;
+        }
+
+        // Apply the reachable part of a large physical step immediately and retain only
+        // the final row for the settle. Keeping all of `visible` here made a fast crossing
+        // from many rows away crawl to the edge long after the input had ended.
+        let settle_visible = visible.min(PRECISE_BOTTOM_SETTLE_MAX_LINES);
+        self.current = Self::encode_visible(settle_visible, dead_zone);
+        self.target = dead_zone;
+        self.bottom_settle_from = self.current;
+        self.bottom_settle_elapsed = 0.0;
+        let distance_fraction = (settle_visible / PRECISE_BOTTOM_SETTLE_MAX_LINES)
+            .sqrt()
+            .clamp(PRECISE_BOTTOM_SETTLE_MIN_SPAN_FRACTION, 1.0);
+        self.bottom_settle_span = duration * distance_fraction;
+        true
+    }
+
+    pub(crate) fn is_settling_to_visible_bottom(&self, dead_zone: f64) -> bool {
+        let dead_zone = dead_zone.max(0.0);
+        self.bottom_settle_is_active() && Self::decode_visible(self.target, dead_zone) <= EPSILON
+    }
+
     /// A wheel notch, or anything else with no motion of its own to follow.
     pub fn glide(&mut self, delta_lines: f64, max: f64) {
+        self.cancel_bottom_settle();
         self.target = (self.target + delta_lines).clamp(0.0, max);
     }
 
@@ -204,6 +476,7 @@ impl ScrollAnimator {
         if (after - before).abs() <= EPSILON {
             return false;
         }
+        self.cancel_bottom_settle();
 
         if after <= EPSILON {
             // Animate the visible part to zero. The dead zone itself is not a journey.
@@ -229,8 +502,8 @@ impl ScrollAnimator {
     pub fn normalize_dead_zone(&mut self, dead_zone: f64) -> bool {
         if dead_zone <= EPSILON
             || self.is_animating()
-            || self.current > dead_zone + EPSILON
-            || self.target > dead_zone + EPSILON
+            || self.current > dead_zone
+            || self.target > dead_zone
         {
             return false;
         }
@@ -241,10 +514,27 @@ impl ScrollAnimator {
     /// Glides to an absolute position — `⌘⇧P`'s "jump to the top", which is a
     /// destination rather than a delta.
     pub fn glide_to(&mut self, lines: f64, max: f64) {
+        // An absolute destination supersedes the boundary exit that was running before
+        // it. Retaining that exit would combine its old origin and elapsed time with the
+        // new target on the next frame, which can turn a Find/Scroll-to-top command into
+        // a discontinuous jump through history.
+        self.cancel_bottom_settle();
         self.target = lines.clamp(0.0, max);
     }
 
+    /// Lands an active precise-scroll boundary exit at its already chosen destination.
+    /// Used when motion is disabled while the exit is in flight.
+    pub(crate) fn finish_bottom_settle(&mut self) -> bool {
+        if !self.bottom_settle_is_active() {
+            return false;
+        }
+        self.current = self.target;
+        self.cancel_bottom_settle();
+        true
+    }
+
     pub fn jump_to_bottom(&mut self) {
+        self.cancel_bottom_settle();
         self.current = 0.0;
         self.target = 0.0;
     }
@@ -267,12 +557,14 @@ impl ScrollAnimator {
     /// rather than moving it. It lands on a whole line, which `placement` then hands to
     /// the model unchanged.
     pub fn snap_to(&mut self, lines: f64, max: f64) {
+        self.cancel_bottom_settle();
         self.current = lines.clamp(0.0, max);
         self.target = self.current;
     }
 
     /// Clamps to a history that has shrunk, or grown shorter than where we are.
     pub fn clamp(&mut self, max: f64) {
+        self.cancel_bottom_settle();
         self.current = self.current.clamp(0.0, max);
         self.target = self.target.clamp(0.0, max);
     }
@@ -282,6 +574,7 @@ impl ScrollAnimator {
         if self.current <= 0.0 && self.target <= 0.0 {
             return;
         }
+        self.cancel_bottom_settle();
         self.current = (self.current + lines).min(max);
         self.target = (self.target + lines).min(max);
     }
@@ -393,6 +686,24 @@ impl ScrollAnimator {
             moved = true;
         }
 
+        if self.bottom_settle_is_active() {
+            self.bottom_settle_elapsed =
+                (self.bottom_settle_elapsed + dt).min(self.bottom_settle_span);
+            let t = self.bottom_settle_elapsed / self.bottom_settle_span;
+            // Constant deceleration: velocity falls linearly to zero, so half the time
+            // still leaves a quarter of the row visible. The shared UI ease is much more
+            // front-loaded (only ~4% remains halfway through) and made a nominal 600 ms
+            // stop look finished after its first few frames.
+            let remaining = 1.0 - t;
+            self.current =
+                self.target + (self.bottom_settle_from - self.target) * remaining * remaining;
+            if self.bottom_settle_elapsed + PRECISE_TIME_EPSILON >= self.bottom_settle_span {
+                self.current = self.target;
+                self.cancel_bottom_settle();
+            }
+            return true;
+        }
+
         let distance = self.target - self.current;
         if distance.abs() <= EPSILON {
             if self.current != self.target {
@@ -441,6 +752,324 @@ impl ScrollAnimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drain(resampler: &mut PreciseScrollResampler, hz: f64) -> Vec<f64> {
+        let mut frames = Vec::new();
+        while resampler.is_pending() {
+            frames.push(resampler.advance(1.0 / hz));
+            assert!(frames.len() < 1_000, "precise-scroll queue never drained");
+        }
+        frames
+    }
+
+    #[test]
+    fn sixty_hz_input_fills_both_frames_of_a_120_hz_display() {
+        let mut resampler = PreciseScrollResampler::default();
+        resampler.begin();
+        resampler.push(2.0, 10.0);
+
+        let first = resampler.advance(1.0 / 120.0);
+        let second = resampler.advance(1.0 / 120.0);
+        assert!((first - 1.0).abs() < 1e-9, "first frame moved {first}");
+        assert!((second - 1.0).abs() < 1e-9, "second frame moved {second}");
+        assert!(!resampler.is_pending());
+    }
+
+    #[test]
+    fn native_120_hz_input_converges_to_one_input_step_per_frame() {
+        let mut resampler = PreciseScrollResampler::default();
+        let mut displayed = Vec::new();
+        for sample in 0..24 {
+            resampler.push(1.0, 15.0 + f64::from(sample) / 120.0);
+            displayed.push(resampler.advance(1.0 / 120.0));
+        }
+        let total =
+            displayed.iter().sum::<f64>() + drain(&mut resampler, 120.0).iter().sum::<f64>();
+
+        assert!((total - 24.0).abs() < 1e-9);
+        assert!(
+            displayed[5..].iter().all(|step| (step - 1.0).abs() < 0.01),
+            "steady 120 Hz steps were {displayed:?}"
+        );
+    }
+
+    #[test]
+    fn decaying_120_hz_momentum_leaves_at_most_one_display_frame() {
+        let mut resampler = PreciseScrollResampler::default();
+        let mut delta = 0.8;
+        let mut expected = 0.0;
+        let mut displayed = 0.0;
+        for sample in 0..170 {
+            expected += delta;
+            resampler.push(delta, 18.0 + f64::from(sample) / 120.0);
+            displayed += resampler.advance(1.0 / 120.0);
+            delta *= 0.965;
+        }
+
+        let tail = drain(&mut resampler, 120.0);
+        assert!(
+            tail.len() <= 1,
+            "momentum left {} display frames after its last sample: {tail:?}",
+            tail.len()
+        );
+        displayed += tail.iter().sum::<f64>();
+        assert!((displayed - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn momentum_end_flushes_a_stalled_queue_in_one_frame() {
+        let mut resampler = PreciseScrollResampler::default();
+        for sample in 0..6 {
+            resampler.push(0.5, 19.0 + f64::from(sample) / 120.0);
+        }
+        resampler.end();
+
+        assert!((resampler.advance(1.0 / 120.0) - 3.0).abs() < 1e-9);
+        assert!(!resampler.is_pending());
+    }
+
+    #[test]
+    fn momentum_start_does_not_merge_with_the_fingers_final_frame() {
+        let mut resampler = PreciseScrollResampler::default();
+        resampler.push(4.0, 19.0);
+        assert!((resampler.advance(1.0 / 120.0) - 2.0).abs() < 1e-9);
+        resampler.end();
+
+        // AppKit may deliver momentum Began before the display link gets a turn. The
+        // finger's remaining frame stays first rather than becoming a double-size step.
+        resampler.push(1.0, 19.0 + 1.0 / 60.0);
+        assert!((resampler.advance(1.0 / 120.0) - 2.0).abs() < 1e-9);
+        assert!((resampler.advance(1.0 / 120.0) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn precise_scroll_preserves_slow_and_fast_distances_exactly() {
+        for distance in [0.03, 0.4, 3.0, 18.0] {
+            let mut resampler = PreciseScrollResampler::default();
+            let mut expected = 0.0;
+            let mut displayed = 0.0;
+            for sample in 0..12 {
+                let delta = distance * (1.0 + f64::from(sample % 3) * 0.15);
+                expected += delta;
+                resampler.push(delta, 20.0 + f64::from(sample) / 60.0);
+                // A 120 Hz display has two opportunities between 60 Hz input samples.
+                displayed += resampler.advance(1.0 / 120.0);
+                displayed += resampler.advance(1.0 / 120.0);
+            }
+            displayed += drain(&mut resampler, 120.0).iter().sum::<f64>();
+            assert!(
+                (displayed - expected).abs() < 1e-9,
+                "distance {distance}: received {expected}, displayed {displayed}"
+            );
+        }
+    }
+
+    #[test]
+    fn resampling_never_overshoots_the_latest_reported_position() {
+        let mut resampler = PreciseScrollResampler::default();
+        resampler.push(7.25, 30.0);
+        resampler.end();
+
+        let frames = drain(&mut resampler, 120.0);
+        assert!(frames.iter().all(|step| *step >= 0.0));
+        assert!((frames.iter().sum::<f64>() - 7.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_direction_reversal_cancels_unshown_distance_without_a_snap_back() {
+        let mut resampler = PreciseScrollResampler::default();
+        resampler.push(4.0, 40.0);
+        let shown_before_turn = resampler.advance(1.0 / 120.0);
+        resampler.push(-3.0, 40.0 + 1.0 / 60.0);
+
+        let after_turn = drain(&mut resampler, 120.0);
+        let total = shown_before_turn + after_turn.iter().sum::<f64>();
+        assert!((total - 1.0).abs() < 1e-9, "net distance was {total}");
+        assert!(
+            after_turn
+                .windows(2)
+                .all(|pair| pair[0].signum() == pair[1].signum()),
+            "the drained tail reversed twice: {after_turn:?}"
+        );
+    }
+
+    #[test]
+    fn ending_a_gesture_keeps_its_tail_but_resets_the_next_sample_rate() {
+        let mut resampler = PreciseScrollResampler::default();
+        resampler.push(4.0, 50.0);
+        let first = resampler.advance(1.0 / 120.0);
+        resampler.end();
+        let tail = drain(&mut resampler, 120.0).iter().sum::<f64>();
+        assert!((first + tail - 4.0).abs() < 1e-9);
+
+        resampler.push(2.0, 60.0);
+        assert!((resampler.advance(1.0 / 120.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_phase_only_begin_does_not_strand_the_previous_tail() {
+        let mut resampler = PreciseScrollResampler::default();
+        resampler.push(4.0, 70.0);
+        let first = resampler.advance(1.0 / 120.0);
+        resampler.begin();
+        let tail = drain(&mut resampler, 120.0).iter().sum::<f64>();
+        assert!((first + tail - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sub_epsilon_visible_drags_accumulate_instead_of_being_dropped() {
+        let mut scroll = ScrollAnimator::new();
+        for _ in 0..10 {
+            assert!(scroll.drag_visible(0.000_2, 12.0, 100.0));
+            assert!(
+                !scroll.normalize_dead_zone(12.0),
+                "a real micro-delta was mistaken for the invisible anchor interval"
+            );
+        }
+        assert!((scroll.visible_position(12.0) - 0.002).abs() < 1e-12);
+    }
+
+    #[test]
+    fn every_visible_precise_bottom_crossing_has_a_short_monotonic_settle() {
+        // Sweep phase alignments, speeds and common display rates. Values just above the
+        // completion epsilon establish the sub-pixel edge; 18 rows covers a coalesced
+        // fast flick that reaches the boundary in one sample.
+        for hz in [60.0, 90.0, 120.0, 144.0, 240.0] {
+            for remaining in [0.001_1, 0.002, 0.01, 0.09, 0.10, 0.11, 0.5, 3.0, 18.0] {
+                let mut scroll = ScrollAnimator::new();
+                assert!(scroll.drag_visible(remaining, 0.0, 100.0));
+                assert!(scroll.settle_precise_bottom_crossing(-(remaining + 0.01), 0.0, 0.6));
+
+                let retained = remaining.min(PRECISE_BOTTOM_SETTLE_MAX_LINES);
+                let expected_span = 0.6
+                    * (retained / PRECISE_BOTTOM_SETTLE_MAX_LINES)
+                        .sqrt()
+                        .clamp(PRECISE_BOTTOM_SETTLE_MIN_SPAN_FRACTION, 1.0);
+                assert!(
+                    (scroll.position() - retained).abs() < 1e-12,
+                    "{hz} Hz crossing retained {} lines from {remaining}",
+                    scroll.position()
+                );
+                assert!(scroll.is_settling_to_visible_bottom(0.0));
+
+                let mut positions = vec![scroll.position()];
+                while scroll.is_animating() {
+                    scroll.advance(1.0 / hz);
+                    positions.push(scroll.position());
+                    assert!(
+                        (positions.len() - 1) as f64 / hz <= expected_span + 1.0 / hz,
+                        "{hz} Hz bottom settle lasted too long from {remaining}: {positions:?}"
+                    );
+                }
+
+                if retained >= 0.01 {
+                    assert!(positions.len() > 2, "visible settle completed in one frame");
+                }
+                assert!(
+                    positions.windows(2).all(|pair| pair[1] < pair[0]),
+                    "{hz} Hz bottom settle paused or reversed from {remaining}: {positions:?}"
+                );
+                assert_eq!(scroll.position(), 0.0);
+                assert!(!scroll.is_settling_to_visible_bottom(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn reversing_away_from_bottom_cancels_the_edge_settle_immediately() {
+        let mut scroll = ScrollAnimator::new();
+        assert!(scroll.drag_visible(0.09, 0.0, 100.0));
+        assert!(scroll.settle_precise_bottom_crossing(-0.10, 0.0, 0.6));
+        scroll.advance(1.0 / 120.0);
+        let before_reverse = scroll.position();
+
+        assert!(scroll.drag_visible(0.02, 0.0, 100.0));
+        assert!(!scroll.is_animating());
+        assert!(!scroll.is_settling_to_visible_bottom(0.0));
+        assert!((scroll.position() - (before_reverse + 0.02)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_absolute_destination_cancels_the_old_bottom_settle_before_retargeting() {
+        let mut scroll = ScrollAnimator::new();
+        assert!(scroll.drag_visible(18.0, 0.0, 100.0));
+        assert!(scroll.settle_precise_bottom_crossing(-20.0, 0.0, 0.6));
+        scroll.advance(0.1);
+        let before = scroll.position();
+
+        scroll.glide_to(80.0, 100.0);
+        assert!(!scroll.is_settling_to_visible_bottom(0.0));
+        assert_eq!(scroll.position(), before);
+        assert_eq!(scroll.target(), 80.0);
+
+        scroll.advance(1.0 / 120.0);
+        assert!(scroll.position() > before);
+        assert!(
+            scroll.position() < before + 20.0,
+            "retarget jumped to {} from {before}",
+            scroll.position()
+        );
+    }
+
+    #[test]
+    fn disabling_motion_lands_an_active_bottom_settle_immediately() {
+        let mut scroll = ScrollAnimator::new();
+        assert!(scroll.drag_visible(18.0, 0.0, 100.0));
+        assert!(scroll.settle_precise_bottom_crossing(-20.0, 0.0, 0.6));
+        scroll.advance(0.1);
+        assert!(scroll.position() > 0.0);
+
+        assert!(scroll.finish_bottom_settle());
+        assert_eq!(scroll.position(), 0.0);
+        assert!(!scroll.is_animating());
+        assert!(scroll.is_at_bottom());
+        assert!(!scroll.finish_bottom_settle());
+    }
+
+    #[test]
+    fn a_fast_bottom_crossing_applies_the_distance_and_settles_only_the_last_row() {
+        for hz in [60.0, 120.0] {
+            let mut scroll = ScrollAnimator::new();
+            assert!(scroll.drag_visible(18.0, 0.0, 100.0));
+            assert!(scroll.settle_precise_bottom_crossing(-20.0, 0.0, 0.6));
+            assert_eq!(scroll.position(), PRECISE_BOTTOM_SETTLE_MAX_LINES);
+
+            let mut frames = 0;
+            while scroll.is_animating() {
+                scroll.advance(1.0 / hz);
+                frames += 1;
+                assert!(
+                    f64::from(frames) / hz <= 0.6 + 1.0 / hz,
+                    "{hz} Hz bottom settle recreated a long momentum tail"
+                );
+            }
+            assert_eq!(scroll.position(), 0.0);
+        }
+    }
+
+    #[test]
+    fn six_hundred_ms_bottom_settle_has_visible_motion_at_half_time() {
+        let mut scroll = ScrollAnimator::new();
+        assert!(scroll.drag_visible(18.0, 0.0, 100.0));
+        assert!(scroll.settle_precise_bottom_crossing(-20.0, 0.0, 0.6));
+
+        for _ in 0..36 {
+            assert!(scroll.advance(1.0 / 120.0));
+        }
+        assert!(
+            (scroll.position() - 0.25).abs() < 1e-9,
+            "half-time position was {} instead of one quarter-row",
+            scroll.position()
+        );
+        assert!(scroll.is_settling_to_visible_bottom(0.0));
+
+        for _ in 0..36 {
+            assert!(scroll.advance(1.0 / 120.0));
+        }
+        assert_eq!(scroll.position(), 0.0);
+        assert!(!scroll.is_animating());
+        assert!(scroll.is_at_bottom());
+    }
 
     const CELL_H: f64 = 24.0;
 

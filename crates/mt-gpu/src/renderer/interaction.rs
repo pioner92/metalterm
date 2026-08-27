@@ -3,24 +3,93 @@ use super::*;
 type PathContext<'a> = ((u16, u16, u16), Option<&'a str>);
 
 impl Renderer {
+    /// Queues a physical AppKit precise-scroll sample for display-cadence resampling.
+    /// The frame loop applies it with the same exact-distance drag path used by tests and
+    /// selection autoscroll; only the timing is regularised.
+    pub fn scroll_precise(
+        &mut self,
+        delta_lines: f64,
+        event_at: f64,
+        began: bool,
+        ended: bool,
+        now: f64,
+    ) -> bool {
+        let settling_at_bottom = delta_lines < 0.0
+            && self
+                .scroll
+                .is_settling_to_visible_bottom(self.anchor_gap().0);
+        let can_move = if delta_lines > 0.0 {
+            self.scroll.position() < self.max_scroll()
+        } else if delta_lines < 0.0 {
+            self.scroll.position() > 0.0
+        } else {
+            true
+        };
+        if began {
+            self.precise_scroll.begin();
+        }
+        if delta_lines.is_finite() && delta_lines != 0.0 {
+            self.pacer.note_input_activity(now);
+            if !settling_at_bottom {
+                self.precise_scroll.push(delta_lines, event_at);
+                self.pacer.note_animation(now, 0.016);
+            }
+        }
+        if ended {
+            self.precise_scroll.end();
+        }
+        can_move
+    }
+
     /// Scrolls the way a finger does: the gesture has already done the animating, so
     /// the viewport lands exactly where the delta says, fractional lines and all.
     pub fn scroll_drag(&mut self, delta_lines: f64, now: f64) -> bool {
+        self.precise_scroll.cancel();
+        self.scroll_drag_step(delta_lines, now)
+    }
+
+    pub(super) fn scroll_drag_step(&mut self, delta_lines: f64, now: f64) -> bool {
         let max = self.max_scroll();
         let dead_zone = self.anchor_gap().0;
         if !self.scroll.drag_visible(delta_lines, dead_zone, max) {
             return false;
         }
         self.apply_scroll(now);
+        self.pacer.note_activity(now);
         if self.rail_enabled {
             self.rail.note_scroll(now);
         }
         true
     }
 
+    /// Applies one display-cadence precise-scroll step. Crossing the live bottom is the
+    /// one place a direct finger path needs a renderer-owned ending: the unreachable
+    /// overshoot is discarded, while the visible remainder decays to zero instead of
+    /// losing all velocity in one frame.
+    pub(super) fn scroll_precise_step(&mut self, delta_lines: f64, now: f64) -> bool {
+        let dead_zone = self.anchor_gap().0;
+        let settle_seconds = if self.motion_enabled {
+            f64::from(self.motion.scale) * f64::from(variants::BASE_DURATION_MS) * 0.001
+        } else {
+            0.0
+        };
+        if self
+            .scroll
+            .settle_precise_bottom_crossing(delta_lines, dead_zone, settle_seconds)
+        {
+            self.pacer.note_activity(now);
+            if self.rail_enabled {
+                self.rail.note_scroll(now);
+            }
+            return false;
+        }
+        self.scroll_drag_step(delta_lines, now)
+    }
+
     /// Scrolls the way a wheel notch does: a discrete step with no motion of its own,
     /// so the viewport eases toward it over the next few frames.
     pub fn scroll_glide(&mut self, delta_lines: f64, now: f64) -> bool {
+        self.precise_scroll.cancel();
         let max = self.max_scroll();
         let dead_zone = self.anchor_gap().0;
         if !self.scroll.glide_visible(delta_lines, dead_zone, max) {
@@ -93,7 +162,7 @@ impl Renderer {
     /// absolute lines, so the text they name is the text they named before the scroll,
     /// and `rebuild_overlays` — reached below through `grid_dirty`, or by the shift on the
     /// cheap path — puts the band back over it wherever it now sits.
-    pub(super) fn apply_scroll(&mut self, now: f64) {
+    pub(super) fn apply_scroll(&mut self, _now: f64) {
         // Encoded zero and the far edge of the anchor's dead zone draw the same picture.
         // A returning wheel glide stops at that far edge so it never animates through an
         // interval where only the clip changes; fold it back before deriving model rows.
@@ -206,7 +275,6 @@ impl Renderer {
                 self.slot_dirty.mark_row_info();
             }
         }
-        self.pacer.note_activity(now);
     }
 
     /// Adopts an offset the model moved on its own.
@@ -564,11 +632,13 @@ impl Renderer {
     }
 
     pub fn scroll_to_bottom(&mut self, now: f64) {
+        self.precise_scroll.cancel();
         if self.scroll.is_at_bottom() {
             return;
         }
         self.scroll.jump_to_bottom();
         self.apply_scroll(now);
+        self.pacer.note_activity(now);
     }
 
     /// How many whole lines of history the viewport is showing above the live screen.

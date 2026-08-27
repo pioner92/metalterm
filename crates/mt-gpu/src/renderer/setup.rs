@@ -161,6 +161,7 @@ impl Renderer {
             input_decay: InputDecayGate::default(),
             last_atlas_reset: f64::NEG_INFINITY,
             scroll: ScrollAnimator::new(),
+            precise_scroll: PreciseScrollResampler::default(),
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
             applied_feed_lines: 0,
@@ -376,8 +377,10 @@ impl Renderer {
                 // The anchor's fill, not history, is the top: parking on `scrollback_lines`
                 // would land the viewport inside ground the fill already covers.
                 let lines = self.max_scroll();
+                self.precise_scroll.cancel();
                 self.scroll.glide_to(lines, lines);
                 self.apply_scroll(now);
+                self.pacer.note_activity(now);
             }
             Action::ScrollToBottom => {
                 self.scroll_to_bottom(now);
@@ -648,6 +651,7 @@ impl Renderer {
                 if self.motion.scale <= 0.0 {
                     self.commit_active = false;
                     self.new_rows = (u32::MAX, 0);
+                    self.scroll.finish_bottom_settle();
                     self.scroll.cancel_feed();
                     // A live lift may have selected transient history rows. Land the
                     // model offset in the same settings transaction; otherwise the next
@@ -672,6 +676,7 @@ impl Renderer {
                     self.typed_run = None;
                     self.commit_active = false;
                     self.new_rows = (u32::MAX, 0);
+                    self.scroll.finish_bottom_settle();
                     self.scroll.cancel_feed();
                     self.apply_scroll(self.clock.now());
                     self.refresh_row_infos();

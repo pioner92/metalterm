@@ -1401,9 +1401,11 @@ impl Renderer {
         // A match inside the fill is therefore unreachable by scrolling — the ceiling is
         // below it — and is left where it is rather than glided at.
         let fill = self.anchor_gap().1 as f64;
+        self.precise_scroll.cancel();
         self.scroll
             .glide_to(offset as f64 - fill, self.max_scroll());
         self.apply_scroll(now);
+        self.pacer.note_activity(now);
     }
 
     /// Sweeps the next slice of history, once per pump.
