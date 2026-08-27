@@ -94,6 +94,7 @@ pub enum Field {
     Theme,
     Grain,
     Sheen,
+    CommandDuration,
     CommandGutter,
     BlockDepth,
     BlockFold,
@@ -194,12 +195,13 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
         Self::UiZoom,
         Self::WindowOpacity,
+        Self::CommandDuration,
         Self::CommandGutter,
         Self::BlockDepth,
         // §3.1: within a section, most likely to be changed first. The six variant rows
@@ -251,6 +253,7 @@ impl Field {
             // `reacts` to govern. These two are the knobs the design defines.
             Self::Grain => ("appearance.material", "grain"),
             Self::Sheen => ("appearance.material", "sheen"),
+            Self::CommandDuration => ("appearance", "command_duration_threshold"),
             Self::CommandGutter => ("appearance", "command_gutter"),
             Self::BlockDepth => ("appearance", "block_depth"),
             Self::BlockFold => ("motion", "block_fold"),
@@ -311,6 +314,7 @@ impl Field {
             | Self::Sheen
             | Self::UiZoom
             | Self::WindowOpacity
+            | Self::CommandDuration
             | Self::CommandGutter
             | Self::BlockDepth => Section::Appearance,
             Self::BlockFold
@@ -405,6 +409,9 @@ impl Field {
             // screen cannot silently retheme a terminal the first time it is opened —
             // which a hardcoded "graphite" here did.
             Self::Theme => Value::Text(String::from(crate::theme::DEFAULT_THEME_KEY)),
+            // A fresh install annotates commands that took at least one second without
+            // turning every quick shell builtin into visual noise.
+            Self::CommandDuration => Value::Float(COMMAND_DURATION_DEFAULT_SECONDS),
             // Ship off; the design's shipped default is on.
             Self::CommandGutter | Self::BlockDepth => Value::Bool(false),
             // By design both default to 1.0, and `sh = 0` must stay a legal window.
@@ -525,6 +532,7 @@ impl Field {
             Self::Theme => "Theme",
             Self::Grain => "Grain",
             Self::Sheen => "Sheen",
+            Self::CommandDuration => "Command duration",
             Self::CommandGutter => "Command gutter",
             Self::BlockDepth => "Block depth",
             Self::BlockFold => "Block fold",
@@ -574,6 +582,7 @@ impl Field {
             // palettes they reach, because on the other fourteen they do nothing at all.
             Self::Grain => "texture on the four surfaces",
             Self::Sheen => "their lighting \u{b7} 0 is matte",
+            Self::CommandDuration => "threshold \u{b7} 0\u{2013}10 s, then off",
             Self::CommandGutter => "left marks per command",
             Self::BlockDepth => "separation between command blocks",
             Self::BlockFold => "collapsing a command's output",
@@ -863,6 +872,11 @@ impl Settings {
         {
             value = Value::Float(normalize_line_height(n));
         }
+        if field == Field::CommandDuration
+            && let Value::Float(n) = value
+        {
+            value = Value::Float(normalize_command_duration_setting(n));
+        }
         value
     }
 
@@ -1057,9 +1071,11 @@ pub fn control_of(field: Field) -> Control {
         // settings screen draws the row moves.
         Field::FontFamily => Control::Picker,
         Field::ClipboardOsc52 | Field::ShellWorkingDirectory | Field::Bell => Control::Chips,
-        // The three size controls are steppers. `UiZoom` was four chips, which is a
-        // different control for the same kind of quantity sitting directly under them.
-        Field::FontSize | Field::LineHeight | Field::UiZoom => Control::Stepper,
+        // Discrete numeric controls use steppers. `UiZoom` was four chips, which is a
+        // different control for the same kind of quantity sitting directly under it.
+        Field::FontSize | Field::LineHeight | Field::UiZoom | Field::CommandDuration => {
+            Control::Stepper
+        }
     }
 }
 
@@ -1185,6 +1201,26 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
     }
 }
 
+/// Shipped command-duration threshold.
+pub const COMMAND_DURATION_DEFAULT_SECONDS: f64 = 1.0;
+/// Last real duration threshold offered by the command-duration stepper.
+pub const COMMAND_DURATION_MAX_SECONDS: f64 = 10.0;
+/// Numeric sentinel backing the final, user-facing Off stop.
+pub const COMMAND_DURATION_OFF_VALUE: f64 = 10.5;
+/// Deliberately sparse command-duration choices: precision for short commands, fewer
+/// clicks for long thresholds, and Off as the final stop.
+pub const COMMAND_DURATION_STOPS: [f64; 9] = [
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    5.0,
+    10.0,
+    COMMAND_DURATION_OFF_VALUE,
+];
+
 /// `(min, max, step)` for the numeric controls.
 #[must_use]
 pub fn range(field: Field) -> (f64, f64, f64) {
@@ -1196,6 +1232,9 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         // design makes that the accessibility escape hatch and the projector setting.
         Field::Grain => (0.3, 1.8, 0.05),
         Field::Sheen => (0.0, 1.6, 0.05),
+        // The bounds cover the duration stepper's sparse stops. Its nominal step remains
+        // 0.5 for generic range consumers; `stepper_stops` owns the actual sequence.
+        Field::CommandDuration => (0.0, COMMAND_DURATION_OFF_VALUE, 0.5),
         // The design's duration row: 0–600 ms, and 0 is exactly every row set to `off`.
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
@@ -1232,6 +1271,79 @@ pub fn normalize_line_height(value: f64) -> f64 {
     (snapped.clamp(min, max) * 100.0).round() / 100.0
 }
 
+/// The non-uniform stops of a discrete stepper, when it has a curated sequence.
+#[must_use]
+pub fn stepper_stops(field: Field) -> Option<&'static [f64]> {
+    match field {
+        Field::CommandDuration => Some(&COMMAND_DURATION_STOPS),
+        _ => None,
+    }
+}
+
+/// Returns the adjacent value for a stepper button, saturating at either endpoint.
+#[must_use]
+pub fn nudge_stepper_value(field: Field, current: f64, direction: i8) -> f64 {
+    if let Some(stops) = stepper_stops(field) {
+        let current = normalize_command_duration_setting(current);
+        let index = stops.iter().position(|stop| *stop == current).unwrap_or(0);
+        let next = if direction < 0 {
+            index.saturating_sub(1)
+        } else if direction > 0 {
+            (index + 1).min(stops.len() - 1)
+        } else {
+            index
+        };
+        return stops[next];
+    }
+
+    let (min, max, step) = range(field);
+    (current + step * f64::from(direction.signum())).clamp(min, max)
+}
+
+/// Whether a stepper has an adjacent value in `direction`.
+#[must_use]
+pub fn can_nudge_stepper_value(field: Field, current: f64, direction: i8) -> bool {
+    let (min, max, _) = range(field);
+    if direction < 0 {
+        current > min
+    } else if direction > 0 {
+        current < max
+    } else {
+        false
+    }
+}
+
+/// Snaps a hand-edited command-duration threshold to the nearest curated stop. Its final
+/// 10.5 sentinel is the distinct Off state; exact ties choose the higher stop.
+#[must_use]
+pub fn normalize_command_duration_setting(value: f64) -> f64 {
+    let value = if value.is_finite() {
+        value
+    } else {
+        COMMAND_DURATION_DEFAULT_SECONDS
+    };
+    let mut nearest = COMMAND_DURATION_STOPS[0];
+    for stop in COMMAND_DURATION_STOPS.iter().copied().skip(1) {
+        if (value - stop).abs() <= (value - nearest).abs() {
+            nearest = stop;
+        }
+    }
+    nearest
+}
+
+/// Resolves the numeric stepper value to a real threshold. The final stop is Off.
+#[must_use]
+pub fn command_duration_threshold_seconds(value: f64) -> Option<f64> {
+    let value = normalize_command_duration_setting(value);
+    (value <= COMMAND_DURATION_MAX_SECONDS).then_some(value)
+}
+
+/// Resolves the numeric stepper value to the renderer's millisecond threshold.
+#[must_use]
+pub fn command_duration_threshold_ms(value: f64) -> Option<u32> {
+    command_duration_threshold_seconds(value).map(|seconds| (seconds * 1_000.0).round() as u32)
+}
+
 /// A row's largest value, in the variant the field stores. What a slider reserves room for,
 /// so its track does not resize as the number under the knob grows a digit.
 #[must_use]
@@ -1247,6 +1359,16 @@ pub fn max_value(field: Field) -> Value {
 #[must_use]
 pub fn format_value(field: Field, value: &Value) -> String {
     match field {
+        Field::CommandDuration => {
+            match command_duration_threshold_seconds(
+                value.as_float().unwrap_or(COMMAND_DURATION_DEFAULT_SECONDS),
+            ) {
+                None => String::from("off"),
+                Some(0.0) => String::from("Always"),
+                Some(seconds) if seconds.fract() == 0.0 => format!("{seconds:.0} s"),
+                Some(seconds) => format!("{seconds:.1} s"),
+            }
+        }
         Field::Intensity => {
             let v = value.as_float().unwrap_or(1.0);
             if v <= 0.0 {

@@ -216,8 +216,15 @@ pub static TABS: &[Tab] = &[
                         "only applies below 100% opacity",
                         Stub::Chips(&["Off", "Light", "Heavy"], 1),
                     ),
-                    Row::Wired(Field::BlockDepth),
+                ],
+            ),
+            group(
+                "COMMANDS",
+                "visual annotations never enter copied output",
+                &[
+                    Row::Wired(Field::CommandDuration),
                     Row::Wired(Field::CommandGutter),
+                    Row::Wired(Field::BlockDepth),
                 ],
             ),
             group(
@@ -845,6 +852,31 @@ mod tests {
             .map(|g| g.title)
             .collect();
         assert_eq!(hidden, vec!["SURFACE"]);
+    }
+
+    #[test]
+    fn command_annotations_share_one_appearance_group() {
+        let commands = TABS[0]
+            .groups
+            .iter()
+            .find(|group| group.title == "COMMANDS")
+            .expect("Appearance has no command annotation group");
+        let fields: Vec<Field> = commands
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Wired(field) => Some(*field),
+                Row::Machine(_) | Row::Stubbed { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                Field::CommandDuration,
+                Field::CommandGutter,
+                Field::BlockDepth
+            ]
+        );
     }
 
     /// The tabs the design names, in its order, plus the one this build adds.

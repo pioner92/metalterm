@@ -57,7 +57,17 @@ impl SemanticPoint {
 
 impl CommandBlock {
     pub fn duration_ms(&self) -> Option<u32> {
-        Some(self.finished_ms?.wrapping_sub(self.started_ms?))
+        let started = self.started_ms?;
+        let finished = self.finished_ms?;
+        Some(observed_duration_ms(started, finished))
+    }
+
+    /// Time spent by a command that has started but has not completed yet.
+    pub fn running_duration_ms(&self, now_ms: u32) -> Option<u32> {
+        let started = self.started_ms?;
+        self.finished_ms
+            .is_none()
+            .then(|| observed_duration_ms(started, now_ms))
     }
 
     pub fn is_complete(&self) -> bool {
@@ -84,6 +94,22 @@ impl CommandBlock {
                     best
                 }
             })
+    }
+}
+
+fn observed_duration_ms(started: u32, observed: u32) -> u32 {
+    // The renderer can be pumped once from a display-link presentation timestamp
+    // and once from the app clock. Around session startup those two observations may
+    // differ by a millisecond, so a completion can appear just before its start. A
+    // raw wrapping subtraction turns that tiny lead into ~49.7 days. Preserve real
+    // u32 clock wrap, but clamp a small backwards observation to an instantaneous
+    // command; display thresholds will then hide it normally.
+    const CLOCK_LEAD_TOLERANCE_MS: u32 = 1_000;
+    let apparent_lead = started.wrapping_sub(observed);
+    if (1..=CLOCK_LEAD_TOLERANCE_MS).contains(&apparent_lead) {
+        0
+    } else {
+        observed.wrapping_sub(started)
     }
 }
 
@@ -305,6 +331,10 @@ mod tests {
         tracker.marker(b'A', point(4, 0), 100, None);
         tracker.marker(b'B', point(4, 3), 110, None);
         tracker.marker(b'C', point(5, 0), 200, None);
+        assert_eq!(
+            tracker.blocks().back().unwrap().running_duration_ms(250),
+            Some(50)
+        );
         tracker.marker(b'D', point(7, 0), 275, Some(17));
 
         let block = tracker.blocks().back().unwrap();
@@ -314,8 +344,44 @@ mod tests {
         assert_eq!(block.finished_at, Some(point(7, 0)));
         assert_eq!(block.exit_code, Some(17));
         assert_eq!(block.duration_ms(), Some(75));
+        assert_eq!(block.running_duration_ms(300), None);
         assert_eq!(tracker.phase(), SemanticPhase::Complete);
         assert_eq!(tracker.revision(), 4);
+    }
+
+    #[test]
+    fn a_small_clock_lead_does_not_turn_into_a_forty_nine_day_command() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'C', point(0, 0), 1, None);
+        tracker.marker(b'D', point(0, 0), 0, Some(0));
+
+        assert_eq!(tracker.blocks().back().unwrap().duration_ms(), Some(0));
+    }
+
+    #[test]
+    fn duration_still_crosses_the_wrapping_clock_boundary() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'C', point(0, 0), u32::MAX - 500, None);
+        tracker.marker(b'D', point(0, 0), 500, Some(0));
+
+        assert_eq!(tracker.blocks().back().unwrap().duration_ms(), Some(1_001));
+    }
+
+    #[test]
+    fn running_duration_uses_the_same_clock_lead_and_wrap_rules() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'C', point(0, 0), 1, None);
+        assert_eq!(
+            tracker.blocks().back().unwrap().running_duration_ms(0),
+            Some(0)
+        );
+
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'C', point(0, 0), u32::MAX - 500, None);
+        assert_eq!(
+            tracker.blocks().back().unwrap().running_duration_ms(500),
+            Some(1_001)
+        );
     }
 
     #[test]

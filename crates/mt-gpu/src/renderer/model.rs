@@ -75,6 +75,12 @@ impl Renderer {
         // line *arriving*, which is the event the New line variant is
         // about — see `Term::high_line`.
         let high_before = self.session.as_ref().map(|s| s.high_line());
+        // Completion is an event, not the final semantic phase: one parser batch can
+        // contain D/A/B for several fast commands. Remember the boundary so every new D
+        // gets its prompt row rebuilt below.
+        let completed_command_before = self
+            .command_duration_threshold_ms
+            .and_then(|_| self.session.as_ref().and_then(latest_completed_command_id));
 
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
         changed_rows.clear();
@@ -497,8 +503,55 @@ impl Renderer {
         deletions.clear();
         self.deletions_scratch = deletions;
 
+        // OSC 133 markers carry no visible bytes, so `D` can finish commands without
+        // dirtying the prompt rows where their durations belong. Fold every eligible row
+        // completed in this parser batch into the ordinary incremental rebuild.
+        let terminal_dirty_rows = changed_rows.len();
+        if semantic_changed && let Some(session) = self.session.as_ref() {
+            append_completed_duration_rows(
+                session,
+                completed_command_before,
+                self.command_duration_threshold_ms,
+                &mut changed_rows,
+            );
+        }
+        // The active badge is renderer time, not terminal damage. Its digits rebuild at
+        // 1 Hz; the point breathes independently in the shader. Hidden windows and
+        // inactive split panes freeze the cosmetic clock entirely, and refocusing
+        // refreshes the row immediately.
+        let live_status_visible = self.pane_focused && self.pacer.allows_live_animation();
+        if live_status_visible {
+            let before = changed_rows.len();
+            if let Some(session) = self.session.as_ref() {
+                let running_active = append_running_status_row(
+                    session,
+                    self.command_duration_threshold_ms,
+                    self.clock.time_ms(),
+                    self.motion_enabled,
+                    &mut self.running_status_tick,
+                    &mut changed_rows,
+                );
+                if !running_active {
+                    self.running_status_painted = false;
+                }
+            } else {
+                self.running_status_tick.reset();
+                self.running_status_painted = false;
+            }
+            if changed_rows.len() != before {
+                // This is a time-only change, so no parser activity exists to wake the
+                // frame that uploads it. A zero-duration animation sets only the dirty
+                // bit: unlike activity it does not buy a 400 ms burst of 60/120 FPS.
+                self.pacer.note_animation(now, 0.0);
+            }
+        } else {
+            self.running_status_tick.reset();
+        }
+
         if !changed_rows.is_empty() {
-            self.last_dirty_rows = changed_rows.len().min(u32::MAX as usize) as u32;
+            // Renderer-owned duration rows are not terminal damage and must not inflate
+            // the diagnostics used by the throughput probes.
+            self.last_dirty_rows = terminal_dirty_rows.min(u32::MAX as usize) as u32;
             // A resize/atlas reset already requires a complete rebuild in
             // `encode_frame`; rebuilding these rows now would do the same work twice.
             if !self.grid_dirty {
@@ -561,10 +614,19 @@ impl Renderer {
                         );
                     }
                 }
+                if !self.grid_dirty {
+                    self.paint_command_durations(Some(&changed_rows));
+                }
             }
         }
         changed_rows.clear();
         self.changed_rows_scratch = changed_rows;
+        let command_status_pulse = self.running_status_painted
+            && self.motion_enabled
+            && self.pane_focused
+            && self.pacer.allows_live_animation();
+        self.pacer
+            .set_command_status_pulse(command_status_pulse, self.clock.time_ms());
 
         // Last, so the sweep sees the buffer this pump left behind rather than the one it
         // started with — a line that arrived above is already history by the time the

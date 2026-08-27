@@ -648,6 +648,105 @@ fn line_height_has_the_warp_like_default_and_ghostty_compatible_floor() {
     assert_eq!(normalize_line_height(f64::NAN), 1.2);
 }
 
+#[test]
+fn command_duration_steps_from_always_through_thresholds_to_off() {
+    assert_eq!(
+        Field::CommandDuration.default_value(),
+        Value::Float(COMMAND_DURATION_DEFAULT_SECONDS)
+    );
+    assert_eq!(control_of(Field::CommandDuration), Control::Stepper);
+    assert_eq!(
+        range(Field::CommandDuration),
+        (0.0, COMMAND_DURATION_OFF_VALUE, 0.5)
+    );
+    assert_eq!(
+        stepper_stops(Field::CommandDuration),
+        Some(COMMAND_DURATION_STOPS.as_slice())
+    );
+    assert_eq!(
+        format_value(Field::CommandDuration, &Value::Float(0.0)),
+        "Always"
+    );
+    assert_eq!(
+        format_value(Field::CommandDuration, &Value::Float(0.5)),
+        "0.5 s"
+    );
+    assert_eq!(
+        format_value(Field::CommandDuration, &Value::Float(1.0)),
+        "1 s"
+    );
+    assert_eq!(
+        format_value(Field::CommandDuration, &Value::Float(10.0)),
+        "10 s"
+    );
+    assert_eq!(
+        format_value(
+            Field::CommandDuration,
+            &Value::Float(COMMAND_DURATION_OFF_VALUE)
+        ),
+        "off"
+    );
+
+    let hand_edited = Settings {
+        document: Document::parse("[appearance]\ncommand_duration_threshold = 1.26\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    assert_eq!(hand_edited.get(Field::CommandDuration), Value::Float(1.5));
+    assert_eq!(normalize_command_duration_setting(2.6), 3.0);
+    assert_eq!(normalize_command_duration_setting(4.0), 5.0);
+    assert_eq!(normalize_command_duration_setting(-2.0), 0.0);
+    assert_eq!(
+        normalize_command_duration_setting(90.0),
+        COMMAND_DURATION_OFF_VALUE
+    );
+    assert_eq!(
+        normalize_command_duration_setting(f64::NAN),
+        COMMAND_DURATION_DEFAULT_SECONDS
+    );
+    assert_eq!(command_duration_threshold_seconds(0.0), Some(0.0));
+    assert_eq!(command_duration_threshold_seconds(10.0), Some(10.0));
+    assert_eq!(command_duration_threshold_ms(0.5), Some(500));
+    assert_eq!(
+        command_duration_threshold_seconds(COMMAND_DURATION_OFF_VALUE),
+        None
+    );
+    assert_eq!(
+        command_duration_threshold_ms(COMMAND_DURATION_OFF_VALUE),
+        None
+    );
+
+    let mut value = COMMAND_DURATION_STOPS[0];
+    for expected in COMMAND_DURATION_STOPS.into_iter().skip(1) {
+        value = nudge_stepper_value(Field::CommandDuration, value, 1);
+        assert_eq!(value, expected);
+    }
+    assert_eq!(
+        nudge_stepper_value(Field::CommandDuration, value, 1),
+        COMMAND_DURATION_OFF_VALUE
+    );
+    for expected in COMMAND_DURATION_STOPS.into_iter().rev().skip(1) {
+        value = nudge_stepper_value(Field::CommandDuration, value, -1);
+        assert_eq!(value, expected);
+    }
+    assert_eq!(nudge_stepper_value(Field::CommandDuration, value, -1), 0.0);
+}
+
+#[test]
+fn every_stepper_disables_only_the_button_beyond_its_endpoints() {
+    for field in Field::ALL
+        .into_iter()
+        .filter(|field| control_of(*field) == Control::Stepper)
+    {
+        let (min, max, _) = range(field);
+        assert!(!can_nudge_stepper_value(field, min, -1), "{field:?} −");
+        assert!(can_nudge_stepper_value(field, min, 1), "{field:?} +");
+        assert!(can_nudge_stepper_value(field, max, -1), "{field:?} −");
+        assert!(!can_nudge_stepper_value(field, max, 1), "{field:?} +");
+    }
+}
+
 /// A chip row reads as its chip's label — the fallback used to assume `Value::Text`
 /// and hand back an empty string for anything else.
 #[test]

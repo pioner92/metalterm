@@ -18,10 +18,10 @@ use objc2_metal::{
 };
 use objc2_quartz_core::CAMetalDrawable;
 
-use mt_atlas::{Atlas, FontError, Style};
+use mt_atlas::{Atlas, BLANK_INDEX, FontError, Style};
 use mt_core::{
-    Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase, Session, Theme,
-    WinSize, default_theme, mouse, screen::Settle,
+    Button, CommandBlock, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase, Session,
+    Theme, WinSize, default_theme, mouse, screen::Settle,
 };
 
 use crate::cadence::{Pacer, SyncGate};
@@ -1512,6 +1512,14 @@ pub struct Renderer {
     /// Inspector pass toggles; all on by default.
     pub flags_mask: u32,
     pub intensity: f32,
+    /// Minimum completed-command duration that earns an annotation; `None` is Off.
+    command_duration_threshold_ms: Option<u32>,
+    /// `(command id, 1 s bucket/motion mode)` for the sole live status row. Eight bytes
+    /// per pane replace a repeating timer and make duplicate display-link polls free.
+    running_status_tick: RunningStatusTick,
+    /// Whether layout and collision checks actually placed the live point in `cells`.
+    /// This is the exact gate for its 30 FPS shader cadence.
+    running_status_painted: bool,
     /// False under Reduce Motion.
     pub motion_enabled: bool,
     pub cursor_shape: CursorShape,
@@ -1860,6 +1868,15 @@ use model::ParkedPrimary;
 
 #[path = "renderer/grid.rs"]
 mod grid;
+#[cfg(test)]
+use grid::{
+    DurationLabel, DurationPaintOptions, format_command_duration, format_running_duration,
+    paint_command_durations,
+};
+use grid::{
+    RunningStatusTick, append_completed_duration_rows, append_running_status_row,
+    latest_completed_command_id,
+};
 
 #[path = "renderer/chrome.rs"]
 mod chrome;

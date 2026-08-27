@@ -1,6 +1,486 @@
 use super::*;
 
+/// Keep one empty terminal cell between command text and the right-aligned duration.
+/// If the command reaches into that space, its text wins and the label stays hidden.
+const COMMAND_DURATION_GAP_CELLS: usize = 1;
+
+/// Even `Always` waits this long before introducing a live badge. Sub-second commands
+/// finish without a transient flash, while completed commands still honour `Always`.
+const RUNNING_STATUS_MINIMUM_MS: u32 = 1_000;
+
+/// Largest possible label is `1193h 03m` for `u32::MAX` milliseconds.
+const COMMAND_DURATION_LABEL_CAPACITY: usize = 9;
+
+/// Stack-backed ASCII duration label. Repainting command rows must not allocate one heap
+/// string per visible prompt.
+pub(super) struct DurationLabel {
+    bytes: [u8; COMMAND_DURATION_LABEL_CAPACITY],
+    len: u8,
+}
+
+impl DurationLabel {
+    fn new() -> Self {
+        Self {
+            bytes: [0; COMMAND_DURATION_LABEL_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.bytes[usize::from(self.len)] = byte;
+        self.len += 1;
+    }
+
+    fn push_number(&mut self, mut value: u64, minimum_digits: usize) {
+        let mut digits = [0_u8; 10];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        for _ in digits.len() - start..minimum_digits {
+            self.push(b'0');
+        }
+        for byte in &digits[start..] {
+            self.push(*byte);
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(self.bytes()).expect("duration labels are ASCII")
+    }
+}
+
+/// A compact duration for the command row's right edge.
+///
+/// The label has to remain useful in a narrow terminal, so it changes units instead of
+/// growing an unbounded fractional-seconds run. All arithmetic is integer arithmetic:
+/// command boundaries use the renderer's wrapping millisecond clock, and formatting one
+/// must not introduce float rounding at the unit seams.
+pub(super) fn format_command_duration(duration_ms: u32) -> DurationLabel {
+    let duration_ms = u64::from(duration_ms);
+    let mut label = DurationLabel::new();
+    if duration_ms < 1_000 {
+        label.push_number(duration_ms, 1);
+        label.push(b'm');
+        label.push(b's');
+        return label;
+    }
+    if duration_ms < 60_000 {
+        let tenths = (duration_ms + 50) / 100;
+        if tenths < 600 {
+            label.push_number(tenths / 10, 1);
+            label.push(b'.');
+            label.push_number(tenths % 10, 1);
+            label.push(b's');
+            return label;
+        }
+    }
+    if duration_ms < 3_600_000 {
+        let seconds = (duration_ms + 500) / 1_000;
+        if seconds < 3_600 {
+            label.push_number(seconds / 60, 1);
+            label.push(b'm');
+            label.push(b' ');
+            label.push_number(seconds % 60, 2);
+            label.push(b's');
+            return label;
+        }
+    }
+    let minutes = (duration_ms + 30_000) / 60_000;
+    label.push_number(minutes / 60, 1);
+    label.push(b'h');
+    label.push(b' ');
+    label.push_number(minutes % 60, 2);
+    label.push(b'm');
+    label
+}
+
+/// Live labels favour stability over precision: the number changes once per second,
+/// while the separate status point carries the half-second heartbeat.
+pub(super) fn format_running_duration(duration_ms: u32) -> DurationLabel {
+    let seconds = u64::from(duration_ms / 1_000);
+    let mut label = DurationLabel::new();
+    if seconds < 60 {
+        label.push_number(seconds, 1);
+        label.push(b's');
+    } else if seconds < 3_600 {
+        label.push_number(seconds / 60, 1);
+        label.push(b'm');
+        label.push(b' ');
+        label.push_number(seconds % 60, 2);
+        label.push(b's');
+    } else {
+        let minutes = seconds / 60;
+        label.push_number(minutes / 60, 1);
+        label.push(b'h');
+        label.push(b' ');
+        label.push_number(minutes % 60, 2);
+        label.push(b'm');
+    }
+    label
+}
+
+pub(super) fn latest_completed_command_id(session: &Session) -> Option<u32> {
+    session
+        .command_blocks()
+        .rev()
+        .find(|block| block.duration_ms().is_some())
+        .map(|block| block.id)
+}
+
+/// Adds every newly completed, visible prompt row after `previous` to the ordinary dirty
+/// row list. More than one command can complete in one parser batch; a last-row snapshot
+/// silently loses all but the newest one.
+pub(super) fn append_completed_duration_rows(
+    session: &Session,
+    previous: Option<u32>,
+    threshold_ms: Option<u32>,
+    rows: &mut Vec<u16>,
+) {
+    let Some(threshold_ms) = threshold_ms else {
+        return;
+    };
+    for block in session.command_blocks().rev() {
+        if Some(block.id) == previous {
+            break;
+        }
+        let Some(duration_ms) = block.duration_ms() else {
+            continue;
+        };
+        if duration_ms < threshold_ms {
+            continue;
+        }
+        if let Some(row) = session.viewport_row(block.prompt_start.line)
+            && !rows.contains(&row)
+        {
+            rows.push(row);
+        }
+    }
+}
+
+/// Last live badge repaint, packed as `(command id, time bucket)` in one word. A pane
+/// owns exactly one running command, so this replaces a timer or animation object per
+/// block and makes every display-link poll before the next bucket an O(1) no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RunningStatusTick(u64);
+
+impl Default for RunningStatusTick {
+    fn default() -> Self {
+        Self(u64::MAX)
+    }
+}
+
+impl RunningStatusTick {
+    pub(super) fn reset(&mut self) {
+        self.0 = u64::MAX;
+    }
+
+    fn advance(&mut self, block_id: u32, elapsed_ms: u32, pulse: bool) -> bool {
+        // The high bit distinguishes a static point from a shader-pulsed one, so a focus
+        // or Reduce Motion change refreshes the marker immediately without a timer.
+        let bucket = if pulse {
+            elapsed_ms / 1_000
+        } else {
+            0x8000_0000 | elapsed_ms / 1_000
+        };
+        let next = u64::from(block_id) << 32 | u64::from(bucket);
+        if self.0 == next {
+            false
+        } else {
+            self.0 = next;
+            true
+        }
+    }
+}
+
+/// Adds the active command's prompt row at most once per second. The point's smooth
+/// opacity lives in the shader, so the CPU only rebuilds when the digits change.
+pub(super) fn append_running_status_row(
+    session: &Session,
+    threshold_ms: Option<u32>,
+    now_ms: u32,
+    pulse: bool,
+    tick: &mut RunningStatusTick,
+    rows: &mut Vec<u16>,
+) -> bool {
+    let Some(threshold_ms) = threshold_ms else {
+        tick.reset();
+        return false;
+    };
+    let Some(block) = session.command_blocks().next_back() else {
+        tick.reset();
+        return false;
+    };
+    let Some(elapsed_ms) = block.running_duration_ms(now_ms) else {
+        tick.reset();
+        return false;
+    };
+    if elapsed_ms < threshold_ms.max(RUNNING_STATUS_MINIMUM_MS) {
+        return false;
+    }
+    if tick.advance(block.id, elapsed_ms, pulse)
+        && let Some(row) = session.viewport_row(block.prompt_start.line)
+        && !rows.contains(&row)
+    {
+        rows.push(row);
+    }
+    true
+}
+
+fn cell_is_clear_for_duration(cell: &CellInstance) -> bool {
+    cell.glyph == BLANK_INDEX && cell.bg == 0 && cell.flags == 0
+}
+
+pub(super) struct DurationPaintOptions<'a> {
+    pub buckets: &'a [u8],
+    pub dim_colour: u32,
+    pub running_colour: u32,
+    pub success_colour: u32,
+    pub failure_colour: u32,
+    pub threshold_ms: Option<u32>,
+    pub now_ms: u32,
+    pub only_rows: Option<&'a [u16]>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DurationPaintResult {
+    /// `Some` when this paint considered the active running row; the bool says whether
+    /// collision/layout checks actually let its point reach the instance buffer.
+    pub running_painted: Option<bool>,
+}
+
+impl DurationPaintOptions<'_> {
+    fn paint_row(
+        &self,
+        atlas: &mut Atlas,
+        layout: &GridLayout,
+        session: &Session,
+        threshold_ms: u32,
+        row: u16,
+        cells: &mut [CellInstance],
+    ) -> bool {
+        if row >= layout.render_rows() {
+            return false;
+        }
+        if row >= session.rows() || session.is_alternate_screen() {
+            return false;
+        }
+        let line = session.line_at_row(row);
+        // Match the prompt line directly. Calling `row_semantic` first would scan the same
+        // command deque and then require a second scan to recover the block by id.
+        let Some(block) = session
+            .command_blocks()
+            .rev()
+            .find(|block| block.prompt_start.line == line)
+        else {
+            return false;
+        };
+        self.paint_block(atlas, layout, block, threshold_ms, row, cells)
+    }
+
+    fn paint_block(
+        &self,
+        atlas: &mut Atlas,
+        layout: &GridLayout,
+        block: &CommandBlock,
+        threshold_ms: u32,
+        row: u16,
+        cells: &mut [CellInstance],
+    ) -> bool {
+        let (label, status, running) = if let Some(duration_ms) = block.duration_ms() {
+            if duration_ms < threshold_ms {
+                return false;
+            }
+            let status = match block.exit_code {
+                Some(0) => Some(('✓', self.success_colour)),
+                Some(_) => Some(('✕', self.failure_colour)),
+                None => None,
+            };
+            (format_command_duration(duration_ms), status, false)
+        } else {
+            let Some(elapsed_ms) = block.running_duration_ms(self.now_ms) else {
+                return false;
+            };
+            if elapsed_ms < threshold_ms.max(RUNNING_STATUS_MINIMUM_MS) {
+                return false;
+            }
+            (
+                format_running_duration(elapsed_ms),
+                Some(('●', self.running_colour)),
+                true,
+            )
+        };
+
+        let cols = usize::from(layout.cols);
+        let status_width = usize::from(status.is_some()) * 2;
+        let width = label.len() + status_width;
+        if width + COMMAND_DURATION_GAP_CELLS > cols {
+            return false;
+        }
+        let start_col = cols - width;
+        let row_start = usize::from(row) * cols;
+        let gap_start = start_col - COMMAND_DURATION_GAP_CELLS;
+        let Some(span) = cells.get(row_start + gap_start..row_start + cols) else {
+            return false;
+        };
+        if !span.iter().all(cell_is_clear_for_duration) {
+            return false;
+        }
+
+        if let Some((glyph, colour)) = status {
+            let Some(bucket) = self.buckets.get(start_col).copied() else {
+                return false;
+            };
+            cells[row_start + start_col] = CellInstance {
+                glyph: atlas.index_for(glyph, Style::new(false, false), bucket),
+                fg: colour,
+                bg: 0,
+                birth_ms: block.started_ms.unwrap_or(0),
+                flags: 0,
+                prev_col: if running {
+                    crate::grid::COMMAND_STATUS_PULSE_PREV_COL
+                } else {
+                    crate::grid::NO_PREV_COL
+                },
+            };
+        }
+        let label_start = start_col + status_width;
+        let Some(buckets) = self.buckets.get(label_start..cols) else {
+            return false;
+        };
+        let Some(output) = cells.get_mut(row_start + label_start..row_start + cols) else {
+            return false;
+        };
+        for ((cell, byte), bucket) in output
+            .iter_mut()
+            .zip(label.bytes().iter().copied())
+            .zip(buckets.iter().copied())
+        {
+            *cell = CellInstance {
+                glyph: atlas.index_for(char::from(byte), Style::new(false, false), bucket),
+                fg: self.dim_colour,
+                bg: 0,
+                birth_ms: 0,
+                flags: 0,
+                prev_col: crate::grid::NO_PREV_COL,
+            };
+        }
+        running
+    }
+}
+
+/// Paints command status and durations into otherwise empty grid cells.
+///
+/// These are renderer-owned cells, not terminal model cells. That keeps the annotation
+/// out of selection, copy and search while letting the existing row buffer carry it
+/// through scroll, reflow, folds and command-block motion without another draw pass.
+pub(super) fn paint_command_durations(
+    atlas: &mut Atlas,
+    layout: &GridLayout,
+    session: &Session,
+    options: &DurationPaintOptions<'_>,
+    cells: &mut [CellInstance],
+) -> DurationPaintResult {
+    let Some(threshold_ms) = options.threshold_ms else {
+        return DurationPaintResult {
+            running_painted: Some(false),
+        };
+    };
+    if session.is_alternate_screen() {
+        return DurationPaintResult {
+            running_painted: Some(false),
+        };
+    }
+    let cols = usize::from(layout.cols);
+    if cols == 0 || cells.len() < cols {
+        return DurationPaintResult {
+            running_painted: Some(false),
+        };
+    }
+
+    if let Some(rows) = options.only_rows {
+        let running_row = session.command_blocks().next_back().and_then(|block| {
+            let elapsed = block.running_duration_ms(options.now_ms)?;
+            (elapsed >= threshold_ms.max(RUNNING_STATUS_MINIMUM_MS))
+                .then(|| session.viewport_row(block.prompt_start.line))
+                .flatten()
+        });
+        let mut running_painted = None;
+        for &row in rows {
+            let painted = options.paint_row(atlas, layout, session, threshold_ms, row, cells);
+            if running_row == Some(row) {
+                running_painted = Some(painted);
+            }
+        }
+        DurationPaintResult { running_painted }
+    } else {
+        // A full rebuild walks the bounded command deque once. Scanning that deque once
+        // per display row made a deep scrollback O(visible rows × 4096 blocks).
+        let mut last_row = None;
+        let mut running_painted = false;
+        for block in session.command_blocks().rev() {
+            let Some(row) = session.viewport_row(block.prompt_start.line) else {
+                continue;
+            };
+            // Several marker lifecycles may share a logical line. Match `paint_row`'s
+            // newest-block-wins rule without a set allocation.
+            if last_row == Some(row) {
+                continue;
+            }
+            last_row = Some(row);
+            if row < layout.render_rows() && row < session.rows() {
+                running_painted |=
+                    options.paint_block(atlas, layout, block, threshold_ms, row, cells);
+            }
+        }
+        DurationPaintResult {
+            running_painted: Some(running_painted),
+        }
+    }
+}
+
 impl Renderer {
+    /// Adds the display-only duration labels after the terminal cells have been rebuilt.
+    pub(super) fn paint_command_durations(&mut self, only_rows: Option<&[u16]>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let atlas = Rc::clone(&self.atlas_handle.atlas);
+        let result = paint_command_durations(
+            &mut atlas.borrow_mut(),
+            &self.layout,
+            session,
+            &DurationPaintOptions {
+                buckets: &self.column_buckets,
+                dim_colour: self.theme.dim,
+                running_colour: self.theme.accent,
+                success_colour: self.theme.gutter_success(),
+                failure_colour: self.theme.gutter_error(),
+                threshold_ms: self.command_duration_threshold_ms,
+                now_ms: self.clock.time_ms(),
+                only_rows,
+            },
+            &mut self.cells,
+        );
+        if let Some(painted) = result.running_painted {
+            self.running_status_painted = painted;
+        }
+    }
+
     pub(super) fn push_selection(
         &self,
         overlays: &mut Vec<ShapeInstance>,
@@ -89,6 +569,7 @@ impl Renderer {
                 Role::Accent.color(&self.theme),
             );
         }
+        self.paint_command_durations(None);
         self.flag_rows
             .update_all(&self.cells, self.layout.cols, self.layout.render_rows());
         self.refresh_row_infos();
@@ -167,6 +648,9 @@ impl Renderer {
         u.gutter_running = self.theme.gutter_running();
         u.gutter_success = self.theme.gutter_success();
         u.gutter_error = self.theme.gutter_error();
+        let pulse_started_ms = self.pacer.command_status_pulse_started_ms();
+        u.command_status_pulse = u32::from(pulse_started_ms.is_some());
+        u.command_status_pulse_started_ms = pulse_started_ms.unwrap_or(0);
         u.semantic_event_ms = self.semantic_event_ms;
         u.semantic_block = self.semantic_event_block;
         u.semantic_phase = match self.semantic_event_phase {
