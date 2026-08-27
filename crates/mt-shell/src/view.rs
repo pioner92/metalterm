@@ -44,7 +44,11 @@ fn content_layout_context() -> *mut c_void {
     std::ptr::addr_of!(CONTENT_LAYOUT_CONTEXT).cast_mut().cast()
 }
 
-fn window_appearance_is_current(applied: Option<(usize, bool)>, window: usize, dark: bool) -> bool {
+fn window_appearance_is_current(
+    applied: Option<(usize, bool)>,
+    window: usize,
+    dark: bool,
+) -> bool {
     applied == Some((window, dark))
 }
 
@@ -845,11 +849,10 @@ define_class!(
                 // coordinate the legacy encoding cannot express — past column or row 222
                 // without 1006 — which `mouse::encode` refuses, and where the child was
                 // getting no drag report anyway. `mouseUp:` clears it either way.
-                let button = Button::Left;
-                if let Some(cell) = self.mouse_viewport_cell(&location)
+                if let Some(cell) = cell
                     && iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Press,
-                        button,
+                        button_of(event),
                         cell,
                         location.pixel,
                         modifiers_of(event),
@@ -858,7 +861,7 @@ define_class!(
                 {
                     iv.release_owed
                         .borrow_mut()
-                        .mark_pressed(button, cell, location.pixel);
+                        .mark_pressed(button_of(event), cell);
                     iv.selection_origin
                         .set(selection_origin_at([point.x, point.y], Some(cell)));
                     return;
@@ -933,12 +936,8 @@ define_class!(
                 // motion, so `report_mouse` declines and the drag is the terminal's own
                 // again. Gating on `mouse_tracking_active()` made that case report
                 // nothing and select nothing.
-                let report_cell = match cell {
-                    Some(cell) => Some(cell),
-                    None => self.mouse_report_cell(&location),
-                };
-                if let Some(cell) = report_cell {
-                    let button = Button::Left;
+                if let Some(cell) = cell {
+                    let button = button_of(event);
                     let reported = iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Drag,
                         button,
@@ -950,9 +949,7 @@ define_class!(
                     if reported {
                         // The button is still down and the child has now seen it here, so
                         // this is the cell a release owes it if the pointer leaves.
-                        iv.release_owed
-                            .borrow_mut()
-                            .note_drag(button, cell, location.pixel);
+                        iv.release_owed.borrow_mut().note_drag(button, cell);
                         iv.autoscroll_from.set(None);
                         return;
                     }
@@ -992,9 +989,8 @@ define_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             guard("scrollWheel:", || {
                 let iv = self.ivars();
-                let raw_y = event.scrollingDeltaY();
-                let raw_x = event.scrollingDeltaX();
-                if raw_y == 0.0 && raw_x == 0.0 {
+                let raw = event.scrollingDeltaY();
+                if raw == 0.0 {
                     return;
                 }
 
@@ -1013,11 +1009,10 @@ define_class!(
                 if panel_owns_wheel {
                     iv.scroll_carry.set(0.0);
                     iv.scroll_carry_owner.set(0);
-                    iv.release_owed.borrow_mut().reset_horizontal_carry();
                     let lines = if event.hasPreciseScrollingDeltas() {
-                        raw_y / 16.0
+                        raw / 16.0
                     } else {
-                        raw_y * SCROLL_LINES_PER_NOTCH
+                        raw * SCROLL_LINES_PER_NOTCH
                     };
                     iv.renderer
                         .borrow_mut()
@@ -1030,52 +1025,36 @@ define_class!(
                 // points; a wheel reports notches. Only the first is a position, so only
                 // the first may be applied directly.
                 let precise = event.hasPreciseScrollingDeltas();
-                let (lines_delta, columns_delta) = if precise {
-                    let (cell_h_points, cell_w_points) = {
+                let lines_delta = if precise {
+                    let cell_h_points = {
                         let renderer = iv.renderer.borrow();
-                        let layout = renderer.layout();
-                        let scale = layout.scale.max(1.0);
-                        (layout.cell_h / scale, layout.cell_w / scale)
+                        renderer.layout().cell_h / renderer.layout().scale.max(1.0)
                     };
-                    (
-                        raw_y / cell_h_points.max(1.0),
-                        raw_x / cell_w_points.max(1.0),
-                    )
+                    raw / cell_h_points.max(1.0)
                 } else {
-                    (raw_y * SCROLL_LINES_PER_NOTCH, raw_x.round())
+                    raw * SCROLL_LINES_PER_NOTCH
                 };
 
-                // A program running the mouse gets vertical buttons 4/5 and horizontal
-                // buttons 6/7, one per whole cell. Independent carries match Ghostty's
-                // two-axis pending state without touching the normal vertical hot path.
+                // A program running the mouse gets the wheel as button 4/5 events, one
+                // per whole line — that is what makes `less` scroll under the pointer
+                // rather than the terminal scrolling history behind it. This is the only
+                // path that needs whole lines, so it is the only one that accumulates:
+                // gating the smooth path on a whole line is what made it step.
                 if iv.renderer.borrow().mouse_tracking_active() {
                     if iv.scroll_carry_owner.replace(1) != 1 {
                         iv.scroll_carry.set(0.0);
-                        iv.release_owed.borrow_mut().reset_horizontal_carry();
                     }
                     let carried = iv.scroll_carry.get() + lines_delta;
                     let lines = carried.trunc();
                     iv.scroll_carry.set(carried - lines);
-                    let columns = if raw_x == 0.0 {
-                        0.0
-                    } else if precise {
-                        let mut state = iv.release_owed.borrow_mut();
-                        let carried = state.horizontal_carry() + columns_delta;
-                        let columns = carried.trunc();
-                        state.set_horizontal_carry(carried - columns);
-                        columns
-                    } else {
-                        iv.release_owed.borrow_mut().reset_horizontal_carry();
-                        columns_delta
-                    };
-                    if lines == 0.0 && columns == 0.0 {
+                    if lines == 0.0 {
                         return;
                     }
                     let location = self.event_grid_location(event);
-                    let Some(cell) = self.mouse_viewport_cell(&location) else {
+                    let Some(cell) = location.cell else {
                         return;
                     };
-                    let vertical_button = if lines > 0.0 {
+                    let button = if lines > 0.0 {
                         Button::WheelUp
                     } else {
                         Button::WheelDown
@@ -1086,22 +1065,7 @@ define_class!(
                     for _ in 0..lines.abs() as u32 {
                         renderer.report_mouse(
                             MouseEvent::Wheel,
-                            vertical_button,
-                            cell,
-                            location.pixel,
-                            modifiers,
-                            now,
-                        );
-                    }
-                    let horizontal_button = if columns > 0.0 {
-                        Button::WheelRight
-                    } else {
-                        Button::WheelLeft
-                    };
-                    for _ in 0..columns.abs() as u32 {
-                        renderer.report_mouse(
-                            MouseEvent::Wheel,
-                            horizontal_button,
+                            button,
                             cell,
                             location.pixel,
                             modifiers,
@@ -1116,7 +1080,6 @@ define_class!(
                 // reports; a slow trackpad gesture must not vanish just because it has
                 // not reached a whole row in one event.
                 if iv.renderer.borrow().alternate_scroll_active() {
-                    iv.release_owed.borrow_mut().reset_horizontal_carry();
                     if iv.scroll_carry_owner.replace(2) != 2 {
                         iv.scroll_carry.set(0.0);
                     }
@@ -1138,10 +1101,6 @@ define_class!(
 
                 iv.scroll_carry.set(0.0);
                 iv.scroll_carry_owner.set(0);
-                iv.release_owed.borrow_mut().reset_horizontal_carry();
-                if raw_y == 0.0 {
-                    return;
-                }
                 let now = current_time();
                 let mut renderer = iv.renderer.borrow_mut();
                 // `scroll_drag`/`scroll_glide` share `apply_scroll` with reflow and
@@ -1205,7 +1164,7 @@ define_class!(
                     self.sync_link_hover(link_armed, Some(event.locationInWindow()));
                 }
                 if let Some(location) = location
-                    && let Some(cell) = self.mouse_viewport_cell(&location)
+                    && let Some(cell) = location.cell
                 {
                     self.ivars().renderer.borrow_mut().report_mouse(
                         MouseEvent::Motion,
@@ -1250,7 +1209,7 @@ define_class!(
                     iv.renderer.borrow_mut().rail_end_drag(current_time());
                     return;
                 }
-                let button = Button::Left;
+                let button = button_of(event);
                 let owed = iv.release_owed.borrow_mut().take_owed(button);
                 // A press the child took owes it a release. The pointer may have left the
                 // grid by now — over the titlebar, or off the window — and then there is
@@ -1259,16 +1218,12 @@ define_class!(
                 let tracking_active = iv.renderer.borrow().mouse_tracking_active();
                 if tracking_active || owed.is_some() {
                     let location = self.event_grid_location(event);
-                    let cell = self
-                        .mouse_report_cell(&location)
-                        .or_else(|| owed.map(|owed| owed.0));
-                    let pixel = location.pixel.or_else(|| owed.and_then(|owed| owed.1));
-                    if let Some(cell) = cell {
+                    if let Some(cell) = release_report_cell(location.cell, owed) {
                         iv.renderer.borrow_mut().report_mouse(
                             MouseEvent::Release,
                             button,
                             cell,
-                            pixel,
+                            location.pixel,
                             modifiers_of(event),
                             current_time(),
                         );
@@ -1306,13 +1261,6 @@ define_class!(
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
             guard("otherMouseUp:", || self.report_button(event, MouseEvent::Release));
-        }
-
-        #[unsafe(method(otherMouseDragged:))]
-        fn other_mouse_dragged(&self, event: &NSEvent) {
-            guard("otherMouseDragged:", || {
-                self.report_button(event, MouseEvent::Drag)
-            });
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -1480,7 +1428,6 @@ define_class!(
                 if self.window().is_some() {
                     crate::app::register_view(self);
                 } else {
-                    self.release_captured_mouse();
                     // A pane leaving a window can be put back into another one —
                     // `close_pane` does exactly that with a split's survivor — and a hover
                     // left set would come back underlined, over a cursor cache still

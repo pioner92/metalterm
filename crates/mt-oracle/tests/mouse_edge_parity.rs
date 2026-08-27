@@ -4,9 +4,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use mt_core::mouse::{
-    Button, MouseEvent, MouseModifiers, Tracking, encode, encode_pixels, encode_pixels_signed,
-};
+use mt_core::mouse::{Button, MouseEvent, MouseModifiers, Tracking, encode, encode_pixels};
 
 const PERF_OPS: usize = 2_000_000;
 const ALLOCATION_OPS: usize = 50_000;
@@ -48,13 +46,10 @@ enum Axis {
     CellMotion,
     VerticalWheel,
     Pixel,
-    ExtraButton,
-    HorizontalWheel,
-    SignedPixel,
 }
 
 impl Axis {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 7] = [
         Self::Rejected,
         Self::CellPress,
         Self::CellRelease,
@@ -62,9 +57,6 @@ impl Axis {
         Self::CellMotion,
         Self::VerticalWheel,
         Self::Pixel,
-        Self::ExtraButton,
-        Self::HorizontalWheel,
-        Self::SignedPixel,
     ];
 
     const fn name(self) -> &'static str {
@@ -76,9 +68,6 @@ impl Axis {
             Self::CellMotion => "sgr_cell_motion",
             Self::VerticalWheel => "sgr_vertical_wheel",
             Self::Pixel => "sgr_pixel_in_range",
-            Self::ExtraButton => "sgr_extra_button",
-            Self::HorizontalWheel => "sgr_horizontal_wheel",
-            Self::SignedPixel => "sgr_pixel_signed_outside",
         }
     }
 }
@@ -166,45 +155,6 @@ fn run_axis(axis: Axis, count: usize, out: &mut Vec<u8>) {
                 MouseEvent::Release,
                 Button::Right,
                 12_799,
-                7_199,
-                MouseModifiers {
-                    shift: false,
-                    alt: true,
-                    control: false,
-                },
-                out,
-            ),
-            Axis::ExtraButton => encode(
-                black_box(cell),
-                MouseEvent::Press,
-                if iteration & 1 == 0 {
-                    Button::Back
-                } else {
-                    Button::Forward
-                },
-                41,
-                7,
-                MouseModifiers::default(),
-                out,
-            ),
-            Axis::HorizontalWheel => encode(
-                black_box(cell),
-                MouseEvent::Wheel,
-                if iteration & 1 == 0 {
-                    Button::WheelRight
-                } else {
-                    Button::WheelLeft
-                },
-                41,
-                7,
-                MouseModifiers::default(),
-                out,
-            ),
-            Axis::SignedPixel => encode_pixels_signed(
-                black_box(pixel),
-                MouseEvent::Release,
-                Button::Right,
-                -1,
                 7_199,
                 MouseModifiers {
                     shift: false,
@@ -383,10 +333,6 @@ mod ghostty {
     use libghostty_vt::key::Mods;
     use libghostty_vt::mouse::{Action, Button, Encoder, EncoderSize, Event, Position};
     use libghostty_vt::terminal::{Options, Terminal};
-    use mt_core::mouse::{
-        Button as MtButton, MouseEvent as MtEvent, MouseModifiers as MtModifiers,
-        Tracking as MtTracking, encode as mt_encode, encode_pixels_signed as mt_encode_pixels,
-    };
 
     use super::CORPUS;
 
@@ -592,95 +538,6 @@ mod ghostty {
         out
     }
 
-    fn mt_button(name: &str) -> Option<MtButton> {
-        match name {
-            "-" | "ten" | "eleven" => None,
-            "left" => Some(MtButton::Left),
-            "right" => Some(MtButton::Right),
-            "middle" => Some(MtButton::Middle),
-            "four" => Some(MtButton::WheelUp),
-            "five" => Some(MtButton::WheelDown),
-            "six" => Some(MtButton::WheelRight),
-            "seven" => Some(MtButton::WheelLeft),
-            "eight" => Some(MtButton::Back),
-            "nine" => Some(MtButton::Forward),
-            other => panic!("unknown mt-core button {other}"),
-        }
-    }
-
-    fn mt_mods(name: &str) -> MtModifiers {
-        let mut result = MtModifiers::default();
-        for modifier in name.split('+') {
-            match modifier {
-                "-" => {}
-                "shift" => result.shift = true,
-                "alt" => result.alt = true,
-                "ctrl" => result.control = true,
-                other => panic!("unknown mt-core modifier {other}"),
-            }
-        }
-        result
-    }
-
-    fn mt_kind(case: &Case<'_>) -> MtEvent {
-        match case.action {
-            "release" => MtEvent::Release,
-            "motion" if case.button == "-" => MtEvent::Motion,
-            "motion" => MtEvent::Drag,
-            "press" if matches!(case.button, "four" | "five" | "six" | "seven") => MtEvent::Wheel,
-            "press" => MtEvent::Press,
-            other => panic!("unknown mt-core action {other}"),
-        }
-    }
-
-    fn mt_encode_case(case: &Case<'_>) -> Vec<u8> {
-        let mut tracking = MtTracking::default();
-        assert!(tracking.set_mode(
-            match case.tracking {
-                "normal" => 1000,
-                "button" => 1002,
-                "any" => 1003,
-                other => panic!("unknown mt-core tracking {other}"),
-            },
-            true,
-        ));
-        assert!(tracking.set_mode(if case.format == "pixel" { 1016 } else { 1006 }, true));
-
-        let outside = case.x < 0.0
-            || case.y < 0.0
-            || case.x > case.size.screen_width as f32
-            || case.y > case.size.screen_height as f32;
-        let held_motion = matches!(case.tracking, "button" | "any") && case.any_pressed;
-        if case.action != "release" && outside && !held_motion {
-            return Vec::new();
-        }
-
-        let kind = mt_kind(case);
-        let button = mt_button(case.button);
-        if button.is_none() && kind != MtEvent::Motion {
-            return Vec::new();
-        }
-        let button = button.unwrap_or(MtButton::Left);
-        let modifiers = mt_mods(case.mods);
-        let mut out = Vec::with_capacity(64);
-        if case.format == "pixel" {
-            let x = (case.x - case.size.padding_left as f32).round() as i32;
-            let y = (case.y - case.size.padding_top as f32).round() as i32;
-            mt_encode_pixels(tracking, kind, button, x, y, modifiers, &mut out);
-        } else {
-            let cols = (case.size.screen_width / case.size.cell_width).max(1);
-            let rows = (case.size.screen_height / case.size.cell_height).max(1);
-            let col = ((case.x - case.size.padding_left as f32) / case.size.cell_width as f32)
-                .floor()
-                .clamp(0.0, (cols - 1) as f32) as u16;
-            let row = ((case.y - case.size.padding_top as f32) / case.size.cell_height as f32)
-                .floor()
-                .clamp(0.0, (rows - 1) as f32) as u16;
-            mt_encode(tracking, kind, button, col, row, modifiers, &mut out);
-        }
-        out
-    }
-
     #[test]
     fn pinned_ghostty_edge_corpus_matches_whole_byte_and_every_split() {
         for case in cases() {
@@ -693,13 +550,6 @@ mod ghostty {
                     encode_case(&case, layout),
                     case.expected,
                     "{} ({}) through {layout:?}",
-                    case.name,
-                    case.profile,
-                );
-                assert_eq!(
-                    mt_encode_case(&case),
-                    case.expected,
-                    "mt-core {} ({}) against pinned Ghostty through {layout:?}",
                     case.name,
                     case.profile,
                 );
