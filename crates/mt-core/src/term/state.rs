@@ -30,15 +30,13 @@ impl TermState {
             row: 0,
             saved_cursor: SavedCursor::new(&theme),
             inactive_saved_cursor: SavedCursor::new(&theme),
-            mode_1048: false,
+            private_modes: PrivateModeBits::DEFAULT,
             alternate_cursor: None,
             pen: Pen::new(&theme),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             origin_mode: false,
             wrap_pending: false,
-            reverse_wrap: false,
-            reverse_wrap_extended: false,
             settle: None,
             reflow_map: None,
             autowrap: true,
@@ -663,8 +661,9 @@ impl TermState {
     /// pending wrap or a move that can reach column zero.
     pub(super) fn cursor_left(&mut self, requested: u16) {
         let mut count = requested.max(1);
-        let reverse = self.autowrap && self.reverse_wrap;
-        let extended = self.autowrap && self.reverse_wrap_extended;
+        let private_modes = self.private_modes;
+        let reverse = self.autowrap && private_modes.reverse();
+        let extended = self.autowrap && private_modes.reverse_extended();
 
         if !reverse && !extended {
             self.col = self.col.saturating_sub(count);

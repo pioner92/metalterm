@@ -60,7 +60,7 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.bracketed_paste = false;
             t.mouse = Tracking::default();
             t.application_cursor = false;
-            t.mode_1048 = false;
+            t.private_modes = PrivateModeBits::DEFAULT;
             t.insert_mode = false;
             t.newline_mode = false;
             t.focus_events = false;
@@ -79,8 +79,6 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             // exactly this, so neither may leave it holding.
             t.synchronized_output = false;
             t.autowrap = true;
-            t.reverse_wrap = false;
-            t.reverse_wrap_extended = false;
             t.cursor_visible = true;
             t.scroll_top = 0;
             t.scroll_bottom = t.rows().saturating_sub(1);

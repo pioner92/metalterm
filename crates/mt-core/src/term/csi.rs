@@ -1,5 +1,57 @@
 use super::*;
 
+#[inline(always)]
+fn reverse_wrap_mode_fast_path(
+    t: &mut TermState,
+    params: &Params,
+    intermediates: &[u8],
+    action: char,
+) -> bool {
+    if intermediates.first() != Some(&b'?') {
+        return false;
+    }
+
+    let mut params = params.iter();
+    let mode = params
+        .next()
+        .and_then(|param| param.first().copied())
+        .unwrap_or(0);
+    if params.next().is_some() {
+        return false;
+    }
+
+    let extended = match mode {
+        45 => false,
+        1045 => true,
+        _ => return false,
+    };
+
+    match action {
+        'h' | 'l' if intermediates == b"?" => {
+            let set = action == 'h';
+            if extended {
+                t.private_modes.set_reverse_extended(set);
+            } else {
+                t.private_modes.set_reverse(set);
+            }
+        }
+        'p' if intermediates == b"?$" => {
+            let enabled = if extended {
+                t.private_modes.reverse_extended()
+            } else {
+                t.private_modes.reverse()
+            };
+            t.reply.extend_from_slice(b"\x1b[?");
+            push_num(&mut t.reply, mode);
+            t.reply.push(b';');
+            push_num(&mut t.reply, if enabled { 1 } else { 2 });
+            t.reply.extend_from_slice(b"$y");
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Handles one CSI after the `Perform` edge has preserved printable-run order.
 pub(super) fn dispatch(
     t: &mut TermState,
@@ -13,6 +65,9 @@ pub(super) fn dispatch(
     // unsupported protocol probes into real screen mutations, so the parser's
     // classification is authoritative.
     if ignore {
+        return;
+    }
+    if reverse_wrap_mode_fast_path(t, params, intermediates, action) {
         return;
     }
     // **A surplus parameter makes it a different control function — `R4c-01`.** `CUP`
@@ -488,7 +543,7 @@ pub(super) fn dispatch(
                         t.wrap_pending = false;
                     }
                     7 => t.autowrap = set,
-                    45 => t.reverse_wrap = set,
+                    45 => t.private_modes.set_reverse(set),
                     // AT&T 610 / xterm cursor-blink mode. `None` means the user's
                     // setting still owns the cursor; once an application sends the
                     // mode, the renderer follows that explicit value.
@@ -550,14 +605,14 @@ pub(super) fn dispatch(
                     // round-trips, and it must be listed before the screen-switch
                     // arm below rather than folded into it.
                     1048 => {
-                        t.mode_1048 = set;
+                        t.private_modes.set_mode_1048(set);
                         if set {
                             t.save_cursor();
                         } else {
                             t.restore_cursor();
                         }
                     }
-                    1045 => t.reverse_wrap_extended = set,
+                    1045 => t.private_modes.set_reverse_extended(set),
                     // `47`/`1047` are screen-buffer switches without the DECSC half.
                     //
                     // `1049` is "save the cursor *and* switch": it overwrites the
@@ -622,13 +677,13 @@ pub(super) fn dispatch(
                 1 => Some(t.application_cursor),
                 6 => Some(t.origin_mode),
                 7 => Some(t.autowrap),
-                45 => Some(t.reverse_wrap),
+                45 => Some(t.private_modes.reverse()),
                 code @ (9 | 1000 | 1002 | 1003 | 1006 | 1016) => t.mouse.mode(code),
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),
-                1048 => Some(t.mode_1048),
-                1045 => Some(t.reverse_wrap_extended),
+                1048 => Some(t.private_modes.mode_1048()),
+                1045 => Some(t.private_modes.reverse_extended()),
                 66 => Some(t.application_keypad),
                 1004 => Some(t.focus_events),
                 2031 => Some(t.report_color_scheme),
@@ -697,7 +752,6 @@ pub(super) fn dispatch(
             // `the_alt_screen_does_not_save_and_restore_mouse_tracking`.
             t.mouse = Tracking::default();
             t.application_cursor = false;
-            t.mode_1048 = false;
             // IRM back to replace is named explicitly in DECSTR's own list; the rest
             // are here for the reason the whole sequence exists — a program that died
             // holding a mode must not leave it on.
@@ -724,10 +778,10 @@ pub(super) fn dispatch(
             // until the renderer's deadline fires. Both resets exist to unstick
             // exactly this, so neither may leave it holding.
             t.synchronized_output = false;
-            t.autowrap = true;
             // Pinned Ghostty's DECSTR clears classic reverse wrap but preserves
             // the extended mode; RIS clears both in `esc_dispatch`.
-            t.reverse_wrap = false;
+            t.autowrap = true;
+            t.private_modes.soft_reset();
             t.cursor_visible = true;
             t.scroll_top = 0;
             t.scroll_bottom = t.rows().saturating_sub(1);

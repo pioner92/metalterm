@@ -90,6 +90,70 @@ struct OpenGraphemeLocation {
     alternate: bool,
 }
 
+/// Related DEC private mode lifecycles in one explicitly owned byte.
+///
+/// Keeping the bits together avoids making every terminal carry alignment padding for
+/// two more `bool` fields. All state transitions go through the methods below, so the
+/// unused bits are never state and are not borrowed as implicit spare storage.
+#[derive(Clone, Copy)]
+struct PrivateModeBits(u8);
+
+impl PrivateModeBits {
+    const MODE_1048: u8 = 1 << 0;
+    const REVERSE: u8 = 1 << 1;
+    const EXTENDED: u8 = 1 << 2;
+    const DEFAULT: Self = Self(0);
+
+    #[inline(always)]
+    const fn contains(self, mode: u8) -> bool {
+        self.0 & mode != 0
+    }
+
+    #[inline(always)]
+    fn set(&mut self, mode: u8, enabled: bool) {
+        if enabled {
+            self.0 |= mode;
+        } else {
+            self.0 &= !mode;
+        }
+    }
+
+    #[inline(always)]
+    const fn mode_1048(self) -> bool {
+        self.contains(Self::MODE_1048)
+    }
+
+    #[inline(always)]
+    const fn reverse(self) -> bool {
+        self.contains(Self::REVERSE)
+    }
+
+    #[inline(always)]
+    const fn reverse_extended(self) -> bool {
+        self.contains(Self::EXTENDED)
+    }
+
+    #[inline(always)]
+    fn set_mode_1048(&mut self, enabled: bool) {
+        self.set(Self::MODE_1048, enabled);
+    }
+
+    #[inline(always)]
+    fn set_reverse(&mut self, enabled: bool) {
+        self.set(Self::REVERSE, enabled);
+    }
+
+    #[inline(always)]
+    fn set_reverse_extended(&mut self, enabled: bool) {
+        self.set(Self::EXTENDED, enabled);
+    }
+
+    #[inline(always)]
+    fn soft_reset(&mut self) {
+        self.0 &= Self::EXTENDED;
+    }
+}
+
 pub struct TermState {
     pub screen: Screen,
     /// Inline objects placed in this session's output.
@@ -147,9 +211,9 @@ pub struct TermState {
     /// The DECSC slot belonging to the screen that is not active. Ghostty keeps one slot
     /// per primary/alternate screen even when `1047`/`1049` clears the alternate grid.
     inactive_saved_cursor: SavedCursor,
-    /// DECRQM-visible lifecycle of DEC private mode 1048. ESC 7/8 and CSI s/u share the
-    /// same saved slot but do not toggle this mode bit.
-    mode_1048: bool,
+    /// DECRQM-visible lifecycles of DEC private modes 45, 1045 and 1048. ESC 7/8 and
+    /// CSI s/u share 1048's saved slot but do not toggle its bit.
+    private_modes: PrivateModeBits,
     /// Parked primary cursor followed through reflow while the alternate screen is active.
     /// The actual 1049 restoration comes from the primary screen's complete DECSC slot.
     alternate_cursor: Option<(u16, u16)>,
@@ -169,10 +233,6 @@ pub struct TermState {
     /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
     /// character arrives, which is what stops a full-width line from scrolling early.
     wrap_pending: bool,
-    /// DEC reverse-wrap modes. They are adjacent to the other cursor booleans so the
-    /// existing struct padding absorbs both without growing `TermState`.
-    reverse_wrap: bool,
-    reverse_wrap_extended: bool,
     /// Where the visible grid's cells were before the last rewrap, for the settle.
     ///
     /// Drained by the renderer on the frame after a resize. Held as an `Option` rather
