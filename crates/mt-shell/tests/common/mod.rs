@@ -104,7 +104,7 @@ impl Fixture {
 
         let renderer = Renderer::new(Rc::clone(ctx), 2.0).expect("no renderer");
         let pane = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
-        window.setContentView(Some(&pane));
+        mt_shell::window_background::install(&window, &pane, mtm);
         window.makeFirstResponder(Some(&pane));
 
         // Shown in `.preferred`, AppKit folds every new window into whichever

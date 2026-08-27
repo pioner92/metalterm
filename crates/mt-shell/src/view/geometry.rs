@@ -762,9 +762,9 @@ pub(super) fn bell_action(
 
 /// Whether `window.opacity` leaves the window opaque.
 ///
-/// A free function with the comparison written out once: `isOpaque` is asked by AppKit,
-/// the window's own flag is set from the same answer, and the layer's from that — three
-/// callers that must never disagree, which a `>=` repeated three times eventually would.
+/// A free function with the comparison written out once: `isOpaque` is asked by AppKit
+/// and the layer is configured from the same answer. Those callers must never disagree,
+/// which a `>=` repeated in several places eventually would.
 /// Anything at or above 1.0 is opaque, which is the shipped value and the path this build
 /// took before the row existed (`R9e-06`).
 pub(super) fn window_is_opaque(opacity: f64) -> bool {

@@ -377,10 +377,21 @@ pub(crate) fn read(field: Field) -> Value {
 
 /// Writes one setting and pushes it to every terminal. This *is* the commit (§1.1).
 pub(crate) fn write(field: Field, value: &Value) {
-    mt_gpu::settings_store::shared()
+    // Pointer motion can land repeatedly in the same quantized slider stop. Only a real
+    // document change merits re-adopting every setting in every terminal; `set` still
+    // returns true for an invalid/raw value that needs normalising to this visible value.
+    if mt_gpu::settings_store::shared()
         .borrow_mut()
-        .set(field, value);
-    crate::app::broadcast_settings();
+        .set(field, value)
+    {
+        if field == Field::BackgroundBlur {
+            // Radius is entirely window-owned. During a drag this avoids making every
+            // pane re-apply all settings and wake its renderer for each one-pixel stop.
+            crate::window_background::sync_all();
+        } else {
+            crate::app::broadcast_settings();
+        }
+    }
 }
 
 /// The dim line under a row's label, resolved against the file this build is reading.

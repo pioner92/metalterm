@@ -840,6 +840,74 @@ fn every_field_declares_a_control_and_reads_back() {
     }
 }
 
+#[test]
+fn background_blur_is_a_bounded_radius_with_a_real_off_value() {
+    assert_eq!(Field::BackgroundBlur.default_value(), Value::Int(0));
+    assert_eq!(control_of(Field::BackgroundBlur), Control::Slider);
+    assert_eq!(range(Field::BackgroundBlur), (0.0, 64.0, 1.0));
+    assert_eq!(format_value(Field::BackgroundBlur, &Value::Int(0)), "Off");
+    assert_eq!(format_value(Field::BackgroundBlur, &Value::Int(64)), "64");
+
+    let mut clamped = Settings {
+        document: Document::parse("[window]\nbackground_blur = 900\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    clamped.revalidate();
+    assert_eq!(clamped.get(Field::BackgroundBlur), Value::Int(64));
+    // The visible value is already 64, but the first write still has work to do: it
+    // normalizes the out-of-range raw document. Repeating the exact stop is a true no-op,
+    // which lets slider callers avoid a whole-application settings broadcast.
+    assert!(clamped.set(Field::BackgroundBlur, &Value::Int(64)));
+    assert!(!clamped.set(Field::BackgroundBlur, &Value::Int(64)));
+    assert_eq!(
+        clamped.document.get("window", "background_blur"),
+        Some("64")
+    );
+
+    for (old, radius) in [
+        ("off", 0),
+        ("subtle", 16),
+        ("medium", 32),
+        ("strong", 48),
+        ("full", 64),
+        ("under-window", 64),
+        ("under-page", 64),
+        ("window", 64),
+        ("sheet", 64),
+        ("content", 64),
+    ] {
+        let mut migrated = Settings {
+            document: Document::parse(&format!("[window]\nbackground_blur = \"{old}\"\n")),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        migrated.migrate();
+        migrated.revalidate();
+        assert_eq!(
+            migrated.get(Field::BackgroundBlur),
+            Value::Int(radius),
+            "legacy `{old}`"
+        );
+    }
+
+    let mut unknown = Settings {
+        document: Document::parse("[window]\nbackground_blur = \"maximum-ish\"\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    unknown.migrate();
+    unknown.revalidate();
+    assert_eq!(unknown.get(Field::BackgroundBlur), Value::Int(0));
+    assert_eq!(
+        unknown.document.get("window", "background_blur"),
+        Some("\"maximum-ish\"")
+    );
+}
+
 /// §5: labels are 1–3 words with no trailing colon; sub-labels are ≤ 6 lower-case
 /// words.
 #[test]

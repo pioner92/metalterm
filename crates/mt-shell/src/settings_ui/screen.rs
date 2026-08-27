@@ -208,15 +208,10 @@ pub static TABS: &[Tab] = &[
                     // composite their own substrate over every pixel and the row says so
                     // rather than moving nothing.
                     Row::Wired(Field::WindowOpacity),
+                    // Warp-style WindowServer radius: 0 is a real Off path and 1–64 is a
+                    // smooth compositor blur rather than an ordering of semantic materials.
+                    Row::Wired(Field::BackgroundBlur),
                     Row::Wired(Field::WindowRestoreWindows),
-                    // Still a stub, and a second item rather than this one: blur is
-                    // `NSVisualEffectView` behind a window this build draws every pixel
-                    // of, which is a different mechanism from an alpha in the clear.
-                    Row::stub(
-                        "Background blur",
-                        "only applies below 100% opacity",
-                        Stub::Chips(&["Off", "Light", "Heavy"], 1),
-                    ),
                 ],
             ),
             group(

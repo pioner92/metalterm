@@ -126,6 +126,7 @@ pub enum Field {
     WindowCloseOnExit,
     WindowConfirmClose,
     WindowOpacity,
+    BackgroundBlur,
     WindowRestoreWindows,
     Bell,
     ClipboardOsc52,
@@ -200,12 +201,13 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
         Self::UiZoom,
         Self::WindowOpacity,
+        Self::BackgroundBlur,
         Self::WindowRestoreWindows,
         Self::CommandDuration,
         Self::CommandGutter,
@@ -293,6 +295,7 @@ impl Field {
             Self::WindowCloseOnExit => ("window", "close_on_exit"),
             Self::WindowConfirmClose => ("window", "confirm_close"),
             Self::WindowOpacity => ("window", "opacity"),
+            Self::BackgroundBlur => ("window", "background_blur"),
             Self::WindowRestoreWindows => ("window", "restore_windows"),
             // `[window]`, because both modes this build implements are things the window
             // does — it beeps, it asks the Dock for attention, or it flashes the window's
@@ -323,6 +326,7 @@ impl Field {
             | Self::Sheen
             | Self::UiZoom
             | Self::WindowOpacity
+            | Self::BackgroundBlur
             | Self::WindowRestoreWindows
             | Self::CommandDuration
             | Self::CommandGutter
@@ -524,6 +528,10 @@ impl Field {
             // clear is the same colour at the same alpha and the window stays opaque, so
             // that cost is paid only by a user who asks for it (`R9e-06`).
             Self::WindowOpacity => Value::Float(1.0),
+            // Zero does not resolve or call the private compositor API, allocate an
+            // AppKit fallback, or retain blur work. Non-zero values are WindowServer
+            // blur radii in the same 1–64 range exposed by Warp.
+            Self::BackgroundBlur => Value::Int(0),
             // State restoration is opt-in: no archive, callback or window identifier is
             // active until the user asks macOS to reopen terminal windows after login.
             Self::WindowRestoreWindows => Value::Bool(false),
@@ -582,6 +590,7 @@ impl Field {
             Self::Scrollback => "Scrollback",
             Self::Bell => "Bell",
             Self::WindowOpacity => "Opacity",
+            Self::BackgroundBlur => "Blur radius",
             Self::WindowRestoreWindows => "Restore windows",
             Self::WindowCloseOnExit => "Close on exit",
             Self::WindowConfirmClose => "Confirm close",
@@ -644,6 +653,7 @@ impl Field {
             // the window that stays is never a window with nothing in it.
             Self::Bell => "when a program rings it",
             Self::WindowOpacity => "the desktop behind the window",
+            Self::BackgroundBlur => "desktop behind transparent windows",
             Self::WindowRestoreWindows => "terminal windows on next launch",
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::WindowConfirmClose => "running processes or multiple tabs",
@@ -890,6 +900,26 @@ impl Settings {
             }
             self.document.remove("motion", "decay");
         }
+        // Material names were written only by the pre-release visual laboratory. Carry
+        // them into the numeric WindowServer radius without leaving every tester's row
+        // invalid. Off remains the allocation-free default; the former strength presets
+        // retain their ordering and material recipes become the full 64 px effect.
+        if let Some(raw) = self.document.get("window", "background_blur") {
+            let value = match raw.trim().trim_matches('"') {
+                "off" => Some(0),
+                "subtle" => Some(16),
+                "medium" => Some(32),
+                "strong" => Some(48),
+                "full" | "under-window" | "under-page" | "window" | "sheet" | "content" => Some(64),
+                // Preserve an unrecognized value. Revalidation then reports it and `get`
+                // uses the safe Off default instead of silently turning a typo into max blur.
+                _ => None,
+            };
+            if let Some(value) = value {
+                self.document
+                    .set("window", "background_blur", &value.to_string());
+            }
+        }
     }
 
     /// The value of `field`: the file's if it holds a usable one, otherwise §8's default.
@@ -906,7 +936,7 @@ impl Settings {
             .unwrap_or_else(|| field.default_value());
         // Clamp the Scrollback field to the UI slider's range so a hand-edited config
         // value cannot reach tens of GB. The slider is the canonical source of the range.
-        if field == Field::Scrollback
+        if matches!(field, Field::Scrollback | Field::BackgroundBlur)
             && let Value::Int(n) = value
         {
             let (min, max, _) = range(field);
@@ -950,15 +980,16 @@ impl Settings {
     }
 
     /// Writes one setting through to the file. There is no Save button anywhere in the
-    /// screen, so this *is* the commit (§1.1).
-    pub fn set(&mut self, field: Field, value: &Value) {
+    /// screen, so this *is* the commit (§1.1). Returns whether the document changed, which
+    /// lets live callers avoid broadcasting a slider position that snapped to the same stop.
+    pub fn set(&mut self, field: Field, value: &Value) -> bool {
         let (table, key) = field.path();
         let toml = value.to_toml();
         // There is no Save button (§1.1), so every change goes to disk — but a change that
         // changes nothing does not. Holding an arrow on a row already at its limit sends
         // one action per key repeat, and each one used to rewrite the whole file.
         if self.document.get(table, key) == Some(toml.as_str()) {
-            return;
+            return false;
         }
         self.document.set(table, key, &toml);
         if let Some((legacy_table, legacy_key)) = field.legacy_path() {
@@ -966,6 +997,7 @@ impl Settings {
         }
         self.invalid.retain(|f| *f != field);
         self.save();
+        true
     }
 
     /// §7: every reset **removes** the keys from the file rather than writing the defaults
@@ -1109,9 +1141,11 @@ pub fn control_of(field: Field) -> Control {
         | Field::WindowConfirmClose
         | Field::LeftOption
         | Field::RightOption => Control::Chips,
-        Field::Intensity | Field::Duration | Field::Scrollback | Field::WindowOpacity => {
-            Control::Slider
-        }
+        Field::Intensity
+        | Field::Duration
+        | Field::Scrollback
+        | Field::WindowOpacity
+        | Field::BackgroundBlur => Control::Slider,
         Field::ShellCommand | Field::ShellStartupCommand => Control::Text,
         // `R9g-02`: decided 2026-08-18 — a list, not free text alone. `format_value`,
         // `default_value` and the file round-trip below are unchanged; only how the
@@ -1292,6 +1326,9 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         // still opaque but the desktop reads through the cell backgrounds behind them, and
         // the terminal stops being the thing in front.
         Field::WindowOpacity => (0.6, 1.0, 0.05),
+        // WindowServer background radius in pixels. Zero is the real Off path and 64 is
+        // the practical ceiling used by Warp; larger Retina radii cost disproportionately.
+        Field::BackgroundBlur => (0.0, 64.0, 1.0),
         // Half-point steps — and five of these twenty-one stops cost a third of the atlas
         // the other sixteen do. See this field's note in `default_value`, and
         // `Atlas::reachable_buckets`, which is where the 3× is decided.
@@ -1496,7 +1533,13 @@ pub fn format_value(field: Field, value: &Value) -> String {
         Field::UiZoom => format!("{:.1}\u{d7}", value.as_float().unwrap_or(1.0)),
         // The design prints this row as a percentage, and the two stops that matter read
         // as whole ones: 1.0 is `100%`, the row's floor is `60%`.
-        Field::WindowOpacity => format!("{:.0}%", value.as_float().unwrap_or(1.0) * 100.0),
+        Field::WindowOpacity => {
+            format!("{:.0}%", value.as_float().unwrap_or(1.0) * 100.0)
+        }
+        Field::BackgroundBlur => match value.as_int().unwrap_or(0) {
+            radius if radius <= 0 => String::from("Off"),
+            radius => radius.to_string(),
+        },
         // A chip row reads as its chosen chip's label: `UiZoom` stores `1.0` and shows
         // `1.0×`. The Metal screen never asked — it draws chips from `choices` and calls
         // this only for sliders and steppers — so the old fallback assumed `Value::Text`

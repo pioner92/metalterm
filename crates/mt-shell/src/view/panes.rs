@@ -91,13 +91,13 @@ impl TerminalView {
     /// holds it here in between. Getting that wrong does not crash — it silently drops a
     /// pane with a live `Session` and a running child in it.
     ///
-    /// The pane is the whole content (`SplitPlacement::ContentView`):
+    /// The pane is the window container's root (`SplitPlacement::ContentView`):
     /// 1. `split` is created: the local `Retained` is its only owner.
-    /// 2. `split.addSubview(self)` retains `self`; the window still owns it as its content
-    ///    view at this point, so the move is covered from both sides.
-    /// 3. `setContentView(split)` retains `split` and releases the old content view — which
-    ///    is `self`, now owned by `split`.
-    /// 4. The local `split` drops on return; the window owns it.
+    /// 2. The stable container stages and retains `split` above `self`; both are still in
+    ///    the same window hierarchy.
+    /// 3. `split.addSubview(self)` retains `self` while the container releases it as a
+    ///    direct child. The pane never has a nil window between those owners.
+    /// 4. The local `split` drops on return; the container owns it as its pane root.
     ///
     /// The pane sits in a split already (`SplitPlacement::InParentSplit`):
     /// 1. `self.retain()` — an owner of this pane that belongs to this function, so no
@@ -132,8 +132,7 @@ impl TerminalView {
         self.restore_maximized_in_window();
 
         let me: &NSView = self;
-        let is_content_view = window
-            .contentView()
+        let is_content_view = crate::window_background::pane_root(&window)
             .is_some_and(|content| std::ptr::eq(&*content, me));
         // A content view's superview is the window's private frame view, so this is only
         // ever consulted for a pane that is not the content view.
@@ -183,10 +182,19 @@ impl TerminalView {
 
         match placement {
             SplitPlacement::ContentView => {
+                // Attach the new outer split before moving this pane into it. Both views
+                // therefore belong to the same stable window container throughout, so
+                // first responder, drag registrations and per-window observers never see
+                // a transient `window == nil`.
+                let staged = crate::window_background::stage_pane_root(&window, &split);
                 for view in in_order(side, self, &second) {
                     split.addSubview(view);
                 }
-                window.setContentView(Some(&split));
+                // Compatibility for external fixtures that still construct a bare
+                // TerminalView content view. Shipped windows always take `staged`.
+                if !staged {
+                    window.setContentView(Some(&split));
+                }
             }
             SplitPlacement::InParentSplit { index } => {
                 // `parent_split` is `Some` for this arm by construction.
@@ -268,11 +276,10 @@ impl TerminalView {
     ///
     /// Then, by shape:
     ///
-    /// The parent split is the window's content view (`CollapseIntoContentView`):
-    /// 6. `setContentView(survivor)` retains the survivor and releases the split — which
-    ///    is the survivor's superview at that moment. The survivor was retained before the
-    ///    pane left, so which of those two AppKit does first cannot matter. The window
-    ///    sizes its new content view itself.
+    /// The parent split is the stable container's pane root (`CollapseIntoContentView`):
+    /// 6. The container stages and retains the survivor before AppKit removes it from the
+    ///    old split. The empty split is then removed, while the window's actual content
+    ///    view and background infrastructure remain untouched.
     ///
     /// The parent split sits in another split (`CollapseIntoGrandparent`):
     /// 6. `addSubview:positioned:relativeTo:` moves the survivor into the grandparent
@@ -296,8 +303,7 @@ impl TerminalView {
         self.restore_maximized_in_window();
 
         let me: &NSView = self;
-        let is_content_view = window
-            .contentView()
+        let is_content_view = crate::window_background::pane_root(&window)
             .is_some_and(|content| std::ptr::eq(&*content, me));
         // A content view's superview is the window's private frame view, so this is only
         // ever consulted for a pane that is not the content view.
@@ -308,8 +314,7 @@ impl TerminalView {
         let siblings = parent_split.map(|parent| parent.subviews().len());
         let parent_is_content_view = parent_split.is_some_and(|split| {
             let split_view: &NSView = split;
-            window
-                .contentView()
+            crate::window_background::pane_root(&window)
                 .is_some_and(|content| std::ptr::eq(&*content, split_view))
         });
         let grandparent = parent_split.and_then(|split| unsafe { split.superview() });
@@ -375,7 +380,16 @@ impl TerminalView {
                 split.adjustSubviews();
             }
             (PaneRemoval::CollapseIntoContentView, _, Some(survivor), _) => {
-                window.setContentView(Some(&survivor));
+                if crate::window_background::stage_pane_root(&window, &survivor) {
+                    // Moving the survivor into the container releases it from `split`;
+                    // the now-empty old root is removed explicitly while the container
+                    // and its backdrop remain untouched.
+                    if let Some(parent) = parent_split {
+                        parent.removeFromSuperview();
+                    }
+                } else {
+                    window.setContentView(Some(&survivor));
+                }
             }
             // The grandparent is matched rather than unwrapped — it is `Some` for this arm
             // by construction, and a match keeps this function to one exit, so the retain
@@ -523,8 +537,7 @@ impl TerminalView {
             return false;
         };
         let me: &NSView = self;
-        window
-            .contentView()
+        crate::window_background::pane_root(&window)
             .is_some_and(|content| std::ptr::eq(&*content, me))
     }
 
