@@ -46,11 +46,11 @@ impl TermState {
             g0_is_dec_graphics: false,
             g1_is_dec_graphics: false,
             shifted_out: false,
+            charset: CharsetState::DEFAULT,
             last_printed: None,
             grapheme_state: GraphemeState::new(),
             open_grapheme_at: None,
             grapheme_clustering: false,
-            grapheme_clustering_default: false,
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
@@ -76,7 +76,6 @@ impl TermState {
             newline_mode: false,
             focus_events: false,
             report_color_scheme: false,
-            color_scheme_dark: true,
             alternate_scroll: true,
             synchronized_output: false,
             application_keypad: false,
@@ -99,7 +98,8 @@ impl TermState {
     /// Both stores are O(1), allocate nothing, and preserve explicit program `h`/`l`
     /// until RIS asks for this profile-owned reset target again.
     pub(super) fn apply_metalterm_profile(&mut self) {
-        self.grapheme_clustering_default = true;
+        self.private_modes
+            .set(PrivateModeBits::GRAPHEME_CLUSTER_DEFAULT, true);
         self.grapheme_clustering = true;
     }
 
@@ -1317,7 +1317,10 @@ impl TermState {
     /// spellings cannot drift. `1` is dark, `2` is light, per the xterm/contour scheme
     /// that neovim ≥ 0.10, bat and delta probe.
     pub(super) fn color_scheme_bytes(&self) -> &'static [u8] {
-        if self.color_scheme_dark {
+        if self
+            .private_modes
+            .contains(PrivateModeBits::COLOR_SCHEME_DARK)
+        {
             &b"\x1b[?997;1n"[..]
         } else {
             &b"\x1b[?997;2n"[..]
@@ -1329,7 +1332,8 @@ impl TermState {
     /// [`Self::focus_report`] draws for windows. The value is not a mode: it survives
     /// DECSTR and RIS, and nothing a program sends can change it.
     pub fn set_color_scheme(&mut self, dark: bool) {
-        self.color_scheme_dark = dark;
+        self.private_modes
+            .set(PrivateModeBits::COLOR_SCHEME_DARK, dark);
     }
 
     /// Bytes owed to the child when the theme flips, or `None` while no program has
@@ -1461,6 +1465,25 @@ impl TermState {
 
     pub(super) fn reset_tab_stops(&mut self) {
         self.tab_stops = default_tab_stops(self.cols());
+    }
+
+    #[inline(always)]
+    pub(super) fn designate_charset(&mut self, slot: u8, charset: u8) {
+        self.charset.designate_raw(slot, charset);
+        let dec_special = charset == Charset::DecSpecial as u8;
+        match slot {
+            0 => self.g0_is_dec_graphics = dec_special,
+            1 => self.g1_is_dec_graphics = dec_special,
+            2 | 3 => {}
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_gl(&mut self, slot: CharsetSlot) {
+        debug_assert!(matches!(slot, CharsetSlot::G0 | CharsetSlot::G1));
+        self.charset.set_gl(slot);
+        self.shifted_out = slot == CharsetSlot::G1;
     }
 
     #[inline]

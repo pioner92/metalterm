@@ -206,6 +206,131 @@ impl Pen {
     }
 }
 
+/// A designation that can occupy one ISO 2022 graphical-character-set slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+#[repr(u8)]
+pub(super) enum Charset {
+    DecSpecial = 0,
+    British = 1,
+    Ascii = 2,
+    Utf8 = 3,
+}
+
+/// One of the four graphical-character-set slots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+#[repr(u8)]
+pub(super) enum CharsetSlot {
+    G0,
+    G1,
+    G2,
+    G3,
+}
+
+/// Four G0-G3 designations, GL/GR, and one pending single shift in two bytes.
+///
+/// S050 mutates designations and mirrors the established G0/G1 GL path. S051 owns the
+/// sequences and translation semantics that invoke G2/G3, GR, or a single shift.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub(super) struct CharsetState(u16);
+
+impl CharsetState {
+    const FIELD_MASK: u16 = 0b11;
+    const GL_SHIFT: u32 = 8;
+    const GR_SHIFT: u32 = 10;
+    #[cfg(test)]
+    const SINGLE_SHIFT: u32 = 12;
+    #[cfg(test)]
+    const SINGLE_MASK: u16 = 0b111 << Self::SINGLE_SHIFT;
+    pub(super) const DEFAULT: Self =
+        Self((Charset::Utf8 as u16) * 0b0101_0101 | (CharsetSlot::G2 as u16) << Self::GR_SHIFT);
+
+    #[cfg(test)]
+    const fn designation_shift(slot: CharsetSlot) -> u32 {
+        (slot as u32) * 2
+    }
+
+    #[cfg(test)]
+    pub(super) const fn designation(self, slot: CharsetSlot) -> Charset {
+        match (self.0 >> Self::designation_shift(slot)) & Self::FIELD_MASK {
+            0 => Charset::DecSpecial,
+            1 => Charset::British,
+            2 => Charset::Ascii,
+            3 => Charset::Utf8,
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn designate(&mut self, slot: CharsetSlot, charset: Charset) {
+        self.designate_raw(slot as u8, charset as u8);
+    }
+
+    #[inline(always)]
+    pub(super) fn designate_raw(&mut self, slot: u8, charset: u8) {
+        debug_assert!(slot < 4);
+        debug_assert!(charset < 4);
+        let shift = u32::from(slot) * 2;
+        self.0 = (self.0 & !(Self::FIELD_MASK << shift)) | (u16::from(charset) << shift);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn gl(self) -> CharsetSlot {
+        Self::slot((self.0 >> Self::GL_SHIFT) & Self::FIELD_MASK)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn gr(self) -> CharsetSlot {
+        Self::slot((self.0 >> Self::GR_SHIFT) & Self::FIELD_MASK)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn single_shift(self) -> Option<CharsetSlot> {
+        match (self.0 >> Self::SINGLE_SHIFT) & 0b111 {
+            0 => None,
+            value @ 1..=4 => Some(Self::slot(value - 1)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_gl(&mut self, slot: CharsetSlot) {
+        self.0 =
+            (self.0 & !(Self::FIELD_MASK << Self::GL_SHIFT)) | ((slot as u16) << Self::GL_SHIFT);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_gr(&mut self, slot: CharsetSlot) {
+        self.0 =
+            (self.0 & !(Self::FIELD_MASK << Self::GR_SHIFT)) | ((slot as u16) << Self::GR_SHIFT);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_single_shift(&mut self, slot: Option<CharsetSlot>) {
+        let value = slot.map_or(0, |slot| (slot as u16) + 1);
+        self.0 = (self.0 & !Self::SINGLE_MASK) | (value << Self::SINGLE_SHIFT);
+    }
+
+    #[cfg(test)]
+    const fn slot(value: u16) -> CharsetSlot {
+        match value {
+            0 => CharsetSlot::G0,
+            1 => CharsetSlot::G1,
+            2 => CharsetSlot::G2,
+            3 => CharsetSlot::G3,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Default for CharsetState {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 const SAVED_ORIGIN: u8 = 1 << 0;
 const SAVED_PENDING_WRAP: u8 = 1 << 1;
 const SAVED_G0_DEC_GRAPHICS: u8 = 1 << 2;

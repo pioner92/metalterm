@@ -38,14 +38,18 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
                 *stop = true;
             }
         }
-        // SCS: names G0 (`(`) or G1 (`)`). Only the DEC special-graphics set and
-        // plain ASCII are distinguished — every other designation this terminal
-        // will ever see (UK, multinational, …) prints its bytes literally either
-        // way, so there is nothing to track for them.
-        b'0' if intermediates == b"(" => t.g0_is_dec_graphics = true,
-        b'B' if intermediates == b"(" => t.g0_is_dec_graphics = false,
-        b'0' if intermediates == b")" => t.g1_is_dec_graphics = true,
-        b'B' if intermediates == b")" => t.g1_is_dec_graphics = false,
+        // SCS: designate G0-G3. The pinned implementation accepts exactly one of these
+        // four intermediates and the B/A/0 final set; unsupported or malformed forms are
+        // ignored by falling through. S051 owns invoking G2/G3 and new shift semantics.
+        b'B' | b'A' | b'0' if intermediates.len() == 1 => {
+            let slot = intermediates[0].wrapping_sub(b'(');
+            if slot < 4 {
+                // The accepted finals have distinct low pairs: `0` -> DEC special,
+                // `A` -> British and `B` -> ASCII. Their enum discriminants deliberately
+                // match those pairs, so designation needs no second dispatch table.
+                t.designate_charset(slot, byte & 0b11);
+            }
+        }
         // RIS: what `reset` sends when a wedged program has left the terminal
         // stuck. Every mode a program can leave behind clears, the screen goes
         // blank and the cursor homes — but scrollback and the user's chosen
@@ -60,7 +64,7 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.bracketed_paste = false;
             t.mouse = Tracking::default();
             t.application_cursor = false;
-            t.private_modes = PrivateModeBits::DEFAULT;
+            t.private_modes.reset_modes();
             t.insert_mode = false;
             t.newline_mode = false;
             t.focus_events = false;
@@ -96,7 +100,9 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             // (`crosswords/mod.rs:3350`, `set(GRAPHEME_CLUSTER, grapheme_clustering_default)`).
             // **DECSTR deliberately does not touch it**: pinned Ghostty keeps an explicit
             // set across DECSTR, while RIS restores the library/application reset target.
-            t.grapheme_clustering = t.grapheme_clustering_default;
+            t.grapheme_clustering = t
+                .private_modes
+                .contains(PrivateModeBits::GRAPHEME_CLUSTER_DEFAULT);
             t.reset_tab_stops();
             t.cursor_shape = None;
             t.cursor_blink = None;
