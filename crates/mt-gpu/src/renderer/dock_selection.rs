@@ -486,6 +486,14 @@ mod tests {
 
         renderer.diff_dock_text();
         assert!(renderer.begin_dock_keyboard_selection(1.0));
+        assert!(
+            renderer.send_dock_selection_input(b"\x1b[C", 1.1, false),
+            "the arrow was not sent"
+        );
+        assert!(
+            renderer.dock_selection.is_some(),
+            "sending the arrow erased the dock selection before the edit-line report"
+        );
         renderer
             .session
             .as_mut()

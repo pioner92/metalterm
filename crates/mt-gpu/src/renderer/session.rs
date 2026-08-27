@@ -637,8 +637,39 @@ impl Renderer {
     /// Sends bytes to the child. Called straight from the key handler, never coalesced
     /// into the frame loop, which is where the design spends its latency budget.
     pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) -> bool {
+        self.send_input_with_selection(bytes, now, text_deletion, false)
+    }
+
+    /// Sends the arrow which extends an input-dock selection without erasing the anchor
+    /// that was armed immediately before this call.
+    pub fn send_dock_selection_input(
+        &mut self,
+        bytes: &[u8],
+        now: f64,
+        text_deletion: bool,
+    ) -> bool {
+        self.send_input_with_selection(bytes, now, text_deletion, true)
+    }
+
+    fn send_input_with_selection(
+        &mut self,
+        bytes: &[u8],
+        now: f64,
+        text_deletion: bool,
+        preserve_dock_selection: bool,
+    ) -> bool {
         if bytes.is_empty() {
             return true;
+        }
+        // A terminal-buffer selection is local UI, not an editable range in the child.
+        // Any non-modifier key that produces input dismisses it — printable text, Return,
+        // navigation and Escape alike — while the bytes still continue to the child.
+        // Ordinary input also dismisses a dock selection; Shift+Left/Right is the one
+        // exception because that input is extending the dock selection itself.
+        if preserve_dock_selection {
+            self.clear_grid_selection(now);
+        } else {
+            self.clear_selection(now);
         }
         // The edit-line report trails the keystroke that changes it. Do not leave a
         // candidate computed for the previous revision accept-able in that gap: a fast
@@ -947,6 +978,12 @@ impl Renderer {
     pub fn set_preedit(&mut self, text: &str, now: f64) {
         if self.preedit == text {
             return;
+        }
+        // Composition is typing before it has bytes to send. Clear as soon as preedit
+        // starts so CJK input behaves like a direct printable keystroke rather than
+        // leaving the old terminal selection under the marked text.
+        if !text.is_empty() {
+            self.clear_selection(now);
         }
         self.preedit.clear();
         self.preedit.push_str(text);

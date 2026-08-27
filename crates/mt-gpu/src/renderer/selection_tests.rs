@@ -86,6 +86,65 @@ fn select_all_covers_history_and_the_occupied_live_screen() {
     );
 }
 
+/// Selection is terminal chrome rather than an editable text field. A key that produces
+/// PTY input dismisses that chrome but keeps its ordinary meaning for the child; IME
+/// composition does the same at preedit start, before committed bytes exist.
+#[test]
+fn terminal_input_and_ime_preedit_dismiss_the_selection() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+
+    assert!(renderer.select_line((0, 1), 0.0));
+    assert!(renderer.send_input(b"", 0.5, false));
+    assert!(
+        renderer.selected_text().is_some(),
+        "an event with no terminal input dismissed the selection"
+    );
+    assert!(renderer.send_input(b"\x1b", 1.0, false));
+    assert_eq!(renderer.selected_text(), None, "Escape left a selection");
+
+    // Navigation produces an escape sequence too, but is not the Escape key. Keeping
+    // this case separate guards the broader any-terminal-input rule.
+    assert!(renderer.select_line((0, 1), 2.0));
+    assert!(renderer.send_input(b"\x1b[D", 3.0, false));
+    assert_eq!(renderer.selected_text(), None, "Left left a selection");
+
+    assert!(renderer.select_line((0, 1), 4.0));
+    renderer.set_preedit("かな", 5.0);
+    assert_eq!(
+        renderer.selected_text(),
+        None,
+        "IME preedit left a selection"
+    );
+}
+
+/// Escape is offered to an open terminal panel before the PTY path. Consuming it closes
+/// the panel and clears the terminal selection in one gesture; no second Escape should be
+/// needed merely because Find or the command palette happened to own the keyboard.
+#[test]
+fn overlay_escape_also_dismisses_the_terminal_selection() {
+    for kind in [overlay::Kind::Find, overlay::Kind::Palette] {
+        let Some(mut renderer) = renderer_with_history(30) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        assert!(renderer.select_line((0, 1), 0.0));
+        renderer.toggle_overlay(kind, 1.0);
+
+        let (outcome, _) = renderer.overlay_key(Key::Escape, Mods::default(), 2.0);
+
+        assert_eq!(outcome, KeyOutcome::Consumed);
+        assert!(!renderer.overlay_has_focus(), "{kind:?} stayed open");
+        assert_eq!(
+            renderer.selected_text(),
+            None,
+            "{kind:?} Escape left a terminal selection"
+        );
+    }
+}
+
 /// `⌘J` reveals the closest edge of an off-screen selection and leaves the endpoints
 /// untouched. The glide is advanced here exactly as the frame loop advances it.
 #[test]

@@ -1070,20 +1070,31 @@ impl Renderer {
         true
     }
 
-    pub fn clear_selection(&mut self, now: f64) {
+    /// Clears only the terminal-buffer selection, leaving an input-dock selection alone.
+    ///
+    /// Shift+Left/Right arms the dock selection before it sends the corresponding arrow
+    /// to the child. That input must still dismiss a stale grid selection without erasing
+    /// the dock anchor which is waiting for the shell's next edit-line report.
+    pub(super) fn clear_grid_selection(&mut self, now: f64) {
         let had_anchor = self.selection_anchor.take().is_some();
         let had_head = self.selection_head.take().is_some();
+        if !had_anchor && !had_head {
+            return;
+        }
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    pub fn clear_selection(&mut self, now: f64) {
         let had_dock = self.dock_selection.take().is_some();
         if had_dock {
             self.chrome_dirty = true;
         }
-        if !had_anchor && !had_head && !had_dock {
-            return;
+        let had_grid = self.selection_anchor.is_some() || self.selection_head.is_some();
+        self.clear_grid_selection(now);
+        if had_dock && !had_grid {
+            self.pacer.note_activity(now);
         }
-        if had_anchor || had_head {
-            self.rebuild_overlays();
-        }
-        self.pacer.note_activity(now);
     }
 
     pub fn update_selection(&mut self, cell: (u16, u16), now: f64) {
