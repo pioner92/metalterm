@@ -163,6 +163,7 @@ impl Renderer {
             scroll: ScrollAnimator::new(),
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
+            applied_feed_lines: 0,
             rail: crate::rail::Rail::new(),
             rail_enabled: std::env::var("MT_RAIL").as_deref() != Ok("0"),
             parked_primary: None,
@@ -647,7 +648,11 @@ impl Renderer {
                 if self.motion.scale <= 0.0 {
                     self.commit_active = false;
                     self.new_rows = (u32::MAX, 0);
-                    self.scroll.note_feed(0.0, 0.0, false);
+                    self.scroll.cancel_feed();
+                    // A live lift may have selected transient history rows. Land the
+                    // model offset in the same settings transaction; otherwise the next
+                    // frame removes them as a visible step after motion was turned off.
+                    self.apply_scroll(self.clock.now());
                     self.refresh_row_infos();
                     self.slot_dirty.mark_row_info();
                 }
@@ -667,7 +672,8 @@ impl Renderer {
                     self.typed_run = None;
                     self.commit_active = false;
                     self.new_rows = (u32::MAX, 0);
-                    self.scroll.note_feed(0.0, 0.0, false);
+                    self.scroll.cancel_feed();
+                    self.apply_scroll(self.clock.now());
                     self.refresh_row_infos();
                     self.slot_dirty.mark_row_info();
                 }

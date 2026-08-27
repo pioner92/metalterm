@@ -372,6 +372,14 @@ impl Renderer {
         let reshape = should_resize_pty(live, self.pty_resize_pending, stale);
         let notify_child = should_notify_child(live, self.pty_resize_pending, stale, alternate);
         if (reshape || notify_child) && self.session.is_some() {
+            // Feed overscan is a renderer-only view offset. Reflowing while it is in the
+            // model would preserve that temporary top line as if the user had scrolled
+            // there, and `sync_scroll_to_view` would make the mistake permanent. A resize
+            // owns its own settle animation, so land the lift before reshaping.
+            if self.scroll.feed_is_animating() {
+                self.scroll.cancel_feed();
+                self.apply_scroll(self.clock.now());
+            }
             // Mid-drag the history rewrap is bounded to what fills the screen; the
             // pass on mouse-up takes the rest.
             self.resize_session(size, live, notify_child);

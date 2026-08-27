@@ -40,14 +40,21 @@ const FEED_SNAP_DURATION: f64 = 0.400;
 const FEED_MAX_SPAN: f64 = 0.600;
 
 /// A hard bound on the lift, in lines, so a pathological displacement cannot leave the
-/// feed sliding a whole buffer's height.
+/// feed sliding an unbounded buffer's height. This is intentionally far above any visible
+/// viewport: the model can select deep history without allocating more GPU rows, while a
+/// low cap would itself become a discontinuity under sustained small parser batches.
 ///
 /// This used to be **3**, and the caller used to arm the lift from a row *count* rather
 /// than from the displacement — so a command whose output moved the buffer four lines got
 /// three lines of slide and one line of teleport. The caller now measures the
 /// displacement exactly and declines to lift at all above a screenful (§2's degradation),
 /// which leaves this as a guard rather than as behaviour.
-const FEED_MAX_LINES: f64 = 256.0;
+const FEED_MAX_LINES: f64 = 4096.0;
+
+/// Largest backlog which still uses the front-loaded New line ease. Individual larger
+/// displacements are degraded by the renderer; accumulated small batches cross this
+/// boundary while a lift is already active and switch to constant-speed catch-up.
+pub(crate) const FEED_SMOOTH_LINES: f64 = 30.0;
 
 /// Where the viewport is, in lines above the live screen. Fractional.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,6 +68,9 @@ pub struct ScrollAnimator {
     feed_span: f64,
     /// Whether this feed uses §2 `Snap`'s overshooting curve.
     feed_overshoot: bool,
+    /// Large backlogs catch up at constant speed instead of consuming several rows in
+    /// the front-loaded ease's first frame.
+    feed_linear: bool,
 }
 
 /// How a viewport position splits into something the model can do and something only
@@ -69,8 +79,10 @@ pub struct ScrollAnimator {
 pub struct ScrollPlacement {
     /// Whole lines of history the model must show.
     pub lines: usize,
-    /// Device pixels to add to every row's `y`. Never positive: the model has been
-    /// asked for one line more than strictly visible, and this slides it back up.
+    /// Device pixels to add to every row's `y`. The viewport remainder itself is never
+    /// positive: the model has been asked for one line more than strictly visible, and
+    /// this slides it back up. [`ScrollAnimator::placement`] may additionally compose a
+    /// positive renderer-only feed translation for model-less callers.
     pub shift: f64,
     /// Whether a partial row is needed above the first full one. Without it the top of
     /// the viewport would be a gap for every fractional position.
@@ -78,6 +90,28 @@ pub struct ScrollPlacement {
 }
 
 impl ScrollAnimator {
+    /// Splits one fractional viewport position into model rows and a pixel remainder.
+    ///
+    /// Kept independent of the New line feed: [`Self::placement`] composes the legacy
+    /// picture-only translation for callers that do not own a model, while the renderer
+    /// uses [`Self::viewport_placement`] and backs a positive feed with real history rows.
+    fn placement_at(position: f64, cell_h: f64) -> ScrollPlacement {
+        let whole = position.floor();
+        let fraction = position - whole;
+        if fraction <= EPSILON {
+            return ScrollPlacement {
+                lines: whole as usize,
+                shift: 0.0,
+                overscan: false,
+            };
+        }
+        ScrollPlacement {
+            lines: whole as usize + 1,
+            shift: (fraction - 1.0) * cell_h,
+            overscan: true,
+        }
+    }
+
     fn decode_visible(encoded: f64, dead_zone: f64) -> f64 {
         if encoded <= dead_zone + EPSILON {
             0.0
@@ -221,6 +255,7 @@ impl ScrollAnimator {
         self.feed_elapsed = 0.0;
         self.feed_span = 0.0;
         self.feed_overshoot = false;
+        self.feed_linear = false;
     }
 
     /// Adopts a position outright, with no journey to it.
@@ -268,11 +303,32 @@ impl ScrollAnimator {
         if lines == 0.0 || scale <= 0.0 {
             self.feed_span = 0.0;
             self.feed_from = 0.0;
+            self.feed_linear = false;
             return 0.0;
         }
-        self.feed_from = (self.feed_offset() + lines).clamp(-FEED_MAX_LINES, FEED_MAX_LINES);
+        // Retarget from the picture as it is now, not from the previous target. Capping
+        // this to one viewport is tempting but discontinuous: with 36 rows still held
+        // and ten new rows arriving, a 37-row cap compensates only one of those ten and
+        // teleports the other nine. History can represent the full current picture even
+        // when it is more than one screen behind the live bottom, so retain the whole
+        // composition up to the pathological guard.
+        let keep_linear = self.feed_linear && self.feed_is_animating();
+        let combined = self.feed_offset() + lines;
+        self.feed_from = combined.clamp(-FEED_MAX_LINES, FEED_MAX_LINES);
+        if self.feed_from.abs() <= EPSILON {
+            // Opposite displacements can cancel mid-flight. Do not keep the display
+            // pacer awake for a zero-distance 250–400 ms animation.
+            self.cancel_feed();
+            return 0.0;
+        }
         self.feed_elapsed = 0.0;
         self.feed_overshoot = overshoot;
+        // Both named curves are intentionally front-loaded, and Snap is steeper than
+        // Ease. That weight reads correctly over a short lift but removes several rows
+        // in the first frame once rapid parser batches have accumulated. Cross the same
+        // measured threshold for every variant and stay linear through later retargets;
+        // switching back to a curve while catching up would reintroduce the step.
+        self.feed_linear = keep_linear || self.feed_from.abs() > FEED_SMOOTH_LINES;
         let base = if overshoot {
             FEED_SNAP_DURATION
         } else {
@@ -305,15 +361,17 @@ impl ScrollAnimator {
             return 0.0;
         }
         let t = (self.feed_elapsed / self.feed_span).clamp(0.0, 1.0);
-        let curve = if self.feed_overshoot {
-            crate::variants::SNAP_FEED
+        let progress = if self.feed_linear {
+            t
+        } else if self.feed_overshoot {
+            crate::variants::bezier(crate::variants::SNAP_FEED, t)
         } else {
-            crate::variants::EASE
+            crate::variants::bezier(crate::variants::EASE, t)
         };
         // `bezier` returns progress toward zero, so the remaining offset is what is left
-        // of the original. `Snap`'s curve exceeds 1, which is the overshoot: the feed
-        // passes its destination and comes back.
-        self.feed_from * (1.0 - crate::variants::bezier(curve, t))
+        // of the original. On a short `Snap`, its curve exceeds 1: the feed passes its
+        // destination and comes back. Large backlogs deliberately take the linear branch.
+        self.feed_from * (1.0 - progress)
     }
 
     pub fn feed_is_animating(&self) -> bool {
@@ -330,6 +388,7 @@ impl ScrollAnimator {
                 self.feed_elapsed = self.feed_span;
                 self.feed_from = 0.0;
                 self.feed_span = 0.0;
+                self.feed_linear = false;
             }
             moved = true;
         }
@@ -361,20 +420,21 @@ impl ScrollAnimator {
         // never changes which lines the model is asked for, so a line arriving cannot
         // make the terminal reflow.
         let feed = self.feed_offset() * cell_h;
-        let whole = self.current.floor();
-        let fraction = self.current - whole;
-        if fraction <= EPSILON {
-            return ScrollPlacement {
-                lines: whole as usize,
-                shift: feed,
-                overscan: false,
-            };
-        }
-        ScrollPlacement {
-            lines: whole as usize + 1,
-            shift: (fraction - 1.0) * cell_h + feed,
-            overscan: true,
-        }
+        let mut placement = Self::placement_at(self.current, cell_h);
+        placement.shift += feed;
+        placement
+    }
+
+    /// The user's viewport placement without the New line feed translation.
+    ///
+    /// A positive feed is not just a transform when history exists: translating only
+    /// the new viewport down opens an empty band at the top because the rows displaced
+    /// into history are no longer in the instance buffer. The renderer starts from this
+    /// placement, asks the model for enough history overscan to fill that band, and uses
+    /// a pixel remainder only between whole-row crossings. A model-less caller retains
+    /// [`Self::placement`]'s picture-only behaviour.
+    pub(crate) fn viewport_placement(&self, cell_h: f64) -> ScrollPlacement {
+        Self::placement_at(self.current, cell_h)
     }
 }
 
@@ -659,12 +719,67 @@ mod tests {
         assert!(!s.feed_is_animating());
 
         let mut s = ScrollAnimator::new();
-        s.note_feed(2_000.0, 1.0, false);
-        assert!(
-            s.feed_offset() <= FEED_MAX_LINES,
-            "a 2000-line burst fed {} lines",
-            s.feed_offset()
+        s.note_feed(20_000.0, 1.0, false);
+        assert_eq!(
+            s.feed_offset(),
+            FEED_MAX_LINES,
+            "the pathological guard did not clamp the burst"
         );
+    }
+
+    #[test]
+    fn an_accumulated_feed_keeps_its_full_compensation_and_loses_the_front_loaded_step() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(20.0, 1.0, false);
+        s.note_feed(15.0, 1.0, false);
+        assert!(
+            s.feed_linear,
+            "an accumulated backlog kept the front-loaded ease"
+        );
+        assert_eq!(
+            s.feed_offset(),
+            35.0,
+            "retargeting discarded part of the displacement it has to compensate"
+        );
+
+        let before = s.feed_offset();
+        s.advance(1.0 / 60.0);
+        let step = before - s.feed_offset();
+        assert!(
+            step < 1.1,
+            "a large backlog consumed {step:.2} rows in its first frame"
+        );
+
+        while s.feed_offset() > FEED_SMOOTH_LINES - 2.0 {
+            s.advance(1.0 / 60.0);
+        }
+        s.note_feed(1.0, 1.0, false);
+        assert!(
+            s.feed_linear,
+            "a mid-flight retarget switched back to a front-loaded curve"
+        );
+    }
+
+    #[test]
+    fn a_large_snap_backlog_degrades_to_linear_catch_up() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(35.0, 1.0, true);
+        assert!(
+            s.feed_linear,
+            "Snap kept its steeper curve on a large backlog"
+        );
+
+        let mut previous = s.feed_offset();
+        while s.feed_is_animating() {
+            s.advance(1.0 / 60.0);
+            let now = s.feed_offset();
+            assert!(
+                now <= previous + 1e-9,
+                "the degraded Snap backlog still overshot"
+            );
+            previous = now;
+        }
+        assert!(!s.feed_linear, "the settled feed kept stale catch-up state");
     }
 
     /// What makes a lift a *slide* rather than a step with an easing function attached:
@@ -676,9 +791,9 @@ mod tests {
     /// one and the first frame alone would move two cells. The stretch is what keeps the
     /// *velocity* in the design's range instead of the duration.
     ///
-    /// This is also where `renderer::FEED_SMOOTH_LINES` comes from: it is the largest
-    /// distance that still satisfies this, and past it the renderer declines to lift at
-    /// all rather than sliding part of the way.
+    /// This is also where `FEED_SMOOTH_LINES` comes from: it is the largest individual
+    /// displacement the renderer arms. A backlog that crosses it through repeated smaller
+    /// batches keeps the lift but degrades to the linear catch-up tested above.
     #[test]
     fn the_lift_stays_under_a_row_per_frame_up_to_its_limit() {
         let peak = |lines: f64| {
@@ -703,7 +818,7 @@ mod tests {
             assert!(
                 peak < 6.0,
                 "a {lines}-row lift stepped {peak:.2} rows in one frame; either the span \
-                 stretch or `renderer::FEED_SMOOTH_LINES` is wrong"
+                 stretch or `FEED_SMOOTH_LINES` is wrong"
             );
         }
         // And no lift outstays §9's patience.
@@ -761,6 +876,26 @@ mod tests {
         assert!(
             (after - (-1.0)).abs() < 1e-9,
             "expected the remainder plus the new lift, got {after}"
+        );
+    }
+
+    #[test]
+    fn opposite_lifts_that_cancel_do_not_leave_zero_distance_frames_running() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(3.0, 1.0, false);
+        for _ in 0..6 {
+            s.advance(1.0 / 60.0);
+        }
+        let mid = s.feed_offset();
+        assert!(mid > 0.0);
+
+        let span = s.note_feed(-mid, 1.0, false);
+        assert_eq!(span, 0.0);
+        assert_eq!(s.feed_offset(), 0.0);
+        assert!(!s.feed_is_animating());
+        assert!(
+            !s.advance(1.0 / 60.0),
+            "a cancelled lift still woke a frame"
         );
     }
 

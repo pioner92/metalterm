@@ -6,3 +6,5 @@
 ## Changed
 
 ## Fixed
+
+- Kept terminal history continuous during animated multi-line and repeated output instead of briefly opening a blank band at the top of the window.

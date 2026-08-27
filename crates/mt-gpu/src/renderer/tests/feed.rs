@@ -942,6 +942,260 @@ fn commands_on_a_full_screen_with_history_never_jump() {
     probe.check("commands on a full screen");
 }
 
+/// A lift must carry the rows it is moving out of the viewport, not only translate the
+/// rows that remain after the terminal model has already scrolled. With the latter shape,
+/// ten new lines replace the viewport first and the positive ten-row transform then opens
+/// a ten-row empty band at the top for the beginning of the animation.
+#[test]
+fn a_multiline_lift_keeps_the_top_edge_covered_by_history() {
+    let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    probe.settle_shell();
+    let rows = probe.rows();
+    probe.burst(rows * 3);
+    assert_eq!(
+        probe.renderer.feed_anchor_shift(),
+        0.0,
+        "the setup must be a full screen, not sparse-anchor motion"
+    );
+    assert_eq!(
+        probe.renderer.scroll.feed_offset(),
+        0.0,
+        "the setup's lift did not settle"
+    );
+
+    let tracked = probe.renderer.scrollback_lines();
+    let mut previous_y = probe.renderer.absolute_line_y(tracked);
+    // This is the batching seen in the real `git` -> `ls` reproduction: two rows in
+    // the first parser pump and eight in the next. The second pump must extend the same
+    // lift without replacing the history rows the first pump is still carrying.
+    for range in [0..2, 2..10] {
+        let mut output = Vec::new();
+        for line in range {
+            output.extend_from_slice(format!("new {line}\r\n").as_bytes());
+        }
+        probe.renderer.session.as_mut().unwrap().feed_bytes(&output);
+        probe.frame();
+
+        let y = probe.renderer.absolute_line_y(tracked);
+        let step = (y - previous_y).abs() / probe.renderer.layout.cell_h;
+        assert!(
+            step < 2.0,
+            "the next parser batch jumped the old viewport {step:.2} rows"
+        );
+        previous_y = y;
+        let (top, _) = probe.renderer.layout.feed_clip_band();
+        let first_y = f64::from(probe.renderer.rows.first().expect("row buffer").y);
+        assert!(
+            first_y <= top + 0.5,
+            "the parser batch opened the top edge: first row {first_y:.1}, clip {top:.1}"
+        );
+    }
+
+    let feed = probe.renderer.scroll.feed_offset();
+    assert!(
+        feed > 1.0,
+        "the multi-row lift was not armed: {feed:.2} rows"
+    );
+    assert!(
+        probe.renderer.applied_scroll_lines >= feed.ceil() as usize,
+        "the lift translated the new viewport without retaining its displaced history: \
+         feed {feed:.2}, history rows {}",
+        probe.renderer.applied_scroll_lines
+    );
+    let (top, _) = probe.renderer.layout.feed_clip_band();
+    let first_y = f64::from(probe.renderer.rows.first().expect("row buffer").y);
+    assert!(
+        first_y <= top + 0.5,
+        "the lift opened a visible blank band at the top: first row {first_y:.1}, \
+         clip {top:.1}, feed {feed:.2}"
+    );
+}
+
+/// Repeated short commands can retarget the lift faster than it settles. The policy is on
+/// that accumulated backlog, not on each parser batch: ten-row batches are all individually
+/// below the streaming threshold but can build a sixty-row ease whose first frame discards
+/// seven or eight history rows.
+#[test]
+fn rapid_multiline_lifts_keep_the_full_picture_covered_without_a_retarget_jump() {
+    let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    probe.settle_shell();
+    let rows = probe.rows();
+    probe.burst(rows * 3);
+
+    let tracked = probe.renderer.scrollback_lines();
+    let mut previous_y = probe.renderer.absolute_line_y(tracked);
+    let mut crossed_one_viewport = false;
+    for burst in 0..rows.div_ceil(10) + 3 {
+        let mut output = Vec::new();
+        for line in 0..10 {
+            output.extend_from_slice(format!("rapid {burst}:{line}\r\n").as_bytes());
+        }
+        probe.renderer.session.as_mut().unwrap().feed_bytes(&output);
+        probe.frame();
+
+        let feed = probe.renderer.scroll.feed_offset();
+        crossed_one_viewport |= feed > rows as f64;
+        let y = probe.renderer.absolute_line_y(tracked);
+        if feed > crate::scroll::FEED_SMOOTH_LINES {
+            let step = (y - previous_y).abs() / probe.renderer.layout.cell_h;
+            assert!(
+                step < 2.0,
+                "rapid retarget {burst} jumped {step:.2} rows instead of continuing the catch-up"
+            );
+        }
+        previous_y = y;
+        let (top, _) = probe.renderer.layout.feed_clip_band();
+        let first_y = f64::from(probe.renderer.rows.first().expect("row buffer").y);
+        assert!(
+            first_y <= top + 0.5,
+            "rapid output opened the top edge on burst {burst}: first row {first_y:.1}, \
+             clip {top:.1}, feed {feed:.2}"
+        );
+    }
+    assert!(
+        crossed_one_viewport,
+        "the test never accumulated more than its {rows}-row viewport"
+    );
+
+    // The same coverage has to hold between parser batches, while whole history rows
+    // are retired one by one and only a fractional remainder is left in `scroll_shift`.
+    let mut tail_frames = 0;
+    while probe.renderer.scroll.feed_is_animating() && tail_frames < 120 {
+        probe.frame();
+        let (top, _) = probe.renderer.layout.feed_clip_band();
+        let first_y = f64::from(probe.renderer.rows.first().expect("row buffer").y);
+        assert!(
+            first_y <= top + 0.5,
+            "the catch-up tail opened the top edge on frame {tail_frames}: first row \
+             {first_y:.1}, clip {top:.1}"
+        );
+        tail_frames += 1;
+    }
+    assert!(
+        !probe.renderer.scroll.feed_is_animating(),
+        "the accumulated lift did not settle within two seconds"
+    );
+}
+
+#[test]
+fn resizing_mid_lift_does_not_turn_feed_overscan_into_user_scroll() {
+    let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    probe.settle_shell();
+    let rows = probe.rows();
+    probe.burst(rows * 3);
+    probe.renderer.session.as_mut().unwrap().feed_bytes(
+        (0..10)
+            .map(|line| format!("resize {line}\r\n"))
+            .collect::<String>()
+            .as_bytes(),
+    );
+    probe.frame();
+    assert!(probe.renderer.scroll.feed_is_animating());
+    assert!(probe.renderer.applied_feed_lines > 0);
+
+    probe.renderer.resize(1300.0, 1600.0, 2.0);
+    probe.frame();
+    assert!(!probe.renderer.scroll.feed_is_animating());
+    assert_eq!(probe.renderer.applied_feed_lines, 0);
+    assert!(probe.renderer.scroll.is_at_bottom());
+    assert_eq!(
+        probe.renderer.session.as_ref().unwrap().view_offset(),
+        probe.renderer.anchor_gap().1,
+        "the resize adopted temporary feed history as a persistent viewport"
+    );
+}
+
+#[test]
+fn an_alternate_screen_round_trip_does_not_restore_feed_overscan_as_user_scroll() {
+    let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    probe.settle_shell();
+    let rows = probe.rows();
+    probe.burst(rows * 3);
+    probe.renderer.session.as_mut().unwrap().feed_bytes(
+        (0..10)
+            .map(|line| format!("alternate {line}\r\n"))
+            .collect::<String>()
+            .as_bytes(),
+    );
+    probe.frame();
+    assert!(probe.renderer.scroll.feed_is_animating());
+    assert!(probe.renderer.applied_feed_lines > 0);
+
+    probe
+        .renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .feed_bytes(b"\x1b[?1049h");
+    probe.frame();
+    assert!(probe.renderer.alt_screen());
+    probe
+        .renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .feed_bytes(b"\x1b[?1049l");
+    probe.frame();
+
+    assert!(!probe.renderer.alt_screen());
+    assert!(probe.renderer.scroll.is_at_bottom());
+    assert_eq!(probe.renderer.applied_feed_lines, 0);
+    assert_eq!(
+        probe.renderer.session.as_ref().unwrap().view_offset(),
+        probe.renderer.anchor_gap().1,
+        "the alternate screen restored temporary feed history as user scroll"
+    );
+}
+
+#[test]
+fn disabling_motion_mid_lift_lands_transient_history_in_the_same_transaction() {
+    for (field, value) in [
+        (mt_core::Field::Duration, mt_core::Value::Int(0)),
+        (
+            mt_core::Field::ReduceMotion,
+            mt_core::Value::Text(String::from("on")),
+        ),
+    ] {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        probe.settle_shell();
+        let rows = probe.rows();
+        probe.burst(rows * 3);
+        probe.renderer.session.as_mut().unwrap().feed_bytes(
+            (0..10)
+                .map(|line| format!("setting {line}\r\n"))
+                .collect::<String>()
+                .as_bytes(),
+        );
+        probe.frame();
+        assert!(probe.renderer.scroll.feed_is_animating());
+        assert!(probe.renderer.applied_feed_lines > 0);
+
+        probe.renderer.apply_setting(field, &value);
+        assert!(!probe.renderer.scroll.feed_is_animating());
+        assert_eq!(probe.renderer.applied_feed_lines, 0);
+        assert_eq!(
+            probe.renderer.session.as_ref().unwrap().view_offset(),
+            probe.renderer.anchor_gap().1,
+            "{field:?} left feed overscan in the persistent viewport"
+        );
+    }
+}
+
 /// `clear` erases the screen without touching history, so the prompt after it re-uses
 /// lines the terminal has already reached: the high-water line does not move at all
 /// while the feed really does. This is the case the old row-count proxy was blindest
