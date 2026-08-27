@@ -20,31 +20,28 @@ fn reverse_wrap_mode_fast_path(
         return false;
     }
 
-    let extended = match mode {
-        45 => false,
-        1045 => true,
+    let mode_bit = match mode {
+        45 => PrivateModeBits::REVERSE,
+        1045 => PrivateModeBits::EXTENDED,
         _ => return false,
     };
 
     match action {
         'h' | 'l' if intermediates == b"?" => {
-            let set = action == 'h';
-            if extended {
-                t.private_modes.set_reverse_extended(set);
-            } else {
-                t.private_modes.set_reverse(set);
-            }
+            t.private_modes.set(mode_bit, action == 'h');
         }
         'p' if intermediates == b"?$" => {
-            let enabled = if extended {
-                t.private_modes.reverse_extended()
-            } else {
-                t.private_modes.reverse()
-            };
             t.reply.extend_from_slice(b"\x1b[?");
             push_num(&mut t.reply, mode);
             t.reply.push(b';');
-            push_num(&mut t.reply, if enabled { 1 } else { 2 });
+            push_num(
+                &mut t.reply,
+                if t.private_modes.contains(mode_bit) {
+                    1
+                } else {
+                    2
+                },
+            );
             t.reply.extend_from_slice(b"$y");
         }
         _ => return false,
@@ -543,7 +540,7 @@ pub(super) fn dispatch(
                         t.wrap_pending = false;
                     }
                     7 => t.autowrap = set,
-                    45 => t.private_modes.set_reverse(set),
+                    45 => t.private_modes.set(PrivateModeBits::REVERSE, set),
                     // AT&T 610 / xterm cursor-blink mode. `None` means the user's
                     // setting still owns the cursor; once an application sends the
                     // mode, the renderer follows that explicit value.
@@ -605,14 +602,14 @@ pub(super) fn dispatch(
                     // round-trips, and it must be listed before the screen-switch
                     // arm below rather than folded into it.
                     1048 => {
-                        t.private_modes.set_mode_1048(set);
+                        t.private_modes.set(PrivateModeBits::MODE_1048, set);
                         if set {
                             t.save_cursor();
                         } else {
                             t.restore_cursor();
                         }
                     }
-                    1045 => t.private_modes.set_reverse_extended(set),
+                    1045 => t.private_modes.set(PrivateModeBits::EXTENDED, set),
                     // `47`/`1047` are screen-buffer switches without the DECSC half.
                     //
                     // `1049` is "save the cursor *and* switch": it overwrites the
@@ -677,13 +674,13 @@ pub(super) fn dispatch(
                 1 => Some(t.application_cursor),
                 6 => Some(t.origin_mode),
                 7 => Some(t.autowrap),
-                45 => Some(t.private_modes.reverse()),
+                45 => Some(t.private_modes.contains(PrivateModeBits::REVERSE)),
                 code @ (9 | 1000 | 1002 | 1003 | 1006 | 1016) => t.mouse.mode(code),
                 12 => t.cursor_blink,
                 25 => Some(t.cursor_visible),
                 47 | 1047 | 1049 => Some(t.alternate_active()),
-                1048 => Some(t.private_modes.mode_1048()),
-                1045 => Some(t.private_modes.reverse_extended()),
+                1048 => Some(t.private_modes.contains(PrivateModeBits::MODE_1048)),
+                1045 => Some(t.private_modes.contains(PrivateModeBits::EXTENDED)),
                 66 => Some(t.application_keypad),
                 1004 => Some(t.focus_events),
                 2031 => Some(t.report_color_scheme),

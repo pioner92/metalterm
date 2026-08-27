@@ -662,8 +662,8 @@ impl TermState {
     pub(super) fn cursor_left(&mut self, requested: u16) {
         let mut count = requested.max(1);
         let private_modes = self.private_modes;
-        let reverse = self.autowrap && private_modes.reverse();
-        let extended = self.autowrap && private_modes.reverse_extended();
+        let reverse = self.autowrap && private_modes.contains(PrivateModeBits::REVERSE);
+        let extended = self.autowrap && private_modes.contains(PrivateModeBits::EXTENDED);
 
         if !reverse && !extended {
             self.col = self.col.saturating_sub(count);

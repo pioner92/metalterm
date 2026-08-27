@@ -119,36 +119,6 @@ impl PrivateModeBits {
     }
 
     #[inline(always)]
-    const fn mode_1048(self) -> bool {
-        self.contains(Self::MODE_1048)
-    }
-
-    #[inline(always)]
-    const fn reverse(self) -> bool {
-        self.contains(Self::REVERSE)
-    }
-
-    #[inline(always)]
-    const fn reverse_extended(self) -> bool {
-        self.contains(Self::EXTENDED)
-    }
-
-    #[inline(always)]
-    fn set_mode_1048(&mut self, enabled: bool) {
-        self.set(Self::MODE_1048, enabled);
-    }
-
-    #[inline(always)]
-    fn set_reverse(&mut self, enabled: bool) {
-        self.set(Self::REVERSE, enabled);
-    }
-
-    #[inline(always)]
-    fn set_reverse_extended(&mut self, enabled: bool) {
-        self.set(Self::EXTENDED, enabled);
-    }
-
-    #[inline(always)]
     fn soft_reset(&mut self) {
         self.0 &= Self::EXTENDED;
     }
