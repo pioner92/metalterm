@@ -44,7 +44,7 @@ use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
 use crate::path_link::PathLinkResolver;
 #[cfg(test)]
 use crate::path_link::PathScan;
-use crate::scroll::ScrollAnimator;
+use crate::scroll::{PreciseScrollResampler, ScrollAnimator};
 use crate::shape::{ShapeInstance, ShapeUniforms, corners};
 use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 use crate::uitext::UiTextUniforms;
@@ -1511,6 +1511,9 @@ pub struct Renderer {
     /// Sub-line viewport position. Whole lines go to the model; the remainder is a
     /// pixel shift on every row, which is why a smooth scroll is nearly free.
     scroll: ScrollAnimator,
+    /// Physical precise-scroll samples waiting to be placed on display frames. AppKit
+    /// may deliver them more slowly than a ProMotion panel refreshes.
+    precise_scroll: PreciseScrollResampler,
     scroll_shift: f64,
     applied_scroll_lines: usize,
     /// Whole history rows selected only to cover a positive New line lift. They are part

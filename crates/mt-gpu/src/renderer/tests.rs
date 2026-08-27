@@ -2,6 +2,245 @@
 
 use super::*;
 
+/// Preparing a quiet frame must not manufacture fresh activity from `apply_scroll`.
+/// Otherwise every frame extends the 400 ms active window and a key 120 Hz pane never
+/// reaches the zero-frame idle state after a gesture has finished.
+#[test]
+fn a_quiet_prepared_frame_does_not_keep_the_pacer_active() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.pacer.set_energy_saving(true);
+    renderer.pacer.note_activity(1.0);
+    assert_eq!(renderer.pacer.cadence(1.0), crate::Cadence::Active);
+    assert!(renderer.pacer.should_render(1.0));
+
+    renderer.prepare_frame_unpaced(1.1, 1.0 / 120.0);
+    // Consume any one-shot dirtiness produced while preparing the initial renderer.
+    assert!(renderer.pacer.should_render(1.1));
+
+    assert_eq!(renderer.pacer.cadence(1.45), crate::Cadence::Idle);
+}
+
+/// The real frame path, including the precise resampler and continued AppKit momentum:
+/// a coalesced fast sample must apply its reachable distance immediately, then late
+/// negative samples must neither restart nor lengthen the final one-row settle.
+#[test]
+fn precise_bottom_settle_is_bounded_and_late_momentum_cannot_restart_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.motion.scale = variants::duration_scale(600);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    let mut history = String::new();
+    for line in 0..200 {
+        history.push_str(&format!("line {line}\r\n"));
+    }
+    session.term_mut().advance(history.as_bytes(), 0);
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+    // Consume initial grid/session synchronisation before measuring the gesture. A real
+    // pane has already done this before it can receive its first wheel event.
+    renderer.apply_scroll(0.5);
+    renderer.prepare_frame_unpaced(0.5, 1.0 / 60.0);
+    let max = renderer.max_scroll();
+    assert!(
+        max > 20.0,
+        "test setup produced only {max} lines of history"
+    );
+    // AppKit also sends trackpad input to a visible non-key window. Consume initial
+    // dirtiness before resigning key so the test is measuring the pointer-owned wake,
+    // not the one frame a focus transition owes.
+    renderer.pacer.should_render(0.5);
+    renderer.pacer.set_key(false);
+    renderer.pacer.should_render(0.5);
+
+    renderer.scroll.drag(18.0, max);
+    assert_eq!(renderer.scroll.position(), 18.0);
+    renderer.apply_scroll(1.0);
+    assert!(renderer.scroll_precise(-20.0, 1.0, true, false, 1.0));
+    assert_eq!(renderer.scroll.position(), 18.0);
+    renderer.prepare_frame_unpaced(1.0, 1.0 / 60.0);
+
+    let mut previous = renderer.scroll.position();
+    assert!(
+        previous > 0.1 && previous < 1.0,
+        "the frame did not retain a visible, bounded final row: {previous}"
+    );
+    assert!(!renderer.precise_scroll.is_pending());
+
+    let mut frames = 1;
+    while renderer.scroll.is_animating() {
+        let now = 1.0 + f64::from(frames) / 120.0;
+        assert_eq!(
+            renderer.pacer.cadence(now),
+            crate::Cadence::Active,
+            "unfocused bottom settle lost frame {frames}"
+        );
+        assert!(renderer.pacer.should_render(now));
+        if frames < 5 {
+            assert!(renderer.scroll_precise(-2.0, now, false, false, now));
+        } else if frames == 5 {
+            // AppKit commonly closes momentum with a zero-distance Ended event.
+            assert!(renderer.scroll_precise(0.0, now, false, true, now));
+        }
+        assert!(
+            !renderer.precise_scroll.is_pending(),
+            "late momentum was queued during the bottom settle"
+        );
+        renderer.prepare_frame_unpaced(now, 1.0 / 120.0);
+        let position = renderer.scroll.position();
+        assert!(position < previous, "bottom settle paused or reversed");
+        previous = position;
+        frames += 1;
+        assert!(frames < 76, "late momentum prolonged the bottom settle");
+    }
+
+    assert_eq!(renderer.scroll.position(), 0.0);
+}
+
+#[test]
+fn motion_off_and_reduce_motion_land_an_inflight_precise_bottom_settle() {
+    for (field, value) in [
+        (mt_core::Field::Duration, mt_core::Value::Int(0)),
+        (
+            mt_core::Field::ReduceMotion,
+            mt_core::Value::Text(String::from("on")),
+        ),
+    ] {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.motion.scale = variants::duration_scale(600);
+        renderer.scroll.drag(18.0, 100.0);
+        assert!(
+            renderer
+                .scroll
+                .settle_precise_bottom_crossing(-20.0, 0.0, 0.6)
+        );
+        renderer.scroll.advance(0.1);
+        assert!(renderer.scroll.position() > 0.0);
+
+        renderer.apply_setting(field, &value);
+        assert_eq!(renderer.scroll.position(), 0.0, "{field:?} did not land");
+        assert!(!renderer.scroll.is_animating());
+        assert!(renderer.scroll.is_at_bottom());
+    }
+}
+
+/// Starting a fast precise scroll at the live bottom necessarily visits a fractional
+/// first position on a 120 Hz panel. The spare model row must cover the pixels that open
+/// immediately above the pinned input; otherwise that one frame reads as 5–10 px of new
+/// padding even though neither the layout nor the dock moved.
+#[test]
+fn first_fractional_precise_frame_keeps_text_joined_to_the_input_band() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    let mut setup = String::new();
+    for line in 0..usize::from(renderer.layout.rows) * 3 {
+        setup.push_str(&format!("line-{line:03}\r\n"));
+    }
+    setup.push_str("\x1b]133;A\x07❯ \x1b]133;B\x07\x1b]7784;buf;0;\x07");
+    session.term_mut().advance(setup.as_bytes(), 0);
+    renderer.session = Some(session);
+    renderer.sync_chrome();
+    renderer.refresh_row_infos();
+    renderer.scroll.cancel_feed();
+    renderer.apply_scroll(0.5);
+    renderer.prepare_frame_unpaced(0.5, 1.0 / 60.0);
+    assert!(
+        renderer.dock_is_input(),
+        "test setup produced no pinned input"
+    );
+    assert!(
+        renderer.max_scroll() > 10.0,
+        "test setup produced no history"
+    );
+
+    let bottom_gap = |renderer: &Renderer| {
+        let (_, clip_bottom) = renderer.layout.feed_clip_band();
+        let session = renderer.session.as_ref().unwrap();
+        let covered_to = renderer
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.packed & row_flags::FOLD_ALPHA_MASK != 0)
+            .filter(|(row, _)| {
+                let row = *row as u16;
+                (0..renderer.layout.cols)
+                    .any(|col| mt_core::GridSource::cell(session, col, row).is_some())
+            })
+            .map(|(_, row)| f64::from(row.y) + renderer.layout.cell_h)
+            .fold(f64::NEG_INFINITY, f64::max);
+        (clip_bottom - covered_to).max(0.0)
+    };
+
+    assert!(
+        bottom_gap(&renderer) < 1.0,
+        "live bottom already had a text gap"
+    );
+    assert!(renderer.scroll_precise(1.4, 1.0, true, false, 1.0));
+    renderer.prepare_frame_unpaced(1.0, 1.0 / 120.0);
+    assert!((renderer.scroll.position() - 0.7).abs() < 1e-9);
+    assert!(
+        bottom_gap(&renderer) < 1.0,
+        "the first 120 Hz half-sample exposed padding above the input"
+    );
+    renderer.prepare_frame_unpaced(1.0 + 1.0 / 120.0, 1.0 / 120.0);
+    assert!((renderer.scroll.position() - 1.4).abs() < 1e-9);
+    assert!(
+        bottom_gap(&renderer) < 1.0,
+        "the second 120 Hz half-sample exposed padding above the input"
+    );
+
+    // A fast gesture can cross several rows before the first display tick.  Exercise
+    // every visually distinct sub-row phase directly as well: the two samples above
+    // cover the input/resampling path, while this sweep makes a one-frame hole at any
+    // particular glyph-row rollover deterministic instead of hoping a screenshot lands
+    // on it.
+    let max_scroll = renderer.max_scroll();
+    for step in 1..=160 {
+        let position = f64::from(step) / 32.0;
+        renderer.scroll.snap_to(position, max_scroll);
+        renderer.apply_scroll(2.0 + position);
+        renderer.prepare_frame_unpaced(2.0 + position, 1.0 / 120.0);
+        assert!(
+            bottom_gap(&renderer) < 1.0,
+            "position {position:.5} exposed padding above the input"
+        );
+    }
+}
+
 #[test]
 fn shell_ghost_text_has_priority_over_the_native_fallback() {
     assert_eq!(dock_suggestion("atus --short", "atus"), "atus --short");

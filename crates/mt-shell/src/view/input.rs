@@ -1130,7 +1130,7 @@ impl TerminalView {
             // Claude Code was still drawing. What #63 is about is the scroll that happens
             // *after* such a program exits, and that needs the delay to be reachable.
             && now - first >= after
-            && !renderer.scroll_drag(rate * frame_dt, now)
+            && !renderer.scroll_precise(rate * frame_dt, now, false, false, now)
         {
             // Reached the oldest line: start over, so the run keeps measuring
             // scrolling rather than measuring a stuck viewport.

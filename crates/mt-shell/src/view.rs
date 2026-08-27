@@ -11,9 +11,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboard,
-    NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient,
+    NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSEventPhase,
+    NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient,
     NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
     NSWindowOrderingMode, NSWindowStyleMask,
 };
@@ -977,7 +977,14 @@ define_class!(
             guard("scrollWheel:", || {
                 let iv = self.ivars();
                 let raw = event.scrollingDeltaY();
-                if raw == 0.0 {
+                let precise = event.hasPreciseScrollingDeltas();
+                let phase = event.phase();
+                let momentum_phase = event.momentumPhase();
+                let began = phase.contains(NSEventPhase::Began);
+                let ended = phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
+                    || momentum_phase
+                        .intersects(NSEventPhase::Ended | NSEventPhase::Cancelled);
+                if raw == 0.0 && !(precise && (began || ended)) {
                     return;
                 }
 
@@ -996,7 +1003,7 @@ define_class!(
                 if panel_owns_wheel {
                     iv.scroll_carry.set(0.0);
                     iv.scroll_carry_owner.set(0);
-                    let lines = if event.hasPreciseScrollingDeltas() {
+                    let lines = if precise {
                         raw / 16.0
                     } else {
                         raw * SCROLL_LINES_PER_NOTCH
@@ -1011,7 +1018,6 @@ define_class!(
                 // A trackpad reports a distance the finger has already travelled, in
                 // points; a wheel reports notches. Only the first is a position, so only
                 // the first may be applied directly.
-                let precise = event.hasPreciseScrollingDeltas();
                 let lines_delta = if precise {
                     let cell_h_points = {
                         let renderer = iv.renderer.borrow();
@@ -1087,14 +1093,20 @@ define_class!(
                 // pointer's wake signal — the same reasoning as `Pacer::
                 // input_last_activity`. This is the wheel/trackpad gesture itself, so
                 // it gets the explicit call.
-                renderer.pacer.note_input_activity(now);
                 // Positive deltaY is a push away from the user, which walks back through
                 // history.
                 if precise {
-                    // The finger is the animation: land exactly where it says, fractions
-                    // of a line included.
-                    renderer.scroll_drag(lines_delta, now);
+                    // Preserve the finger's exact distance, but sample its path on every
+                    // display frame when AppKit reports more slowly than ProMotion draws.
+                    renderer.scroll_precise(
+                        lines_delta,
+                        event.timestamp(),
+                        began,
+                        ended,
+                        now,
+                    );
                 } else {
+                    renderer.pacer.note_input_activity(now);
                     renderer.scroll_glide(lines_delta, now);
                 }
             });
