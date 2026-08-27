@@ -208,6 +208,7 @@ pub static TABS: &[Tab] = &[
                     // composite their own substrate over every pixel and the row says so
                     // rather than moving nothing.
                     Row::Wired(Field::WindowOpacity),
+                    Row::Wired(Field::WindowRestoreWindows),
                     // Still a stub, and a second item rather than this one: blur is
                     // `NSVisualEffectView` behind a window this build draws every pixel
                     // of, which is a different mechanism from an alpha in the clear.

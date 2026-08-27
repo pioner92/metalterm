@@ -149,6 +149,40 @@ fn energy_saving_is_a_live_renderer_toggle_that_defaults_off() {
 }
 
 #[test]
+fn window_restoration_is_an_opt_in_startup_toggle() {
+    assert_eq!(
+        Field::WindowRestoreWindows.default_value(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        Field::WindowRestoreWindows.path(),
+        ("window", "restore_windows")
+    );
+    assert_eq!(Field::WindowRestoreWindows.section(), Section::Appearance);
+    assert_eq!(Field::WindowRestoreWindows.apply(), Apply::Startup);
+    assert_eq!(
+        Field::WindowRestoreWindows.apply_hint(),
+        Some("applies on next launch")
+    );
+    assert_eq!(control_of(Field::WindowRestoreWindows), Control::Toggle);
+
+    let mut settings = Settings {
+        document: Document::parse(""),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    settings.set(Field::WindowRestoreWindows, &Value::Bool(true));
+    assert_eq!(settings.get(Field::WindowRestoreWindows), Value::Bool(true));
+    assert!(
+        settings
+            .document
+            .to_string()
+            .contains("[window]\nrestore_windows = true")
+    );
+}
+
+#[test]
 fn input_dock_is_a_new_session_toggle_that_defaults_on() {
     assert_eq!(Field::InputDock.default_value(), Value::Bool(true));
     assert_eq!(Field::InputDock.section(), Section::Shell);
@@ -935,6 +969,7 @@ fn every_row_that_defers_its_change_carries_a_tag_saying_so() {
         tagged,
         vec![
             (Field::UiZoom, "resizes the grid"),
+            (Field::WindowRestoreWindows, "applies on next launch"),
             (Field::FontSize, "resizes the grid"),
             (Field::LineHeight, "resizes the grid"),
             (Field::FontFamily, "resizes the grid"),

@@ -1,5 +1,6 @@
 ## What's new
 
+- Added an opt-in setting that lets macOS restore terminal windows to their previous Spaces after login.
 - Added Ghostty-style confirmation before closing panes, tabs, windows, or the app when a foreground process is running or a window contains multiple tabs, with configurable never, running, and always modes.
 - Added SGR-pixel mouse reporting for applications that request precise device-pixel coordinates.
 - Made files and folders in focused terminal windows openable with ⌘-click, including bare `ls` names, paths with spaces, and historical relative paths.

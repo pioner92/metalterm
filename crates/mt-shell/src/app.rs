@@ -5,15 +5,17 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{ClassType, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationLaunchIsDefaultLaunchKey, NSApplicationLaunchUserNotificationKey,
-    NSApplicationTerminateReply, NSMenu, NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
+    NSApplicationDidFinishRestoringWindowsNotification, NSApplicationLaunchIsDefaultLaunchKey,
+    NSApplicationLaunchUserNotificationKey, NSApplicationTerminateReply, NSMenu, NSScreen,
+    NSUserInterfaceItemIdentification, NSWindow, NSWindowButton, NSWindowOrderingMode,
+    NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSBundle, NSCoder, NSError, NSNotification, NSNotificationCenter, NSNumber,
+    NSPoint, NSRect, NSSize, NSString,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -56,7 +58,15 @@ define_class!(
                     is_default,
                     from_notification,
                 }));
+                maybe_schedule_initial_window();
             });
+        }
+
+        /// Requests secure decoding for the AppKit-owned archive. Metalterm adds no
+        /// payload of its own; AppKit restores only its documented window state.
+        #[unsafe(method(applicationSupportsSecureRestorableState:))]
+        fn application_supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
+            guard_with("applicationSupportsSecureRestorableState:", true, || true)
         }
 
         /// Ghostty's behaviour, and the owner's call: closing the last window ends the
@@ -99,6 +109,36 @@ define_class!(
         }
     }
 
+    unsafe impl NSWindowRestoration for AppDelegate {
+        /// Recreates one terminal container for AppKit, then lets AppKit apply the decoded
+        /// frame, tab group, ordering, and Space. The PTY is deliberately a fresh shell.
+        #[unsafe(method(restoreWindowWithIdentifier:state:completionHandler:))]
+        unsafe fn restore_window(
+            identifier: &NSString,
+            _state: &NSCoder,
+            completion_handler: &block2::DynBlock<dyn Fn(*mut NSWindow, *mut NSError)>,
+        ) {
+            let restored = guard_with("restoreWindowWithIdentifier:state:completionHandler:", None, || {
+                if !RESTORATION_ENABLED.get() {
+                    return None;
+                }
+                restore_terminal_window(identifier)
+            });
+            let window_ptr = restored
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |restored| {
+                    Retained::as_ptr(&restored.window) as *mut NSWindow
+                });
+            completion_handler.call((window_ptr, std::ptr::null_mut()));
+            if let Some(restored) = restored {
+                schedule_restored_display_link(&restored.view);
+            }
+            // Normally gated by the finish-restoring notification. This also covers an
+            // old archive rejected while the setting is off, when no observer is installed.
+            maybe_schedule_initial_window();
+        }
+    }
+
     impl AppDelegate {
         /// Opens the ordinary launch window only if no Service request won the first
         /// run-loop turn and created an exact-directory window of its own.
@@ -110,6 +150,47 @@ define_class!(
                 };
                 open_initial_window(mtm);
             });
+        }
+
+        /// Gives an ambiguous non-default launch one complete run-loop turn for a Finder
+        /// Service request to create its exact-directory terminal. If there was no Service
+        /// (for example because AppKit rejected a damaged saved-state entry before reaching
+        /// our restoration class), the ordinary guarded bootstrap runs on the turn after it.
+        #[unsafe(method(deferInitialWindowForService))]
+        fn defer_initial_window_for_service(&self) {
+            guard("deferInitialWindowForService", || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                schedule_initial_window(mtm);
+            });
+        }
+
+        /// Completes the first half of the launch gate. AppKit posts this even when there
+        /// was no archive, so a normal opt-in launch cannot get stuck without a window.
+        #[unsafe(method(applicationDidFinishRestoringWindows:))]
+        fn application_did_finish_restoring_windows(&self, _notification: &NSNotification) {
+            guard("applicationDidFinishRestoringWindows:", || {
+                // This notification is posted once per launch. Drop the registration as
+                // soon as it has served the gate, so even an enabled run carries no
+                // persistent observer entry after startup.
+                unsafe {
+                    NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                        self.as_ref(),
+                        Some(NSApplicationDidFinishRestoringWindowsNotification),
+                        None,
+                    );
+                }
+                RESTORATION_FINISHED.set(true);
+                maybe_schedule_initial_window();
+            });
+        }
+
+        /// Starts the display link only after the restoration callback returned and
+        /// AppKit had a run-loop turn to attach the decoded window to its saved screen.
+        #[unsafe(method(startRestoredDisplayLink:))]
+        fn start_restored_display_link(&self, view: &TerminalView) {
+            guard("startRestoredDisplayLink:", || view.start_display_link());
         }
 
         /// Starts Sparkle's background schedule, off the launch path. See
@@ -174,6 +255,24 @@ fn schedule_initial_window(mtm: MainThreadMarker) {
     }
 }
 
+/// Adds one extra run-loop boundary only for a launch AppKit reports as non-default without
+/// naming why. Finder Services are delivered as the first turn begins; an unrecognized saved
+/// archive has nothing to deliver and therefore falls through to one normal Home window.
+fn schedule_initial_window_after_service_turn(mtm: MainThreadMarker) {
+    let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
+        schedule_initial_window(mtm);
+        return;
+    };
+    unsafe {
+        let _: () = msg_send![
+            &*delegate,
+            performSelector: sel!(deferInitialWindowForService),
+            withObject: std::ptr::null::<AnyObject>(),
+            afterDelay: 0.0f64,
+        ];
+    }
+}
+
 thread_local! {
     /// The app delegate. AppKit does not retain a delegate, so this is what keeps it alive
     /// for the life of the process.
@@ -201,12 +300,129 @@ thread_local! {
     /// provider may arrive earlier, but it does not read this cell; `Cell` is sufficient
     /// because launch and every AppKit callback are main-thread-only.
     static LAUNCH_CONTEXT: Cell<Option<LaunchContext>> = const { Cell::new(None) };
+
+    /// A process started for normal bundled use may participate in state restoration.
+    /// Internal restarts, unbundled runs, and every `MT_*` bring-up stay outside it.
+    static RESTORATION_SESSION_ALLOWED: Cell<bool> = const { Cell::new(false) };
+
+    /// Hot-path answer for the restoration class. When false its callback performs no
+    /// settings read, string conversion, window construction, or allocation.
+    static RESTORATION_ENABLED: Cell<bool> = const { Cell::new(false) };
+
+    /// The first half of the two-phase bootstrap gate. AppKit may post its notification
+    /// before or after `applicationDidFinishLaunching:`.
+    static RESTORATION_FINISHED: Cell<bool> = const { Cell::new(true) };
+
+    /// Both halves of the gate can call the scheduler. This makes the enqueue exactly once.
+    static INITIAL_WINDOW_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
 struct LaunchContext {
     is_default: bool,
     from_notification: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialWindowSchedule {
+    None,
+    NextTurn,
+    AfterServiceTurn,
+}
+
+fn restoration_session_allowed(is_bundled: bool, has_mt_override: bool, restarting: bool) -> bool {
+    is_bundled && !has_mt_override && !restarting
+}
+
+fn restore_windows_setting() -> bool {
+    mt_gpu::settings_store::shared()
+        .borrow()
+        .get(mt_core::settings::Field::WindowRestoreWindows)
+        .as_bool()
+        .unwrap_or(false)
+}
+
+/// Configures the launch-wide restoration policy before `finishLaunching` can decode an
+/// old archive. The observer exists only for an eligible opt-in launch.
+fn prepare_window_restoration(app: &NSApplication) {
+    let restarting = std::env::args_os().any(|arg| arg == "--mt-restart-activate");
+    let has_mt_override =
+        std::env::vars_os().any(|(key, _)| key.to_string_lossy().starts_with("MT_"));
+    let allowed = restoration_session_allowed(
+        NSBundle::mainBundle().bundleIdentifier().is_some(),
+        has_mt_override,
+        restarting,
+    );
+    let enabled = allowed && restore_windows_setting();
+    RESTORATION_SESSION_ALLOWED.set(allowed);
+    RESTORATION_ENABLED.set(enabled);
+    RESTORATION_FINISHED.set(!enabled);
+    INITIAL_WINDOW_SCHEDULED.set(false);
+
+    if !enabled {
+        return;
+    }
+    let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
+        RESTORATION_FINISHED.set(true);
+        return;
+    };
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &delegate,
+            sel!(applicationDidFinishRestoringWindows:),
+            Some(NSApplicationDidFinishRestoringWindowsNotification),
+            Some(app),
+        );
+    }
+}
+
+/// Queues the ordinary Home window after both AppKit restoration and launch-reason
+/// decoding have completed. Whichever notification arrives second wins the gate.
+fn maybe_schedule_initial_window() {
+    if INITIAL_WINDOW_SCHEDULED.get() || !RESTORATION_FINISHED.get() {
+        return;
+    }
+    let Some(launch) = LAUNCH_CONTEXT.get() else {
+        return;
+    };
+    let schedule = initial_window_schedule(
+        launch,
+        has_terminal_window(),
+        bring_up_launch(),
+        restarting(),
+        NSBundle::mainBundle().bundleIdentifier().is_some(),
+    );
+    if schedule == InitialWindowSchedule::None {
+        return;
+    }
+    if let Some(mtm) = MainThreadMarker::new() {
+        INITIAL_WINDOW_SCHEDULED.set(true);
+        match schedule {
+            InitialWindowSchedule::None => {}
+            InitialWindowSchedule::NextTurn => schedule_initial_window(mtm),
+            InitialWindowSchedule::AfterServiceTurn => {
+                schedule_initial_window_after_service_turn(mtm)
+            }
+        }
+    }
+}
+
+fn schedule_restored_display_link(view: &TerminalView) {
+    let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
+        // The class callback cannot normally outlive the delegate. If that invariant is
+        // ever broken, leave the view inert rather than binding a display link before
+        // AppKit has applied the restored screen; an early link can remain attached to
+        // the wrong panel.
+        return;
+    };
+    unsafe {
+        let _: () = msg_send![
+            &*delegate,
+            performSelector: sel!(startRestoredDisplayLink:),
+            withObject: view,
+            afterDelay: 0.0f64,
+        ];
+    }
 }
 
 fn launch_notification_bool(notification: &NSNotification, key: &NSString) -> Option<bool> {
@@ -226,37 +442,38 @@ fn launch_notification_has_key(notification: &NSNotification, key: &NSString) ->
     info.objectForKey(key).is_some()
 }
 
-/// Whether this launch needs the ordinary first Home window.
-///
-/// LaunchServices marks a Service launch as non-default. In that case the provider owns
-/// creating the first window, with the requested directory. Unbundled development runs,
-/// the explicit bring-up harness, and the internal restart keep their historical window.
-fn launch_wants_initial_window() -> bool {
-    let launch = LAUNCH_CONTEXT.get().unwrap_or(LaunchContext {
-        is_default: true,
-        from_notification: false,
-    });
-    launch_needs_initial_window(
-        launch,
-        has_terminal_window(),
-        std::env::var_os("MT_FORCE_ACTIVE").is_some()
-            || std::env::var_os("MT_RUN_SECONDS").is_some()
-            || std::env::var_os("MT_SETTINGS_WINDOW").is_some()
-            || std::env::var_os("MT_SPLITS").is_some(),
-        std::env::args_os().any(|arg| arg == "--mt-restart-activate"),
-        NSBundle::mainBundle().bundleIdentifier().is_some(),
-    )
+fn bring_up_launch() -> bool {
+    std::env::var_os("MT_FORCE_ACTIVE").is_some()
+        || std::env::var_os("MT_RUN_SECONDS").is_some()
+        || std::env::var_os("MT_SETTINGS_WINDOW").is_some()
+        || std::env::var_os("MT_SPLITS").is_some()
 }
 
-fn launch_needs_initial_window(
+fn restarting() -> bool {
+    std::env::args_os().any(|arg| arg == "--mt-restart-activate")
+}
+
+/// How to bootstrap a launch after AppKit has finished restoring windows.
+///
+/// A Service and an unrecognized saved-state archive are both reported as non-default, and
+/// AppKit provides no finer launch-reason key. The ambiguous case therefore gets one whole
+/// Service turn before the same guarded Home opener runs; if the provider succeeded,
+/// `has_terminal_window` makes that opener a no-op.
+fn initial_window_schedule(
     launch: LaunchContext,
     has_terminal: bool,
     bring_up: bool,
     restarting: bool,
     is_bundled: bool,
-) -> bool {
-    !has_terminal
-        && (launch.is_default || launch.from_notification || bring_up || restarting || !is_bundled)
+) -> InitialWindowSchedule {
+    if has_terminal {
+        return InitialWindowSchedule::None;
+    }
+    if launch.is_default || launch.from_notification || bring_up || restarting || !is_bundled {
+        InitialWindowSchedule::NextTurn
+    } else {
+        InitialWindowSchedule::AfterServiceTurn
+    }
 }
 
 /// Adds a view to the broadcast list. Identity is the pointer: `viewDidMoveToWindow` can
@@ -312,6 +529,7 @@ pub(crate) fn broadcast_settings() {
     for view in views {
         view.adopt_settings();
     }
+    sync_window_restoration();
 }
 
 /// Starts a replacement app process, then ends this one.
@@ -396,6 +614,7 @@ pub fn run() {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     install_delegate(mtm, &app);
+    prepare_window_restoration(&app);
     // Before the first window: a chord that is not in the menu when a window which is not
     // a terminal becomes key is a chord that does nothing at all.
     crate::menu::install(mtm, &app);
@@ -439,10 +658,9 @@ pub fn run() {
     // also gives the delegate the documented launch-reason bit; `run` does not finish twice.
     crate::services::install(mtm, &app);
     app.finishLaunching();
-
-    if launch_wants_initial_window() {
-        schedule_initial_window(mtm);
-    }
+    // Usually already handled by one of the two launch notifications. Kept as a cheap
+    // safety call because both paths are idempotent through `INITIAL_WINDOW_SCHEDULED`.
+    maybe_schedule_initial_window();
     app.run();
 }
 
@@ -480,7 +698,7 @@ fn open_initial_window(mtm: MainThreadMarker) {
     }
 
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
-    let (window, restored) = make_window(mtm, frame, true);
+    let (window, restored) = make_window(mtm, frame, true, None);
     let view = TerminalView::new(mtm, frame, renderer);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
@@ -638,6 +856,150 @@ fn frame_slot_name(slot: u32) -> String {
     format!("metalterm-window-{slot}")
 }
 
+const RESTORATION_IDENTIFIER_PREFIX: &str = "metalterm-terminal-";
+
+fn restoration_identifier(slot: u32) -> String {
+    format!("{RESTORATION_IDENTIFIER_PREFIX}{slot}")
+}
+
+fn restoration_slot(identifier: &str) -> Option<u32> {
+    let slot = identifier
+        .strip_prefix(RESTORATION_IDENTIFIER_PREFIX)?
+        .parse::<u32>()
+        .ok()?;
+    (restoration_identifier(slot) == identifier).then_some(slot)
+}
+
+fn next_restoration_slot(mtm: MainThreadMarker) -> u32 {
+    let windows = NSApplication::sharedApplication(mtm).windows();
+    (0u32..)
+        .find(|slot| {
+            let wanted = NSString::from_str(&restoration_identifier(*slot));
+            !windows
+                .iter()
+                .any(|window| window.identifier().as_deref() == Some(&wanted))
+        })
+        .unwrap_or(0)
+}
+
+/// Marks one terminal window for AppKit's archive, or explicitly removes every piece of
+/// restoration identity. Settings windows never pass through this function.
+fn configure_terminal_window_restoration(
+    window: &NSWindow,
+    mtm: MainThreadMarker,
+    restored_identifier: Option<&NSString>,
+) {
+    // State restoration needs placement and native-tab metadata, not a bitmap of the old
+    // terminal. Suppressing snapshots avoids persisting sensitive terminal pixels and avoids
+    // flashing stale scrollback while the deliberately fresh shell starts after login.
+    window.disableSnapshotRestoration();
+    if !RESTORATION_ENABLED.get() {
+        window.setRestorable(false);
+        unsafe { window.setRestorationClass(None) };
+        window.setIdentifier(None);
+        return;
+    }
+
+    let generated;
+    let identifier = if let Some(identifier) = restored_identifier {
+        identifier
+    } else {
+        generated = NSString::from_str(&restoration_identifier(next_restoration_slot(mtm)));
+        &generated
+    };
+    window.setIdentifier(Some(identifier));
+    // Apple's current AppKit guidance pairs every restorable non-document window with a
+    // unique frame-autosave name. Ordinary independent windows already have the app's
+    // historical `metalterm-window-N` name; tabs and windows recreated by the restoration
+    // callback do not, so use their unique restoration identifier for that role. Do not
+    // call `setFrameUsingName` here: AppKit applies the authoritative decoded frame and
+    // Space after the completion handler receives this window.
+    if window.frameAutosaveName().length() == 0 {
+        let _ = window.setFrameAutosaveName(identifier);
+    }
+    unsafe { window.setRestorationClass(Some(AppDelegate::class())) };
+    window.setRestorable(true);
+}
+
+/// Removes an opt-in-only frame name and, if the native tab group has no historical frame
+/// owner, hands one representative back to the app's pre-existing frame mechanism.
+fn preserve_frame_when_disabling_restoration(window: &NSWindow, mtm: MainThreadMarker) {
+    let Some(identifier) = window.identifier() else {
+        return;
+    };
+    if restoration_slot(&identifier.to_string()).is_none() {
+        return;
+    }
+    let restoration_name = window.frameAutosaveName();
+    if *restoration_name != *identifier {
+        // This is an ordinary window's pre-existing `metalterm-window-N` name. It is
+        // exactly the default-off mechanism and must survive an on/off round trip.
+        return;
+    }
+
+    let (representative, has_historical_name) = window.tabGroup().map_or_else(
+        || (Some(window.retain()), false),
+        |group| {
+            let members = group.windows();
+            let representative = group.selectedWindow().or_else(|| members.iter().next());
+            let has_historical_name = members.iter().any(|member| {
+                let name = member.frameAutosaveName();
+                name.length() != 0 && restoration_slot(&name.to_string()).is_none()
+            });
+            (representative, has_historical_name)
+        },
+    );
+    let should_inherit_default_frame = !has_historical_name
+        && representative
+            .as_deref()
+            .is_some_and(|candidate| std::ptr::eq(candidate, window));
+
+    // Empty is NSWindow's documented "no autosave" name. Remove the opt-in defaults
+    // entry too, so repeatedly enabling the feature cannot accumulate stale frame keys.
+    let empty = NSString::from_str("");
+    let _ = window.setFrameAutosaveName(&empty);
+    NSWindow::removeFrameUsingName(&restoration_name, mtm);
+
+    if should_inherit_default_frame {
+        let name = NSString::from_str(&frame_slot_name(next_frame_slot(mtm)));
+        if window.setFrameAutosaveName(&name) {
+            window.saveFrameUsingName(&name);
+        }
+    }
+}
+
+/// Applies a live switch change to existing terminals. A suppressed bring-up remains
+/// suppressed even if its test config says otherwise.
+fn sync_window_restoration() {
+    let enabled = RESTORATION_SESSION_ALLOWED.get() && restore_windows_setting();
+    let was_enabled = RESTORATION_ENABLED.replace(enabled);
+    if was_enabled == enabled {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let mut windows: Vec<Retained<NSWindow>> = Vec::new();
+    LIVE_VIEWS.with_borrow(|views| {
+        for view in views {
+            if let Some(window) = view.window()
+                && !windows
+                    .iter()
+                    .any(|existing| std::ptr::eq(&**existing, &*window))
+            {
+                windows.push(window);
+            }
+        }
+    });
+    for window in windows {
+        if was_enabled && !enabled {
+            preserve_frame_when_disabling_restoration(&window, mtm);
+        }
+        configure_terminal_window_restoration(&window, mtm, None);
+    }
+    NSApplication::sharedApplication(mtm).invalidateRestorableState();
+}
+
 /// Nudges the three native traffic lights to sit centred in the rendered titlebar band
 /// instead of where AppKit puts them by default. Measured on a live window
 /// (`standardWindowButton:` → `frame()`): each button is 14×14 pt at `x = 9, 32, 55`, `y`
@@ -681,7 +1043,12 @@ fn reposition_traffic_lights(window: &NSWindow) {
 /// The caller needs the return: centring an unplaced window is right, and centring one
 /// that has just been restored throws the restore away. Measured — the size came back and
 /// the origin did not, because `center()` ran unconditionally afterwards.
-fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retained<NSWindow>, bool) {
+fn make_window(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    remember: bool,
+    restored_identifier: Option<&NSString>,
+) -> (Retained<NSWindow>, bool) {
     // `TerminalWindow`, not `NSWindow`: AppKit delivers the tab menu's `Rename Tab…` to the
     // right-clicked tab's *window*, so the window is what has to answer it. See `tabwindow`.
     let window = Retained::into_super(crate::tabwindow::TerminalWindow::new(
@@ -711,7 +1078,6 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
     window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
     window.setMinSize(NSSize::new(400.0, 240.0));
     unsafe { window.setReleasedWhenClosed(false) };
-
     // Remember where the window was. `setFrameAutosaveName` is the whole of it: AppKit
     // writes the frame to the user's defaults on every move and resize, and applies it on
     // the next `initWithContentRect:`. The rect passed above is therefore only ever the
@@ -726,10 +1092,50 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
     } else {
         false
     };
-    // Lets macOS reopen the session's windows after a restart, when the user has not
-    // asked for windows to be closed on quit.
-    window.setRestorable(true);
+    configure_terminal_window_restoration(&window, mtm, restored_identifier);
     (window, saved)
+}
+
+/// Constructs a hidden terminal for AppKit restoration. Presentation is intentionally
+/// absent: `center`, ordering, and activation here would overwrite the decoded Space and
+/// window ordering before AppKit has applied them.
+struct RestoredTerminal {
+    window: Retained<NSWindow>,
+    view: Retained<TerminalView>,
+}
+
+fn restore_terminal_window(identifier: &NSString) -> Option<RestoredTerminal> {
+    let identifier_text = identifier.to_string();
+    restoration_slot(&identifier_text)?;
+    let mtm = MainThreadMarker::new()?;
+    if NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .any(|window| window.identifier().as_deref() == Some(identifier))
+    {
+        // A valid archive produced by this build cannot contain a duplicate, but rejecting
+        // one keeps a damaged archive from creating two live windows with one identity.
+        return None;
+    }
+    let ctx = context()?;
+    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
+    let renderer = match Renderer::new(ctx, scale) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("metalterm: cannot restore window: {error}");
+            return None;
+        }
+    };
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
+    let (window, _) = make_window(mtm, frame, false, Some(identifier));
+    let view = TerminalView::new(mtm, frame, renderer);
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+    // State restoration preserves only the container. Every restored terminal begins a
+    // fresh shell; PTY/process/scrollback state is neither serialized nor promised.
+    view.start_clock();
+    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
+    Some(RestoredTerminal { window, view })
 }
 
 enum TabDirectory<'a> {
@@ -755,7 +1161,7 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
     };
     let frame = parent.frame();
     // A tab takes its parent's geometry, so it claims no saved-frame slot at all.
-    let (window, _restored) = make_window(mtm, frame, false);
+    let (window, _restored) = make_window(mtm, frame, false, None);
     let view = TerminalView::new(mtm, window.contentLayoutRect(), renderer);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
@@ -847,7 +1253,7 @@ fn open_window_starting(
         }
     };
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
-    let (window, restored) = make_window(mtm, frame, true);
+    let (window, restored) = make_window(mtm, frame, true, None);
     let view = TerminalView::new(mtm, frame, renderer);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
@@ -1040,6 +1446,27 @@ pub(crate) fn release_window(window_number: isize) {
     });
 }
 
+/// Debug-only bridge for the main-thread AppKit integration probe. It invokes the shipped
+/// configuration function without making test support part of release binaries.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn configure_window_restoration_for_probe(
+    window: &NSWindow,
+    mtm: MainThreadMarker,
+    enabled: bool,
+) {
+    let previous = RESTORATION_ENABLED.replace(enabled);
+    configure_terminal_window_restoration(window, mtm, None);
+    RESTORATION_ENABLED.set(previous);
+}
+
+/// Debug-only bridge for the off-transition portion of the AppKit integration probe.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn preserve_frame_for_restoration_probe(window: &NSWindow, mtm: MainThreadMarker) {
+    preserve_frame_when_disabling_restoration(window, mtm);
+}
+
 fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
     eprintln!("metalterm: {title}: {detail}");
     let alert = NSAlert::new(mtm);
@@ -1052,20 +1479,33 @@ fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchContext, launch_needs_initial_window};
+    use super::{
+        AppDelegate, INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule, LAUNCH_CONTEXT,
+        LaunchContext, RESTORATION_ENABLED, RESTORATION_FINISHED, initial_window_schedule,
+        restoration_identifier, restoration_session_allowed, restoration_slot,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use block2::RcBlock;
+    use objc2::{AnyThread, ClassType, ProtocolType, msg_send, sel};
+    use objc2_app_kit::{NSWindow, NSWindowRestoration};
+    use objc2_foundation::{NSError, NSKeyedArchiver, NSString};
 
     #[test]
-    fn a_cold_service_launch_waits_for_its_exact_directory() {
+    fn a_cold_service_launch_gets_a_full_turn_before_home_fallback() {
         let service = LaunchContext {
             is_default: false,
             from_notification: false,
         };
-        assert!(!launch_needs_initial_window(
-            service, false, false, false, true
-        ));
-        assert!(
-            !launch_needs_initial_window(service, true, false, false, true),
-            "a provider that already opened its window must never get a second one"
+        assert_eq!(
+            initial_window_schedule(service, false, false, false, true),
+            InitialWindowSchedule::AfterServiceTurn
+        );
+        assert_eq!(
+            initial_window_schedule(service, true, false, false, true),
+            InitialWindowSchedule::None,
+            "a provider that opened its exact-directory window must suppress Home"
         );
     }
 
@@ -1083,24 +1523,124 @@ mod tests {
             is_default: false,
             from_notification: true,
         };
-        assert!(launch_needs_initial_window(
-            ordinary, false, false, false, true
-        ));
-        assert!(launch_needs_initial_window(
-            external, false, true, false, true
-        ));
-        assert!(launch_needs_initial_window(
-            external, false, false, false, false
-        ));
-        assert!(launch_needs_initial_window(
-            notification,
-            false,
-            false,
-            false,
-            true
-        ));
-        assert!(launch_needs_initial_window(
-            external, false, false, true, true
-        ));
+        for schedule in [
+            initial_window_schedule(ordinary, false, false, false, true),
+            initial_window_schedule(external, false, true, false, true),
+            initial_window_schedule(external, false, false, false, false),
+            initial_window_schedule(notification, false, false, false, true),
+            initial_window_schedule(external, false, false, true, true),
+        ] {
+            assert_eq!(schedule, InitialWindowSchedule::NextTurn);
+        }
+    }
+
+    #[test]
+    fn a_refused_saved_state_falls_back_to_one_home_window() {
+        let saved_state = LaunchContext {
+            is_default: false,
+            from_notification: false,
+        };
+        assert_eq!(
+            initial_window_schedule(saved_state, false, false, false, true),
+            InitialWindowSchedule::AfterServiceTurn
+        );
+        assert_eq!(
+            initial_window_schedule(saved_state, true, false, false, true),
+            InitialWindowSchedule::None
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_saved_state_cannot_leave_the_app_windowless() {
+        let non_default = LaunchContext {
+            is_default: false,
+            from_notification: false,
+        };
+        assert_eq!(
+            initial_window_schedule(non_default, false, false, false, true),
+            InitialWindowSchedule::AfterServiceTurn,
+            "an archive rejected before the class callback still gets a guarded Home"
+        );
+    }
+
+    #[test]
+    fn restoration_is_suppressed_for_internal_and_bring_up_launches() {
+        assert!(restoration_session_allowed(true, false, false));
+        assert!(!restoration_session_allowed(false, false, false));
+        assert!(!restoration_session_allowed(true, true, false));
+        assert!(!restoration_session_allowed(true, false, true));
+    }
+
+    #[test]
+    fn terminal_restoration_identifiers_are_canonical_and_unique() {
+        assert_eq!(restoration_identifier(0), "metalterm-terminal-0");
+        assert_eq!(restoration_identifier(37), "metalterm-terminal-37");
+        assert_eq!(restoration_slot("metalterm-terminal-0"), Some(0));
+        assert_eq!(restoration_slot("metalterm-terminal-37"), Some(37));
+        assert_eq!(restoration_slot("metalterm-terminal-037"), None);
+        assert_eq!(restoration_slot("metalterm-settings-appkit"), None);
+        assert_eq!(restoration_slot("other-window-0"), None);
+    }
+
+    #[test]
+    fn restoration_class_explicitly_conforms_and_exports_the_required_callbacks() {
+        let class = AppDelegate::class();
+        let protocol = <dyn NSWindowRestoration>::protocol().expect("NSWindowRestoration");
+        assert!(class.conforms_to(protocol));
+        assert!(
+            class
+                .class_method(sel!(restoreWindowWithIdentifier:state:completionHandler:))
+                .is_some()
+        );
+        assert!(
+            class
+                .instance_method(sel!(applicationSupportsSecureRestorableState:))
+                .is_some()
+        );
+        assert!(
+            class
+                .instance_method(sel!(applicationDidFinishRestoringWindows:))
+                .is_some()
+        );
+        assert!(
+            class
+                .instance_method(sel!(startRestoredDisplayLink:))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn disabled_restoration_completes_once_with_nil_and_builds_nothing() {
+        RESTORATION_ENABLED.set(false);
+        RESTORATION_FINISHED.set(true);
+        INITIAL_WINDOW_SCHEDULED.set(false);
+        LAUNCH_CONTEXT.set(None);
+
+        let calls = Rc::new(Cell::new(0usize));
+        let saw_nil = Rc::new(Cell::new(false));
+        let callback_calls = Rc::clone(&calls);
+        let callback_saw_nil = Rc::clone(&saw_nil);
+        let completion = RcBlock::new(move |window: *mut NSWindow, error: *mut NSError| {
+            callback_calls.set(callback_calls.get() + 1);
+            callback_saw_nil.set(window.is_null() && error.is_null());
+        });
+        let identifier = NSString::from_str("metalterm-terminal-0");
+        let state = NSKeyedArchiver::initRequiringSecureCoding(NSKeyedArchiver::alloc(), true);
+
+        let _: () = unsafe {
+            msg_send![
+                AppDelegate::class(),
+                restoreWindowWithIdentifier: &*identifier,
+                state: &*state,
+                completionHandler: &*completion
+            ]
+        };
+
+        assert_eq!(calls.get(), 1, "completion must be invoked exactly once");
+        assert!(
+            saw_nil.get(),
+            "off must refuse the archived window with nil"
+        );
+        assert!(!INITIAL_WINDOW_SCHEDULED.get());
     }
 }
