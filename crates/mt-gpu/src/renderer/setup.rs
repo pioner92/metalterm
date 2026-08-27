@@ -760,6 +760,9 @@ impl Renderer {
             Field::WindowConfirmClose => {
                 self.confirm_close = mt_core::settings::ConfirmCloseMode::parse(value);
             }
+            // The shell layer owns AppKit restoration and synchronizes every terminal
+            // window after this settings adoption completes.
+            Field::WindowRestoreWindows => {}
             // The window itself is AppKit's, so this arm holds the number and marks the
             // frame: `view.rs` reads it back through `Self::window_opacity` and sets
             // `isOpaque` and the layer with it. Clamped to the row's own range — a

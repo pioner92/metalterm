@@ -35,3 +35,7 @@ harness = false
 [[test]]
 name = "close_confirmation"
 harness = false
+
+[[test]]
+name = "window_restoration"
+harness = false

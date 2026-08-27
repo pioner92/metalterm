@@ -39,6 +39,9 @@ pub enum Apply {
     /// so what this variant promises is about the next new tab — which is exactly why the
     /// hint is the behaviour.
     Respawn,
+    /// The visible result belongs to a later application launch. The underlying window
+    /// eligibility may still change immediately so AppKit saves no stale state.
+    Startup,
 }
 
 /// The six sections, in the design's fixed order.
@@ -123,6 +126,7 @@ pub enum Field {
     WindowCloseOnExit,
     WindowConfirmClose,
     WindowOpacity,
+    WindowRestoreWindows,
     Bell,
     ClipboardOsc52,
     LeftOption,
@@ -196,12 +200,13 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
         Self::UiZoom,
         Self::WindowOpacity,
+        Self::WindowRestoreWindows,
         Self::CommandDuration,
         Self::CommandGutter,
         Self::BlockDepth,
@@ -288,6 +293,7 @@ impl Field {
             Self::WindowCloseOnExit => ("window", "close_on_exit"),
             Self::WindowConfirmClose => ("window", "confirm_close"),
             Self::WindowOpacity => ("window", "opacity"),
+            Self::WindowRestoreWindows => ("window", "restore_windows"),
             // `[window]`, because both modes this build implements are things the window
             // does — it beeps, it asks the Dock for attention, or it flashes the window's
             // own edge. The third is the renderer's and it is still this key.
@@ -317,6 +323,7 @@ impl Field {
             | Self::Sheen
             | Self::UiZoom
             | Self::WindowOpacity
+            | Self::WindowRestoreWindows
             | Self::CommandDuration
             | Self::CommandGutter
             | Self::BlockDepth => Section::Appearance,
@@ -379,6 +386,7 @@ impl Field {
             | Self::InputDock
             | Self::ShellWorkingDirectory
             | Self::ShellStartupCommand => Apply::Respawn,
+            Self::WindowRestoreWindows => Apply::Startup,
             _ => Apply::Live,
         }
     }
@@ -399,6 +407,7 @@ impl Field {
                 Apply::Live => None,
                 Apply::Regrid => Some("resizes the grid"),
                 Apply::Respawn => Some("applies to new tabs"),
+                Apply::Startup => Some("applies on next launch"),
             },
         }
     }
@@ -515,6 +524,9 @@ impl Field {
             // clear is the same colour at the same alpha and the window stays opaque, so
             // that cost is paid only by a user who asks for it (`R9e-06`).
             Self::WindowOpacity => Value::Float(1.0),
+            // State restoration is opt-in: no archive, callback or window identifier is
+            // active until the user asks macOS to reopen terminal windows after login.
+            Self::WindowRestoreWindows => Value::Bool(false),
             // `off`, because that is what a `BEL` byte does in this build today: it wakes
             // the pacer and nothing else. A row must not change what the build does merely
             // by existing, and this one is the loudest possible version of that rule —
@@ -570,6 +582,7 @@ impl Field {
             Self::Scrollback => "Scrollback",
             Self::Bell => "Bell",
             Self::WindowOpacity => "Opacity",
+            Self::WindowRestoreWindows => "Restore windows",
             Self::WindowCloseOnExit => "Close on exit",
             Self::WindowConfirmClose => "Confirm close",
             Self::ClipboardOsc52 => "Clipboard writes",
@@ -631,6 +644,7 @@ impl Field {
             // the window that stays is never a window with nothing in it.
             Self::Bell => "when a program rings it",
             Self::WindowOpacity => "the desktop behind the window",
+            Self::WindowRestoreWindows => "terminal windows on next launch",
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::WindowConfirmClose => "running processes or multiple tabs",
             Self::ClipboardOsc52 => "programs setting your clipboard",
@@ -1077,6 +1091,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::InputDock
         | Field::CursorBlink
         | Field::WindowCloseOnExit
+        | Field::WindowRestoreWindows
         | Field::EnergySaving
         | Field::SubstituteSpinner => Control::Toggle,
         Field::BlockFold

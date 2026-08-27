@@ -481,7 +481,9 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     unsafe { window.setReleasedWhenClosed(false) };
     let name = NSString::from_str("metalterm-settings-appkit");
     let restored = window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name);
-    window.setRestorable(true);
+    // Settings are application UI, not a terminal session. Keeping this explicit also
+    // prevents an old AppKit archive from ever mistaking it for a restorable terminal.
+    window.setRestorable(false);
 
     let root = chrome::RootView::new(mtm, frame);
     window.setContentView(Some(&root));
