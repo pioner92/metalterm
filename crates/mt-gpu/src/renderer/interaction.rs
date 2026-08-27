@@ -669,6 +669,22 @@ impl Renderer {
         self.session.as_ref().and_then(Session::child_exit)
     }
 
+    /// Samples whether an explicit user close would interrupt a foreground process.
+    ///
+    /// This is intentionally absent from every frame and pump path. The window shell asks
+    /// once per pane only while resolving a close request.
+    pub fn close_risk(&self) -> mt_core::CloseRisk {
+        self.session
+            .as_ref()
+            .map_or(mt_core::CloseRisk::Safe, Session::close_risk)
+    }
+
+    /// The close policy already adopted by this pane's live settings snapshot.
+    #[must_use]
+    pub fn confirm_close_mode(&self) -> mt_core::settings::ConfirmCloseMode {
+        self.confirm_close
+    }
+
     /// Whether the shell has ever reported a prompt, through shell integration's OSC 133.
     ///
     /// A latch: the tracker moves between Prompt, Input, Output and Complete and never

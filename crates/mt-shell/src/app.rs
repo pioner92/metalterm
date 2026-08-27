@@ -8,9 +8,9 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationLaunchIsDefaultLaunchKey, NSApplicationLaunchUserNotificationKey, NSMenu,
-    NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWindowTitleVisibility,
+    NSApplicationLaunchIsDefaultLaunchKey, NSApplicationLaunchUserNotificationKey,
+    NSApplicationTerminateReply, NSMenu, NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString,
@@ -73,6 +73,21 @@ define_class!(
             // no windows" — so the fallback is spelled out instead, matching the answer
             // the body gives.
             guard_with("applicationShouldTerminateAfterLastWindowClosed:", true, || true)
+        }
+
+        /// `⌘Q`, Dock Quit, and updater/system termination requests all meet here. A
+        /// running foreground command defers termination until the sheet answers; an idle
+        /// app keeps AppKit's immediate path.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(
+            &self,
+            app: &NSApplication,
+        ) -> NSApplicationTerminateReply {
+            guard_with(
+                "applicationShouldTerminate:",
+                NSApplicationTerminateReply::TerminateCancel,
+                || crate::close::request_quit(app),
+            )
         }
 
         /// Supplies the contextual menu shown on Metalterm's Dock icon.
@@ -311,6 +326,7 @@ pub(crate) fn restart(mtm: MainThreadMarker) -> std::io::Result<()> {
     std::process::Command::new(executable)
         .arg("--mt-restart-activate")
         .spawn()?;
+    crate::close::bypass_next_termination_confirmation();
     NSApplication::sharedApplication(mtm).terminate(None);
     Ok(())
 }
@@ -929,16 +945,93 @@ pub(crate) fn open_service_windows(
 /// closable ones are asked, because `performClose:` on a window with no close button beeps
 /// instead, and `windows()` holds AppKit's own panels as well as this app's.
 pub(crate) fn close_all_windows(mtm: MainThreadMarker) {
-    let windows: Vec<Retained<NSWindow>> = NSApplication::sharedApplication(mtm)
-        .windows()
-        .iter()
-        .filter(|window| {
-            window.isVisible() && window.styleMask().contains(NSWindowStyleMask::Closable)
-        })
-        .collect();
-    for window in windows {
-        window.performClose(None);
+    crate::close::request_all_windows(mtm);
+}
+
+pub(crate) fn closable_windows(mtm: MainThreadMarker) -> Vec<Retained<NSWindow>> {
+    let mut windows: Vec<Retained<NSWindow>> = Vec::new();
+    for window in NSApplication::sharedApplication(mtm).windows().iter() {
+        if !window.isVisible() || !window.styleMask().contains(NSWindowStyleMask::Closable) {
+            continue;
+        }
+        // A tab group is one visible on-screen window, but every tab is an NSWindow that
+        // must be closed. Expand from the visible member and deduplicate because AppKit's
+        // application list may also enumerate the other members directly.
+        let grouped: Vec<Retained<NSWindow>> = window
+            .tabGroup()
+            .map(|group| group.windows().iter().collect())
+            .unwrap_or_else(|| vec![window.retain()]);
+        for candidate in grouped {
+            if candidate.styleMask().contains(NSWindowStyleMask::Closable)
+                && !windows
+                    .iter()
+                    .any(|existing| std::ptr::eq(&**existing, &*candidate))
+            {
+                windows.push(candidate);
+            }
+        }
     }
+    windows
+}
+
+fn close_sheet_anchor(window: Retained<NSWindow>) -> Retained<NSWindow> {
+    window
+        .tabGroup()
+        .and_then(|group| group.selectedWindow())
+        .unwrap_or(window)
+}
+
+/// First reason the requested close needs confirmation, and a window for its sheet.
+///
+/// `None` for `windows` means the whole application. A grouped-window close passes its
+/// tab count: under the default policy that is enough to warn, matching native-terminal
+/// behaviour, and avoids every PTY syscall. Other scopes sample at most one syscall per
+/// pane and stop on the first risk.
+pub(crate) fn first_close_trigger(
+    windows: Option<&[Retained<NSWindow>]>,
+    multiple_tabs: usize,
+) -> Option<(Retained<NSWindow>, crate::close::Trigger)> {
+    LIVE_VIEWS.with_borrow(|views| {
+        for view in views {
+            let Some(window) = view.window() else {
+                continue;
+            };
+            if windows.is_some_and(|wanted| {
+                !wanted
+                    .iter()
+                    .any(|candidate| std::ptr::eq(&**candidate, &*window))
+            }) {
+                continue;
+            }
+            let Some(mode) = view.confirm_close_mode() else {
+                return Some((
+                    close_sheet_anchor(window),
+                    crate::close::Trigger::Process(mt_core::CloseRisk::UnknownAlive),
+                ));
+            };
+            match mode {
+                mt_core::settings::ConfirmCloseMode::Never => continue,
+                mt_core::settings::ConfirmCloseMode::Always => {
+                    return Some((close_sheet_anchor(window), crate::close::Trigger::Always));
+                }
+                mt_core::settings::ConfirmCloseMode::Running if multiple_tabs > 1 => {
+                    return Some((
+                        close_sheet_anchor(window),
+                        crate::close::Trigger::MultipleTabs(multiple_tabs),
+                    ));
+                }
+                mt_core::settings::ConfirmCloseMode::Running => {}
+            }
+            let risk = view.close_risk();
+            if risk != mt_core::CloseRisk::Safe {
+                return Some((
+                    close_sheet_anchor(window),
+                    crate::close::Trigger::Process(risk),
+                ));
+            }
+        }
+        None
+    })
 }
 
 pub(crate) fn release_window(window_number: isize) {

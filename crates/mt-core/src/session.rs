@@ -85,6 +85,24 @@ pub enum ChildExit {
     Signalled(i32),
 }
 
+/// Whether closing a live terminal can discard work.
+///
+/// This is sampled only for an explicit user close. It deliberately owns the optional
+/// process name: the ordinary idle path allocates nothing, while the warning path may use
+/// the name directly in its alert without asking the PTY a second time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseRisk {
+    /// No session, an exited child, or the login shell waiting at its prompt.
+    Safe,
+    /// A foreground process group other than the login shell owns the terminal.
+    Running(Option<String>),
+    /// The child is alive but the foreground process group could not be read.
+    ///
+    /// A close must treat this conservatively: a failed observation is not evidence that
+    /// destroying the session is safe.
+    UnknownAlive,
+}
+
 impl ChildExit {
     /// Decodes `waitpid`'s status word. Pure, so the whole table is testable without a
     /// child: POSIX fixes the encoding, and `libc`'s macros are `const fn`s over it.
@@ -501,6 +519,22 @@ impl Session {
     #[must_use]
     pub fn foreground_process_name(&self) -> Option<String> {
         crate::pty::foreground_process_name(self.pty.raw_fd())
+    }
+
+    /// The close-time risk for this session.
+    ///
+    /// One `tcgetpgrp` is the entire idle-path cost. A process name is queried only after
+    /// that call proved a foreground command exists, so a safe close allocates nothing.
+    #[must_use]
+    pub fn close_risk(&self) -> CloseRisk {
+        if self.child_exited {
+            return CloseRisk::Safe;
+        }
+        match crate::pty::foreground_process(self.pty.raw_fd(), self.pty.child_pid()) {
+            crate::pty::ForegroundProcess::Shell => CloseRisk::Safe,
+            crate::pty::ForegroundProcess::Command(name) => CloseRisk::Running(name),
+            crate::pty::ForegroundProcess::Unknown => CloseRisk::UnknownAlive,
+        }
     }
 
     /// Whether something other than the shell itself holds the terminal.

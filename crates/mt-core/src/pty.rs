@@ -1853,9 +1853,39 @@ pub fn foreground_process_name(fd: RawFd) -> Option<String> {
     if pgrp <= 0 {
         return None;
     }
+    process_name(pgrp)
+}
+
+pub(crate) enum ForegroundProcess {
+    Shell,
+    Command(Option<String>),
+    Unknown,
+}
+
+/// Classifies the foreground process for a close confirmation.
+///
+/// Kept separate from `foreground_process_name`: the title wants the shell's name too,
+/// while a close needs to compare the pgrp first and must not pay for a name at an idle
+/// prompt. The caller invokes this only in response to a close request.
+pub(crate) fn foreground_process(fd: RawFd, shell_pid: libc::pid_t) -> ForegroundProcess {
+    if fd < 0 {
+        return ForegroundProcess::Unknown;
+    }
+    // SAFETY: reading the foreground process group of an owned fd.
+    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+    if pgrp <= 0 {
+        return ForegroundProcess::Unknown;
+    }
+    if pgrp == shell_pid {
+        return ForegroundProcess::Shell;
+    }
+    ForegroundProcess::Command(process_name(pgrp))
+}
+
+fn process_name(pid: libc::pid_t) -> Option<String> {
     let mut buf = [0i8; 256];
     // SAFETY: `buf` is valid for `len` bytes and proc_name writes at most that.
-    let n = unsafe { proc_name(pgrp, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {
         return None;
     }

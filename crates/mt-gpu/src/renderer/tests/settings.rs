@@ -775,6 +775,33 @@ fn the_close_on_exit_row_reaches_the_value_a_dead_child_is_judged_by() {
     }
 }
 
+#[test]
+fn the_confirm_close_row_reaches_the_close_coordinator_without_file_io() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    use mt_core::settings::ConfirmCloseMode;
+    assert_eq!(renderer.confirm_close_mode(), ConfirmCloseMode::Running);
+    for (stored, expected) in [
+        ("never", ConfirmCloseMode::Never),
+        ("always", ConfirmCloseMode::Always),
+        ("running", ConfirmCloseMode::Running),
+    ] {
+        renderer.settings.borrow_mut().set(
+            mt_core::Field::WindowConfirmClose,
+            &mt_core::Value::Text(String::from(stored)),
+        );
+        renderer.adopt_all_settings();
+        assert_eq!(renderer.confirm_close_mode(), expected);
+    }
+}
+
 /// `Apply::Regrid` is measured here rather than asserted in `mt-core`: these rows
 /// re-lay the grid and hand the child a new window, and no `Live` row does.
 ///

@@ -1524,16 +1524,13 @@ define_class!(
         /// window however many panes were in it. A pane that *is* the window's content
         /// hands the chord back, so the last `⌘W` closes the window down the same path it
         /// has always taken. The titlebar's close button is unaffected: it targets the
-        /// window directly and never asks the responder chain.
+        /// window directly and never asks the responder chain; the window delegate routes
+        /// that path through the same close coordinator.
         #[unsafe(method(performClose:))]
         fn perform_close(&self, sender: Option<&AnyObject>) {
             guard("performClose:", || {
-                if self.close_pane() {
-                    return;
-                }
-                if let Some(window) = self.window() {
-                    window.performClose(sender);
-                }
+                let _ = sender;
+                crate::close::request_surface(self);
             });
         }
 
@@ -1581,14 +1578,13 @@ define_class!(
         ///
         /// A tab *is* a window in AppKit, so this is the window's own close — and every
         /// pane in it observes `NSWindowWillCloseNotification`, so each one hangs up on
-        /// its child through `teardown_window_runtime` on the way out. Nothing asks first:
-        /// this can end several running shells at once, and the confirmation both Ghostty
-        /// and Warp show before that is not this task's to invent.
+        /// its child through `teardown_window_runtime` on the way out. The close
+        /// coordinator checks every pane first and presents at most one sheet.
         #[unsafe(method(closeTab:))]
         fn menu_close_tab(&self, _sender: Option<&AnyObject>) {
             guard("closeTab:", || {
                 if let Some(window) = self.window() {
-                    window.performClose(None);
+                    crate::close::request_tab(&window);
                 }
             });
         }
@@ -1596,7 +1592,11 @@ define_class!(
         /// `⇧⌘W`: this window and every tab in its group.
         #[unsafe(method(closeWindow:))]
         fn menu_close_window(&self, _sender: Option<&AnyObject>) {
-            guard("closeWindow:", || self.close_window_group());
+            guard("closeWindow:", || {
+                if let Some(window) = self.window() {
+                    crate::close::request_window_group(&window);
+                }
+            });
         }
 
         /// The Window menu's Select Previous/Next Split — `⌘[` and `⌘]`, which

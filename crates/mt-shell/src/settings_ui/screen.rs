@@ -573,6 +573,10 @@ pub static TABS: &[Tab] = &[
                 // `reset_section`'s purposes, because it is a property of a session
                 // ending.
                 Row::Wired(Field::WindowCloseOnExit),
+                // Ghostty-compatible three-way policy for destructive user closes. It
+                // lives beside close-on-exit because both decide when a terminal surface
+                // may disappear, while `Section::Shell` keeps their reset semantics.
+                Row::Wired(Field::WindowConfirmClose),
                 // Two chips, because this build has two bells (`R9e-05`). A `visual` chip
                 // would be a third that does nothing until `shape_anim` grows a one-shot.
                 Row::Wired(Field::Bell),

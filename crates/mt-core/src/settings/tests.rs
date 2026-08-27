@@ -974,3 +974,22 @@ fn a_hand_edited_scrollback_value_beyond_the_slider_range_is_clamped() {
         "must clamp to the same range the UI slider uses (0–50,000)"
     );
 }
+
+#[test]
+fn confirm_close_defaults_safe_and_parses_all_three_policies() {
+    assert_eq!(
+        Field::WindowConfirmClose.default_value(),
+        Value::Text(String::from("running"))
+    );
+    for (stored, expected) in [
+        ("never", ConfirmCloseMode::Never),
+        ("running", ConfirmCloseMode::Running),
+        ("always", ConfirmCloseMode::Always),
+        ("future-value", ConfirmCloseMode::Running),
+    ] {
+        assert_eq!(
+            ConfirmCloseMode::parse(&Value::Text(String::from(stored))),
+            expected
+        );
+    }
+}

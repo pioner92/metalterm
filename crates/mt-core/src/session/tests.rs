@@ -133,6 +133,11 @@ fn a_shell_at_its_prompt_is_not_a_running_command() {
         idle,
         "the shell never settled at its prompt as its own foreground process"
     );
+    assert_eq!(
+        session.close_risk(),
+        CloseRisk::Safe,
+        "an idle prompt would make every ordinary close nag"
+    );
 
     // Now something that holds the terminal for longer than this test takes.
     //
@@ -161,6 +166,11 @@ fn a_shell_at_its_prompt_is_not_a_running_command() {
     assert!(
         session.has_foreground_command(),
         "the command holding the terminal was not seen as one"
+    );
+    assert_eq!(
+        session.close_risk(),
+        CloseRisk::Running(Some(String::from("sleep"))),
+        "the close-time sample did not identify the command it would terminate"
     );
 }
 

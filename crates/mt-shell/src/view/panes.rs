@@ -285,7 +285,7 @@ impl TerminalView {
     /// 8. `parent.removeFromSuperview()` — the grandparent releases the parent, and the
     ///    survivor slides down into its slot, exactly as the new split slid into the
     ///    pane's slot in `split_terminal`.
-    pub(super) fn close_pane(&self) -> bool {
+    pub(crate) fn close_pane(&self) -> bool {
         let Some(window) = self.window() else {
             return false;
         };
@@ -511,28 +511,42 @@ impl TerminalView {
         // The last pane in the window, so the window goes — down the path `⌘W` already
         // takes, `windowWillClose:` and all. A tab group's next tab is AppKit's to pick.
         if let Some(window) = self.window() {
-            window.performClose(None);
+            window.close();
         }
     }
 
-    /// Closes this window and every tab sharing its group — `⇧⌘W`.
-    ///
-    /// The group is copied out before the first close: closing a tab takes it out of the
-    /// group, and walking a collection that is being emptied underneath skips half of it.
-    /// A window with no group is just itself, which is the one-window case.
-    pub(super) fn close_window_group(&self) {
-        let Some(window) = self.window() else { return };
-        let group: Vec<Retained<NSWindow>> = window
-            .tabGroup()
-            .map(|group| group.windows().iter().collect())
-            .unwrap_or_default();
-        if group.is_empty() {
-            window.performClose(None);
-            return;
-        }
-        for tab in group {
-            tab.performClose(None);
-        }
+    /// Whether this pane is the tab's entire content rather than one leaf of a split.
+    /// This is pointer arithmetic over the existing AppKit tree: no pane collection or
+    /// allocation is needed on the overwhelmingly common one-pane close path.
+    pub(crate) fn is_only_pane(&self) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        let me: &NSView = self;
+        window
+            .contentView()
+            .is_some_and(|content| std::ptr::eq(&*content, me))
+    }
+
+    /// The cached close policy. A failed borrow is reported rather than guessed so the
+    /// close coordinator can conservatively refuse to treat an unobservable pane as idle.
+    pub(crate) fn confirm_close_mode(&self) -> Option<mt_core::settings::ConfirmCloseMode> {
+        self.ivars()
+            .renderer
+            .try_borrow()
+            .ok()
+            .map(|renderer| renderer.confirm_close_mode())
+    }
+
+    /// Samples this pane's PTY once. Called only after the coordinator has established
+    /// that the cached policy actually needs process information.
+    pub(crate) fn close_risk(&self) -> mt_core::CloseRisk {
+        self.ivars()
+            .renderer
+            .try_borrow()
+            .map_or(mt_core::CloseRisk::UnknownAlive, |renderer| {
+                renderer.close_risk()
+            })
     }
 
     /// One font-size step. `on_key`'s chord and the View menu's three items are the same

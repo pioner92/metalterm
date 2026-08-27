@@ -19,15 +19,19 @@
 use std::path::{Path, PathBuf};
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
-use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+};
 
-use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
-use mt_shell::TerminalView;
+use mt_gpu::{GpuContext, Renderer, DRAWABLE_FORMAT};
 use mt_shell::view::guard_failures;
+use mt_shell::TerminalView;
 
 fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
@@ -139,7 +143,14 @@ fn main() {
         return;
     }
     mt_core::set_shell_settings(mt_core::ShellSettings::Defaults);
-    mt_gpu::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    // This suite exercises native tab routing without putting an interactive sheet in an
+    // offscreen test. The close-policy behaviour itself is covered by the unit and PTY tests.
+    let mut settings = mt_core::settings::Settings::default();
+    settings.set(
+        mt_core::Field::WindowConfirmClose,
+        &mt_core::Value::Text(String::from("never")),
+    );
+    mt_gpu::settings_store::replace_for_tests(settings);
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
@@ -321,6 +332,67 @@ fn main() {
         "and that new group's menu gets the item too",
         regrouped.iter().filter(|t| *t == "Rename Tab…").count() == 1,
         format!("{regrouped:?}"),
+    );
+
+    // AppKit owns this item and retargets it to the right-clicked tab's NSWindow. The
+    // shipped subclass must answer it directly so all other tabs are one atomic close,
+    // not a series of delegate callbacks that can be interrupted by one confirmation.
+    expect(
+        "the terminal window answers AppKit's Close Other Tabs action",
+        four.respondsToSelector(sel!(performCloseOtherTabs:)),
+        "respondsToSelector: performCloseOtherTabs:".to_string(),
+    );
+    if let Some(group) = four.tabGroup() {
+        group.setSelectedWindow(Some(&four));
+    }
+    let _: () = unsafe {
+        msg_send![
+            &*four,
+            performCloseOtherTabs: std::ptr::null::<AnyObject>()
+        ]
+    };
+    pump(0.5);
+    expect(
+        "Close Other Tabs preserves its target and closes the rest",
+        four.isVisible() && !two.isVisible(),
+        format!(
+            "target visible {}, other visible {}",
+            four.isVisible(),
+            two.isVisible()
+        ),
+    );
+
+    // Closing a native tabbed window makes AppKit ask every member window through its
+    // delegate. Reproduce those callbacks in one run-loop turn: neither tab may disappear
+    // early, and the delayed coordinator must eventually close the complete group.
+    let five = make_window(mtm, "tab-five");
+    five.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let _pane_five = install_pane(mtm, &ctx, &five, &dir_one);
+    five.setTabbingMode(NSWindowTabbingMode::Preferred);
+    let six = make_window(mtm, "tab-six");
+    five.addTabbedWindow_ordered(&six, NSWindowOrderingMode::Above);
+    let _pane_six = install_pane(mtm, &ctx, &six, &dir_two);
+    pump(0.3);
+    five.performClose(None);
+    six.performClose(None);
+    expect(
+        "a grouped window close waits before destroying any tab",
+        five.isVisible() && six.isVisible(),
+        format!(
+            "first visible {}, second visible {}",
+            five.isVisible(),
+            six.isVisible()
+        ),
+    );
+    pump(0.5);
+    expect(
+        "the native close batch destroys the whole tab group atomically",
+        !five.isVisible() && !six.isVisible(),
+        format!(
+            "first visible {}, second visible {}",
+            five.isVisible(),
+            six.isVisible()
+        ),
     );
 
     expect(

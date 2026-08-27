@@ -206,6 +206,7 @@ impl Renderer {
             input_typed: InputDecayGate::default(),
             clipboard_write: true,
             close_on_exit: true,
+            confirm_close: mt_core::settings::ConfirmCloseMode::Running,
             bell: mt_core::settings::BellMode::Off,
             bell_pending: false,
             bell_flash_started: None,
@@ -755,6 +756,9 @@ impl Renderer {
             // not have a dead child yet, and one that already has re-asks every pump.
             Field::WindowCloseOnExit => {
                 self.close_on_exit = value.as_bool().unwrap_or(true);
+            }
+            Field::WindowConfirmClose => {
+                self.confirm_close = mt_core::settings::ConfirmCloseMode::parse(value);
             }
             // The window itself is AppKit's, so this arm holds the number and marks the
             // frame: `view.rs` reads it back through `Self::window_opacity` and sets
