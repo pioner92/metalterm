@@ -4,7 +4,7 @@
 - Added Ghostty-style confirmation before closing panes, tabs, windows, or the app when a foreground process is running or a window contains multiple tabs, with configurable never, running, and always modes.
 - Made files and folders in focused terminal windows openable with ⌘-click, including bare `ls` names, paths with spaces, and historical relative paths.
 - Added right-aligned execution times and smoothly animated live command status, with an adjustable display threshold in Settings.
-- Added adjustable macOS background blur that follows Reduce Transparency and stays off for fully opaque windows.
+- Added adjustable macOS background blur that follows Reduce Transparency and stays off for fully opaque windows, plus control over whether window opacity includes the header and status bars.
 
 ## Changed
 

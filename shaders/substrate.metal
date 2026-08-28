@@ -63,15 +63,15 @@ struct SubstrateUniforms {
     // bottom of the window rather than flagged.
     float4 chromeBands;
 
-    // `window.opacity`, 0.60-1.00 (R9h-02). Premultiplied into the return, because the
-    // substrate pipeline has no blend state and a CAMetalLayer composites premultiplied.
+    // `window.opacity`, 0.60-1.00 (R9h-02). Premultiplied into the body return, because
+    // the substrate pipeline has no blend state and a CAMetalLayer composites premultiplied.
     float  windowAlpha;
-    // Spelled out rather than left to MSL's implicit tail padding: the Rust struct pads
-    // to the same 208 bytes explicitly, and the pair only stays byte-identical if both
-    // sides say so. `tests/substrate.rs` pins the size and the offsets.
+    // The existing titlebar/status geometry selects this alpha for those bands. It is
+    // either `windowAlpha` or 1.0; no extra pass or texture is involved.
+    float  barsAlpha;
+    // Spelled out rather than left to MSL's implicit tail padding: Rust also stays 208 B.
     float  _pad0;
     float  _pad1;
-    float  _pad2;
 };
 
 // ---- colour ---------------------------------------------------------------
@@ -1280,10 +1280,23 @@ fragment float4 substrate_fragment(float4 position [[position]],
     float  d  = float(blue.sample(pointSmp, bn).r) - 0.5;
     c += d / 255.0;
 
-    // §11's pass 0 writes every pixel of the drawable, so the clear the flat palettes
-    // carry their alpha in never runs here: `window.opacity` has to reach the screen
-    // through this return or it is inert on all four materials (R9h-02). Premultiplied,
-    // matching `Renderer::clear_color_rgba`.
+    // §11's pass 0 writes every pixel of the drawable, so alpha has to reach the screen
+    // through this return. The titlebar divider belongs to the titlebar; the input dock's
+    // own rule deliberately does not. A hidden split header has height zero and therefore
+    // cannot accidentally make the lower pane's first device pixel opaque.
     float a = clamp(u.windowAlpha, 0.0, 1.0);
+    // Uniform across the draw. The default and `opacity = 1` take this fast side, so
+    // they do not evaluate band geometry per fragment merely because the switch exists.
+    if (u.barsAlpha != u.windowAlpha) {
+        float barsA = clamp(u.barsAlpha, 0.0, 1.0);
+        float titlebarH = u.chromeBands.x;
+        float statusTop = u.chromeBands.z;
+        float hair = u.chromeBands.w;
+        bool inTitlebar = titlebarH > 0.0 && p.y < titlebarH + hair;
+        bool inStatus = p.y >= statusTop;
+        if (inTitlebar || inStatus) {
+            a = barsA;
+        }
+    }
     return float4(srgb_to_linear(saturate(c)) * a, a);
 }

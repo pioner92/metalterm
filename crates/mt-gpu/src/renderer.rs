@@ -1728,8 +1728,9 @@ pub struct Renderer {
     /// eight material palettes skip the clear entirely — the substrate's pass 0 writes
     /// every pixel first — so there the alpha rides in `SubstrateUniforms::window_alpha`
     /// and is multiplied into `substrate_fragment`'s return (`R9h-02`). Both are
-    /// premultiplied and both cover exactly the same pixels; the setting reads the same on
-    /// all twenty-two palettes.
+    /// premultiplied. `window.transparent_bars` may replace the alpha of the existing
+    /// header/status geometry with one; the default keeps the same alpha on every pixel
+    /// and every palette.
     ///
     /// **The background only.** Every glyph, wash and explicitly-coloured cell background
     /// is drawn over it at its own alpha through `One / OneMinusSourceAlpha`
@@ -1742,6 +1743,16 @@ pub struct Renderer {
     /// before this row existed (`R9e-06`): the clear because the premultiply is by one,
     /// the substrate because the fragment's return is multiplied by one.
     window_opacity: f64,
+    /// Whether `window.opacity` also applies to the titlebar/header and status bands.
+    ///
+    /// This changes only how existing band geometry is composited. It allocates no
+    /// geometry and leaves the input dock alone. `true` is the setting's shipped
+    /// default; `false` keeps those two bands fully opaque.
+    transparent_bars: bool,
+    /// Number of leading shapes in `top.shapes` that paint classic header/status
+    /// backgrounds and rules. They stay contiguous so the encoder can select the
+    /// alpha-preserving pipeline with one range and no second list or allocation.
+    chrome_bar_shape_count: usize,
     /// `window.close_on_exit`: whether a pane goes when its child does.
     ///
     /// Held here rather than read from the file at the moment the child exits, for the

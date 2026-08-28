@@ -908,6 +908,33 @@ fn background_blur_is_a_bounded_radius_with_a_real_off_value() {
     );
 }
 
+#[test]
+fn transparent_bars_default_on_and_round_trip_as_a_window_toggle() {
+    assert_eq!(Field::TransparentBars.default_value(), Value::Bool(true));
+    assert_eq!(
+        Field::TransparentBars.path(),
+        ("window", "transparent_bars")
+    );
+    assert_eq!(Field::TransparentBars.section(), Section::Appearance);
+    assert_eq!(Field::TransparentBars.apply(), Apply::Live);
+    assert_eq!(control_of(Field::TransparentBars), Control::Toggle);
+    assert_eq!(Field::TransparentBars.label(), "Transparent bars");
+    assert_eq!(
+        Field::TransparentBars.sublabel(),
+        "window opacity includes header and status"
+    );
+
+    let mut settings = Settings::default();
+    assert_eq!(settings.get(Field::TransparentBars), Value::Bool(true));
+    assert!(settings.set(Field::TransparentBars, &Value::Bool(false)));
+    assert_eq!(settings.get(Field::TransparentBars), Value::Bool(false));
+    assert_eq!(
+        settings.document.get("window", "transparent_bars"),
+        Some("false")
+    );
+    assert!(!settings.set(Field::TransparentBars, &Value::Bool(false)));
+}
+
 /// §5: labels are 1–3 words with no trailing colon; sub-labels are ≤ 6 lower-case
 /// words.
 #[test]

@@ -403,6 +403,9 @@ struct TextHarness {
     height: usize,
     atlas: Atlas,
     text: TextResources,
+    /// Process-shared pipelines kept by the harness for tests that exercise a pipeline
+    /// selected by the renderer rather than retained by each pane's `TextResources`.
+    pipelines: mt_gpu::Pipelines,
     /// `ANIM_SOFT_SHADOW`'s one texture dependency — built once per harness, same as
     /// the renderer builds it once per process.
     materials: MaterialTiles,
@@ -500,6 +503,7 @@ fn text_harness_from(gpu: Gpu, target: Offscreen, atlas: Atlas) -> Option<TextHa
         height,
         atlas,
         text,
+        pipelines,
         materials,
         layout,
         cleared: false,
@@ -3468,6 +3472,94 @@ fn an_overlay_shape_draws_over_the_glyph() {
     );
 }
 
+/// Classic chrome uses one leading shape range that preserves the drawable alpha while
+/// `Transparent bars` is on. This is a framebuffer check of that real shape pipeline:
+/// the translucent path must produce the same premultiplied red as a matching clear,
+/// while the ordinary path must make the same bar fully opaque.
+#[test]
+fn classic_bar_shape_prefix_preserves_alpha_only_when_selected() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    const OPACITY: f64 = 0.6;
+    let viewport = h.layout.uniforms().viewport;
+    let band = ShapeInstance {
+        origin: [0.0, 0.0],
+        size: viewport,
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xff00_00ff,
+        stroke_col: 0,
+        birth_ms: 0,
+        anim: 0,
+        square_corners: corners::ALL,
+    };
+    h.text.begin_frame();
+    h.text.sync_top_shapes(&h.gpu, 0, &[band], 1).unwrap();
+    let uniforms = mt_gpu::shape::ShapeUniforms::new(viewport, SETTLED_MS);
+    let red_clear = MTLClearColor {
+        red: OPACITY,
+        green: 0.0,
+        blue: 0.0,
+        alpha: OPACITY,
+    };
+    let blue_clear = MTLClearColor {
+        red: 0.0,
+        green: 0.0,
+        blue: OPACITY,
+        alpha: OPACITY,
+    };
+
+    h.target.render(&h.gpu, red_clear, |_| {});
+    let expected_translucent = h.target.read_bgra8();
+    let expected_translucent = h.target.pixel(&expected_translucent, 8, 8);
+
+    let mut draws = 0;
+    h.target.render(&h.gpu, blue_clear, |enc| {
+        draws = h.text.encode_top_shapes_with_alpha_prefix(
+            enc,
+            0,
+            &uniforms,
+            h.materials.blue_noise(),
+            &h.pipelines.shape_keep_alpha,
+            1,
+        );
+    });
+    assert_eq!(draws, 1);
+    let translucent = h.target.read_bgra8();
+    let translucent = h.target.pixel(&translucent, 8, 8);
+    for (got, expected) in [
+        (translucent.0, expected_translucent.0),
+        (translucent.1, expected_translucent.1),
+        (translucent.2, expected_translucent.2),
+        (translucent.3, expected_translucent.3),
+    ] {
+        assert!(
+            got.abs_diff(expected) <= 1,
+            "alpha-preserving classic bar was {translucent:?}, expected {expected_translucent:?}"
+        );
+    }
+
+    h.target.render(&h.gpu, blue_clear, |enc| {
+        draws = h.text.encode_top_shapes_with_alpha_prefix(
+            enc,
+            0,
+            &uniforms,
+            h.materials.blue_noise(),
+            &h.pipelines.shape_keep_alpha,
+            0,
+        );
+    });
+    assert_eq!(draws, 1);
+    let opaque = h.target.read_bgra8();
+    assert_eq!(
+        h.target.pixel(&opaque, 8, 8),
+        Rgba(255, 0, 0, 255),
+        "the ordinary classic bar path stopped writing opaque chrome"
+    );
+}
+
 impl TextHarness {
     /// Encodes shapes alone through the top ring, at a chosen clock, and reads back.
     fn draw_top_at(&mut self, shapes: &[ShapeInstance], time_ms: u32) -> Vec<u8> {
@@ -3638,6 +3730,80 @@ fn the_unfocused_wash_mutes_the_colour_and_keeps_the_alpha() {
         over_ink.0 < 255 && over_ink.1 < 255 && over_ink.2 < 255,
         "the wash left white ink untouched: {over_ink:?}"
     );
+}
+
+/// With opaque bars disabled, one wash crosses a translucent body and an opaque status
+/// band. Scaling source RGB by each destination pixel's alpha keeps both regions at the
+/// same perceived background without another draw or render pass.
+#[test]
+fn mixed_alpha_wash_preserves_translucent_body_and_opaque_status() {
+    let Some(h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    const OPACITY: f64 = 0.6;
+    const MIX: f32 = 0.34;
+    const BG: [u8; 3] = [0x24, 0x2a, 0x38];
+    let raw = [
+        srgb_to_linear(BG[0]) as f32,
+        srgb_to_linear(BG[1]) as f32,
+        srgb_to_linear(BG[2]) as f32,
+    ];
+    let clear = MTLClearColor {
+        red: f64::from(raw[0]) * OPACITY,
+        green: f64::from(raw[1]) * OPACITY,
+        blue: f64::from(raw[2]) * OPACITY,
+        alpha: OPACITY,
+    };
+    let viewport = h.layout.uniforms().viewport;
+    let status_top = viewport[1] - 16.0;
+    let status = CursorQuad {
+        origin: [0.0, status_top],
+        size: [viewport[0], 16.0],
+        color: [raw[0], raw[1], raw[2], 1.0],
+    };
+    let wash = CursorQuad {
+        origin: [0.0, 0.0],
+        size: viewport,
+        color: [raw[0], raw[1], raw[2], MIX],
+    };
+
+    h.target.render(&h.gpu, clear, |enc| {
+        h.text.encode_cursor(enc, status, viewport);
+    });
+    let control = h.target.read_bgra8();
+    let body_control = h.target.pixel(&control, 8, 8);
+    let status_control = h.target.pixel(&control, 8, TEXT_H - 8);
+
+    let mut draws = 0;
+    h.target.render(&h.gpu, clear, |enc| {
+        h.text.encode_cursor(enc, status, viewport);
+        draws = h
+            .text
+            .encode_wash_scaled(enc, &h.pipelines.dim_scale_rgb, wash, viewport);
+    });
+    assert_eq!(draws, 1, "the mixed-alpha wash must remain one draw call");
+    let washed = h.target.read_bgra8();
+    let body = h.target.pixel(&washed, 8, 8);
+    let status = h.target.pixel(&washed, 8, TEXT_H - 8);
+    for (name, got, expected) in [
+        ("body", body, body_control),
+        ("status", status, status_control),
+    ] {
+        for (g, e) in [
+            (got.0, expected.0),
+            (got.1, expected.1),
+            (got.2, expected.2),
+            (got.3, expected.3),
+        ] {
+            assert!(
+                g.abs_diff(e) <= 1,
+                "{name} moved under its own wash: {got:?} vs {expected:?}"
+            );
+        }
+    }
+    assert!(body.3 < 255, "body unexpectedly became opaque: {body:?}");
+    assert_eq!(status.3, 255, "status alpha was not preserved: {status:?}");
 }
 
 /// A closed overlay costs nothing: no instances in the ring, and the encode returns no

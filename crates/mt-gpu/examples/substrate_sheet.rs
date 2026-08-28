@@ -26,7 +26,9 @@ const W: usize = 1240;
 const H: usize = 772;
 
 fn main() {
-    let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/sheet".into());
+    let dir = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "/tmp/sheet".into());
     std::fs::create_dir_all(&dir).expect("output directory");
 
     let gpu = match Gpu::new() {
@@ -56,7 +58,7 @@ fn main() {
             1.0,
             &theme,
             ChromeBands::none(),
-            1.0,
+            (1.0, 1.0),
         );
         target.render(
             &gpu,

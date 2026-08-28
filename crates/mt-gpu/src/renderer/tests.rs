@@ -1074,6 +1074,7 @@ fn an_unfocused_pane_parks_its_caret_and_a_lone_pane_never_notices() {
 /// lives for the flat path, so the two are compared directly.
 #[test]
 fn an_unfocused_pane_washes_itself_in_its_own_background() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
