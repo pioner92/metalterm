@@ -97,7 +97,12 @@ impl Clock {
     }
 
     pub fn tick(&mut self, now: f64) {
-        self.now = now;
+        // A window can briefly receive callbacks from two display links while moving
+        // between screens. Their host-time samples are individually monotonic but may
+        // arrive interleaved, so accepting an older sample makes every renderer age run
+        // backwards. Clamp at this single clock boundary: animations may hold for one
+        // callback, but can never restart or cross a visibility threshold twice.
+        self.now = self.now.max(now);
     }
 
     pub fn now(&self) -> f64 {

@@ -95,6 +95,7 @@ struct Uniforms {
     uint   gutterError;
     uint   commandStatusPulse;
     uint   commandStatusPulseStartedMs;
+    uint   commandStatusEntranceStartedMs;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -108,6 +109,12 @@ constant ushort CF_BLINK       = 1 << 15;
 // Renderer-owned live command point. `prevCol` has one spare sentinel, so this costs no
 // per-cell memory and cannot be triggered by terminal output.
 constant ushort COMMAND_STATUS_PULSE = 0xFFFE;
+// The running duration's text shares the one-shot entrance but not the point's pulse.
+constant ushort COMMAND_STATUS_TEXT = 0xFFFD;
+
+// Short enough to register as polish rather than as a transition the user has to wait
+// for. The global Motion duration scale still owns the final span.
+constant float COMMAND_STATUS_ENTRANCE_SECONDS = 0.180;
 
 // SGR 4:x. The numbers are the sub-parameter itself.
 constant ushort UL_SINGLE = 1;
@@ -329,7 +336,7 @@ static inline float penX(constant Uniforms& U, uint col) {
 /// the glyph jitter between subpixel buckets as it travels.
 static inline float2 settlePen(constant Uniforms& U, RowInfo ri, CellInstance ci, uint col) {
     float toX = U.padX + float(col) * U.cellW;
-    float fromX = ci.prevCol >= COMMAND_STATUS_PULSE
+    float fromX = ci.prevCol >= COMMAND_STATUS_TEXT
         ? toX
         : U.padX + float(ci.prevCol) * U.cellW;
     float x = mix(fromX, toX, U.reflowP);
@@ -1071,6 +1078,17 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // §2 `Recede`: the newest line is defined by every other row stepping back.
     if (!committing) {
         alpha *= recedeDip(U, age, s);
+    }
+
+    // The sole live badge carries reserved instance markers, while its actual paint edge
+    // lives in the pane's uniform. Keeping that clock separate from `birthMs` prevents
+    // this entrance from changing the row-wide Recede/new-line semantics.
+    const bool commandStatus = ci.prevCol == COMMAND_STATUS_PULSE
+        || ci.prevCol == COMMAND_STATUS_TEXT;
+    if (commandStatus && s > 0.0) {
+        const float statusAge = ageSeconds(U, U.commandStatusEntranceStartedMs);
+        const float statusP = smoother(statusAge / (COMMAND_STATUS_ENTRANCE_SECONDS * s));
+        alpha *= statusP;
     }
 
     // A cell whose entrance has not started yet is not drawn at all: `Stagger` holds the

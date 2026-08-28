@@ -45,6 +45,7 @@ pub(super) fn rows_drawn_from_a_stale_view(renderer: &Renderer) -> Vec<u16> {
             failure_colour: renderer.theme.gutter_error(),
             threshold_ms: renderer.command_duration_threshold_ms,
             now_ms: renderer.clock.time_ms(),
+            mark_running_entrance: false,
             only_rows: None,
         },
         &mut expected,

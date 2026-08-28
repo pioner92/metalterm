@@ -544,11 +544,11 @@ impl Renderer {
                     &mut changed_rows,
                 );
                 if !running_active {
-                    self.running_status_painted = false;
+                    self.running_status_appearance.clear();
                 }
             } else {
                 self.running_status_tick.reset();
-                self.running_status_painted = false;
+                self.running_status_appearance.clear();
             }
             if changed_rows.len() != before {
                 // This is a time-only change, so no parser activity exists to wake the
@@ -633,7 +633,7 @@ impl Renderer {
         }
         changed_rows.clear();
         self.changed_rows_scratch = changed_rows;
-        let command_status_pulse = self.running_status_painted
+        let command_status_pulse = self.running_status_appearance.painted()
             && self.motion_enabled
             && self.pane_focused
             && self.pacer.allows_live_animation();
