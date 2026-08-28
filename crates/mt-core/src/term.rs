@@ -90,11 +90,11 @@ struct OpenGraphemeLocation {
     alternate: bool,
 }
 
-/// Related DEC private mode lifecycles in one explicitly owned byte.
+/// Related terminal mode lifecycles in one explicitly owned byte.
 ///
 /// Keeping the bits together avoids making every terminal carry alignment padding for
-/// two more `bool` fields. All state transitions go through the methods below, so the
-/// unused bits are never state and are not borrowed as implicit spare storage.
+/// individual booleans. Color-scheme state survives both reset variants, while the DEC
+/// mode bits retain their established independent reset rules.
 #[derive(Clone, Copy)]
 struct PrivateModeBits(u8);
 
@@ -102,7 +102,10 @@ impl PrivateModeBits {
     const MODE_1048: u8 = 1 << 0;
     const REVERSE: u8 = 1 << 1;
     const EXTENDED: u8 = 1 << 2;
-    const DEFAULT: Self = Self(0);
+    const COLOR_SCHEME_DARK: u8 = 1 << 3;
+    const GRAPHEME_CLUSTER_DEFAULT: u8 = 1 << 4;
+    const HOST_STATE: u8 = Self::COLOR_SCHEME_DARK | Self::GRAPHEME_CLUSTER_DEFAULT;
+    const DEFAULT: Self = Self(Self::COLOR_SCHEME_DARK);
 
     #[inline(always)]
     const fn contains(self, mode: u8) -> bool {
@@ -120,7 +123,12 @@ impl PrivateModeBits {
 
     #[inline(always)]
     fn soft_reset(&mut self) {
-        self.0 &= Self::EXTENDED;
+        self.0 &= Self::EXTENDED | Self::HOST_STATE;
+    }
+
+    #[inline(always)]
+    fn reset_modes(&mut self) {
+        self.0 &= Self::HOST_STATE;
     }
 }
 
@@ -183,6 +191,9 @@ pub struct TermState {
     inactive_saved_cursor: SavedCursor,
     /// DECRQM-visible lifecycles of DEC private modes 45, 1045 and 1048. ESC 7/8 and
     /// CSI s/u share 1048's saved slot but do not toggle its bit.
+    /// The spare owned bit also holds the OS light/dark value set through
+    /// [`Self::set_color_scheme`] and the host's grapheme-clustering reset target; both
+    /// survive both reset variants.
     private_modes: PrivateModeBits,
     /// Parked primary cursor followed through reflow while the alternate screen is active.
     /// The actual 1049 restoration comes from the primary screen's complete DECSC slot.
@@ -249,6 +260,7 @@ pub struct TermState {
     g0_is_dec_graphics: bool,
     g1_is_dec_graphics: bool,
     shifted_out: bool,
+    charset: CharsetState,
     /// The last character `print()` placed, for `REP` (`CSI Ps b`) to repeat.
     last_printed: Option<char>,
     /// Bounded Unicode boundary history. The complete variable-length payload lives only
@@ -262,11 +274,6 @@ pub struct TermState {
     /// shared by the primary and alternate screens; `RIS` restores it from
     /// [`Self::grapheme_clustering_default`].
     grapheme_clustering: bool,
-    /// The profile-owned reset target for mode 2027. A standalone terminal and a shipped
-    /// MetalTerm session deliberately have different policy; keeping the target beside
-    /// the live bit lets explicit `h`/`l` remain program-owned while RIS returns to the
-    /// constructor/profile choice.
-    grapheme_clustering_default: bool,
     pub cursor_visible: bool,
     /// Which pointer events the child has asked to see. Inactive almost always, and
     /// that is what leaves selection and wheel-scrolling to the terminal.
@@ -375,12 +382,6 @@ pub struct TermState {
     /// flips. See [`Self::color_scheme_report`] for the bytes and for who sends them —
     /// this model never observes a theme, exactly as it never observes a window.
     report_color_scheme: bool,
-    /// Light or dark, as the shell last told us through [`Self::set_color_scheme`].
-    /// Deliberately not a theme model: one bit, set from outside, read back by the
-    /// `?996n` query and by `?2031` reports. Dark until the shell says otherwise —
-    /// the app's own default theme. Survives DECSTR and RIS: it is the OS's truth,
-    /// not a mode a program can hold.
-    color_scheme_dark: bool,
     /// `?1007`: the wheel over the alternate screen becomes arrow keys. **On by
     /// default** — a program turns it off, it does not turn it on. See
     /// [`Self::alternate_scroll_keys`], which owns the whole predicate and the reasoning.
@@ -525,8 +526,8 @@ impl Perform for Performer<'_> {
             // (`ESC ( 0`/`ESC ( B`/`ESC ) 0`/`ESC ) B`) in `esc_dispatch` for what G0
             // and G1 can each be named, and `print()` for where the translation
             // actually happens.
-            0x0e => t.shifted_out = true,
-            0x0f => t.shifted_out = false,
+            0x0e => t.set_gl(CharsetSlot::G1),
+            0x0f => t.set_gl(CharsetSlot::G0),
             // A raw C1 byte. `vte` routes most of this range here rather than to `print`,
             // and A4's decision — a lone `0x9b` is invalid UTF-8, not a CSI introducer —
             // is what makes that the right route. With no arm, those byte values were the
@@ -807,3 +808,7 @@ mod grapheme_segmentation_tests;
 #[cfg(test)]
 #[path = "term/variation_selector_tests.rs"]
 mod variation_selector_tests;
+
+#[cfg(test)]
+#[path = "term/charset_tests.rs"]
+mod charset_tests;
