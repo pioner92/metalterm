@@ -127,6 +127,7 @@ pub enum Field {
     WindowConfirmClose,
     WindowOpacity,
     BackgroundBlur,
+    TransparentBars,
     WindowRestoreWindows,
     Bell,
     ClipboardOsc52,
@@ -201,13 +202,14 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
         Self::UiZoom,
         Self::WindowOpacity,
         Self::BackgroundBlur,
+        Self::TransparentBars,
         Self::WindowRestoreWindows,
         Self::CommandDuration,
         Self::CommandGutter,
@@ -296,6 +298,7 @@ impl Field {
             Self::WindowConfirmClose => ("window", "confirm_close"),
             Self::WindowOpacity => ("window", "opacity"),
             Self::BackgroundBlur => ("window", "background_blur"),
+            Self::TransparentBars => ("window", "transparent_bars"),
             Self::WindowRestoreWindows => ("window", "restore_windows"),
             // `[window]`, because both modes this build implements are things the window
             // does — it beeps, it asks the Dock for attention, or it flashes the window's
@@ -327,6 +330,7 @@ impl Field {
             | Self::UiZoom
             | Self::WindowOpacity
             | Self::BackgroundBlur
+            | Self::TransparentBars
             | Self::WindowRestoreWindows
             | Self::CommandDuration
             | Self::CommandGutter
@@ -532,6 +536,9 @@ impl Field {
             // AppKit fallback, or retain blur work. Non-zero values are WindowServer
             // blur radii in the same 1–64 range exposed by Warp.
             Self::BackgroundBlur => Value::Int(0),
+            // Window opacity historically covered the whole window. Keep that behavior
+            // as the default while allowing the two chrome bands to opt out explicitly.
+            Self::TransparentBars => Value::Bool(true),
             // State restoration is opt-in: no archive, callback or window identifier is
             // active until the user asks macOS to reopen terminal windows after login.
             Self::WindowRestoreWindows => Value::Bool(false),
@@ -591,6 +598,7 @@ impl Field {
             Self::Bell => "Bell",
             Self::WindowOpacity => "Opacity",
             Self::BackgroundBlur => "Blur radius",
+            Self::TransparentBars => "Transparent bars",
             Self::WindowRestoreWindows => "Restore windows",
             Self::WindowCloseOnExit => "Close on exit",
             Self::WindowConfirmClose => "Confirm close",
@@ -654,6 +662,7 @@ impl Field {
             Self::Bell => "when a program rings it",
             Self::WindowOpacity => "the desktop behind the window",
             Self::BackgroundBlur => "desktop behind transparent windows",
+            Self::TransparentBars => "window opacity includes header and status",
             Self::WindowRestoreWindows => "terminal windows on next launch",
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::WindowConfirmClose => "running processes or multiple tabs",
@@ -1123,6 +1132,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::InputDock
         | Field::CursorBlink
         | Field::WindowCloseOnExit
+        | Field::TransparentBars
         | Field::WindowRestoreWindows
         | Field::EnergySaving
         | Field::SubstituteSpinner => Control::Toggle,

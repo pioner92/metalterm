@@ -110,7 +110,7 @@ impl Renderer {
                 self.chrome_bands(),
                 // `R9h-02`: the same row the flat palettes read out of the clear. Pass 0
                 // owns every pixel here, so this is the only place the alpha can enter.
-                self.window_opacity as f32,
+                (self.window_opacity as f32, self.chrome_alpha()),
             );
             substrate_draws = crate::substrate::Substrate::encode(
                 &enc,
@@ -192,9 +192,14 @@ impl Renderer {
         // sitting inside it, and encode order is the only z-order this renderer has.
         // Two draw calls while open, none while closed.
         if !self.top.is_empty() {
-            draw_calls += self
-                .text
-                .encode_top_shapes(&enc, slot, &shape_uniforms, blue_noise);
+            draw_calls += self.text.encode_top_shapes_with_alpha_prefix(
+                &enc,
+                slot,
+                &shape_uniforms,
+                blue_noise,
+                &self.ctx.pipelines.shape_keep_alpha,
+                self.translucent_classic_bar_shapes(),
+            );
             // §4's chip reaches the chrome layer, because the input dock is drawn there
             // and the input is what Keypress is about. §9's Reduce Motion collapses the
             // scale to zero, which is what makes `off` really off.
@@ -221,8 +226,18 @@ impl Renderer {
         // wears a wash of its own background over everything above — grid, chrome and
         // any open panel alike. After the scissor is back to the full target, or the
         // header and status bands would stay bright over a dimmed feed.
-        if let Some(wash) = self.unfocused_wash(uniforms.viewport, now) {
-            draw_calls += self.text.encode_wash(&enc, wash, uniforms.viewport);
+        if let Some((wash, scale_wash_rgb)) = self.unfocused_wash_for_frame(uniforms.viewport, now)
+        {
+            draw_calls += if scale_wash_rgb {
+                self.text.encode_wash_scaled(
+                    &enc,
+                    &self.ctx.pipelines.dim_scale_rgb,
+                    wash,
+                    uniforms.viewport,
+                )
+            } else {
+                self.text.encode_wash(&enc, wash, uniforms.viewport)
+            };
         }
         enc.endEncoding();
 

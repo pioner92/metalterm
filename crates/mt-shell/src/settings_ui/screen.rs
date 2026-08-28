@@ -211,6 +211,7 @@ pub static TABS: &[Tab] = &[
                     // Warp-style WindowServer radius: 0 is a real Off path and 1–64 is a
                     // smooth compositor blur rather than an ordering of semantic materials.
                     Row::Wired(Field::BackgroundBlur),
+                    Row::Wired(Field::TransparentBars),
                     Row::Wired(Field::WindowRestoreWindows),
                 ],
             ),
@@ -852,6 +853,33 @@ mod tests {
             .map(|g| g.title)
             .collect();
         assert_eq!(hidden, vec!["SURFACE"]);
+    }
+
+    #[test]
+    fn transparent_bars_immediately_follows_background_blur_in_window() {
+        let window = TABS[0]
+            .groups
+            .iter()
+            .find(|group| group.title == "WINDOW")
+            .expect("Appearance has no WINDOW group");
+        let fields: Vec<Field> = window
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Wired(field) => Some(*field),
+                Row::Machine(_) | Row::Stubbed { .. } => None,
+            })
+            .collect();
+        let blur = fields
+            .iter()
+            .position(|field| *field == Field::BackgroundBlur)
+            .expect("Background blur is not in WINDOW");
+        assert_eq!(fields.get(blur + 1), Some(&Field::TransparentBars));
+        assert_eq!(Field::TransparentBars.label(), "Transparent bars");
+        assert_eq!(
+            Field::TransparentBars.sublabel(),
+            "window opacity includes header and status"
+        );
     }
 
     #[test]

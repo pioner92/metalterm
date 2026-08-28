@@ -743,6 +743,111 @@ fn the_opacity_row_reaches_the_clear_the_window_is_painted_with() {
     );
 }
 
+#[test]
+fn transparent_bars_defaults_on_and_updates_live() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer
+        .settings
+        .borrow_mut()
+        .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.7));
+    renderer.adopt_all_settings();
+    assert!(renderer.transparent_bars());
+    assert_eq!(renderer.chrome_alpha(), 0.7);
+    assert!(
+        !renderer.unfocused_wash_scales_to_destination_alpha(),
+        "the default uniform-alpha pane must retain the original wash pipeline"
+    );
+
+    renderer.settings.borrow_mut().set(
+        mt_core::Field::TransparentBars,
+        &mt_core::Value::Bool(false),
+    );
+    renderer.adopt_all_settings();
+    assert!(!renderer.transparent_bars());
+    assert_eq!(renderer.chrome_alpha(), 1.0);
+    assert!(
+        renderer.unfocused_wash_scales_to_destination_alpha(),
+        "an opaque status bar over a translucent body needs per-pixel RGB scaling"
+    );
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.pane_focused = false;
+    let wash = renderer
+        .unfocused_wash(renderer.uniforms().viewport, 0.0)
+        .expect("an unfocused pane draws its wash");
+    for (channel, got) in wash.color[..3].iter().enumerate() {
+        let expected = srgb_to_linear(renderer.clear_srgb[channel]) as f32;
+        assert!(
+            (*got - expected).abs() < 1e-6,
+            "mixed-alpha wash channel {channel} was premultiplied twice: {got} vs {expected}"
+        );
+    }
+
+    renderer
+        .settings
+        .borrow_mut()
+        .set(mt_core::Field::TransparentBars, &mt_core::Value::Bool(true));
+    renderer.adopt_all_settings();
+    assert!(renderer.transparent_bars());
+    assert_eq!(renderer.chrome_alpha(), 0.7);
+}
+
+#[test]
+fn classic_bars_use_the_alpha_preserving_shape_prefix_only_when_needed() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    {
+        let mut settings = renderer.settings.borrow_mut();
+        settings.set(
+            mt_core::Field::Theme,
+            &mt_core::Value::Text(String::from("metalterm")),
+        );
+        settings.set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.7));
+    }
+    renderer.adopt_all_settings();
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.rebuild_overlay_layer(0.0);
+    let band_shapes = renderer.chrome_bar_shape_count;
+    assert!(band_shapes > 0, "classic chrome emitted no band shapes");
+    assert_eq!(renderer.translucent_classic_bar_shapes(), band_shapes);
+
+    renderer.settings.borrow_mut().set(
+        mt_core::Field::TransparentBars,
+        &mt_core::Value::Bool(false),
+    );
+    renderer.adopt_all_settings();
+    assert_eq!(renderer.translucent_classic_bar_shapes(), 0);
+
+    renderer
+        .settings
+        .borrow_mut()
+        .set(mt_core::Field::TransparentBars, &mt_core::Value::Bool(true));
+    renderer
+        .settings
+        .borrow_mut()
+        .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(1.0));
+    renderer.adopt_all_settings();
+    assert_eq!(
+        renderer.translucent_classic_bar_shapes(),
+        0,
+        "the fully opaque fast path must keep the original single shape draw"
+    );
+}
+
 /// `window.close_on_exit` reaches the value the pane reads when its child goes.
 ///
 /// Driven through the settings store rather than by calling `apply_setting` with a

@@ -173,8 +173,13 @@ impl Renderer {
         // draw on every rebuild regardless of whether a panel is open, so they sit
         // outside the `is_visible` check below that gates the overlay's own geometry.
         self.draw_header_rule(&mut atlas);
-        self.draw_settings_button(&mut atlas);
         self.draw_status_bar(&mut atlas);
+        // Classic header/status fills are deliberately first and contiguous. The frame
+        // encoder can apply destination-alpha-preserving blending to exactly this prefix
+        // without a second list, upload, or allocation. Material themes paint both bands
+        // in pass 0, so their prefix is empty.
+        self.chrome_bar_shape_count = self.top.shapes.len();
+        self.draw_settings_button(&mut atlas);
         self.draw_input_dock(&mut atlas, now);
         self.draw_preedit(&mut atlas);
         self.draw_rail(&mut atlas);
@@ -1085,15 +1090,28 @@ impl Renderer {
     ///
     /// One quad the size of the pane, in the pane's **own** background: the content is
     /// mixed toward the colour it already sits on, so nothing shifts hue and a light
-    /// theme is lightened rather than blackened. Both a flat theme and a material land
-    /// in the drawable premultiplied by `window_opacity`, so the fill is premultiplied
-    /// the same way — otherwise a translucent window would have opaque background mixed
-    /// into it and the unfocused pane would come out *brighter*.
+    /// theme is lightened rather than blackened. Normally both a flat theme and a
+    /// material land in the drawable premultiplied by `window_opacity`, so the fill is
+    /// premultiplied the same way. With opaque bars, however, the body and status band
+    /// have different destination alphas; that state uses the destination-alpha-scaled
+    /// pipeline and supplies straight RGB instead.
     ///
     /// The alpha the fill carries never reaches the drawable: `Blend::KeepAlpha` keeps
     /// the destination's, which is what stops a translucent window's unfocused pane from
     /// turning solid.
+    #[cfg(test)]
     pub(super) fn unfocused_wash(&self, viewport: [f32; 2], now: f64) -> Option<CursorQuad> {
+        self.unfocused_wash_for_frame(viewport, now)
+            .map(|(quad, _)| quad)
+    }
+
+    /// Builds the wash and resolves its blend mode only after confirming this pane owes
+    /// the draw. The focused single-pane hot path therefore never inspects screen mode.
+    pub(super) fn unfocused_wash_for_frame(
+        &self,
+        viewport: [f32; 2],
+        now: f64,
+    ) -> Option<(CursorQuad, bool)> {
         // Depth, not focus: the pane that just *took* the keyboard still owes 200 ms of
         // fading out, and both panes stop paying for the pass the moment it lands. A
         // settled focused pane reaches exactly 0.0 — `from + (0 - from) * 1.0` — so this
@@ -1102,14 +1120,19 @@ impl Renderer {
         if alpha <= 0.0 {
             return None;
         }
+        let scale_to_destination_alpha = self.unfocused_wash_scales_to_destination_alpha();
         let bg = self.clear_srgb;
-        let a = self.window_opacity as f32;
+        let a = if scale_to_destination_alpha {
+            1.0
+        } else {
+            self.window_opacity as f32
+        };
         let header = self.layout.chrome_top.round() as f32;
         let height = (viewport[1] - header).max(0.0);
         if height <= 0.0 {
             return None;
         }
-        Some(CursorQuad {
+        let quad = CursorQuad {
             origin: [0.0, header],
             size: [viewport[0], height],
             color: [
@@ -1118,7 +1141,26 @@ impl Renderer {
                 srgb_to_linear(bg[2]) as f32 * a,
                 alpha,
             ],
-        })
+        };
+        Some((quad, scale_to_destination_alpha))
+    }
+
+    /// Whether the unfocused wash crosses regions with different destination alpha.
+    /// Alternate-screen sessions have no status bar, so their pane is uniform even
+    /// when `Transparent bars` is off and stays on the original pipeline.
+    #[inline]
+    pub(super) fn unfocused_wash_scales_to_destination_alpha(&self) -> bool {
+        !self.transparent_bars && self.window_opacity < 1.0 && !self.alt_screen()
+    }
+
+    /// Leading classic chrome shapes that need destination-alpha-preserving blending.
+    /// Opaque windows and opaque bars stay on the original single-draw path.
+    pub(super) fn translucent_classic_bar_shapes(&self) -> usize {
+        if self.theme.material.is_none() && self.chrome_alpha() < 1.0 {
+            self.chrome_bar_shape_count
+        } else {
+            0
+        }
     }
 
     /// The chrome the current session state calls for.

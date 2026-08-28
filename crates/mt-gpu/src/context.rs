@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | `MTLDevice`, `MTLCommandQueue` | — | process |
 //! | `default.metallib`, read from disk | one file read | process |
-//! | Six render pipelines | a compile apiece | process |
+//! | Render pipelines | a compile apiece | process |
 //! | Glyph atlas texture, 4096² R8 | **16 MB** | family, size, effective row geometry and backing scale |
 //! | `FontSet`: four faces plus the system cascade | ~23 ms | family, size, effective row geometry and backing scale |
 //!
@@ -54,11 +54,18 @@ pub struct Pipelines {
     /// The unfocused split's wash: the same quad shader as the caret, on the one blend
     /// that leaves the drawable's alpha alone (`Blend::KeepAlpha`).
     pub dim: Pipeline,
+    /// The same wash with source RGB scaled by destination alpha. Used only when a
+    /// translucent body and opaque status bar share one pane: each region then mixes
+    /// toward the same straight background colour without a second quad or render pass.
+    pub dim_scale_rgb: Pipeline,
     pub decay: Pipeline,
     /// Element labels, keycaps and captions. Same atlas, explicit pen.
     pub ui_text: Pipeline,
     /// Rounded rects and strokes: the output-element kit's geometry.
     pub shape: Pipeline,
+    /// The same shape shader with destination alpha preserved. Classic header/status
+    /// bands use it only while they participate in a translucent window.
+    pub shape_keep_alpha: Pipeline,
 }
 
 impl Pipelines {
@@ -103,9 +110,23 @@ impl Pipelines {
                 format,
                 crate::gpu::Blend::KeepAlpha,
             )?,
+            dim_scale_rgb: gpu.pipeline_blend(
+                "quad.dim-scale-rgb",
+                "quad_vertex",
+                "quad_fragment",
+                format,
+                crate::gpu::Blend::KeepAlphaScaleRgb,
+            )?,
             decay: gpu.pipeline("decay", "decay_vertex", "decay_fragment", format, true)?,
             ui_text: gpu.pipeline("uitext", "ui_text_vertex", "ui_text_fragment", format, true)?,
             shape: gpu.pipeline("shape", "shape_vertex", "shape_fragment", format, true)?,
+            shape_keep_alpha: gpu.pipeline_blend(
+                "shape.keep-alpha",
+                "shape_vertex",
+                "shape_fragment",
+                format,
+                crate::gpu::Blend::KeepAlphaScaleRgb,
+            )?,
         })
     }
 }

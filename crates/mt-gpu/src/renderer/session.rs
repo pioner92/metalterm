@@ -1057,6 +1057,22 @@ impl Renderer {
         self.window_opacity
     }
 
+    /// Whether the window's header and status backgrounds share `window.opacity`.
+    #[must_use]
+    pub fn transparent_bars(&self) -> bool {
+        self.transparent_bars
+    }
+
+    /// Alpha selected for the existing header/status band geometry.
+    #[must_use]
+    pub(super) fn chrome_alpha(&self) -> f32 {
+        if self.transparent_bars {
+            self.window_opacity as f32
+        } else {
+            1.0
+        }
+    }
+
     /// The clear colour as the drawable actually takes it: sRGB linearised, and
     /// **premultiplied** by [`Self::window_opacity`], which is what a `CAMetalLayer`
     /// composites with. Split out of `encode_frame` so a test can read the number without

@@ -115,11 +115,14 @@ pub enum Blend {
     /// Premultiplied `over` on the colour, with the destination's **alpha** left exactly
     /// as it was found.
     ///
-    /// One pass wants it: the unfocused split's wash. A window with `window.opacity`
-    /// below 1 carries that alpha in the drawable, and a plain `over` raises it — the
-    /// pane that lost focus would come out *less* transparent than the one that has it,
-    /// which is the opposite of muted.
+    /// The unfocused split wash uses it. A window with `window.opacity` below 1 carries
+    /// that alpha in the drawable, and a plain `over` raises it — the pane that lost focus
+    /// would come out *less* transparent than the one that has it.
     KeepAlpha,
+    /// As [`Self::KeepAlpha`], but weights source RGB by destination alpha. This lets an
+    /// ordinary premultiplied shape remain premultiplied over a translucent drawable
+    /// without changing the established wash pipeline's pixel output.
+    KeepAlphaScaleRgb,
 }
 
 pub struct Gpu {
@@ -168,9 +171,9 @@ impl Gpu {
         )
     }
 
-    /// The same, with the blend spelled out. Only the unfocused split's wash needs
-    /// anything other than `Blend::Over`, so the `bool` above stays the door everything
-    /// else comes through.
+    /// The same, with the blend spelled out. A small number of alpha-preserving paths
+    /// need something other than `Blend::Over`; the `bool` above stays the door used by
+    /// everything else.
     pub fn pipeline_blend(
         &self,
         label: &'static str,
@@ -211,12 +214,18 @@ impl Gpu {
             att.setBlendingEnabled(true);
             att.setRgbBlendOperation(MTLBlendOperation::Add);
             att.setAlphaBlendOperation(MTLBlendOperation::Add);
-            att.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            att.setSourceRGBBlendFactor(if blend == Blend::KeepAlphaScaleRgb {
+                MTLBlendFactor::DestinationAlpha
+            } else {
+                MTLBlendFactor::One
+            });
             att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             // `KeepAlpha` drops the source out of the alpha channel and keeps the
             // destination's whole: `0 * src + 1 * dst`.
             let (src_a, dst_a) = match blend {
-                Blend::KeepAlpha => (MTLBlendFactor::Zero, MTLBlendFactor::One),
+                Blend::KeepAlpha | Blend::KeepAlphaScaleRgb => {
+                    (MTLBlendFactor::Zero, MTLBlendFactor::One)
+                }
                 _ => (MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha),
             };
             att.setSourceAlphaBlendFactor(src_a);

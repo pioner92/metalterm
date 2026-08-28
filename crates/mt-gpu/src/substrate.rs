@@ -65,18 +65,21 @@ pub struct SubstrateUniforms {
     /// top, hairline thickness.
     pub chrome_bands: [f32; 4],
 
-    /// `window.opacity`, 0.60–1.00. Multiplied into the fragment's return so the four
-    /// material palettes read the same setting the other fourteen already do (`R9h-02`).
+    /// `window.opacity`, 0.60–1.00. Multiplied into the fragment's body return so the
+    /// material palettes read the same setting the classic palettes do (`R9h-02`).
     ///
     /// **Premultiplied**, exactly as `Renderer::clear_color_rgba` premultiplies the flat
     /// path's clear: the substrate pipeline is built with blending off (`context.rs`), so
     /// what this fragment writes is what the compositor receives, and a `CAMetalLayer`
     /// composites premultiplied.
     pub window_alpha: f32,
+    /// Alpha for the titlebar/header and status bands. This is either `window_alpha` or
+    /// one, selected on the CPU by `window.transparent_bars`; the shader already has the
+    /// band geometry needed to apply it without another pass.
+    pub bars_alpha: f32,
     /// MSL rounds this struct up to the 16-byte alignment its `float4` members give it;
-    /// Rust's alignment is 4. Without these three floats the two sizes are 208 and 196,
-    /// the shader strides past the end of the inline argument, and nothing fails loudly.
-    pub _pad: [f32; 3],
+    /// Rust's alignment is 4. Keeping the explicit tail makes both sides 208 bytes.
+    pub _pad: [f32; 2],
 }
 
 /// Where §4's chrome bands sit this frame, in **points**.
@@ -271,7 +274,7 @@ impl Substrate {
         scale: f32,
         theme: &Theme,
         bands: ChromeBands,
-        window_alpha: f32,
+        alpha: (f32, f32),
     ) -> SubstrateUniforms {
         // The stops as authored. `theme.bg` is the middle one by construction — the
         // palette and the material are two halves of the same theme — so there is
@@ -328,8 +331,9 @@ impl Substrate {
                 bands.status_top,
                 bands.hairline,
             ],
-            window_alpha,
-            _pad: [0.0; 3],
+            window_alpha: alpha.0,
+            bars_alpha: alpha.1,
+            _pad: [0.0; 2],
         }
     }
 

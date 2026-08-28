@@ -149,8 +149,8 @@ pub struct TextResources {
     gutter_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
     cursor_pipeline: Pipeline,
-    /// The caret's pipeline again, with the alpha channel left alone. Only the unfocused
-    /// split's wash draws on it.
+    /// The caret's pipeline again, with the alpha channel left alone. The unfocused
+    /// split's wash draws on it; classic chrome uses the analogous shared shape pipeline.
     dim_pipeline: Pipeline,
     ui_text_pipeline: Pipeline,
     shape_pipeline: Pipeline,
@@ -841,6 +841,29 @@ impl TextResources {
         self.encode_shape_ring(&self.top_shapes, encoder, slot, uniforms, blue_noise)
     }
 
+    /// Encodes the top ring while preserving destination alpha for one leading range.
+    /// The ordinary entry point above remains the exact original single-draw path.
+    pub fn encode_top_shapes_with_alpha_prefix(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        uniforms: &ShapeUniforms,
+        blue_noise: &Texture,
+        keep_alpha_pipeline: &Pipeline,
+        keep_alpha_count: usize,
+    ) -> u32 {
+        let total = self.top_shapes.count(slot);
+        let keep = keep_alpha_count.min(total);
+        if keep == 0 {
+            return self.encode_shape_ring(&self.top_shapes, encoder, slot, uniforms, blue_noise);
+        }
+
+        self.bind_shape_ring(&self.top_shapes, encoder, slot, uniforms, blue_noise);
+        let mut draws = self.draw_shape_range(encoder, keep_alpha_pipeline, 0, keep);
+        draws += self.draw_shape_range(encoder, &self.shape_pipeline, keep, total - keep);
+        draws
+    }
+
     fn encode_shape_ring(
         &self,
         ring: &InstanceRing,
@@ -853,7 +876,18 @@ impl TextResources {
         if count == 0 {
             return 0;
         }
-        encoder.setRenderPipelineState(&self.shape_pipeline);
+        self.bind_shape_ring(ring, encoder, slot, uniforms, blue_noise);
+        self.draw_shape_range(encoder, &self.shape_pipeline, 0, count)
+    }
+
+    fn bind_shape_ring(
+        &self,
+        ring: &InstanceRing,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        uniforms: &ShapeUniforms,
+        blue_noise: &Texture,
+    ) {
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(Some(ring.buffer(slot)), 0, 0);
             encoder.setVertexBytes_length_atIndex(
@@ -864,11 +898,27 @@ impl TextResources {
             // `ANIM_SOFT_SHADOW`'s only texture read — every other shape kind ignores
             // it, but the pipeline is shared, so the binding has to be there regardless.
             encoder.setFragmentTexture_atIndex(Some(blue_noise), 0);
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+        }
+    }
+
+    fn draw_shape_range(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        pipeline: &Pipeline,
+        first: usize,
+        count: usize,
+    ) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        encoder.setRenderPipelineState(pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
                 count,
+                first,
             );
         }
         1
@@ -1063,6 +1113,18 @@ impl TextResources {
         viewport: [f32; 2],
     ) -> u32 {
         self.encode_quad(encoder, &self.dim_pipeline, quad, viewport)
+    }
+
+    /// The mixed-alpha wash: source RGB is scaled by each destination pixel's alpha.
+    /// The pipeline is process-shared and passed in rather than retained per pane.
+    pub fn encode_wash_scaled(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        pipeline: &Pipeline,
+        quad: CursorQuad,
+        viewport: [f32; 2],
+    ) -> u32 {
+        self.encode_quad(encoder, pipeline, quad, viewport)
     }
 
     fn encode_quad(

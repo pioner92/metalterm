@@ -35,6 +35,11 @@ fn the_uniform_block_is_small_and_aligned() {
         192,
         "`windowAlpha` follows `chromeBands` in `substrate.metal`, at byte 192"
     );
+    assert_eq!(
+        std::mem::offset_of!(SubstrateUniforms, bars_alpha),
+        196,
+        "`barsAlpha` reuses the original tail padding at byte 196"
+    );
     assert!(
         size_of::<SubstrateUniforms>() <= 256,
         "the substrate uniforms are {} bytes; §11 budgets one 256 B block",
@@ -56,13 +61,21 @@ fn the_opacity_row_reaches_pass_zero_on_every_material() {
     let size = [1240.0f32, 772.0];
     for material in Material::ALL {
         for alpha in [1.0f32, 0.7, 0.6] {
-            let u = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), alpha);
+            let u = s.uniforms(
+                material,
+                size,
+                2.0,
+                &theme,
+                ChromeBands::none(),
+                (alpha, alpha),
+            );
             assert_eq!(u.window_alpha, alpha, "{material:?} at {alpha}");
+            assert_eq!(u.bars_alpha, alpha, "{material:?} at {alpha}");
         }
         // Nothing else in the block moves with it: the alpha is a return multiplier, not
         // a change of surface.
-        let opaque = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), 1.0);
-        let sheer = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), 0.6);
+        let opaque = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), (1.0, 1.0));
+        let sheer = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), (0.6, 0.6));
         assert_eq!(opaque.base0, sheer.base0, "{material:?}");
         assert_eq!(opaque.base1, sheer.base1, "{material:?}");
         assert_eq!(opaque.base2, sheer.base2, "{material:?}");
@@ -71,6 +84,30 @@ fn the_opacity_row_reaches_pass_zero_on_every_material() {
         assert_eq!(opaque.chrome_bands, sheer.chrome_bands, "{material:?}");
         assert_eq!(opaque.glow_gain, sheer.glow_gain, "{material:?}");
     }
+}
+
+/// Material chrome selects its own alpha in the existing pass-0 uniform block. The
+/// surface inputs and band geometry remain byte-for-byte identical.
+#[test]
+fn material_bars_can_stay_opaque_over_a_translucent_body() {
+    let theme = mt_core::default_theme();
+    let material = Material::ALL[0];
+    let substrate = Substrate::new();
+    let bands = ChromeBands {
+        titlebar_height: 34.0,
+        dock_rule_y: 690.0,
+        status_top: 710.0,
+        hairline: 0.5,
+    };
+    let transparent = substrate.uniforms(material, [1240.0, 772.0], 2.0, &theme, bands, (0.6, 0.6));
+    let opaque = substrate.uniforms(material, [1240.0, 772.0], 2.0, &theme, bands, (0.6, 1.0));
+    assert_eq!(transparent.window_alpha, opaque.window_alpha);
+    assert_eq!(transparent.chrome_bands, opaque.chrome_bands);
+    assert_eq!(transparent.bars_alpha, 0.6);
+    assert_eq!(opaque.bars_alpha, 1.0);
+    assert_eq!(transparent.base0, opaque.base0);
+    assert_eq!(transparent.base1, opaque.base1);
+    assert_eq!(transparent.base2, opaque.base2);
 }
 
 /// §1: `gm` 0.3…1.8, `sh` 0…1.6. The clamp lives on the setter so a hand-edited config
@@ -101,7 +138,7 @@ fn the_gains_reach_the_uniform_block() {
             2.0,
             &theme,
             ChromeBands::none(),
-            1.0,
+            (1.0, 1.0),
         );
         assert_eq!(u.gm, 0.55, "{material:?}");
         assert_eq!(u.sh, 1.35, "{material:?}");
@@ -130,7 +167,7 @@ fn a_surface_that_only_dithers_holds_nothing_open() {
         2.0,
         &theme,
         ChromeBands::none(),
-        1.0,
+        (1.0, 1.0),
     );
     let mut phases = vec![first.dither_phase];
     for _ in 0..64 {
@@ -141,7 +178,7 @@ fn a_surface_that_only_dithers_holds_nothing_open() {
             2.0,
             &theme,
             ChromeBands::none(),
-            1.0,
+            (1.0, 1.0),
         );
         phases.push(u.dither_phase);
         // §2.6 is the only thing allowed to differ between two frames of a still window.
@@ -178,7 +215,7 @@ fn the_former_reactive_channels_sit_at_their_authored_constants() {
     let s = Substrate::new();
     let size = [1240.0f32, 772.0];
     for material in Material::ALL {
-        let u = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), 1.0);
+        let u = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), (1.0, 1.0));
         // §8.1's anchor: 14 % across, 96 % down — the same pair `material::preview` uses,
         // so the settings card and the window agree.
         assert_eq!(
@@ -212,7 +249,7 @@ fn a_high_chroma_accent_clamps_the_glow() {
         2.0,
         &theme,
         ChromeBands::none(),
-        1.0,
+        (1.0, 1.0),
     );
     assert_eq!(plain.glow_gain, 1.0);
 
@@ -223,7 +260,7 @@ fn a_high_chroma_accent_clamps_the_glow() {
         2.0,
         &theme,
         ChromeBands::none(),
-        1.0,
+        (1.0, 1.0),
     );
     assert!(
         (loud.glow_gain - 4.5 / 5.5).abs() < 1e-6,

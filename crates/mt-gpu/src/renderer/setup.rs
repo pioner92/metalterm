@@ -151,7 +151,7 @@ impl Renderer {
                 mt_core::settings::COMMAND_DURATION_DEFAULT_SECONDS,
             ),
             running_status_tick: RunningStatusTick::default(),
-            running_status_painted: false,
+            running_status_appearance: RunningStatusAppearance::default(),
             motion_enabled: true,
             cursor_shape: std::env::var("MT_CURSOR")
                 .ok()
@@ -211,6 +211,8 @@ impl Renderer {
             bell_pending: false,
             bell_flash_started: None,
             window_opacity: 1.0,
+            transparent_bars: true,
+            chrome_bar_shape_count: 0,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -773,6 +775,13 @@ impl Renderer {
             // AppKit owns the one per-window compositor radius. The settings broadcast
             // synchronizes stable window containers after every terminal has adopted.
             Field::BackgroundBlur => {}
+            Field::TransparentBars => {
+                let transparent = value.as_bool().unwrap_or(true);
+                if self.transparent_bars != transparent {
+                    self.transparent_bars = transparent;
+                    self.mark_dirty();
+                }
+            }
             // The window itself is AppKit's, so this arm holds the number and marks the
             // frame: `view.rs` reads it back through `Self::window_opacity` and sets
             // `isOpaque` and the layer with it. Clamped to the row's own range — a
@@ -781,12 +790,15 @@ impl Renderer {
             Field::WindowOpacity => {
                 let (min, max, _) = mt_core::settings::range(Field::WindowOpacity);
                 let raw = value.as_float().unwrap_or(max);
-                self.window_opacity = if raw.is_finite() {
+                let opacity = if raw.is_finite() {
                     raw.clamp(min, max)
                 } else {
                     max
                 };
-                self.mark_dirty();
+                if self.window_opacity != opacity {
+                    self.window_opacity = opacity;
+                    self.mark_dirty();
+                }
             }
             Field::Bell => {
                 self.bell = mt_core::settings::BellMode::parse(chip(value));

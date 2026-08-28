@@ -8,6 +8,10 @@ const COMMAND_DURATION_GAP_CELLS: usize = 1;
 /// finish without a transient flash, while completed commands still honour `Always`.
 const RUNNING_STATUS_MINIMUM_MS: u32 = 1_000;
 
+/// Base duration of the one-shot live-badge entrance. The Motion duration setting scales
+/// this exactly as it scales the shader's copy.
+const COMMAND_STATUS_ENTRANCE_MS: f32 = 180.0;
+
 /// Largest possible label is `1193h 03m` for `u32::MAX` milliseconds.
 const COMMAND_DURATION_LABEL_CAPACITY: usize = 9;
 
@@ -207,8 +211,57 @@ impl RunningStatusTick {
     }
 }
 
-/// Adds the active command's prompt row at most once per second. The point's smooth
-/// opacity lives in the shader, so the CPU only rebuilds when the digits change.
+/// Paint identity and entrance origin for the one live command badge in a pane.
+///
+/// Visibility is renderer truth rather than semantic truth: a running command may be
+/// old enough for a badge while collision or layout keeps it out of the instance buffer.
+/// Recording the false→true paint edge makes a later resize or cleared right edge receive
+/// the same entrance as the ordinary threshold crossing, without per-frame work.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RunningStatusAppearance {
+    block_id: Option<u32>,
+    started_ms: u32,
+    painted: bool,
+}
+
+impl RunningStatusAppearance {
+    pub(super) fn observe(&mut self, block_id: Option<u32>, painted: bool, now_ms: u32) {
+        debug_assert!(!painted || block_id.is_some());
+        if painted && (!self.painted || self.block_id != block_id) {
+            self.started_ms = now_ms;
+        }
+        self.block_id = block_id;
+        self.painted = painted;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.block_id = None;
+        self.painted = false;
+    }
+
+    pub(super) fn painted(self) -> bool {
+        self.painted
+    }
+
+    pub(super) fn animating(self, now_ms: u32, duration_scale: f32) -> bool {
+        if !self.painted || duration_scale <= 0.0 {
+            return false;
+        }
+        let duration_ms = (COMMAND_STATUS_ENTRANCE_MS * duration_scale).ceil() as u32;
+        now_ms.wrapping_sub(self.started_ms) < duration_ms
+    }
+
+    pub(super) fn block_id(self) -> Option<u32> {
+        self.block_id
+    }
+
+    pub(super) fn started_ms(self) -> u32 {
+        self.started_ms
+    }
+}
+
+/// Adds the active command's prompt row at most once per second. The bounded entrance
+/// lives in the shader, so the CPU otherwise rebuilds only when the digits change.
 pub(super) fn append_running_status_row(
     session: &Session,
     threshold_ms: Option<u32>,
@@ -253,6 +306,10 @@ pub(super) struct DurationPaintOptions<'a> {
     pub failure_colour: u32,
     pub threshold_ms: Option<u32>,
     pub now_ms: u32,
+    /// Reserved instance markers are needed only while the one-shot entrance can still
+    /// affect pixels. Leaving them on every freshly formatted second would let an
+    /// unrelated clock discontinuity replay a settled badge.
+    pub mark_running_entrance: bool,
     pub only_rows: Option<&'a [u16]>,
 }
 
@@ -261,6 +318,9 @@ pub(super) struct DurationPaintResult {
     /// `Some` when this paint considered the active running row; the bool says whether
     /// collision/layout checks actually let its point reach the instance buffer.
     pub running_painted: Option<bool>,
+    /// Identity paired with `running_painted`. Remains present when an eligible badge is
+    /// blocked, so the renderer can distinguish visibility from command lifetime.
+    pub running_block_id: Option<u32>,
 }
 
 impl DurationPaintOptions<'_> {
@@ -315,7 +375,8 @@ impl DurationPaintOptions<'_> {
             let Some(elapsed_ms) = block.running_duration_ms(self.now_ms) else {
                 return false;
             };
-            if elapsed_ms < threshold_ms.max(RUNNING_STATUS_MINIMUM_MS) {
+            let appearance_delay_ms = threshold_ms.max(RUNNING_STATUS_MINIMUM_MS);
+            if elapsed_ms < appearance_delay_ms {
                 return false;
             }
             (
@@ -376,7 +437,11 @@ impl DurationPaintOptions<'_> {
                 bg: 0,
                 birth_ms: 0,
                 flags: 0,
-                prev_col: crate::grid::NO_PREV_COL,
+                prev_col: if running && self.mark_running_entrance {
+                    crate::grid::COMMAND_STATUS_TEXT_PREV_COL
+                } else {
+                    crate::grid::NO_PREV_COL
+                },
             };
         }
         running
@@ -398,27 +463,32 @@ pub(super) fn paint_command_durations(
     let Some(threshold_ms) = options.threshold_ms else {
         return DurationPaintResult {
             running_painted: Some(false),
+            running_block_id: None,
         };
     };
     if session.is_alternate_screen() {
         return DurationPaintResult {
             running_painted: Some(false),
+            running_block_id: None,
         };
     }
     let cols = usize::from(layout.cols);
     if cols == 0 || cells.len() < cols {
         return DurationPaintResult {
             running_painted: Some(false),
+            running_block_id: None,
         };
     }
 
+    let running_block = session.command_blocks().next_back().and_then(|block| {
+        let elapsed = block.running_duration_ms(options.now_ms)?;
+        (elapsed >= threshold_ms.max(RUNNING_STATUS_MINIMUM_MS)).then_some(block)
+    });
+    let running_block_id = running_block.map(|block| block.id);
+
     if let Some(rows) = options.only_rows {
-        let running_row = session.command_blocks().next_back().and_then(|block| {
-            let elapsed = block.running_duration_ms(options.now_ms)?;
-            (elapsed >= threshold_ms.max(RUNNING_STATUS_MINIMUM_MS))
-                .then(|| session.viewport_row(block.prompt_start.line))
-                .flatten()
-        });
+        let running_row =
+            running_block.and_then(|block| session.viewport_row(block.prompt_start.line));
         let mut running_painted = None;
         for &row in rows {
             let painted = options.paint_row(atlas, layout, session, threshold_ms, row, cells);
@@ -426,7 +496,10 @@ pub(super) fn paint_command_durations(
                 running_painted = Some(painted);
             }
         }
-        DurationPaintResult { running_painted }
+        DurationPaintResult {
+            running_painted,
+            running_block_id,
+        }
     } else {
         // A full rebuild walks the bounded command deque once. Scanning that deque once
         // per display row made a deep scrollback O(visible rows × 4096 blocks).
@@ -449,6 +522,7 @@ pub(super) fn paint_command_durations(
         }
         DurationPaintResult {
             running_painted: Some(running_painted),
+            running_block_id,
         }
     }
 }
@@ -460,6 +534,20 @@ impl Renderer {
             return;
         };
         let atlas = Rc::clone(&self.atlas_handle.atlas);
+        let now_ms = self.clock.time_ms();
+        let running_block_id = self.command_duration_threshold_ms.and_then(|threshold_ms| {
+            session.command_blocks().next_back().and_then(|block| {
+                let elapsed_ms = block.running_duration_ms(now_ms)?;
+                (elapsed_ms >= threshold_ms.max(RUNNING_STATUS_MINIMUM_MS)).then_some(block.id)
+            })
+        });
+        let mark_running_entrance = self.motion_enabled
+            && self.motion.scale > 0.0
+            && (self.running_status_appearance.block_id() != running_block_id
+                || !self.running_status_appearance.painted()
+                || self
+                    .running_status_appearance
+                    .animating(now_ms, self.motion.scale));
         let result = paint_command_durations(
             &mut atlas.borrow_mut(),
             &self.layout,
@@ -471,13 +559,15 @@ impl Renderer {
                 success_colour: self.theme.gutter_success(),
                 failure_colour: self.theme.gutter_error(),
                 threshold_ms: self.command_duration_threshold_ms,
-                now_ms: self.clock.time_ms(),
+                now_ms,
+                mark_running_entrance,
                 only_rows,
             },
             &mut self.cells,
         );
         if let Some(painted) = result.running_painted {
-            self.running_status_painted = painted;
+            self.running_status_appearance
+                .observe(result.running_block_id, painted, now_ms);
         }
     }
 
@@ -651,6 +741,7 @@ impl Renderer {
         let pulse_started_ms = self.pacer.command_status_pulse_started_ms();
         u.command_status_pulse = u32::from(pulse_started_ms.is_some());
         u.command_status_pulse_started_ms = pulse_started_ms.unwrap_or(0);
+        u.command_status_entrance_started_ms = self.running_status_appearance.started_ms();
         u.semantic_event_ms = self.semantic_event_ms;
         u.semantic_block = self.semantic_event_block;
         u.semantic_phase = match self.semantic_event_phase {
