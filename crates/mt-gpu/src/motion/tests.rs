@@ -11,6 +11,21 @@ fn time_ms_starts_at_zero_and_advances() {
 }
 
 #[test]
+fn interleaved_display_link_samples_never_move_renderer_time_backwards() {
+    let mut c = Clock::new(100.0);
+    c.tick(101.382);
+    assert_eq!(c.time_ms(), 1_382);
+
+    // A late callback from another display carries an older host-time sample.
+    c.tick(101.341);
+    assert_eq!(c.time_ms(), 1_382);
+    assert_eq!(c.now(), 101.382);
+
+    c.tick(102.0);
+    assert_eq!(c.time_ms(), 2_000);
+}
+
+#[test]
 fn time_ms_wraps_instead_of_freezing_after_49_days() {
     let mut c = Clock::new(0.0);
     let wrap_seconds = (f64::from(u32::MAX) + 1.0) / 1000.0;

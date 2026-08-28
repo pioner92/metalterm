@@ -30,6 +30,10 @@ pub const NO_PREV_COL: u16 = 0xFFFF;
 /// identify exactly one glyph without growing the 20-byte instance shared by every cell.
 pub const COMMAND_STATUS_PULSE_PREV_COL: u16 = 0xFFFE;
 
+/// Renderer-owned running-duration text. Paired with the point sentinel, this lets the
+/// shader give the whole badge one entrance without changing the point's pulse marker.
+pub const COMMAND_STATUS_TEXT_PREV_COL: u16 = 0xFFFD;
+
 /// `Uniforms::typed_row` when no batch on screen is a keystroke echo. Row 0 is a real
 /// row, so absence has to be spelled with the impossible value rather than with zero.
 pub const NO_TYPED_ROW: u32 = u32::MAX;
@@ -403,6 +407,8 @@ pub struct Uniforms {
     pub command_status_pulse: u32,
     /// Renderer-clock origin of the current pulse run.
     pub command_status_pulse_started_ms: u32,
+    /// Renderer-clock instant when the live badge actually became paintable.
+    pub command_status_entrance_started_ms: u32,
 }
 
 /// Inspector pass toggles — by design each live pass has one, default on.

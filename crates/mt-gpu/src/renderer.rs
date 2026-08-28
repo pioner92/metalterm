@@ -1497,9 +1497,9 @@ pub struct Renderer {
     /// `(command id, 1 s bucket/motion mode)` for the sole live status row. Eight bytes
     /// per pane replace a repeating timer and make duplicate display-link polls free.
     running_status_tick: RunningStatusTick,
-    /// Whether layout and collision checks actually placed the live point in `cells`.
-    /// This is the exact gate for its 30 FPS shader cadence.
-    running_status_painted: bool,
+    /// Actual paint visibility and the one stable entrance clock for the live badge.
+    /// Kept per pane because there can be only one running command there.
+    running_status_appearance: RunningStatusAppearance,
     /// False under Reduce Motion.
     pub motion_enabled: bool,
     pub cursor_shape: CursorShape,
@@ -1875,8 +1875,8 @@ use grid::{
     paint_command_durations,
 };
 use grid::{
-    RunningStatusTick, append_completed_duration_rows, append_running_status_row,
-    latest_completed_command_id,
+    RunningStatusAppearance, RunningStatusTick, append_completed_duration_rows,
+    append_running_status_row, latest_completed_command_id,
 };
 
 #[path = "renderer/chrome.rs"]

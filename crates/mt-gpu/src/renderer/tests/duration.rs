@@ -49,6 +49,45 @@ fn command_durations_use_compact_units() {
 }
 
 #[test]
+fn running_status_entrance_tracks_actual_paint_edges() {
+    let mut appearance = RunningStatusAppearance::default();
+
+    appearance.observe(Some(7), false, 1_000);
+    assert!(!appearance.painted());
+    assert_eq!(
+        appearance.started_ms(),
+        0,
+        "a collision started an entrance"
+    );
+
+    appearance.observe(Some(7), true, 1_700);
+    assert!(appearance.painted());
+    assert_eq!(appearance.started_ms(), 1_700);
+
+    appearance.observe(Some(7), true, 2_000);
+    assert_eq!(
+        appearance.started_ms(),
+        1_700,
+        "a routine rebuild restarted the entrance"
+    );
+
+    appearance.observe(Some(7), false, 2_100);
+    appearance.observe(Some(7), true, 2_400);
+    assert_eq!(
+        appearance.started_ms(),
+        2_400,
+        "a badge revealed after collision kept its stale entrance"
+    );
+
+    appearance.observe(Some(8), true, 2_500);
+    assert_eq!(
+        appearance.started_ms(),
+        2_500,
+        "a new command inherited the previous command's entrance"
+    );
+}
+
+#[test]
 fn a_completed_command_gets_a_coloured_status_and_dim_right_aligned_duration() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
@@ -210,7 +249,7 @@ fn a_completed_command_gets_a_coloured_status_and_dim_right_aligned_duration() {
 }
 
 #[test]
-fn a_running_command_has_a_throttled_pulsing_status() {
+fn a_running_command_keeps_its_pulse_after_the_one_shot_entrance() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
@@ -231,6 +270,7 @@ fn a_running_command_has_a_throttled_pulsing_status() {
         0,
     );
     emit(&mut session, b"\x1b]133;C\x07", 100);
+    let running_block_id = session.command_blocks().next_back().unwrap().id;
     let prompt_row = session
         .command_blocks()
         .next_back()
@@ -249,7 +289,7 @@ fn a_running_command_has_a_throttled_pulsing_status() {
     append_running_status_row(&session, Some(1_000), 1_600, true, &mut tick, &mut rows);
     assert!(
         rows.is_empty(),
-        "shader-only pulse caused a half-second row upload"
+        "shader-only motion caused a half-second row upload"
     );
     append_running_status_row(&session, Some(1_000), 2_100, true, &mut tick, &mut rows);
     assert_eq!(rows, [prompt_row], "next duration second did not repaint");
@@ -267,6 +307,11 @@ fn a_running_command_has_a_throttled_pulsing_status() {
         "static mode repainted more than once per second"
     );
 
+    // Simulate a pane returning from the background after its previous command was
+    // replaced. Block identity, not stale painted state, must authorize this entrance.
+    renderer
+        .running_status_appearance
+        .observe(Some(running_block_id.wrapping_add(1)), true, 500);
     renderer.session = Some(session);
     renderer.clock.tick(1.6);
     renderer.rebuild_grid();
@@ -288,22 +333,44 @@ fn a_running_command_has_a_throttled_pulsing_status() {
     assert_eq!(
         renderer.cells[row_start + status_col].prev_col,
         crate::grid::COMMAND_STATUS_PULSE_PREV_COL,
-        "running point did not receive the shader-only pulse marker"
+        "running point did not retain the shader-only pulse marker"
+    );
+    assert_eq!(
+        renderer.cells[row_start + status_col].birth_ms,
+        100,
+        "running point lost the command birth used by global row motion"
     );
     assert_eq!(
         renderer.cells[row_start + label_col].fg,
         renderer.theme.dim,
         "running duration should stay visually quiet"
     );
-
-    renderer.clock.tick(2.1);
-    renderer.rebuild_grid();
+    for col in label_col..usize::from(renderer.layout.cols) {
+        assert_eq!(
+            renderer.cells[row_start + col].prev_col,
+            crate::grid::COMMAND_STATUS_TEXT_PREV_COL,
+            "running duration glyph did not receive the entrance marker"
+        );
+        assert_eq!(
+            renderer.cells[row_start + col].birth_ms,
+            0,
+            "running duration text reused the independent entrance clock as cell birth"
+        );
+    }
     assert_eq!(
-        renderer.cells[row_start + status_col].fg,
-        renderer.theme.accent,
-        "the CPU changed the point colour between smooth-pulse frames"
+        renderer.running_status_appearance.block_id(),
+        Some(running_block_id)
     );
-    assert!(renderer.running_status_painted);
+    assert_eq!(renderer.running_status_appearance.started_ms(), 1_600);
+    assert!(
+        renderer
+            .running_status_appearance
+            .animating(1_600, renderer.motion.scale)
+    );
+    assert_eq!(
+        renderer.uniforms().command_status_entrance_started_ms,
+        1_600
+    );
     renderer
         .pacer
         .set_command_status_pulse(true, renderer.clock.time_ms());
@@ -312,6 +379,38 @@ fn a_running_command_has_a_throttled_pulsing_status() {
         renderer.uniforms().command_status_pulse_started_ms,
         renderer.clock.time_ms()
     );
+
+    renderer.clock.tick(2.1);
+    renderer.rebuild_grid();
+    assert_eq!(
+        renderer.running_status_appearance.started_ms(),
+        1_600,
+        "the once-per-second text rebuild restarted the entrance"
+    );
+    assert_eq!(
+        renderer.cells[row_start + status_col].fg,
+        renderer.theme.accent,
+        "the CPU changed the point colour between entrance frames"
+    );
+    assert!(renderer.running_status_appearance.painted());
+    assert!(
+        !renderer
+            .running_status_appearance
+            .animating(2_100, renderer.motion.scale),
+        "the bounded entrance remained active after settling"
+    );
+    assert_eq!(
+        renderer.cells[row_start + status_col].prev_col,
+        crate::grid::COMMAND_STATUS_PULSE_PREV_COL,
+        "the second tick removed the point's original pulse marker"
+    );
+    for col in label_col..usize::from(renderer.layout.cols) {
+        assert_eq!(
+            renderer.cells[row_start + col].prev_col,
+            crate::grid::NO_PREV_COL,
+            "the second tick recreated the counter as animated text"
+        );
+    }
     renderer.motion_enabled = false;
     renderer
         .pacer
@@ -324,6 +423,122 @@ fn a_running_command_has_a_throttled_pulsing_status() {
         "Reduce Motion should leave a static accent point"
     );
     assert_eq!(renderer.uniforms().command_status_pulse, 0);
+}
+
+#[test]
+fn the_live_second_tick_does_not_restart_the_badge_entrance() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.apply_setting(mt_core::Field::CommandDuration, &mt_core::Value::Float(1.0));
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    emit(
+        &mut session,
+        b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 10\r\n",
+        0,
+    );
+    emit(&mut session, b"\x1b]133;C\x07", 100);
+    let block_id = session.command_blocks().next_back().unwrap().id;
+    renderer.session = Some(session);
+
+    // Exercise the same order as the display link: pump renderer time first, then build
+    // the frame. A direct `rebuild_grid` test cannot catch resets in `poll_session`.
+    renderer.poll_session(1.382);
+    assert!(renderer.prepare_frame_unpaced(1.382, 1.0 / 60.0).is_some());
+    assert_eq!(
+        renderer.running_status_appearance.block_id(),
+        Some(block_id)
+    );
+    assert!(renderer.running_status_appearance.painted());
+    let entrance_started_ms = renderer.running_status_appearance.started_ms();
+    assert_eq!(entrance_started_ms, 1_382);
+
+    // Moving a window between displays can interleave one older display-link sample.
+    // It must not make the live badge cross the one-second visibility threshold twice.
+    renderer.poll_session(1.341);
+    assert_eq!(renderer.clock.time_ms(), 1_382);
+    assert!(renderer.running_status_appearance.painted());
+    assert_eq!(
+        renderer.running_status_appearance.started_ms(),
+        entrance_started_ms
+    );
+
+    renderer.poll_session(2.382);
+    assert!(renderer.prepare_frame_unpaced(2.382, 1.0 / 60.0).is_some());
+    assert_eq!(
+        renderer.running_status_appearance.block_id(),
+        Some(block_id)
+    );
+    assert_eq!(
+        renderer.running_status_appearance.started_ms(),
+        entrance_started_ms,
+        "the production one-second refresh replayed the whole badge entrance"
+    );
+    assert_eq!(
+        renderer.uniforms().command_status_entrance_started_ms,
+        entrance_started_ms
+    );
+}
+
+#[test]
+fn a_running_status_animates_when_resize_first_makes_room_for_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.apply_setting(mt_core::Field::CommandDuration, &mt_core::Value::Float(1.0));
+    renderer.resize(700.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    let command = "x".repeat(usize::from(renderer.layout.cols).saturating_sub(2));
+    let input = format!("\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07");
+    emit(&mut session, input.as_bytes(), 100);
+    let block_id = session.command_blocks().next_back().unwrap().id;
+    renderer.session = Some(session);
+
+    renderer.clock.tick(1.6);
+    renderer.rebuild_grid();
+    assert_eq!(
+        renderer.running_status_appearance.block_id(),
+        Some(block_id)
+    );
+    assert!(
+        !renderer.running_status_appearance.painted(),
+        "the badge overwrote command text at the right edge"
+    );
+    assert_eq!(
+        renderer.running_status_appearance.started_ms(),
+        0,
+        "a blocked badge consumed its entrance before it was visible"
+    );
+
+    renderer.resize(1400.0, 700.0, 2.0);
+    renderer.clock.tick(2.0);
+    renderer.rebuild_grid();
+    assert!(
+        renderer.running_status_appearance.painted(),
+        "widening the window did not reveal the eligible badge"
+    );
+    assert_eq!(
+        renderer.running_status_appearance.started_ms(),
+        2_000,
+        "the revealed badge kept the threshold's stale entrance clock"
+    );
 }
 
 #[test]

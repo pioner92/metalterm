@@ -151,7 +151,7 @@ impl Renderer {
                 mt_core::settings::COMMAND_DURATION_DEFAULT_SECONDS,
             ),
             running_status_tick: RunningStatusTick::default(),
-            running_status_painted: false,
+            running_status_appearance: RunningStatusAppearance::default(),
             motion_enabled: true,
             cursor_shape: std::env::var("MT_CURSOR")
                 .ok()
