@@ -217,24 +217,26 @@ fn resets_clear_scheme_reporting_but_keep_the_shells_value() {
 
 // --- grapheme clustering (?2027) ---
 
-/// `?2027` is **set by default and settable**, since `R7-02g` landed the machinery.
-///
-/// The inversion of `decrqm_reports_grapheme_clustering_as_permanently_reset`, which
-/// answered DECRQM status 4 ("recognized, will not be set") and carried the flip
-/// contract in its own doc comment. Default *set* is the parity reading, measured
-/// rather than chosen: rio ships `grapheme_clustering_default: true`
-/// (`crosswords/mod.rs:522`) and its own comment there says the mode "lives on the
-/// terminal, not the grid, matching ghostty and contour". A terminal whose width is
-/// cluster-aware and which answered "permanently reset" would now be lying in the
-/// opposite direction.
 #[test]
-fn decrqm_reports_grapheme_clustering_as_set_and_settable() {
+fn standalone_constructor_reports_grapheme_clustering_reset_before_input() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[?2027$p");
     assert_eq!(
         String::from_utf8(t.state.reply.clone()).unwrap(),
+        "\x1b[?2027;2$y",
+        "pinned Ghostty constructs the reusable terminal with mode 2027 reset"
+    );
+}
+
+#[test]
+fn explicit_grapheme_profile_and_program_set_reset_are_reported() {
+    let mut t = term(20, 5);
+    t.apply_metalterm_profile();
+    feed(&mut t, "\x1b[?2027$p");
+    assert_eq!(
+        String::from_utf8(t.state.reply.clone()).unwrap(),
         "\x1b[?2027;1$y",
-        "set by default — was status 4, permanently reset, before the machinery landed"
+        "the explicit product profile enables clustering without parser setup"
     );
     t.state.reply.clear();
     feed(&mut t, "\x1b[?2027l\x1b[?2027$p");
@@ -251,24 +253,40 @@ fn decrqm_reports_grapheme_clustering_as_set_and_settable() {
     );
 }
 
-/// And the mode **does** what it reports, which is the half a status byte cannot show:
-/// reset, the same family emoji goes back to costing one cell per person.
 #[test]
-fn resetting_grapheme_clustering_returns_the_legacy_width() {
+fn standalone_and_product_profiles_have_distinct_grapheme_widths() {
     let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
     let mut t = term(20, 5);
     feed(&mut t, family);
-    assert_eq!(t.cursor().0, 2, "clustered by default");
+    assert_eq!(
+        t.cursor().0,
+        8,
+        "standalone constructor stays per-codepoint"
+    );
 
     let mut t = term(20, 5);
-    feed(&mut t, "\x1b[?2027l");
+    t.apply_metalterm_profile();
     feed(&mut t, family);
-    assert_eq!(t.cursor().0, 8, "reset: four wide cells, one per person");
+    assert_eq!(t.cursor().0, 2, "product profile clusters the family emoji");
+}
 
-    // And `RIS` puts the default back, where DECSTR leaves the program's choice alone.
-    feed(&mut t, "\x1bc");
-    feed(&mut t, family);
-    assert_eq!(t.cursor().0, 2, "RIS restores the default");
+#[test]
+fn ris_restores_each_profile_while_decstr_preserves_the_live_2027_choice() {
+    let mut standalone = term(20, 5);
+    feed(&mut standalone, "\x1b[?2027h\x1bc\x1b[?2027$p");
+    assert_eq!(standalone.state.reply, b"\x1b[?2027;2$y");
+
+    let mut product = term(20, 5);
+    product.apply_metalterm_profile();
+    feed(&mut product, "\x1b[?2027l\x1bc\x1b[?2027$p");
+    assert_eq!(product.state.reply, b"\x1b[?2027;1$y");
+
+    let mut soft = term(20, 5);
+    feed(&mut soft, "\x1b[?2027h\x1b[!p\x1b[?2027$p");
+    assert_eq!(soft.state.reply, b"\x1b[?2027;1$y");
+    soft.state.reply.clear();
+    feed(&mut soft, "\x1b[?2027l\x1b[!p\x1b[?2027$p");
+    assert_eq!(soft.state.reply, b"\x1b[?2027;2$y");
 }
 
 /// The fallback, R7-02a's shape: this session's mode sequences are invisible to
@@ -527,6 +545,36 @@ fn decrqm_reports_synchronized_output() {
     );
 }
 
+/// A window event ends the bracket even when the grid dimensions are unchanged. This is a
+/// presentation boundary rather than a parser reset: the content and cursor still follow the
+/// ordinary resize path, but a child cannot leave future frames held after the host has redrawn.
+#[test]
+fn every_resize_closes_synchronized_output_and_reports_it_reset() {
+    for (name, cols, rows) in [("same-size", 20, 5), ("reflow", 13, 3)] {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2026h\x1b[?2026h");
+        t.resize(cols, rows);
+        assert!(
+            !t.state.synchronized_output(),
+            "{name}: resize left the synchronized-output block open"
+        );
+        feed(&mut t, "\x1b[?2026$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2026;2$y",
+            "{name}: DECRQM did not expose the resize-forced reset"
+        );
+
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2026l\x1b[?2026l");
+        t.resize(cols, rows);
+        assert!(
+            !t.state.synchronized_output(),
+            "{name}: repeated reset changed the disabled state"
+        );
+    }
+}
+
 // --- resets cover the modes added above ---
 
 /// `?1007` is deliberately not asserted here: it is the one mode in both resets whose
@@ -561,10 +609,14 @@ fn herdr_outer_terminal_setup_enables_supported_modes_without_overclaiming_kitty
          \x1b[?2031h\x1b[>7u\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?996n\x1b[?2026h",
     );
 
-    assert!(t.state.mouse.buttons);
-    assert!(t.state.mouse.drag);
-    assert!(t.state.mouse.any_motion);
-    assert!(t.state.mouse.sgr, "1006 must win over ignored 1015");
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
+    assert_eq!(t.state.mouse.mode(1003), Some(true));
+    assert_eq!(
+        t.state.mouse.mode(1006),
+        Some(true),
+        "1006 must win over ignored 1015"
+    );
     assert!(t.state.bracketed_paste);
     assert_eq!(t.state.focus_report(true), Some(&b"\x1b[I"[..]));
     assert_eq!(t.state.color_scheme_report(), Some(&b"\x1b[?997;1n"[..]));

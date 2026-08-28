@@ -1,6 +1,18 @@
 ## What's new
 
+- Added SGR-pixel mouse reporting for applications that request precise device-pixel coordinates.
 ## Changed
 
 ## Fixed
 
+- Handled complete G0–G3 character-set designation sequences without increasing terminal memory use.
+- Matched reverse-wrap behavior for backspace and backward cursor movement across lines.
+- Ended stale synchronized-output blocks when a terminal window is resized, so later terminal updates remain visible.
+- Kept terminal content, cursor placement, margins, and deferred wrapping stable through window resizes.
+- Made mouse tracking honor the latest requested event level while keeping mode queries accurate.
+- Restored complete cursor state across save/restore sequences and alternate-screen transitions.
+- Kept grapheme clustering enabled in MetalTerm sessions while matching libghostty-vt's standalone mode 2027 defaults and resets.
+- Preserved every combining mark in long grapheme clusters instead of silently truncating their text.
+- Kept Unicode 17 grapheme clusters intact across streamed input, terminal controls, resizes, and screen switches.
+- Applied valid Unicode emoji variation selectors to grapheme width without losing styling, links, or neighboring text.
+- Kept family and other ZWJ emoji in one grapheme in optimized release builds.

@@ -1,0 +1,9 @@
+# name\tprofile\thex bytes\texpected mode\texpected reply hex\texpected cursor column
+constructor-query	constructor-default	1b 5b 3f 32 30 32 37 24 70	reset	1b 5b 3f 32 30 32 37 3b 32 24 79	0
+explicit-set	explicit	1b 5b 3f 32 30 32 37 68 1b 5b 3f 32 30 32 37 24 70	set	1b 5b 3f 32 30 32 37 3b 31 24 79	0
+explicit-reset	explicit	1b 5b 3f 32 30 32 37 68 1b 5b 3f 32 30 32 37 6c 1b 5b 3f 32 30 32 37 24 70	reset	1b 5b 3f 32 30 32 37 3b 32 24 79	0
+decstr-preserves-set	explicit	1b 5b 3f 32 30 32 37 68 1b 5b 21 70 1b 5b 3f 32 30 32 37 24 70	set	1b 5b 3f 32 30 32 37 3b 31 24 79	0
+ris-restores-reset	explicit	1b 5b 3f 32 30 32 37 68 1b 63 1b 5b 3f 32 30 32 37 24 70	reset	1b 5b 3f 32 30 32 37 3b 32 24 79	0
+alternate-screen-preserves-set	explicit	1b 5b 3f 32 30 32 37 68 1b 5b 3f 31 30 34 39 68 1b 5b 3f 31 30 34 39 6c 1b 5b 3f 32 30 32 37 24 70	set	1b 5b 3f 32 30 32 37 3b 31 24 79	0
+constructor-family-width	constructor-default	f0 9f 91 a8 e2 80 8d f0 9f 91 a9 e2 80 8d f0 9f 91 a7 e2 80 8d f0 9f 91 a6	reset	-	8
+explicit-family-cluster	explicit	1b 5b 3f 32 30 32 37 68 f0 9f 91 a8 e2 80 8d f0 9f 91 a9 e2 80 8d f0 9f 91 a7 e2 80 8d f0 9f 91 a6	set	-	2

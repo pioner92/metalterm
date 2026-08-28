@@ -4,6 +4,25 @@ fn term(cols: u16, rows: u16) -> Term {
     Term::new(cols, rows)
 }
 
+/// Exact retained-layout baseline for S010. The release harness records the public
+/// terminal sizes; this crate-local guard also reaches the cell and history header whose
+/// visibility is intentionally narrower than the integration-test API.
+#[test]
+fn saved_cursor_ram_layout_baseline() {
+    use std::mem::size_of;
+
+    assert_eq!(size_of::<crate::screen::Cell>(), 12);
+    assert_eq!(size_of::<crate::screen::HistoryLine>(), 32);
+    println!("size_of_Term={}", size_of::<Term>());
+    println!("size_of_TermState={}", size_of::<TermState>());
+    println!("size_of_Cell={}", size_of::<crate::screen::Cell>());
+    println!("size_of_Screen={}", size_of::<Screen>());
+    println!(
+        "size_of_HistoryLine={}",
+        size_of::<crate::screen::HistoryLine>()
+    );
+}
+
 /// Drains the reply buffer, so a test that sends several queries reads each answer on
 /// its own rather than the running concatenation of all of them.
 fn reply(t: &mut Term) -> String {
@@ -726,7 +745,7 @@ fn save_and_restore_cursor_round_trips() {
 }
 
 #[test]
-fn alternate_screen_cursor_does_not_clobber_dec_saved_cursor() {
+fn mode_1049_replaces_the_primary_dec_save_but_alternate_saves_do_not() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[2;3H\x1b7");
     feed(&mut t, "\x1b[4;5H\x1b[?1049h\x1b[1;1H\x1b7\x1b[?1049l");
@@ -736,7 +755,11 @@ fn alternate_screen_cursor_does_not_clobber_dec_saved_cursor() {
         "alternate-screen cursor was not restored"
     );
     feed(&mut t, "\x1b8X");
-    assert_eq!(t.cell(2, 1).unwrap().ch, 'X', "DECRC save was overwritten");
+    assert_eq!(
+        t.cell(4, 3).unwrap().ch,
+        'X',
+        "1049 entry did not overwrite the primary DECSC slot"
+    );
 }
 
 /// The alternate screen must not leak into the primary one, and coming back must
@@ -998,10 +1021,10 @@ fn ris_resets_modes_bracketed_paste_and_mouse_tracking() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[?2004h\x1b[?1000h"); // bracketed paste + mouse tracking on
     assert!(t.state.bracketed_paste);
-    assert!(t.state.mouse.buttons);
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
     feed(&mut t, "\x1bc"); // RIS
     assert!(!t.state.bracketed_paste);
-    assert!(!t.state.mouse.buttons);
+    assert_eq!(t.state.mouse.mode(1000), Some(false));
 }
 
 /// A stale DECSC save surviving RIS would let a later `ESC 8` resurrect the exact
@@ -1020,11 +1043,30 @@ fn ris_clears_the_saved_dec_cursor_too() {
 }
 
 #[test]
+fn decstr_preserves_the_saved_dec_cursor() {
+    let mut t = term(20, 5);
+    feed(&mut t, "\x1b[31m\x1b[3;3H\x1b7\x1b[0m\x1b[H\x1b[!p\x1b8X");
+    let cell = t.cell(2, 2).expect("DECSTR discarded the saved position");
+    assert_eq!(cell.ch, 'X');
+    assert_eq!(cell.fg, t.state.ansi[1]);
+}
+
+#[test]
+fn resize_remaps_a_parked_saved_cursor_with_the_primary_reflow() {
+    let mut t = term(2, 3);
+    feed(&mut t, "1A2B\x1b7\x1b[H");
+    t.resize(5, 3);
+    feed(&mut t, "\x1b8");
+    assert_eq!(t.cursor(), (4, 0));
+    assert!(!t.state.wrap_pending);
+}
+
+#[test]
 fn decstr_soft_resets_modes_without_clearing_the_screen() {
     let mut t = term(20, 5);
     feed(&mut t, "hello\x1b[?1000h");
     feed(&mut t, "\x1b[!p"); // DECSTR
-    assert!(!t.state.mouse.buttons);
+    assert_eq!(t.state.mouse.mode(1000), Some(false));
     assert_eq!(
         t.cell(0, 0).unwrap().ch,
         'h',

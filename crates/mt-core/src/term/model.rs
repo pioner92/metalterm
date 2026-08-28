@@ -97,8 +97,8 @@ pub(super) struct Pen {
     /// the foreground" — SGR 59, and the state every pen starts in.
     ///
     /// On the pen rather than in a side structure, which is what makes DECSC/DECRC, the
-    /// alternate-screen swap and `SGR 0` correct for free: `saved_pen`, `alternate_pen` and
-    /// `primary_dec_saved` all copy a whole `Pen`, and `SGR 0` replaces it with `Pen::new`.
+    /// alternate-screen swap and `SGR 0` correct for free: both per-screen
+    /// [`SavedCursor`] slots copy a whole `Pen`, and `SGR 0` replaces it with `Pen::new`.
     /// A field added here is saved, restored and reset by that machinery without a line of
     /// new code — and one added anywhere else would have had to be threaded through all
     /// three, which is the shape of bug that goes unnoticed until a program restores its
@@ -202,6 +202,231 @@ impl Pen {
             (bg, self.fg)
         } else {
             (self.fg, self.bg)
+        }
+    }
+}
+
+/// A designation that can occupy one ISO 2022 graphical-character-set slot.
+#[cfg_attr(test, derive(Clone, Copy, Debug, Eq, PartialEq))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[repr(u8)]
+pub(super) enum Charset {
+    DecSpecial = 0,
+    British = 1,
+    Ascii = 2,
+    Utf8 = 3,
+}
+
+/// One of the four graphical-character-set slots.
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+#[repr(u8)]
+pub(super) enum CharsetSlot {
+    G0,
+    G1,
+    G2,
+    G3,
+}
+
+/// Four G0-G3 designations, GL/GR, and one pending single shift in two bytes.
+///
+/// S050 mutates designations and mirrors the established G0/G1 GL path. S051 owns the
+/// sequences and translation semantics that invoke G2/G3, GR, or a single shift.
+#[cfg_attr(test, derive(Clone, Copy, Debug, Eq, PartialEq))]
+#[repr(transparent)]
+pub(super) struct CharsetState(u16);
+
+impl CharsetState {
+    const FIELD_MASK: u16 = 0b11;
+    const GL_SHIFT: u32 = 8;
+    const GR_SHIFT: u32 = 10;
+    #[cfg(test)]
+    const SINGLE_SHIFT: u32 = 12;
+    #[cfg(test)]
+    const SINGLE_MASK: u16 = 0b111 << Self::SINGLE_SHIFT;
+    pub(super) const DEFAULT: Self =
+        Self(((Charset::Utf8 as u16) * 0b0101_0101) | ((CharsetSlot::G2 as u16) << Self::GR_SHIFT));
+
+    #[cfg(test)]
+    const fn designation_shift(slot: CharsetSlot) -> u32 {
+        (slot as u32) * 2
+    }
+
+    #[cfg(test)]
+    pub(super) const fn designation(self, slot: CharsetSlot) -> Charset {
+        match (self.0 >> Self::designation_shift(slot)) & Self::FIELD_MASK {
+            0 => Charset::DecSpecial,
+            1 => Charset::British,
+            2 => Charset::Ascii,
+            3 => Charset::Utf8,
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn designate(&mut self, slot: CharsetSlot, charset: Charset) {
+        self.designate_raw(slot as u8, charset as u8);
+    }
+
+    #[inline(always)]
+    pub(super) fn designate_raw(&mut self, slot: u8, charset: u8) {
+        debug_assert!(slot <= CharsetSlot::G3 as u8);
+        debug_assert!(charset < 4);
+        let shift = u32::from(slot) * 2;
+        self.0 = (self.0 & !(Self::FIELD_MASK << shift)) | (u16::from(charset) << shift);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn gl(self) -> CharsetSlot {
+        Self::slot((self.0 >> Self::GL_SHIFT) & Self::FIELD_MASK)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn gr(self) -> CharsetSlot {
+        Self::slot((self.0 >> Self::GR_SHIFT) & Self::FIELD_MASK)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn single_shift(self) -> Option<CharsetSlot> {
+        match (self.0 >> Self::SINGLE_SHIFT) & 0b111 {
+            0 => None,
+            value @ 1..=4 => Some(Self::slot(value - 1)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_gl(&mut self, slot: CharsetSlot) {
+        self.0 =
+            (self.0 & !(Self::FIELD_MASK << Self::GL_SHIFT)) | ((slot as u16) << Self::GL_SHIFT);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_gr(&mut self, slot: CharsetSlot) {
+        self.0 =
+            (self.0 & !(Self::FIELD_MASK << Self::GR_SHIFT)) | ((slot as u16) << Self::GR_SHIFT);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_single_shift(&mut self, slot: Option<CharsetSlot>) {
+        let value = slot.map_or(0, |slot| (slot as u16) + 1);
+        self.0 = (self.0 & !Self::SINGLE_MASK) | (value << Self::SINGLE_SHIFT);
+    }
+
+    #[cfg(test)]
+    const fn slot(value: u16) -> CharsetSlot {
+        match value {
+            0 => CharsetSlot::G0,
+            1 => CharsetSlot::G1,
+            2 => CharsetSlot::G2,
+            3 => CharsetSlot::G3,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Default for CharsetState {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+const SAVED_ORIGIN: u8 = 1 << 0;
+const SAVED_PENDING_WRAP: u8 = 1 << 1;
+const SAVED_G0_DEC_GRAPHICS: u8 = 1 << 2;
+const SAVED_G1_DEC_GRAPHICS: u8 = 1 << 3;
+const SAVED_SHIFTED_OUT: u8 = 1 << 4;
+
+/// The complete DECSC slot for one screen.
+///
+/// Ghostty's pinned slot is per primary/alternate screen and saves position, rendition,
+/// pending wrap, origin mode and charset state. MetalTerm supports G0/G1 designation plus
+/// GL invocation, so those are the charset leaves represented here. Cursor shape,
+/// visibility and DECAWM deliberately stay out: post-restore Ghostty probes show all three
+/// retain the value set after the save.
+///
+/// Fixed-size and `Copy` by construction: save/restore is a handful of register copies,
+/// with no allocation or lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedCursor {
+    pub(super) pen: Pen,
+    pub(super) col: u16,
+    pub(super) row: u16,
+    flags: u8,
+}
+
+impl SavedCursor {
+    #[inline(always)]
+    pub(super) fn new(theme: &Theme) -> Self {
+        Self {
+            pen: Pen::new(theme),
+            col: 0,
+            row: 0,
+            flags: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn origin_mode(self) -> bool {
+        self.flags & SAVED_ORIGIN != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn pending_wrap(self) -> bool {
+        self.flags & SAVED_PENDING_WRAP != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn g0_is_dec_graphics(self) -> bool {
+        self.flags & SAVED_G0_DEC_GRAPHICS != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn g1_is_dec_graphics(self) -> bool {
+        self.flags & SAVED_G1_DEC_GRAPHICS != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn shifted_out(self) -> bool {
+        self.flags & SAVED_SHIFTED_OUT != 0
+    }
+
+    pub(super) fn set_pending_wrap(&mut self, pending: bool) {
+        if pending {
+            self.flags |= SAVED_PENDING_WRAP;
+        } else {
+            self.flags &= !SAVED_PENDING_WRAP;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn capture(state: &TermState) -> Self {
+        let flags = if state.origin_mode { SAVED_ORIGIN } else { 0 }
+            | if state.wrap_pending {
+                SAVED_PENDING_WRAP
+            } else {
+                0
+            }
+            | if state.g0_is_dec_graphics {
+                SAVED_G0_DEC_GRAPHICS
+            } else {
+                0
+            }
+            | if state.g1_is_dec_graphics {
+                SAVED_G1_DEC_GRAPHICS
+            } else {
+                0
+            }
+            | if state.shifted_out {
+                SAVED_SHIFTED_OUT
+            } else {
+                0
+            };
+        Self {
+            pen: state.pen,
+            col: state.col,
+            row: state.row,
+            flags,
         }
     }
 }

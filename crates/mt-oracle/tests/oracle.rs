@@ -174,6 +174,47 @@ fn grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
     }
 }
 
+/// Product-profile counterpart to `grids_match`. Standalone `Term::new` deliberately
+/// remains mode-2027 reset for Ghostty library parity; shipped MetalTerm sessions apply
+/// this explicit profile before their first PTY byte.
+fn product_grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
+    let mut ours_term = Term::new(cols, rows);
+    ours_term.apply_metalterm_profile();
+    ours_term.advance(bytes, 0);
+
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
+    let mut theirs_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs_term, bytes);
+
+    for row in 0..rows {
+        for col in 0..cols {
+            let a = ours(&ours_term, col, row);
+            let b = theirs(&theirs_term, col as usize, i32::from(row));
+            if a != b {
+                return Err(Mismatch {
+                    row,
+                    col,
+                    ours: a,
+                    theirs: b,
+                }
+                .describe());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn plain_text_and_sgr_agree() {
     let cases: &[&[u8]] = &[
@@ -206,32 +247,22 @@ fn a_combining_mark_agrees_and_is_actually_seen() {
     grids_match(bytes, 20, 6).expect("base + one combining accent, both sides");
 }
 
-/// A real divergence in the marks Finding 1 made visible — not manufactured to satisfy a
-/// prediction. A lone combining accent (above) agrees on both sides; this one doesn't,
-/// because it is past our own documented limit. rio's `Extras::zerowidth` is an unbounded
-/// `Vec<char>`, ours is a fixed array, so past the cap the extra mark survives only on
-/// rio's side.
+/// The four-mark B2 witness now agrees losslessly. Reset mode 2027 keeps the existing
+/// attachment decision while owner-local cluster storage carries the complete text beyond
+/// the inline three-mark fast path.
 ///
-/// **Moved from three marks to four (B2, 2026-08-14).** The three-mark case used to sit
-/// here and now agrees: `MAX_MARKS` went 2 → 3 because real text needs three — Biblical
-/// Hebrew with cantillation, measured on Genesis 1:1, where two of eighteen bases carry
-/// three marks. The divergence did not vanish, it moved up by one, which is what a cap
-/// does; the test follows it rather than being deleted, since the *shape* — fixed array
-/// against unbounded vector — is unchanged and still worth a witness.
-///
-/// Verdict: design difference — our fixed cap versus rio's unbounded mark storage.
-/// Recorded in `docs/superpowers/plans/oracle-divergences.md`.
+/// Verdict: fixed — mt-core and rio both retain all four combining marks.
 #[test]
-fn marks_past_our_cap_are_a_known_divergence() {
-    // grave + acute + circumflex + tilde: four marks, one past the cap.
+fn four_marks_are_retained_losslessly() {
     let bytes = "e\u{0300}\u{0301}\u{0302}\u{0303}".as_bytes();
-    let err = grids_match(bytes, 20, 6)
-        .expect_err("the cap should drop the fourth accent on our side, not rio's");
-    let expected = format!(
-        "row 0 col 0: наш {:?}, rio {:?}",
-        "e\u{0300}\u{0301}\u{0302}", "e\u{0300}\u{0301}\u{0302}\u{0303}"
+    let mut term = Term::new(20, 6);
+    term.advance(bytes, 0);
+    assert_eq!(
+        ours(&term, 0, 0),
+        "e\u{0300}\u{0301}\u{0302}\u{0303}",
+        "reset mode must retain the fourth combining mark"
     );
-    assert_eq!(err, expected);
+    grids_match(bytes, 20, 6).expect("four combining marks, mt-core against rio");
 }
 
 /// The other half of the same change, and the one that makes it worth having: three marks
@@ -253,30 +284,16 @@ fn three_marks_now_agree_with_both_witnesses() {
     assert_eq!(wez[0][0], want, "wezterm's reader lost a mark");
 }
 
-/// Finding 2: rio defaults `Mode::GRAPHEME_CLUSTER` on (`crosswords/mod.rs:521` in 0.5.24);
-/// mt-core has no clustering, only per-codepoint width (`width.rs`). Ruling: do not disable
-/// rio's clustering to make this agree — two engines segmenting Unicode differently is a
-/// real difference the migration has to account for, so this test characterises it instead.
-///
-/// mt-core treats each emoji as its own wide cell and glues a following ZWJ onto it as a
-/// mark; rio folds the whole 4-emoji/3-ZWJ family sequence into one grapheme cluster at a
-/// single cell. Divergence starts at cell 0 itself, not where the emoji "should" continue:
-/// rio's cell 0 carries the entire cluster's text via `Extras::zerowidth`, ours carries only
-/// the first emoji plus its one attached mark.
-///
-/// Coordinate moved from the review's own proof (row 0 col 2, on the pre-fix base-char-only
-/// comparison) to col 0 here: under `.ch`/`c()` alone, col 0 happened to agree — both engines'
-/// base char there is the same first emoji — so the old comparison's first visible mismatch
-/// was col 2, where our second emoji and rio's blank cell differ by base char alone. Comparing
-/// full text catches the real divergence one cell earlier, at the cluster itself. Not a
-/// regression; a more complete comparison finding an earlier disagreement.
-///
-/// Verdict: design difference — rio clusters graphemes, mt-core does not. Recorded in
-/// `docs/superpowers/plans/oracle-divergences.md`.
+/// Rio defaults its product-like grapheme clustering on. MetalTerm's reusable standalone
+/// constructor deliberately stays reset for Ghostty library parity, while every shipped
+/// session explicitly applies the MetalTerm product profile before processing PTY input.
+/// This fixture therefore compares Rio with that shipped product profile, not with the
+/// standalone constructor policy.
 #[test]
 fn zwj_emoji_sequence_agrees_with_rio() {
     let bytes = "👨\u{200D}👩\u{200D}👧\u{200D}👦".as_bytes(); // family: man, woman, girl, boy
-    grids_match(bytes, 20, 6).expect("mt-core and rio must now fold the family into one cell");
+    product_grids_match(bytes, 20, 6)
+        .expect("MetalTerm's product profile and rio must fold the family into one cell");
 }
 
 /// The written corpus the inversion above needs, and it is written rather than seeded.
@@ -312,7 +329,7 @@ fn the_emoji_families_agree_with_rio_cell_for_cell() {
             "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸",
         ),
     ] {
-        if let Err(diff) = grids_match(text.as_bytes(), 20, 6) {
+        if let Err(diff) = product_grids_match(text.as_bytes(), 20, 6) {
             panic!("{name}: {diff}");
         }
     }

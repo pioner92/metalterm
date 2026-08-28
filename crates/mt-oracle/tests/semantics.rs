@@ -3048,6 +3048,14 @@ fn f6_the_three_alt_screen_codes_are_distinguished() {
 use mt_core::mouse::{Button, MouseEvent as MtMouse, MouseModifiers, Tracking, encode};
 use wezterm_term::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
+fn mt_tracking(modes: &[u16]) -> Tracking {
+    let mut tracking = Tracking::default();
+    for &mode in modes {
+        assert!(tracking.set_mode(mode, true));
+    }
+    tracking
+}
+
 /// What MetalTerm puts on the wire for one pointer event.
 fn mt_mouse(
     tracking: Tracking,
@@ -3139,11 +3147,7 @@ fn wez_mouse(
 /// vacuous: an encoder that returns empty for everything, on either side.
 #[test]
 fn control_both_mouse_encoders_produce_bytes_and_vary() {
-    let sgr = Tracking {
-        buttons: true,
-        sgr: true,
-        ..Default::default()
-    };
+    let sgr = mt_tracking(&[1000, 1006]);
     let a = mt_mouse(
         sgr,
         MtMouse::Press,
@@ -3201,15 +3205,8 @@ fn control_both_mouse_encoders_produce_bytes_and_vary() {
 /// receives, ours against wezterm's byte for byte.
 #[test]
 fn l2_l5_l11_l12_sgr_and_legacy_encodings_match_wezterm() {
-    let sgr = Tracking {
-        buttons: true,
-        sgr: true,
-        ..Default::default()
-    };
-    let legacy = Tracking {
-        buttons: true,
-        ..Default::default()
-    };
+    let sgr = mt_tracking(&[1000, 1006]);
+    let legacy = mt_tracking(&[1000]);
     let sgr_modes: &[u8] = b"\x1b[?1000h\x1b[?1006h";
     let legacy_modes: &[u8] = b"\x1b[?1000h";
 
@@ -3499,15 +3496,8 @@ fn l2_l5_l11_l12_sgr_and_legacy_encodings_match_wezterm() {
 #[test]
 fn l10_the_legacy_encoding_past_223_columns() {
     const WIDE: u16 = 300;
-    let legacy = Tracking {
-        buttons: true,
-        ..Default::default()
-    };
-    let sgr = Tracking {
-        buttons: true,
-        sgr: true,
-        ..Default::default()
-    };
+    let legacy = mt_tracking(&[1000]);
+    let sgr = mt_tracking(&[1000, 1006]);
 
     for col in [221u16, 222, 223, 224, 250] {
         let ours = mt_mouse(
@@ -3579,22 +3569,10 @@ fn l10_the_legacy_encoding_past_223_columns() {
 /// no modifier bits, and `?1003` motion uses button 3 rather than a fake left-drag.
 #[test]
 fn l1_l3_l4_which_events_each_mode_reports() {
-    let x10 = Tracking {
-        x10: true,
-        ..Default::default()
-    };
-    let buttons = Tracking {
-        buttons: true,
-        ..Default::default()
-    };
-    let drag = Tracking {
-        drag: true,
-        ..Default::default()
-    };
-    let any = Tracking {
-        any_motion: true,
-        ..Default::default()
-    };
+    let x10 = mt_tracking(&[9]);
+    let buttons = mt_tracking(&[1000]);
+    let drag = mt_tracking(&[1002]);
+    let any = mt_tracking(&[1003]);
     let shift = MouseModifiers {
         shift: true,
         ..Default::default()
@@ -3685,11 +3663,7 @@ fn l1_l3_l4_which_events_each_mode_reports() {
         "X10's byte has nowhere to put a modifier — setting the bits makes a shift-click decode as button 3"
     );
     // A child that asked for 1000 *as well* is not in the X10-only case and gets modifiers.
-    let both = Tracking {
-        x10: true,
-        buttons: true,
-        ..Default::default()
-    };
+    let both = mt_tracking(&[9, 1000]);
     assert_ne!(
         mt_mouse(both, MtMouse::Press, Button::Left, 3, 4, shift),
         mt_mouse(
@@ -8529,9 +8503,10 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
     );
 }
 
-/// **B6 — variation selectors.** Pass 1: `PARTIAL`, *"VS is width 0 so it is stored as a mark,
-/// but no presentation switch is modelled"* (`MATRIX:169`). Measured, that description is
-/// right about us and **only one engine of the four models the switch**.
+/// **B6 — variation selectors in the constructor-default profile.** Pass 1: `PARTIAL`,
+/// *"VS is width 0 so it is stored as a mark, but no presentation switch is modelled"*
+/// (`MATRIX:169`). This legacy sweep does not enable mode 2027, so it says nothing about
+/// the explicit `?2027h` profile measured by S063.
 ///
 /// Note for the record: this session's own block cites `R0x-01`'s "B6 five-engine sweep" as the
 /// precondition to read before grading B6. That row is `oracle-divergences.md`'s **B6** — the
@@ -8539,7 +8514,7 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
 /// bear on variation selectors at all. Recorded in `ADDENDUM.md` §3.3; this row is graded from
 /// scratch.
 #[test]
-fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
+fn b6_default_profile_only_rio_switches_presentation_width_on_a_variation_selector() {
     for (name, bytes, ours) in [
         (
             "VS15 text presentation on a heart",
@@ -8568,10 +8543,9 @@ fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
         );
     }
 
-    // The one engine that models it, named. rio widens a VS16 sequence to two columns;
-    // wezterm, qwertty and libghostty leave it at the base's own width, as we do. So the
-    // `PARTIAL` is real and it is a **1-of-4** capability, not a consensus we are missing —
-    // which is what makes it an R7 ranking candidate rather than a defect.
+    // In this constructor-default sweep rio widens a VS16 sequence to two columns;
+    // wezterm, qwertty and libghostty leave it at the base's own width, as we do. S063's
+    // explicit `?2027h` differential is the authority for enabled semantics.
     let vs16 = lineage_cursor("\u{2764}\u{fe0f}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     assert_eq!(
         vs16.rio,

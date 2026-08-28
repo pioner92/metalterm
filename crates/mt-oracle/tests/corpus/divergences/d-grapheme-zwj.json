@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "divergence_id": "D-GRAPHEME",
+  "session": "S003",
+  "name": "zwj-uax29-family",
+  "profile": "explicit",
+  "columns": 20,
+  "rows": 6,
+  "actions": [
+    { "type": "bytes", "hex": "1b5b3f3230323768" },
+    { "type": "bytes", "hex": "f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a6" },
+    { "type": "checkpoint", "label": "after-family" }
+  ]
+}

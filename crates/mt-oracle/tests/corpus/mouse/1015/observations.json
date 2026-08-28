@@ -1,0 +1,174 @@
+{
+  "schema": "S083-mouse-1015-probe-v1",
+  "engine": "libghostty-vt 0.2.1 (Ghostty a887df42)",
+  "coordinate_model": "fixture col/row are zero-based cells; encoder positions are col*10+1,row*10+1 pixels",
+  "format_probe": "press-left at zero-based cell 95,95 with tracking forced on after terminal-derived options",
+  "lifecycle": [
+    {
+      "name": "constructor-default",
+      "input_hex": "1b5b3f313031352470",
+      "state": false,
+      "decrqm_hex": "1b5b3f313031353b322479",
+      "selected_format": "x10",
+      "format_probe_hex": "1b5b4d208080",
+      "emitted_hex": ""
+    },
+    {
+      "name": "decset",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f313031352470",
+      "state": true,
+      "decrqm_hex": "1b5b3f313031353b312479",
+      "selected_format": "urxvt",
+      "format_probe_hex": "1b5b33323b39363b39364d",
+      "emitted_hex": "1b5b33323b333b354d"
+    },
+    {
+      "name": "repeated-decset",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f31303135681b5b3f313031352470",
+      "state": true,
+      "decrqm_hex": "1b5b3f313031353b312479",
+      "selected_format": "urxvt",
+      "format_probe_hex": "1b5b33323b39363b39364d",
+      "emitted_hex": "1b5b33323b333b354d"
+    },
+    {
+      "name": "decrst-after-set",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f313031356c1b5b3f313031352470",
+      "state": false,
+      "decrqm_hex": "1b5b3f313031353b322479",
+      "selected_format": "x10",
+      "format_probe_hex": "1b5b4d208080",
+      "emitted_hex": "1b5b4d202325"
+    },
+    {
+      "name": "repeated-decrst",
+      "input_hex": "1b5b3f31303033681b5b3f313031356c1b5b3f313031356c1b5b3f313031352470",
+      "state": false,
+      "decrqm_hex": "1b5b3f313031353b322479",
+      "selected_format": "x10",
+      "format_probe_hex": "1b5b4d208080",
+      "emitted_hex": "1b5b4d202325"
+    },
+    {
+      "name": "repeated-toggle-final-set",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f313031356c1b5b3f31303135681b5b3f313031356c1b5b3f31303135681b5b3f313031352470",
+      "state": true,
+      "decrqm_hex": "1b5b3f313031353b312479",
+      "selected_format": "urxvt",
+      "format_probe_hex": "1b5b33323b39363b39364d",
+      "emitted_hex": "1b5b33323b333b354d"
+    }
+  ],
+  "precedence": [
+    {
+      "name": "1015-then-1005",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f3130303568",
+      "reset_hex": "1b5b3f313030356c",
+      "after_set": {
+        "mode_bits": { "1005": true, "1006": false, "1015": true, "1016": false },
+        "selected_format": "utf8",
+        "format_probe_hex": "1b5b4d20c280c280"
+      },
+      "after_reset": {
+        "mode_bits": { "1005": false, "1006": false, "1015": true, "1016": false },
+        "selected_format": "x10",
+        "format_probe_hex": "1b5b4d208080"
+      }
+    },
+    {
+      "name": "1005-then-1015",
+      "input_hex": "1b5b3f31303033681b5b3f31303035681b5b3f3130313568",
+      "reset_hex": "1b5b3f313031356c",
+      "after_set": {
+        "mode_bits": { "1005": true, "1006": false, "1015": true, "1016": false },
+        "selected_format": "urxvt",
+        "format_probe_hex": "1b5b33323b39363b39364d"
+      },
+      "after_reset": {
+        "mode_bits": { "1005": true, "1006": false, "1015": false, "1016": false },
+        "selected_format": "x10",
+        "format_probe_hex": "1b5b4d208080"
+      }
+    },
+    {
+      "name": "1015-then-1006",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f3130303668",
+      "reset_hex": "1b5b3f313030366c",
+      "after_set": {
+        "mode_bits": { "1005": false, "1006": true, "1015": true, "1016": false },
+        "selected_format": "sgr",
+        "format_probe_hex": "1b5b3c303b39363b39364d"
+      },
+      "after_reset": {
+        "mode_bits": { "1005": false, "1006": false, "1015": true, "1016": false },
+        "selected_format": "x10",
+        "format_probe_hex": "1b5b4d208080"
+      }
+    },
+    {
+      "name": "1006-then-1015",
+      "input_hex": "1b5b3f31303033681b5b3f31303036681b5b3f3130313568",
+      "reset_hex": "1b5b3f313031356c",
+      "after_set": {
+        "mode_bits": { "1005": false, "1006": true, "1015": true, "1016": false },
+        "selected_format": "urxvt",
+        "format_probe_hex": "1b5b33323b39363b39364d"
+      },
+      "after_reset": {
+        "mode_bits": { "1005": false, "1006": true, "1015": false, "1016": false },
+        "selected_format": "x10",
+        "format_probe_hex": "1b5b4d208080"
+      }
+    },
+    {
+      "name": "1015-then-1016",
+      "input_hex": "1b5b3f31303033681b5b3f31303135681b5b3f3130313668",
+      "reset_hex": "1b5b3f313031366c",
+      "after_set": {
+        "mode_bits": { "1005": false, "1006": false, "1015": true, "1016": true },
+        "selected_format": "sgr-pixels",
+        "format_probe_hex": "1b5b3c303b3935313b3935314d"
+      },
+      "after_reset": {
+        "mode_bits": { "1005": false, "1006": false, "1015": true, "1016": false },
+        "selected_format": "x10",
+        "format_probe_hex": "1b5b4d208080"
+      }
+    },
+    {
+      "name": "1016-then-1015",
+      "input_hex": "1b5b3f31303033681b5b3f31303136681b5b3f3130313568",
+      "reset_hex": "1b5b3f313031356c",
+      "after_set": {
+        "mode_bits": { "1005": false, "1006": false, "1015": true, "1016": true },
+        "selected_format": "urxvt",
+        "format_probe_hex": "1b5b33323b39363b39364d"
+      },
+      "after_reset": {
+        "mode_bits": { "1005": false, "1006": false, "1015": false, "1016": true },
+        "selected_format": "x10",
+        "format_probe_hex": "1b5b4d208080"
+      }
+    }
+  ],
+  "wire": [
+    { "name": "press-left", "action": "press", "button": "left", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33323b333b354d" },
+    { "name": "press-middle", "action": "press", "button": "middle", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33333b333b354d" },
+    { "name": "press-right", "action": "press", "button": "right", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33343b333b354d" },
+    { "name": "release-left", "action": "release", "button": "left", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33353b333b354d" },
+    { "name": "release-right-is-ambiguous", "action": "release", "button": "right", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33353b333b354d" },
+    { "name": "wheel-up", "action": "press", "button": "wheel-up", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b39363b333b354d" },
+    { "name": "wheel-down", "action": "press", "button": "wheel-down", "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b39373b333b354d" },
+    { "name": "shift", "action": "press", "button": "left", "col": 2, "row": 4, "mods": ["shift"], "any_button_pressed": false, "expected_hex": "1b5b33363b333b354d" },
+    { "name": "alt", "action": "press", "button": "left", "col": 2, "row": 4, "mods": ["alt"], "any_button_pressed": false, "expected_hex": "1b5b34303b333b354d" },
+    { "name": "ctrl", "action": "press", "button": "left", "col": 2, "row": 4, "mods": ["ctrl"], "any_button_pressed": false, "expected_hex": "1b5b34383b333b354d" },
+    { "name": "shift-alt-ctrl", "action": "press", "button": "left", "col": 2, "row": 4, "mods": ["shift", "alt", "ctrl"], "any_button_pressed": false, "expected_hex": "1b5b36303b333b354d" },
+    { "name": "motion-no-button", "action": "motion", "button": null, "col": 2, "row": 4, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b36373b333b354d" },
+    { "name": "drag-left", "action": "motion", "button": "left", "col": 2, "row": 4, "mods": [], "any_button_pressed": true, "expected_hex": "1b5b36343b333b354d" },
+    { "name": "coordinate-before-utf8-expansion", "action": "press", "button": "left", "col": 94, "row": 94, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33323b39353b39354d" },
+    { "name": "coordinate-after-utf8-expansion", "action": "press", "button": "left", "col": 95, "row": 95, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33323b39363b39364d" },
+    { "name": "coordinate-at-legacy-maximum", "action": "press", "button": "left", "col": 222, "row": 222, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33323b3232333b3232334d" },
+    { "name": "coordinate-after-legacy-maximum", "action": "press", "button": "left", "col": 223, "row": 223, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33323b3232343b3232344d" },
+    { "name": "coordinate-large", "action": "press", "button": "left", "col": 1000, "row": 1000, "mods": [], "any_button_pressed": false, "expected_hex": "1b5b33323b313030313b313030314d" }
+  ]
+}

@@ -1,0 +1,12 @@
+# name<TAB>complete byte stream in hex; each is compared at its checkpoint.
+cup-overflow	1b5b3939393b39393948
+hvp-zero	1b5b303b3066
+cuu-overflow	1b5b39393941
+cud-overflow	1b5b39393942
+cuf-overflow	1b5b39393943
+cub-overflow	1b5b39393944
+cha-overflow	1b5b39393947
+vpa-overflow	1b5b39393964
+origin-overflow	1b5b323b35721b5b3f36681b5b3939393b39393948
+pending-wrap-cup	61626364656667681b5b3939393b39393948
+saved-cursor-recovery	1b5b3939393b393939481b371b5b481b38

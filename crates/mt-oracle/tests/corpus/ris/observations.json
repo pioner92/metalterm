@@ -1,0 +1,172 @@
+{
+  "schema": "S005-RIS-contract-probe-v1",
+  "provenance": {
+    "ghostty": "libghostty-vt 0.2.1 through the unchanged S001 GhosttySnapshotReader",
+    "runner": "S002 ScenarioRunner with fresh engines per layout",
+    "geometry": "12x4, 1 MiB Ghostty scrollback budget",
+    "transport": [
+      "whole",
+      "byte",
+      "deterministic chunks seed 0x5eed",
+      "deterministic chunks seed 0x1badc0de"
+    ],
+    "ris_transport_note": "ESC c is an Action::Bytes payload, not Action::Reset, so the byte and chunk layouts split the RIS sequence itself"
+  },
+  "observations": {
+    "libghostty-vt": {
+      "primary_and_history": {
+        "dirty": "primary viewport and non-empty scrollback observed",
+        "after_ris": "primary viewport blank and scrollback_rows=0",
+        "verdict": "RIS wipes primary screen and history in the standalone/oracle engine"
+      },
+      "alternate_screen": {
+        "dirty": "alternate is active and contains independently observed styled/link-bearing cells",
+        "after_ris": "primary is active, blank, and has scrollback_rows=0",
+        "inactive_buffer": "Unsupported: libghostty-vt 0.2.1 grid_ref exposes only the active screen"
+      },
+      "cursor": {
+        "dirty": "position moved, visible=false",
+        "after_ris": "position=(0,0), visible=true, pending_wrap=false, shape=block, blink=false"
+      },
+      "saved_state": {
+        "direct": "Unsupported: S001 has no saved cursor/pen/charset reader",
+        "behavioral": "after RIS, DECRC followed by S writes at origin with default attributes; the pre-RIS saved position and pen are not resurrected"
+      },
+      "attributes": {
+        "dirty": "bold, faint, italic, curly underline, blink, inverse, invisible, strike, overline, indexed foreground, RGB background, indexed underline color, protection and hyperlink URI were observed on probe cells",
+        "after_ris": "blank cell (0,0) has default colors, no rendition flags, no protection and no hyperlink URI"
+      },
+      "modes": {
+        "coverage": "all 40 Mode constants published by libghostty-vt 0.2.1 are observed",
+        "dirty_to_reset": "mutated ANSI insert/newline and DEC cursor, origin, wrap, mouse, focus, bracketed-paste, synchronized-output, reporting and alternate-related modes return to constructor defaults",
+        "default_true_examples": [
+          "ANSI SRM 12",
+          "DEC wraparound 7",
+          "DEC alternate-scroll 1007",
+          "DEC numlock-keypad 1035",
+          "DEC alt-ESC-prefix 1036"
+        ]
+      },
+      "margins": {
+        "direct": "Unsupported: no vertical/horizontal margin reader",
+        "behavioral": "after dirty DECSTBM/DECSLRM/DECOM and RIS, CUP reaches row 3 and writes M, so stale margins/origin do not constrain addressing"
+      },
+      "tabs": {
+        "direct": "Unsupported: no tab-stop enumeration reader",
+        "behavioral": "after clearing/replacing stops and RIS, HT from column 0 writes T at zero-indexed column 8"
+      },
+      "charset": {
+        "direct": "Unsupported: no G0-G3, GL/GR or single-shift reader",
+        "behavioral": "after dirty DEC-special-graphics designation/invocation and RIS, q renders as ASCII q"
+      },
+      "title_cwd": {
+        "dirty": "title=ris-dirty-title and CWD=file://localhost/tmp/ris-dirty observed",
+        "after_ris": "title=null and CWD=null observed",
+        "icon_title": "Unsupported: no separate icon-title reader"
+      },
+      "links": {
+        "dirty": "active cell URI https://example.test/ris observed; link identity Unsupported",
+        "after_ris": "no active-cell hyperlinks remain"
+      },
+      "semantic_and_ancillary": {
+        "dirty": "row prompt metadata and non-default per-cell prompt/input metadata observed",
+        "after_ris": "semantic row list and non-default per-cell semantic list are empty",
+        "callbacks": "title, CWD, bell and clipboard callbacks remain in the S001 cumulative host-effect log; this log is output evidence, not resettable terminal state"
+      },
+      "colors": {
+        "dirty": {
+          "palette_1": "rgb:1111/2222/3333",
+          "foreground": "rgb:2222/4444/6666",
+          "background": "rgb:3333/5555/7777",
+          "cursor": "rgb:4444/6666/8888"
+        },
+        "after_ris": "all four OSC query replies are byte-identical to the dirty overrides",
+        "verdict": "Ghostty RIS preserves OSC 4 palette overrides and OSC 10/11/12 dynamic-color overrides"
+      },
+      "replies": {
+        "dirty": "S001 captured 5 replies / 107 bytes including the pre-RIS cursor report",
+        "after_ris_queries": "S001 captured 9 replies / 208 bytes",
+        "limitation": "S001 exposes a cumulative synchronous PTY callback log, not Ghostty's internal pending-reply queue"
+      },
+      "repeated_ris": "screen, cursor, unsupported-state markers, modes, margins, tabs, charset, metadata, links, semantic state and current color query results are unchanged by the second RIS"
+    },
+    "mt-core": {
+      "primary_and_history": {
+        "dirty": "primary scrollback_rows=3 with H0/H1/H2",
+        "after_ris": "viewport blank but scrollback_rows=3 with H0/H1/H2",
+        "verdict": "current shipped profile preserves primary scrollback/feed continuity as required by D002"
+      },
+      "alternate_screen": {
+        "dirty": "alternate is active and contains independently observed styled/link-bearing cells",
+        "after_ris": "primary is active and blank; its three history rows remain",
+        "inactive_buffer": "Unsupported through the public Term integration API"
+      },
+      "cursor": {
+        "dirty": "position moved and visible=false",
+        "after_ris": "position=(0,0), visible=true, cursor shape/blink overrides=None",
+        "pending_wrap": "Unsupported through the public integration API"
+      },
+      "saved_state": {
+        "direct": "Unsupported through the public integration API",
+        "behavioral": "after RIS, DECRC followed by S writes at origin with default attributes"
+      },
+      "attributes": {
+        "dirty": "probe cells jointly exercise bold, faint, italic, curly underline, blink, invisible, strike, overline, indexed/RGB colors, underline color, protection and hyperlink",
+        "after_ris": "viewport is blank; the post-RIS S cell has only the default-foreground provenance bit and default colors"
+      },
+      "modes": {
+        "observed_reset": "alternate screen, application keypad, newline, cursor visibility, mouse buttons, synchronized output, color-scheme reporting and in-band resize reporting return to defaults; keyboard flags/modifyOtherKeys are zero",
+        "remaining_modes": "Unsupported: public integration API does not enumerate every parser mode"
+      },
+      "margins": {
+        "direct": "Unsupported through the public integration API",
+        "behavioral": "post-RIS CUP writes M at row 3 after dirty margins/origin mode"
+      },
+      "tabs": {
+        "direct": "Unsupported through the public integration API",
+        "behavioral": "post-RIS HT writes T at zero-indexed column 8"
+      },
+      "charset": {
+        "direct": "Unsupported through the public integration API",
+        "behavioral": "post-RIS q renders as ASCII q"
+      },
+      "title_cwd": {
+        "dirty": "title=ris-dirty-title and CWD=/tmp/ris-dirty",
+        "after_ris": "title and CWD are preserved"
+      },
+      "links": {
+        "dirty": "active linked cell points to https://example.test/ris; interned_uri_count=1",
+        "after_ris": "no active linked cells remain but interned_uri_count remains 1"
+      },
+      "semantic_and_ancillary": {
+        "dirty": "OSC 133 command block, Output phase, bell=true and clipboard_request=Hello",
+        "after_ris": "active row tags disappear with the blank grid, but command block, Output phase, bell and clipboard request persist"
+      },
+      "colors": {
+        "dirty": "OSC 4/10/11/12 overrides are observed",
+        "after_ris": "palette and foreground/background/cursor overrides return to the current MetalTerm theme defaults",
+        "verdict": "current mt-core color reset behavior intentionally differs from Ghostty"
+      },
+      "replies": {
+        "dirty": "pending reply buffer has 121 bytes and contains the pre-RIS cursor report",
+        "after_ris_queries": "pending reply buffer has 222 bytes and still contains the pre-RIS cursor report",
+        "verdict": "current mt-core RIS does not clear already pending replies"
+      },
+      "repeated_ris": "screen/history, cursor, unsupported-state markers, modes, margins, tabs, charset, metadata, links, semantic/ancillary state and current color results are unchanged by the second RIS"
+    }
+  },
+  "cross_engine_conclusions": {
+    "transport": "both engines produced identical snapshots for whole, byte and both deterministic chunk layouts in primary and alternate scenarios",
+    "strict_oracle_profile": "Ghostty evidence supports clearing both screens, history, cursor/pen/saved behavior, modes, margins, tabs, charset, title/CWD, active links and grid semantic state",
+    "color_revision": "D002 standalone/oracle wording must explicitly preserve Ghostty OSC palette and dynamic-color overrides; they are not part of Ghostty RIS reset",
+    "product_invariant": "Ghostty history wipe is oracle evidence only and does not alter D002's shipped MetalTerm requirement to preserve primary scrollback/feed continuity",
+    "product_follow_up": "S011 must decide and test product-profile title/CWD, interned-link, semantic, clipboard/bell and pending-reply retention explicitly instead of inheriting strict-oracle assumptions"
+  },
+  "residual_risks": [
+    "Inactive buffers cannot be read without mutation through S001 or the public mt-core integration API; each buffer is therefore observed while active at separate checkpoints.",
+    "Saved state, margins, tab stops and charset slots have no direct readers; their reset evidence is behavioral and the direct snapshot leaves them typed Unsupported.",
+    "Ghostty palette/dynamic colors are observed through OSC query replies because S001 has no effective-color leaves beyond cell/default colors.",
+    "S001 replies/effects are cumulative callback logs and cannot establish Ghostty internal pending-queue lifecycle.",
+    "The mt-core integration API exposes only a subset of modes; Ghostty mode coverage is the full published 0.2.1 set."
+  ]
+}

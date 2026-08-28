@@ -835,7 +835,11 @@ fn max_rss_bytes() -> u64 {
 const CELL_BYTES: usize = 12;
 
 fn history_bytes(term: &Term) -> usize {
-    term.screen().scrollback_cells() * CELL_BYTES + term.screen().mark_storage_bytes()
+    term.screen().scrollback_cells() * CELL_BYTES
+        + term.screen().mark_storage_bytes()
+        + term.screen().cluster_storage_bytes()
+        + term.screen().history_cluster_storage_bytes()
+        + term.screen().cluster_payload_bytes()
 }
 
 /// 16 MB of output through a 2 000-line scrollback — about twelve times what the limit
@@ -1031,6 +1035,67 @@ fn wide_characters_survive_every_width() {
             .map_err(|f| format!("at {cols} columns: {}", f.detail))
             .unwrap();
     }
+}
+
+/// S064 absorbs the complete S021 one-column lifecycle. Every operation is intentionally
+/// followed by the general grid invariant so a transient orphan lead/trail is observable.
+#[test]
+fn s064_wide_graphemes_survive_one_column_lifecycles() {
+    // The crate-private `Cell` layout is asserted directly by the full mt-core unit gate;
+    // keep this integration-test accounting constant pinned to the same contract.
+    assert_eq!(CELL_BYTES, 12);
+
+    for bytes in [
+        "😀".as_bytes(),
+        "X\x1b[1;1H😀".as_bytes(),
+        "\x1b[?7l😀".as_bytes(),
+        "❤️́".as_bytes(),
+    ] {
+        let mut term = Term::new(1, 3);
+        term.advance(b"\x1b[?2027h", 0);
+        term.advance(bytes, 1);
+        check(&term, 200, 1)
+            .map_err(|failure| failure.detail)
+            .unwrap();
+    }
+
+    for edit in [
+        b"\x1b[@".as_slice(),
+        b"\x1b[P",
+        b"\x1b[X",
+        b"\x1b[K",
+        b"\x1b[2J",
+    ] {
+        let mut term = Term::new(2, 3);
+        term.advance(b"\x1b[?2027h", 0);
+        term.advance("❤️".as_bytes(), 1);
+        term.resize(1, 3);
+        check(&term, 200, 2)
+            .map_err(|failure| failure.detail)
+            .unwrap();
+        term.advance(b"\x1b[1;1H", 2);
+        term.advance(edit, 3);
+        check(&term, 200, 2)
+            .map_err(|failure| failure.detail)
+            .unwrap();
+        term.resize(2, 3);
+        check(&term, 200, 2)
+            .map_err(|failure| failure.detail)
+            .unwrap();
+    }
+
+    let mut history = Term::new(2, 2);
+    history.set_history_limit(8);
+    history.advance(b"\x1b[?2027h", 0);
+    history.advance("😀\r\nX\r\nY".as_bytes(), 1);
+    history.resize(1, 2);
+    check(&history, 8, 2)
+        .map_err(|failure| failure.detail)
+        .unwrap();
+    history.resize(2, 2);
+    check(&history, 8, 2)
+        .map_err(|failure| failure.detail)
+        .unwrap();
 }
 
 // ----------------------------------------------------------- regressions ---

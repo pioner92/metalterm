@@ -23,5 +23,17 @@
 //! MT_ORACLE_SEEDS=2000 cargo test -- --ignored --nocapture
 //! ```
 //!
-//! The crate itself is empty. Everything lives in `tests/`, which is where a witness
-//! belongs — it is exercised by the comparison, never linked by the product.
+//! The library contains only the versioned, engine-neutral snapshot contract. Witness
+//! integrations remain in `tests/`: they are exercised by comparisons and never linked by
+//! the product.
+
+mod divergence;
+mod minimizer;
+pub mod mode_inventory;
+mod scenario;
+mod snapshot;
+
+pub use divergence::*;
+pub use minimizer::*;
+pub use scenario::*;
+pub use snapshot::*;

@@ -792,6 +792,7 @@ impl Renderer {
         kind: MouseEvent,
         button: Button,
         cell: (u16, u16),
+        pixel: Option<(u32, u32)>,
         modifiers: MouseModifiers,
         now: f64,
     ) -> bool {
@@ -804,7 +805,16 @@ impl Renderer {
         }
         let mut out = std::mem::take(&mut self.mouse_scratch);
         out.clear();
-        let sent = mouse::encode(tracking, kind, button, cell.0, cell.1, modifiers, &mut out);
+        let sent = if tracking.sgr_pixels() {
+            match pixel {
+                Some((x, y)) => {
+                    mouse::encode_pixels(tracking, kind, button, x, y, modifiers, &mut out)
+                }
+                None => false,
+            }
+        } else {
+            mouse::encode(tracking, kind, button, cell.0, cell.1, modifiers, &mut out)
+        };
         let accepted = !sent || session.write(&out);
         if sent {
             if accepted {
@@ -822,6 +832,13 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(|session| session.mouse_tracking().wants(MouseEvent::Motion))
+    }
+
+    /// Whether the active mouse format needs one host device-coordinate sample.
+    pub fn mouse_reports_pixels(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.mouse_tracking().sgr_pixels())
     }
 
     /// Sends the DECSET 1004 focus edge, if requested and not already acknowledged.

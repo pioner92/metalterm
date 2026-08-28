@@ -1,0 +1,26 @@
+# name	input_hex	public_location	public_contents	pty_reply_hex	observability
+selector-c-bel	1b5d35323b633b65413d3d07	standard	text:78	-	observed: c normalizes to standard and BEL terminates
+selector-p-st	1b5d35323b703b65413d3d1b5c	primary	text:78	-	observed: p normalizes to primary and ST terminates
+selector-q-bel	1b5d35323b713b65413d3d07	standard	text:78	-	observed: q normalizes to standard
+selector-s-st	1b5d35323b733b65413d3d1b5c	selection	text:78	-	observed: s normalizes to selection
+selector-0-bel	1b5d35323b303b65413d3d07	standard	text:78	-	observed: 0 normalizes to standard
+selector-1-st	1b5d35323b313b65413d3d1b5c	standard	text:78	-	observed: 1 normalizes to standard
+selector-2-bel	1b5d35323b323b65413d3d07	standard	text:78	-	observed: 2 normalizes to standard
+selector-3-st	1b5d35323b333b65413d3d1b5c	standard	text:78	-	observed: 3 normalizes to standard
+selector-4-bel	1b5d35323b343b65413d3d07	standard	text:78	-	observed: 4 normalizes to standard
+selector-5-st	1b5d35323b353b65413d3d1b5c	standard	text:78	-	observed: 5 normalizes to standard
+selector-6-bel	1b5d35323b363b65413d3d07	standard	text:78	-	observed: 6 normalizes to standard
+selector-7-st	1b5d35323b373b65413d3d1b5c	standard	text:78	-	observed: 7 normalizes to standard
+selector-omitted	1b5d35323b3b65413d3d07	standard	text:78	-	observed: omitted selector normalizes to standard
+nul-data	1b5d35323b633b5951426907	standard	text:610062	-	observed: embedded NUL survives decoded text bytes
+non-utf8-data	1b5d35323b633b41502b4159513d3d07	standard	unavailable:binary	-	unavailable: arbitrary bytes are exposed as unchecked str
+clear	1b5d35323b733b1b5c	selection	unavailable:clear	-	unavailable: empty contents accessor aborts on null pointer
+query	1b5d35323b633b3f07	-	none	-	observed: query produces neither callback nor PTY reply
+unpadded	1b5d35323b633b654107	-	none	-	observed: missing padding is rejected
+one-pad	1b5d35323b633b65413d07	-	none	-	observed: incomplete padding is rejected
+excess-padding	1b5d35323b633b65413d3d3d07	-	none	-	observed: excess padding is rejected
+interior-padding	1b5d35323b633b653d413d07	-	none	-	observed: interior padding is rejected
+invalid-character	1b5d35323b633b25252507	-	none	-	observed: non-base64 characters are rejected
+can-terminator	1b5d35323b633b65413d3d18	standard	text:78	-	observed: CAN ends and dispatches the complete OSC payload
+sub-terminator	1b5d35323b633b65413d3d1a	standard	text:78	-	observed: SUB ends and dispatches the complete OSC payload
+nested-escape	1b5d35323b633b65413d3d1b58	standard	text:78	-	observed: ESC ends and dispatches before the following escape byte

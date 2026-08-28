@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "accepted_mismatches": [
+    {
+      "stable_id": "B3",
+      "predecessor_evidence_id": "legacy B3",
+      "prior_verdict": "accepted ecosystem compatibility departure from strict DEC STD 070 deferred-wrap EL behavior",
+      "scenario": "b3-deferred-wrap-el",
+      "checkpoint": "after-el",
+      "left_engine": "mt-core",
+      "right_engine": "libghostty-vt",
+      "snapshot_path": "$.viewport[0].cells[19].grapheme",
+      "expected_left": "д",
+      "expected_right": "",
+      "reason": "mt-core preserves the deferred-wrap cell per the accepted ecosystem ruling; pinned libghostty-vt 0.2.1 erases it even though the legacy shipped-Ghostty probe preserved it.",
+      "owner": "S003",
+      "session": "S003",
+      "decision_link": "docs/superpowers/plans/oracle-divergences.md:1367-1479",
+      "review_trigger": "Review only if the deferred-wrap EL compatibility decision or its pinned cross-engine controls change.",
+      "minimized_fixture": "tests/corpus/divergences/b3-deferred-wrap-el.json"
+    }
+  ],
+  "regression_invariants": [
+    {
+      "stable_id": "D-COMBINE-CAP",
+      "predecessor_evidence_id": "legacy B2",
+      "prior_verdict": "closed by lossless owner-local grapheme storage",
+      "scenario": "b2-combining-storage-cap",
+      "checkpoint": "after-fourth-mark",
+      "snapshot_path": "$.viewport[0].cells[0].grapheme",
+      "expected_value": "è́̂̃",
+      "reason": "With mode 2027 in its reset state, mt-core and pinned Ghostty retain the complete four-mark grapheme under every input layout.",
+      "owner": "S061",
+      "session": "S003",
+      "decision_link": "audit/libghostty-vt-parity/decisions/D003-GRAPHEME-STORAGE.md",
+      "review_trigger": "Review if owner-local cluster storage, u32 ids, or complete grapheme snapshot resolution changes.",
+      "minimized_fixture": "tests/corpus/divergences/d-combine-cap.json"
+    },
+    {
+      "stable_id": "D-GRAPHEME",
+      "predecessor_evidence_id": "legacy ZWJ ruling; Rio/UAX #29",
+      "prior_verdict": "Rio's extended-grapheme clustering is the Unicode-correct capability to retain",
+      "scenario": "zwj-uax29-family",
+      "checkpoint": "after-family",
+      "snapshot_path": "$.viewport[0].cells[0].grapheme",
+      "expected_value": "👨‍👩‍👧‍👦",
+      "reason": "With mode 2027 explicitly enabled, the family ZWJ sequence remains one extended grapheme cluster in mt-core and pinned Ghostty.",
+      "owner": "S059/S062",
+      "session": "S003",
+      "decision_link": "docs/superpowers/plans/oracle-divergences.md:34-50",
+      "review_trigger": "Review if mode 2027 segmentation stops following the recorded Rio/UAX #29 family-sequence result.",
+      "minimized_fixture": "tests/corpus/divergences/d-grapheme-zwj.json"
+    }
+  ]
+}

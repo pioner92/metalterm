@@ -1,6 +1,12 @@
 use super::*;
 
 impl TermState {
+    /// Whether the active cursor has a deferred autowrap waiting for the next printable.
+    #[must_use]
+    pub fn wrap_pending(&self) -> bool {
+        self.wrap_pending
+    }
+
     pub fn new(cols: u16, rows: u16) -> Self {
         Self::with_theme(cols, rows, default_theme())
     }
@@ -22,12 +28,11 @@ impl TermState {
             inactive_alternate: None,
             col: 0,
             row: 0,
-            saved_cursor: (0, 0),
+            saved_cursor: SavedCursor::new(&theme),
+            inactive_saved_cursor: SavedCursor::new(&theme),
+            private_modes: PrivateModeBits::DEFAULT,
             alternate_cursor: None,
-            alternate_pen: None,
-            primary_dec_saved: None,
             pen: Pen::new(&theme),
-            saved_pen: Pen::new(&theme),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             origin_mode: false,
@@ -41,10 +46,11 @@ impl TermState {
             g0_is_dec_graphics: false,
             g1_is_dec_graphics: false,
             shifted_out: false,
+            charset: CharsetState::DEFAULT,
             last_printed: None,
-            open_cluster: Vec::new(),
-            open_cluster_at: None,
-            grapheme_clustering: true,
+            grapheme_state: GraphemeState::new(),
+            open_grapheme_at: None,
+            grapheme_clustering: false,
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
@@ -70,7 +76,6 @@ impl TermState {
             newline_mode: false,
             focus_events: false,
             report_color_scheme: false,
-            color_scheme_dark: true,
             alternate_scroll: true,
             synchronized_output: false,
             application_keypad: false,
@@ -89,6 +94,15 @@ impl TermState {
         (self.col, self.row)
     }
 
+    /// Applies MetalTerm's host profile without feeding a synthetic escape sequence.
+    /// Both stores are O(1), allocate nothing, and preserve explicit program `h`/`l`
+    /// until RIS asks for this profile-owned reset target again.
+    pub(super) fn apply_metalterm_profile(&mut self) {
+        self.private_modes
+            .set(PrivateModeBits::GRAPHEME_CLUSTER_DEFAULT, true);
+        self.grapheme_clustering = true;
+    }
+
     /// Recolours every place a default foreground can be parked, not only the active
     /// screen. Alternate-screen entry stores both the primary grid and multiple pen
     /// save slots; updating just `screen`/`pen` makes leaving a TUI resurrect the old
@@ -97,13 +111,8 @@ impl TermState {
         let retint_pen = |pen: &mut Pen| pen.retint_default_fg(colour);
 
         retint_pen(&mut self.pen);
-        retint_pen(&mut self.saved_pen);
-        if let Some(pen) = self.alternate_pen.as_mut() {
-            retint_pen(pen);
-        }
-        if let Some((_, pen)) = self.primary_dec_saved.as_mut() {
-            retint_pen(pen);
-        }
+        retint_pen(&mut self.saved_cursor.pen);
+        retint_pen(&mut self.inactive_saved_cursor.pen);
 
         self.screen.retint_default_fg(colour);
         if let Some(primary) = self.saved_primary.as_mut() {
@@ -209,22 +218,53 @@ impl TermState {
         self.wrap_pending = false;
     }
 
+    /// Clamps a saved deferred wrap after a resize. Live pending-wrap is tied to the
+    /// reflowed logical line and survives even when its cell is no longer the last column;
+    /// saved registers instead disarm once their remapped pin is no longer at the margin.
+    #[inline]
+    fn recover_pending_wrap(col: &mut u16, pending_wrap: &mut bool, last: u16) {
+        *col = (*col).min(last);
+        if *pending_wrap && *col != last {
+            *pending_wrap = false;
+        }
+    }
+
+    /// Resizing does not reset Ghostty's vertical region or DECOM. Keep the surviving
+    /// endpoints in their original coordinate space, collapsing an overrun one-row region
+    /// to the edge instead of inventing full-screen margins.
+    #[inline(always)]
+    fn recover_vertical_margins(&mut self, rows: u16) {
+        let last = rows.saturating_sub(1);
+        self.scroll_top = self.scroll_top.min(last);
+        self.scroll_bottom = self.scroll_bottom.min(last);
+        if self.scroll_top > self.scroll_bottom {
+            self.scroll_top = self.scroll_bottom;
+        }
+    }
+
     /// DECSC's save slot. Shared by `ESC 7`, SCOSC (`CSI s`) and `?1048`, the way
     /// xterm shares one: a program may save with one spelling and restore with another,
     /// and two slots would hand it back a cursor it never saved.
+    #[inline(always)]
     pub(super) fn save_cursor(&mut self) {
-        self.saved_cursor = (self.col, self.row);
-        self.saved_pen = self.pen;
+        self.saved_cursor = SavedCursor::capture(self);
     }
 
-    /// The other half. The saved position is absolute, so under DECOM it can name a row
-    /// outside the region — the cage applies to the restore too, or a save taken before
-    /// the region was set would smuggle the cursor out of it.
+    /// The other half. The saved position is absolute and is clamped only to the screen.
+    /// Restoring DECOM does not retroactively reinterpret the coordinate through the
+    /// current margins; Ghostty can therefore restore a row outside a region changed
+    /// after the save.
+    #[inline(always)]
     pub(super) fn restore_cursor(&mut self) {
-        (self.col, self.row) = self.saved_cursor;
-        self.pen = self.saved_pen;
-        self.col = self.col.min(self.cols().saturating_sub(1));
-        self.row = self.row.clamp(self.row_origin(), self.row_limit());
+        let saved = self.saved_cursor;
+        self.pen = saved.pen;
+        self.origin_mode = saved.origin_mode();
+        self.wrap_pending = saved.pending_wrap();
+        self.g0_is_dec_graphics = saved.g0_is_dec_graphics();
+        self.g1_is_dec_graphics = saved.g1_is_dec_graphics();
+        self.shifted_out = saved.shifted_out();
+        self.col = saved.col.min(self.cols().saturating_sub(1));
+        self.row = saved.row.min(self.rows().saturating_sub(1));
     }
 
     /// Moves every absolute-line watermark to where the rewrap put it.
@@ -257,6 +297,58 @@ impl TermState {
         self.objects_trimmed_to = map.point(self.objects_trimmed_to, 0).0;
     }
 
+    /// Follows Ghostty's tracked saved-cursor pin through a primary-screen reflow. A
+    /// pending wrap denotes the insertion point after the saved last-column cell. A
+    /// widening that exposes that insertion cell advances once; a narrowing keeps the
+    /// already-remapped pin, matching Ghostty's narrow-wide-narrow register recovery.
+    fn remap_saved_cursor(
+        saved: &mut SavedCursor,
+        map: &crate::ReflowMap,
+        viewport_lines: (u64, u64),
+        cursors: ((u16, u16), (u16, u16)),
+        dimensions: (u16, u16, u16),
+    ) {
+        let (old_viewport_line, new_viewport_line) = viewport_lines;
+        let (old_cursor, new_cursor) = cursors;
+        let (old_cols, cols, rows) = dimensions;
+        if (saved.col, saved.row) == old_cursor {
+            // `Screen::reflow` has exact cursor-only handling for cleared screens and a
+            // cursor below the last content row. Its map deliberately covers emitted
+            // cells only, so reuse that exact result when both tracked pins coincide.
+            (saved.col, saved.row) = new_cursor;
+        } else {
+            let (line, col) = map.point(
+                old_viewport_line.saturating_add(u64::from(saved.row)),
+                saved.col,
+            );
+            saved.row = line
+                .saturating_sub(new_viewport_line)
+                .min(u64::from(rows.saturating_sub(1))) as u16;
+            saved.col = col.min(cols.saturating_sub(1));
+        }
+        let was_pending_wrap = saved.pending_wrap();
+        let mut pending_wrap = was_pending_wrap;
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols.saturating_sub(1));
+        if cols > old_cols && was_pending_wrap && !pending_wrap {
+            saved.col = saved.col.saturating_add(1).min(cols.saturating_sub(1));
+        }
+        saved.set_pending_wrap(pending_wrap);
+    }
+
+    /// Tracks a saved slot through a canvas resize, where rows are dropped from the top
+    /// and no reflow map exists. The pending-wrap adjustment is the same one Ghostty
+    /// applies after both reflowing and non-reflowing resizes.
+    fn resize_saved_cursor_dropping(saved: &mut SavedCursor, cols: u16, rows: u16, drop_top: u16) {
+        saved.row = saved
+            .row
+            .saturating_sub(drop_top)
+            .min(rows.saturating_sub(1));
+        let mut pending_wrap = saved.pending_wrap();
+        Self::recover_pending_wrap(&mut saved.col, &mut pending_wrap, cols.saturating_sub(1));
+        saved.set_pending_wrap(pending_wrap);
+    }
+
+    #[inline(never)]
     pub fn resize(
         &mut self,
         cols: u16,
@@ -264,7 +356,83 @@ impl TermState {
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
     ) {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let dimensions = (self.cols(), self.rows());
+        let (cols, rows) = if (cols, rows) != dimensions {
+            if cols != 0 && rows != 0 {
+                self.resize_reflow(cols, rows, window, anchor);
+                return;
+            }
+            let normalized = (cols.max(1), rows.max(1));
+            if normalized != dimensions {
+                self.resize_reflow(normalized.0, normalized.1, window, anchor);
+                return;
+            }
+            normalized
+        } else {
+            (cols, rows)
+        };
+
+        // A host can report the same cell grid repeatedly while a window is moving. The
+        // old path reflowed an identical canvas and allocated a full identity map on every
+        // report, although Ghostty keeps its cells and cursor registers in place. Preserve
+        // the resize-visible register recovery (margins and origin survive; a parked cursor
+        // is repaired)
+        // without touching storage, maps, or renderer-facing cells.
+        if self.saved_primary.is_none() && self.inactive_alternate.is_none() {
+            Self::recover_pending_wrap(&mut self.col, &mut self.wrap_pending, cols - 1);
+            return;
+        }
+
+        self.resize_reflow(cols, rows, window, anchor);
+    }
+
+    /// Keeps the common same-grid host report above independent of the reflow frame.
+    /// A real geometry change is cold next to terminal input, and keeping it out of
+    /// `resize` avoids saving its registers and reserving its scratch stack on every
+    /// no-op window report.
+    #[inline(never)]
+    fn resize_reflow(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        window: Option<usize>,
+        anchor: crate::screen::ViewAnchor,
+    ) {
+        let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
+        let old_cols = self.cols();
+
+        // A cursor below the last emitted row has no cell for the reflow map to follow.
+        // Ghostty still tracks its unclipped column, so narrowing consumes whole virtual
+        // rows from that column and widening recovers them. Reuse the otherwise-idle
+        // parked-primary cursor slot while no alternate buffer exists: two register
+        // stores, no allocation or layout growth. A real cursor movement clears the pin
+        // in `break_grapheme`; the equality guard also rejects direct hot-path moves such
+        // as CR before the next resize.
+        let content_rows = self.screen.content_rows();
+        let detached_cursor_pin = if self.row >= content_rows
+            && self.saved_primary.is_none()
+            && self.inactive_alternate.is_none()
+        {
+            let current = (self.col, self.row);
+            let pin = self.alternate_cursor.filter(|&(col, row)| {
+                let virtual_rows = if self.origin_mode {
+                    col / self.cols()
+                } else {
+                    0
+                };
+                (
+                    col % self.cols(),
+                    row.saturating_add(virtual_rows)
+                        .min(self.rows().saturating_sub(1)),
+                ) == current
+            });
+            Some(pin.unwrap_or(current))
+        } else {
+            if self.alternate_cursor.is_some() && self.saved_primary.is_none() {
+                self.alternate_cursor = None;
+            }
+            None
+        };
 
         // The stop table is indexed by column, so it has to follow the width. Columns that
         // survive keep whatever the program set on them; columns that appear arrive
@@ -284,16 +452,16 @@ impl TermState {
         // these two branches always holds the primary — the screen whose absolute lines
         // `objects` and `semantic` are keyed on.
         if let Some(mut saved) = self.saved_primary.take() {
-            // **A shrink keeps the bottom rows and drops from the top** (R3-09, decision D-01).
-            // This read `resize_dropping(cols, rows, 0)` on the argument that a canvas's row 0 is
-            // the program's row 0 — coherent, never measured, and both independent lineages do
-            // the opposite: rio and wezterm keep `A4 A5 A6` of a six-row alternate screen shrunk
-            // to three where we kept `A1 A2 A3`. A full-screen program puts its status line on
-            // the **last** row, so keeping the top discards the row the user reads. The program
-            // repaints either way; what changes is the frame before the repaint, and on
-            // MetalTerm a live drag makes that frame continuously visible rather than a flash.
-            let drop_top = self.screen.rows().saturating_sub(rows);
+            // A width-changing Ghostty resize keeps the alternate canvas origin while a
+            // rows-only shrink keeps its bottom rows. The former preserves reflowed wrap
+            // material; the latter preserves a full-screen program's status line.
+            let drop_top = if cols == old_cols {
+                self.screen.rows().saturating_sub(rows)
+            } else {
+                0
+            };
             self.screen.resize_dropping(cols, rows, drop_top);
+            Self::resize_saved_cursor_dropping(&mut self.saved_cursor, cols, rows, drop_top);
             self.col = self.col.min(cols - 1);
             // The cursor's row moved up with the content it is sitting on.
             self.row = self.row.saturating_sub(drop_top).min(rows - 1);
@@ -313,11 +481,19 @@ impl TermState {
             // advances, so both still describe the parked primary — whose cursor is the
             // one saved on the way in, not the one on screen.
             let old_cursor_line = self.viewport_line + u64::from(cursor.1);
+            let old_viewport_line = self.viewport_line;
             let out = saved.reflow(cols, rows, cursor, window, first_line, anchor);
             self.saved_primary = Some(saved);
             self.viewport_line = out.viewport_line;
             self.alternate_cursor = Some(out.cursor);
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
+            Self::remap_saved_cursor(
+                &mut self.inactive_saved_cursor,
+                &out.map,
+                (old_viewport_line, out.viewport_line),
+                (cursor, out.cursor),
+                (old_cols, cols, rows),
+            );
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             // This map describes a screen nobody can see. Leaving the previous one in
             // place would hand a caller a map of a *different* rewrap to move its
@@ -325,24 +501,69 @@ impl TermState {
             // which only costs it the anchors.
             self.reflow_map = None;
         } else {
-            // The same rule for the alternate screen nobody is looking at: it is the same buffer
-            // and it will be on display again. Applying D-01 to only the visible one would put
-            // the inconsistency between two paths that R2x-02 was made of back into the tree.
+            // Apply the same width-changing/rows-only distinction to the parked legacy
+            // alternate buffer; it is the same canvas on the next mode-47 entry.
+            let inactive_drop_top = self.inactive_alternate.as_ref().map_or(0, |alternate| {
+                if cols == old_cols {
+                    alternate.rows().saturating_sub(rows)
+                } else {
+                    0
+                }
+            });
             if let Some(alternate) = self.inactive_alternate.as_mut() {
-                let drop_top = alternate.rows().saturating_sub(rows);
-                alternate.resize_dropping(cols, rows, drop_top);
+                alternate.resize_dropping(cols, rows, inactive_drop_top);
             }
+            Self::resize_saved_cursor_dropping(
+                &mut self.inactive_saved_cursor,
+                cols,
+                rows,
+                inactive_drop_top,
+            );
             // The oldest history row's absolute line — the one thing `Screen` cannot
             // work out for itself.
             let first_line = self
                 .viewport_line
                 .saturating_sub(self.screen.scrollback_len() as u64);
             let old_cursor_line = self.viewport_line + u64::from(self.row);
+            let old_viewport_line = self.viewport_line;
+            // For a detached cursor below non-empty content, preserve the gap from the
+            // last emitted row independently of the virtual rows already consumed by a
+            // previous narrow width. The pin keeps the recoverable column; the adjusted
+            // row keeps that gap stable without another persistent register.
+            let reflow_cursor = detached_cursor_pin.map_or((self.col, self.row), |pin| {
+                let previous_virtual_rows = if self.origin_mode {
+                    pin.0 / old_cols
+                } else {
+                    0
+                };
+                let virtual_rows = if self.origin_mode { pin.0 / cols } else { 0 };
+                if content_rows == 0 {
+                    (pin.0 % cols, pin.1.saturating_add(virtual_rows))
+                } else {
+                    let gap = self
+                        .row
+                        .saturating_sub(content_rows - 1)
+                        .saturating_sub(previous_virtual_rows);
+                    (
+                        pin.0 % cols,
+                        (content_rows - 1)
+                            .saturating_add(gap)
+                            .saturating_add(virtual_rows),
+                    )
+                }
+            });
             let out = self
                 .screen
-                .reflow(cols, rows, (self.col, self.row), window, first_line, anchor);
+                .reflow(cols, rows, reflow_cursor, window, first_line, anchor);
             self.viewport_line = out.viewport_line;
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
+            Self::remap_saved_cursor(
+                &mut self.saved_cursor,
+                &out.map,
+                (old_viewport_line, out.viewport_line),
+                ((self.col, self.row), out.cursor),
+                (old_cols, cols, rows),
+            );
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             (self.col, self.row) = out.cursor;
             // Only the screen on display is worth animating. The parked
@@ -350,11 +571,25 @@ impl TermState {
             // settle would be describing a layout nobody saw.
             self.settle = Some(out.settle);
             self.reflow_map = Some(out.map);
+            if let Some(pin) = detached_cursor_pin {
+                self.alternate_cursor = (out.cursor != pin).then_some(pin);
+            }
         }
 
-        self.scroll_top = 0;
-        self.scroll_bottom = rows - 1;
-        self.wrap_pending = false;
+        self.recover_vertical_margins(rows);
+        // Real reflow carries a live deferred wrap with its logical line. A one-column
+        // canvas is the exception: widening exposes the next insertion cell and disarms
+        // the stale wrap. The same-size fast path above repairs it independently.
+        if old_cols == 1 && cols > 1 {
+            Self::recover_pending_wrap(
+                &mut self.col,
+                &mut self.wrap_pending,
+                cols.saturating_sub(1),
+            );
+        }
+        if open_at_cursor {
+            self.open_grapheme_at = Some(self.current_grapheme_location());
+        }
     }
 
     /// Moves to the next line. `wrapped` records *why*: an autowrap continues the
@@ -421,6 +656,88 @@ impl TermState {
         }
     }
 
+    /// Moves left with DEC reverse-wrap semantics. The overwhelmingly common
+    /// non-boundary path is kept at the BS/CUB call sites; this handles only a
+    /// pending wrap or a move that can reach column zero.
+    pub(super) fn cursor_left(&mut self, requested: u16) {
+        let mut count = requested.max(1);
+        let private_modes = self.private_modes;
+        let reverse = self.autowrap && private_modes.contains(PrivateModeBits::REVERSE);
+        let extended = self.autowrap && private_modes.contains(PrivateModeBits::EXTENDED);
+
+        if !reverse && !extended {
+            self.col = self.col.saturating_sub(count);
+            self.wrap_pending = false;
+            return;
+        }
+
+        if self.wrap_pending {
+            count -= 1;
+            self.wrap_pending = false;
+        }
+
+        let top = self.scroll_top;
+        let bottom = self.scroll_bottom;
+        let width = u32::from(self.cols());
+
+        if extended {
+            let distance = u32::from(count);
+            if self.row < top {
+                let position = u32::from(self.row) * width + u32::from(self.col);
+                let target = position.saturating_sub(distance);
+                self.row = (target / width) as u16;
+                self.col = (target % width) as u16;
+                return;
+            }
+
+            if self.row > bottom {
+                let distance_to_bottom = u32::from(self.row - bottom) * width + u32::from(self.col);
+                if distance <= distance_to_bottom {
+                    let target = distance_to_bottom - distance;
+                    self.row = bottom + (target / width) as u16;
+                    self.col = (target % width) as u16;
+                    return;
+                }
+                count -= distance_to_bottom as u16;
+                self.row = bottom;
+                self.col = 0;
+            }
+
+            let height = u32::from(bottom - top) + 1;
+            let span = width * height;
+            let position = u32::from(self.row - top) * width + u32::from(self.col);
+            let distance = u32::from(count) % span;
+            let target = if distance <= position {
+                position - distance
+            } else {
+                span - (distance - position)
+            };
+            self.row = top + (target / width) as u16;
+            self.col = (target % width) as u16;
+            return;
+        }
+
+        if self.col == 0 && self.row <= top {
+            self.row = top;
+            return;
+        }
+
+        loop {
+            let amount = count.min(self.col);
+            self.col -= amount;
+            count -= amount;
+            if count == 0 || self.row == top || self.row == 0 {
+                return;
+            }
+            if !self.screen.is_wrapped(self.row - 1) {
+                return;
+            }
+            self.row -= 1;
+            self.col = self.cols() - 1;
+            count -= 1;
+        }
+    }
+
     /// Applies the deferred wrap, if one is pending.
     fn flush_wrap(&mut self) {
         if self.wrap_pending {
@@ -457,7 +774,67 @@ impl TermState {
         } else {
             col
         };
+        if crate::width::is_combining(mark) && !self.grapheme_clustering {
+            let Some((_, marks, written)) = self.screen.cluster_seed(col, self.row) else {
+                return;
+            };
+            if self.screen.cluster_at(col, self.row) == crate::screen::NO_CLUSTER {
+                if written {
+                    if marks.contains(&'\0') {
+                        self.screen.add_combining(col, self.row, mark);
+                        self.grapheme_state.continues(mark);
+                        self.open_grapheme_at = Some(self.current_grapheme_location());
+                        return;
+                    }
+                } else if self.last_printed != Some(' ')
+                    || self.open_grapheme_at != Some(self.current_grapheme_location())
+                {
+                    self.screen.add_combining(col, self.row, mark);
+                    self.grapheme_state.continues(mark);
+                    self.open_grapheme_at = Some(self.current_grapheme_location());
+                    return;
+                }
+            }
+            self.screen
+                .append_growing_cluster(col, self.row, mark)
+                .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+            self.grapheme_state.continues(mark);
+            self.open_grapheme_at = Some(self.current_grapheme_location());
+            return;
+        }
         self.screen.add_combining(col, self.row, mark);
+    }
+
+    #[inline]
+    fn current_grapheme_location(&self) -> OpenGraphemeLocation {
+        OpenGraphemeLocation {
+            col: self.col,
+            row: self.row,
+            alternate: self.alternate_active(),
+        }
+    }
+
+    /// Cursor-moving controls are cold relative to printable bulk writes. Keeping this
+    /// pair of stores out of `Perform::execute` preserves its compact CR hot arm while
+    /// still making any later cursor roundtrip a hard grapheme boundary.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn break_grapheme(&mut self) {
+        self.grapheme_state.reset();
+        self.open_grapheme_at = None;
+        if self.alternate_cursor.is_some() && self.saved_primary.is_none() {
+            self.alternate_cursor = None;
+        }
+    }
+
+    /// Ends the stream and forbids owner reconstruction for the next scalar. Screen edits
+    /// use this stronger boundary because the cell before the unchanged cursor may be a
+    /// freshly erased blank or may now belong to a different logical row.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_grapheme_owner(&mut self) {
+        self.grapheme_state.block_resume();
+        self.open_grapheme_at = None;
     }
 
     /// Extends the grapheme cluster under the cursor with `c`, or reports that `c` starts
@@ -468,73 +845,83 @@ impl TermState {
     /// table carries the whole sequence, so a family emoji occupies the two columns every
     /// other engine gives it instead of the eight a per-codepoint walk charges.
     ///
-    /// **The lookback lives here rather than in the run, and that is what answers the
-    /// straddle.** `width::cluster_continues` can only see inside the slice it is handed,
-    /// and a cluster split by an SGR in the middle of it — or by a PTY read boundary —
-    /// arrives as two runs. `open_cluster` holds the current cluster's own scalars, which
-    /// is exactly the window every rule in that predicate needs, so the split case and the
-    /// contiguous case take the same path and there is no second implementation to drift.
-    ///
-    /// `open_cluster_at` is the cursor position `print_char` left behind. Any cursor
-    /// movement, wrap, scroll or write elsewhere moves it, and a continuation that arrives
-    /// against a moved cursor starts a fresh cluster instead of extending a cell that is
-    /// no longer there.
-    ///
-    /// Costs nothing to anything that is not already non-ASCII: the caller reaches this
-    /// only on the per-character path, and the first thing that path did before this
-    /// existed was ask `char_width`.
-    fn extend_cluster(&mut self, c: char) -> bool {
-        if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
-            return false;
+    /// The boundary decision uses only [`GraphemeState`]; the full payload is appended
+    /// directly to the owning screen after the decision. A printable-ASCII bulk run keeps
+    /// no Unicode state and reconstructs at most one cell plus its fixed three-mark inline
+    /// prefix only if a joining scalar actually follows it.
+    fn extend_cluster(&mut self, c: char) -> Option<GraphemeState> {
+        if matches!(c, '\u{fe0e}' | '\u{fe0f}') {
+            return self.extend_variation_selector(c);
         }
-        let prev = self.open_cluster[self.open_cluster.len() - 1];
-        // Two questions, and they are different ones. `cluster_continues` answers UAX #29 —
-        // does this scalar belong to the cluster at all — and `joins_as_emoji` answers what
-        // B5 is actually about: is this one of the families the per-codepoint path draws
-        // wrong. An `e` and its acute pass the first and fail the second, which is what
-        // leaves them on the `marks` path they have always been drawn correctly by.
-        if !joins_as_emoji(prev, c) {
-            return false;
+        let location = self.current_grapheme_location();
+        if let Some(open) = self.open_grapheme_at
+            && open.alternate != location.alternate
+        {
+            let mut state = self.grapheme_state;
+            if state.continues(c) {
+                self.col = open.col.min(self.cols().saturating_sub(1));
+                self.row = open.row.min(self.rows().saturating_sub(1));
+            }
+            return Some(state);
         }
-        self.open_cluster.push(c);
-        let at = self.open_cluster.len() - 1;
-        if !cluster_continues(&self.open_cluster, at) {
-            self.open_cluster.pop();
-            return false;
+        if self.grapheme_state.resume_blocked() {
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
         }
         let Some(lead) = self.cluster_lead_col() else {
-            self.open_cluster.pop();
-            return false;
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
         };
-        // A cluster is worth at most two columns however many scalars it has — the width
-        // the witnesses give it, and `b5_gap_tests`'s own model. The only sequence that
-        // *reaches* two by accumulation is the flag: two regional indicators of one column
-        // each. Every other family starts on a wide base and is already there.
-        let width: u16 = self
-            .open_cluster
-            .iter()
-            .map(|&part| u16::from(char_width(part)))
-            .sum::<u16>()
-            .min(2);
+        let location = self.current_grapheme_location();
+        let mut state =
+            if self.open_grapheme_at == Some(location) && !self.grapheme_state.is_empty() {
+                self.grapheme_state
+            } else {
+                let Some((base, marks, written)) = self.screen.cluster_seed(lead, self.row) else {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
+                };
+                if !written || self.screen.cluster_at(lead, self.row) != crate::screen::NO_CLUSTER {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
+                }
+                let mut state = GraphemeState::new();
+                let continues = state.continues(base);
+                debug_assert!(!continues);
+                for mark in marks.into_iter().filter(|&mark| mark != '\0') {
+                    state.continues(mark);
+                }
+                state
+            };
+        if !state.continues(c) {
+            return Some(state);
+        }
+
         let already_wide = self
             .screen
             .cell(lead, self.row)
             .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
-        if width == 2 && !already_wide && lead + 1 < self.cols() {
-            // The flag, and only the flag: the pair has to claim the column the second
-            // indicator would otherwise have taken, so the cell is rewritten as a wide one
-            // and the cursor advances over the trail. Refused rather than forced when the
-            // trail column does not exist — a cluster squeezed into one column draws small,
-            // where a pair written past the margin corrupts the row.
+        let promote = char_width(c) == 2 || crate::width::is_regional_indicator(c);
+        if promote && !already_wide && lead + 1 < self.cols() {
             let (fg, bg) = self.pen.resolved(&self.theme);
             let (attrs, ext, now) = (self.pen.write_attrs(), self.pen.ext, self.now_ms);
-            let base = self.open_cluster[0];
+            let base = self
+                .screen
+                .cell(lead, self.row)
+                .map(|cell| cell.ch)
+                .unwrap_or(c);
             self.screen
                 .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
             self.screen.set_link(lead, self.row, self.link_id);
             self.screen.set_link(lead + 1, self.row, self.link_id);
-            // The promotion rewrites the lead cell, which clears its side arrays — so the
-            // pen's underline colour is restamped here beside the link for the same reason.
             self.screen
                 .set_ul_colour(lead, self.row, self.pen.ul_colour);
             self.screen
@@ -545,15 +932,202 @@ impl TermState {
                 self.col = self.cols().saturating_sub(1);
                 self.wrap_pending = self.autowrap;
             }
-            self.open_cluster_at = Some((self.col, self.row));
         }
-        // Past the cap the cluster is not stored as one, and the tail spells itself out per
-        // codepoint exactly as it did before B5 — the cell keeps a coherent character
-        // either way, which is why this is a degradation and not a corruption.
-        if let Some(id) = self.screen.intern_cluster(&self.open_cluster) {
-            self.screen.set_cluster(lead, self.row, id);
+        self.screen
+            .append_growing_cluster(lead, self.row, c)
+            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+        self.grapheme_state = state;
+        self.open_grapheme_at = Some(self.current_grapheme_location());
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extend_variation_selector(&mut self, c: char) -> Option<GraphemeState> {
+        let variation_selector = self.grapheme_clustering && matches!(c, '\u{fe0e}' | '\u{fe0f}');
+        let location = self.current_grapheme_location();
+        if let Some(open) = self.open_grapheme_at
+            && open.alternate != location.alternate
+        {
+            let mut state = self.grapheme_state;
+            if state.continues(c) {
+                self.col = open.col.min(self.cols().saturating_sub(1));
+                self.row = open.row.min(self.rows().saturating_sub(1));
+            }
+            return Some(state);
         }
-        true
+        if self.grapheme_state.resume_blocked() {
+            if variation_selector {
+                return None;
+            }
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
+        }
+        let Some(lead) = self.cluster_lead_col() else {
+            if variation_selector {
+                return None;
+            }
+            let mut state = GraphemeState::new();
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+            return Some(state);
+        };
+        let location = self.current_grapheme_location();
+        let mut state =
+            if self.open_grapheme_at == Some(location) && !self.grapheme_state.is_empty() {
+                self.grapheme_state
+            } else {
+                let Some((base, marks, written)) = self.screen.cluster_seed(lead, self.row) else {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
+                };
+                if !written || self.screen.cluster_at(lead, self.row) != crate::screen::NO_CLUSTER {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    return Some(state);
+                }
+                let mut state = GraphemeState::new();
+                let continues = state.continues(base);
+                debug_assert!(!continues);
+                for mark in marks.into_iter().filter(|&mark| mark != '\0') {
+                    state.continues(mark);
+                }
+                state
+            };
+        let variation_effect = if variation_selector {
+            let Some(previous) = self.screen.cluster_last_scalar(lead, self.row) else {
+                return None;
+            };
+            let Some(effect) = crate::width::variation_selector_effect(previous, c) else {
+                return None;
+            };
+            Some(effect)
+        } else {
+            None
+        };
+        if !state.continues(c) {
+            return Some(state);
+        }
+
+        let already_wide = self
+            .screen
+            .cell(lead, self.row)
+            .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
+        if variation_effect == Some(crate::width::VariationSelectorEffect::Wide)
+            && !already_wide
+            && lead + 1 >= self.cols()
+            && self.wrap_pending
+            && self.autowrap
+            && self.cols() >= 2
+            && self.row < self.scroll_bottom
+        {
+            self.screen
+                .append_growing_cluster(lead, self.row, c)
+                .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+            let (fg, bg) = self.pen.resolved(&self.theme);
+            let moved = self.screen.wrap_grapheme_wide(
+                lead,
+                self.row,
+                self.row + 1,
+                fg,
+                bg,
+                self.pen.write_attrs(),
+                self.pen.ext,
+                self.now_ms,
+                self.link_id,
+                self.pen.ul_colour,
+            );
+            debug_assert!(moved);
+            self.line_feed_wrapping(true);
+            self.wrap_pending = false;
+            if 2 < self.cols() {
+                self.col = 2;
+            } else {
+                self.col = self.cols() - 1;
+                self.wrap_pending = true;
+            }
+            self.grapheme_state = state;
+            self.open_grapheme_at = Some(self.current_grapheme_location());
+            return None;
+        }
+        if let Some(effect) = variation_effect {
+            let target_wide = matches!(effect, crate::width::VariationSelectorEffect::Wide);
+            if target_wide == already_wide {
+                self.screen
+                    .append_growing_cluster(lead, self.row, c)
+                    .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+                self.grapheme_state = state;
+                self.open_grapheme_at = Some(self.current_grapheme_location());
+                return None;
+            }
+            let (fg, bg) = self.pen.resolved(&self.theme);
+            let changed = self.screen.set_grapheme_width(
+                lead,
+                self.row,
+                target_wide,
+                fg,
+                bg,
+                self.pen.write_attrs(),
+                self.pen.ext,
+                self.now_ms,
+                self.link_id,
+                self.pen.ul_colour,
+            );
+            if !changed {
+                if lead + 1 >= self.cols() {
+                    self.wrap_pending = true;
+                }
+                return None;
+            }
+            if target_wide {
+                if self.col + 1 < self.cols() {
+                    self.col += 1;
+                } else {
+                    self.col = self.cols().saturating_sub(1);
+                    self.wrap_pending = self.autowrap;
+                }
+            } else if self.wrap_pending {
+                self.wrap_pending = false;
+            } else {
+                self.col = self.col.saturating_sub(1);
+            }
+        } else {
+            let promote = char_width(c) == 2 || crate::width::is_regional_indicator(c);
+            if promote && !already_wide && lead + 1 < self.cols() {
+                let (fg, bg) = self.pen.resolved(&self.theme);
+                let (attrs, ext, now) = (self.pen.write_attrs(), self.pen.ext, self.now_ms);
+                let base = self
+                    .screen
+                    .cell(lead, self.row)
+                    .map(|cell| cell.ch)
+                    .unwrap_or(c);
+                self.screen
+                    .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
+                self.screen.set_link(lead, self.row, self.link_id);
+                self.screen.set_link(lead + 1, self.row, self.link_id);
+                self.screen
+                    .set_ul_colour(lead, self.row, self.pen.ul_colour);
+                self.screen
+                    .set_ul_colour(lead + 1, self.row, self.pen.ul_colour);
+                if self.col + 1 < self.cols() {
+                    self.col += 1;
+                } else {
+                    self.col = self.cols().saturating_sub(1);
+                    self.wrap_pending = self.autowrap;
+                }
+            }
+        }
+        self.screen
+            .append_growing_cluster(lead, self.row, c)
+            .unwrap_or_else(|error| panic!("lossless grapheme lane write failed: {error}"));
+        self.grapheme_state = state;
+        self.open_grapheme_at = Some(self.current_grapheme_location());
+        None
     }
 
     /// The column of the cell a cluster continuation attaches to.
@@ -563,7 +1137,14 @@ impl TermState {
     /// wrote — and except after a double-width character, where the column before the
     /// cursor is a continuation and the cluster belongs on the lead.
     fn cluster_lead_col(&self) -> Option<u16> {
-        let col = if self.wrap_pending {
+        let col = if self.wrap_pending
+            || (!self.autowrap
+                && self.col + 1 == self.cols()
+                && self
+                    .screen
+                    .cell(self.col, self.row)
+                    .is_some_and(|cell| Some(cell.ch) == self.last_printed))
+        {
             self.col
         } else {
             self.col.checked_sub(1)?
@@ -736,7 +1317,10 @@ impl TermState {
     /// spellings cannot drift. `1` is dark, `2` is light, per the xterm/contour scheme
     /// that neovim ≥ 0.10, bat and delta probe.
     pub(super) fn color_scheme_bytes(&self) -> &'static [u8] {
-        if self.color_scheme_dark {
+        if self
+            .private_modes
+            .contains(PrivateModeBits::COLOR_SCHEME_DARK)
+        {
             &b"\x1b[?997;1n"[..]
         } else {
             &b"\x1b[?997;2n"[..]
@@ -748,7 +1332,8 @@ impl TermState {
     /// [`Self::focus_report`] draws for windows. The value is not a mode: it survives
     /// DECSTR and RIS, and nothing a program sends can change it.
     pub fn set_color_scheme(&mut self, dark: bool) {
-        self.color_scheme_dark = dark;
+        self.private_modes
+            .set(PrivateModeBits::COLOR_SCHEME_DARK, dark);
     }
 
     /// Bytes owed to the child when the theme flips, or `None` while no program has
@@ -882,6 +1467,25 @@ impl TermState {
         self.tab_stops = default_tab_stops(self.cols());
     }
 
+    #[inline(always)]
+    pub(super) fn designate_charset(&mut self, slot: u8, charset: u8) {
+        self.charset.designate_raw(slot, charset);
+        let dec_special = charset == Charset::DecSpecial as u8;
+        match slot {
+            0 => self.g0_is_dec_graphics = dec_special,
+            1 => self.g1_is_dec_graphics = dec_special,
+            2 | 3 => {}
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_gl(&mut self, slot: CharsetSlot) {
+        debug_assert!(matches!(slot, CharsetSlot::G0 | CharsetSlot::G1));
+        self.charset.set_gl(slot);
+        self.shifted_out = slot as u8 == CharsetSlot::G1 as u8;
+    }
+
     #[inline]
     fn dec_graphics_active(&self) -> bool {
         if self.shifted_out {
@@ -904,17 +1508,37 @@ impl TermState {
             || self.link_id != NO_LINK
             || self.pen.ul_colour != NO_UL_COLOUR
             || self.dec_graphics_active()
+            || (self.grapheme_clustering
+                && (!self.print_run.is_empty() || self.grapheme_state.ascii_continues()))
         {
             return false;
         }
 
         // A partial Unicode/replacement run can precede an ASCII span after malformed
         // input. It must land first; the ordinary fast path starts with an empty buffer.
-        self.flush_print_run();
+        if !self.print_run.is_empty() {
+            self.flush_print_run();
+        }
 
         let (fg, bg) = self.pen.resolved(&self.theme);
         let attrs = self.pen.write_attrs();
         let ext = self.pen.ext;
+
+        // The overwhelmingly common case is one printable span that fits before the
+        // margin. Avoid entering the wrap loop and repeating its bounds arithmetic; the
+        // exact-margin and multi-row cases retain the general path below.
+        if !self.wrap_pending {
+            let room = usize::from(self.cols().saturating_sub(self.col));
+            if bytes.len() < room {
+                let (col, row, now) = (self.col, self.row, self.now_ms);
+                self.screen
+                    .put_ascii_run(col, row, bytes, fg, bg, attrs, ext, now);
+                self.col += bytes.len() as u16;
+                self.last_printed = Some(char::from(bytes[bytes.len() - 1]));
+                return true;
+            }
+        }
+
         let mut offset = 0;
         while offset < bytes.len() {
             self.flush_wrap();
@@ -988,12 +1612,11 @@ impl TermState {
 
         let mut i = 0;
         while i < run.len() {
-            // The width test comes before anything else touches the cursor. A combining
-            // mark arriving on a column with a deferred wrap attaches to the cell that is
-            // already there, so flushing the wrap first would carry it onto the next row —
-            // which is exactly what `a_mark_on_the_last_column_attaches_before_the_pending_wrap`
-            // caught here.
-            if plain_state && char_width(run[i]) == 1 {
+            // The direct printable-ASCII predicate is `char_width`'s entire fast arm, but
+            // avoids entering the Unicode width table before the bulk copy. Non-ASCII
+            // scalars cannot enter `put_run` and measure their width once below, before any
+            // operation touches the cursor.
+            if plain_state && bulk_run_takes(run[i]) && !self.grapheme_state.ascii_continues() {
                 self.flush_wrap();
                 let room = usize::from(self.cols().saturating_sub(self.col));
                 // **The bulk run pays nothing for the cluster machinery.** For an ASCII
@@ -1024,7 +1647,10 @@ impl TermState {
                         self.col = self.cols().saturating_sub(1);
                         self.wrap_pending = self.autowrap;
                     }
-                    self.last_printed = Some(run[i + span - 1]);
+                    let last = run[i + span - 1];
+                    self.last_printed = Some(last);
+                    self.grapheme_state.reset();
+                    self.open_grapheme_at = (last == ' ').then(|| self.current_grapheme_location());
                     i += span;
                     continue;
                 }
@@ -1032,6 +1658,7 @@ impl TermState {
 
             let c = run[i];
             i += 1;
+            let width = char_width(c);
             // A combining mark claims no column. Writing one into its own cell is what
             // pushes the remainder of an accented line one column right of where the
             // program that drew it believes it is. Checked on the untranslated codepoint —
@@ -1043,10 +1670,28 @@ impl TermState {
             // wide and would print a cell of its own. Checked on the untranslated
             // codepoint for `char_width`'s own reason — DEC special graphics only remaps
             // printable ASCII, which can never join anything.
-            if self.grapheme_clustering && self.extend_cluster(c) {
-                continue;
-            }
-            if char_width(c) == 0 {
+            let state = if self.grapheme_clustering {
+                if !self.grapheme_state.is_empty()
+                    || width != 1
+                    || crate::width::is_regional_indicator(c)
+                    || crate::width::is_lazy_grapheme_candidate(c)
+                {
+                    let Some(state) = self.extend_cluster(c) else {
+                        continue;
+                    };
+                    state
+                } else if crate::width::is_grapheme_prepend(c) {
+                    let mut state = GraphemeState::new();
+                    let continues = state.continues(c);
+                    debug_assert!(!continues);
+                    state
+                } else {
+                    GraphemeState::new()
+                }
+            } else {
+                GraphemeState::new()
+            };
+            if width == 0 {
                 self.add_combining(c);
                 continue;
             }
@@ -1055,7 +1700,7 @@ impl TermState {
             } else {
                 c
             };
-            self.print_char(c);
+            self.print_char_with_state(c, state);
         }
 
         self.print_run = run;
@@ -1068,6 +1713,16 @@ impl TermState {
     /// like one that arrived twice, rather than a second copy of this logic drifting
     /// from the first.
     pub(super) fn print_char(&mut self, c: char) {
+        let mut state = GraphemeState::new();
+        if self.grapheme_clustering && crate::width::is_grapheme_prepend(c) {
+            let continues = state.continues(c);
+            debug_assert!(!continues);
+        }
+        self.print_char_with_state(c, state);
+    }
+
+    #[inline]
+    fn print_char_with_state(&mut self, c: char, state: GraphemeState) {
         self.flush_wrap();
         let wide = char_width(c) == 2;
 
@@ -1148,16 +1803,26 @@ impl TermState {
             self.wrap_pending = self.autowrap;
         }
         self.last_printed = Some(c);
-        // This cell is now the one a continuation would extend. Cleared implicitly by the
-        // position test: anything that moves the cursor makes `open_cluster_at` stale.
-        self.open_cluster.clear();
-        self.open_cluster.push(c);
-        self.open_cluster_at = Some((self.col, self.row));
+        // This cell is now the one a continuation would extend. The full text is owned by
+        // the screen only if a continuation actually arrives.
+        self.grapheme_state = state;
+        self.open_grapheme_at = Some(self.current_grapheme_location());
     }
 
     pub(super) fn enter_alternate(&mut self, mode: u16) {
         if self.saved_primary.is_some() {
+            // Ghostty/xterm's 1049 save is unconditional even when the alternate screen
+            // is already active. The screen switch below remains idempotent, but the
+            // active screen's own slot is still overwritten.
+            if mode == 1049 {
+                self.save_cursor();
+            }
             return;
+        }
+        if mode == 1049 {
+            // 1049 is literally the save-cursor half followed by the screen switch. This
+            // intentionally overwrites an earlier ESC 7/CSI s save on the primary screen.
+            self.save_cursor();
         }
         let mut alternate = if mode == 1049 {
             Screen::new(self.cols(), self.rows(), self.theme.fg)
@@ -1170,10 +1835,7 @@ impl TermState {
         alternate.set_mode(ScreenMode::Alternate);
         self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
         self.alternate_cursor = Some((self.col, self.row));
-        self.alternate_pen = (mode == 1049).then_some(self.pen);
-        self.primary_dec_saved = Some((self.saved_cursor, self.saved_pen));
-        self.saved_cursor = (0, 0);
-        self.saved_pen = self.pen;
+        std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
             self.col = 0;
             self.row = 0;
@@ -1193,22 +1855,16 @@ impl TermState {
         } else {
             self.inactive_alternate = None;
         }
-        let primary_cursor = self.alternate_cursor.take().unwrap_or((0, 0));
+        self.alternate_cursor = None;
+        std::mem::swap(&mut self.saved_cursor, &mut self.inactive_saved_cursor);
         if mode == 1049 {
-            (self.col, self.row) = primary_cursor;
-            if let Some(pen) = self.alternate_pen.take() {
-                self.pen = pen;
-            }
-        } else {
-            self.alternate_pen = None;
-        }
-        if let Some((cursor, pen)) = self.primary_dec_saved.take() {
-            self.saved_cursor = cursor;
-            self.saved_pen = pen;
+            self.restore_cursor();
         }
         self.col = self.col.min(self.cols().saturating_sub(1));
         self.row = self.row.min(self.rows().saturating_sub(1));
-        self.wrap_pending = false;
+        if mode != 1049 {
+            self.wrap_pending = false;
+        }
     }
 
     pub(super) fn apply_sgr(&mut self, params: &Params) {

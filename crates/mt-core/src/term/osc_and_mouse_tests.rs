@@ -100,21 +100,71 @@ fn term(cols: u16, rows: u16) -> Term {
 }
 
 #[test]
-fn the_three_mouse_modes_are_set_and_cleared_independently() {
+fn mouse_mode_bits_are_independent_while_the_event_selector_is_exclusive() {
     let mut t = Term::new(20, 5);
     assert!(!t.state.mouse.active());
 
     feed(&mut t, "\x1b[?1000h\x1b[?1006h");
-    assert!(t.state.mouse.buttons && t.state.mouse.sgr);
-    assert!(!t.state.mouse.drag);
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert_eq!(t.state.mouse.mode(1002), Some(false));
 
     feed(&mut t, "\x1b[?1002h");
-    assert!(t.state.mouse.drag);
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
 
     feed(&mut t, "\x1b[?1002l");
-    assert!(!t.state.mouse.drag);
-    assert!(t.state.mouse.buttons, "1002l must not clear 1000");
-    assert!(t.state.mouse.sgr);
+    assert_eq!(t.state.mouse.mode(1002), Some(false));
+    assert_eq!(
+        t.state.mouse.mode(1000),
+        Some(true),
+        "1002l must not clear 1000's reported bit"
+    );
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert!(!t.state.mouse.active(), "1002l selects no event reporting");
+}
+
+#[test]
+fn mouse_selector_follows_stream_order_duplicates_and_inactive_resets() {
+    let mut t = Term::new(20, 5);
+    feed(&mut t, "\x1b[?9;1000;1002;1003h");
+    for mode in [9, 1000, 1002, 1003] {
+        assert_eq!(t.state.mouse.mode(mode), Some(true), "reported bit {mode}");
+    }
+    assert!(t.state.mouse.wants(MouseEvent::Motion), "1003 was last");
+
+    feed(&mut t, "\x1b[?1000l\x1b[?1000l");
+    assert_eq!(t.state.mouse.mode(1000), Some(false));
+    assert_eq!(t.state.mouse.mode(1003), Some(true));
+    assert!(
+        !t.state.mouse.active(),
+        "resetting inactive 1000 selects no reporting without clearing 1003's bit"
+    );
+
+    feed(&mut t, "\x1b[?1002h\x1b[?1002h");
+    assert!(t.state.mouse.wants(MouseEvent::Drag));
+    assert!(!t.state.mouse.wants(MouseEvent::Motion));
+}
+
+#[test]
+fn unsupported_mouse_modes_remain_truthful_and_unaliased() {
+    let mut t = Term::new(20, 5);
+    feed(
+        &mut t,
+        "\x1b[?1001;1005;1015h\x1b[?1001$p\x1b[?1005$p\x1b[?1015$p",
+    );
+    assert!(!t.state.mouse.active());
+    assert_eq!(t.state.mouse.mode(1005), None);
+    assert_eq!(t.state.reply, b"\x1b[?1001;0$y\x1b[?1005;0$y\x1b[?1015;0$y");
+}
+
+#[test]
+fn alternate_screen_preserves_mouse_bits_and_active_selectors() {
+    let mut t = Term::new(20, 5);
+    feed(&mut t, "\x1b[?1002;1006h\x1b[?1049h\x1b[?1049l");
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert!(t.state.mouse.wants(MouseEvent::Drag));
+    assert!(!t.state.mouse.wants(MouseEvent::Motion));
 }
 
 /// The modes arrive in one sequence in practice, and a private-mode list must not
@@ -123,7 +173,10 @@ fn the_three_mouse_modes_are_set_and_cleared_independently() {
 fn a_combined_mode_sequence_sets_every_mode_in_it() {
     let mut t = Term::new(20, 5);
     feed(&mut t, "\x1b[?1000;1002;1006h");
-    assert!(t.state.mouse.buttons && t.state.mouse.drag && t.state.mouse.sgr);
+    assert_eq!(t.state.mouse.mode(1000), Some(true));
+    assert_eq!(t.state.mouse.mode(1002), Some(true));
+    assert_eq!(t.state.mouse.mode(1006), Some(true));
+    assert!(t.state.mouse.wants(MouseEvent::Drag));
 }
 
 /// We advertise `TERM=xterm-256color`, which promises an answer. A terminal that
@@ -273,6 +326,7 @@ fn copying_a_cluster_yields_every_scalar_live_and_from_history() {
 fn a_cluster_reaches_the_render_seam_whole() {
     let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
     let mut t = Term::new(20, 4);
+    t.apply_metalterm_profile();
     feed(&mut t, &format!("{family}M"));
 
     let lead = crate::source::GridSource::cell(&t, 0, 0).expect("the family's lead cell");
@@ -304,19 +358,19 @@ fn a_cluster_reaches_the_render_seam_whole() {
     assert_eq!(next.cluster, crate::screen::NO_CLUSTER);
 }
 
-/// The cap is still a cap, and the fourth mark still goes. Pinned rather than left
-/// implicit: "three" is a measured number, not an absence of a limit, and a reader who
-/// finds the fourth missing should find it named here rather than guess.
+/// Reset mode 2027 keeps its legacy attachment decisions, but storage is lossless.
 #[test]
-fn a_fourth_combining_mark_is_still_dropped() {
+fn a_fourth_combining_mark_is_preserved_losslessly() {
     let mut t = Term::new(20, 4);
-    feed(&mut t, "e\u{0300}\u{0301}\u{0302}\u{0303}");
-    let cell = t.cell(0, 0).expect("the base landed on the first cell");
-    let kept = cell.marks.iter().filter(|c| **c != '\0').count();
+    let expected = "e\u{0300}\u{0301}\u{0302}\u{0303}";
+    feed(&mut t, expected);
+    let cell =
+        crate::source::GridSource::cell(&t, 0, 0).expect("the base landed on the first cell");
     assert_eq!(
-        kept,
-        crate::screen::MAX_MARKS,
-        "the cap is MAX_MARKS, whatever it is"
+        crate::source::GridSource::cluster(&t, cell.cluster)
+            .iter()
+            .collect::<String>(),
+        expected
     );
 }
 
@@ -374,8 +428,8 @@ fn decrqm_never_calls_a_mode_we_act_on_unrecognized() {
     assert_eq!(
         answered,
         vec![
-            1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049, 2004, 2026,
-            2027, 2031, 2048
+            1, 6, 7, 9, 12, 25, 45, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1045, 1047,
+            1048, 1049, 2004, 2026, 2027, 2031, 2048
         ],
         "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
          add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \

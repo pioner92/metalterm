@@ -1,0 +1,760 @@
+S050_CPU variant=baseline profile=debug axis=ascii ns=66316667 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75983875 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119700292 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30840417 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20577667 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=66220459 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75804250 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119545042 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30621375 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20367875 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54089875 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75715791 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119110208 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30704542 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20045375 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53586625 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75380000 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119557250 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31112458 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20636709 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53777500 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75917625 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119404625 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30736250 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20699291 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53846125 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76195709 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119996959 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30345125 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20164125 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54094000 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76149291 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=121393209 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=31271541 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20347167 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53756916 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75760167 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120306792 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30756000 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20562666 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53628125 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75985333 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119272542 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=32126334 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20727958 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54590583 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75614000 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118811000 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30893833 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20348459 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54251208 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76433834 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119737625 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30883042 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=19991208 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53510792 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75835292 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119130875 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30669625 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20864709 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53694833 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75628250 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120066166 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30925958 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20688375 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54334334 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76475042 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119202917 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30245917 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=19890292 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53971167 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76420166 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118537542 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30392584 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20103292 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54176000 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75327209 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119956000 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30758458 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20793708 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53880791 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75314958 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119021208 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31098000 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20702459 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53923708 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75548583 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118118500 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=31002166 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20273208 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=55301292 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76214416 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119509125 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30275417 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20150334 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54151458 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75818333 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120739875 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30937375 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20908375 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54547916 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75718333 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=118834542 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30969125 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20798875 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=55210917 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76370917 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=120760667 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=31083750 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20536500 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54221875 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76472792 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119143042 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30688792 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20265791 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53601250 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76097541 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119592209 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31173458 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20696333 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53613000 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76052875 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=121534458 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31032375 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20602042 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54156250 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76897750 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=120729000 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30776167 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20136750 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=55047083 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76871958 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119349959 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30297125 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20145875 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54277584 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76244000 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120057458 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31238167 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20816875 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53967542 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75818750 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=118815375 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31161292 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20819625 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=55054583 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76613375 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119964333 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30831458 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=19996875 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54084708 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76298041 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119429875 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30494916 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20384667 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53984750 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75975084 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119356583 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30833041 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20629291 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54115708 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76237791 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120732792 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31031125 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20841000 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53328917 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76525542 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119987667 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30728500 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20039500 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54336458 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76629458 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=120900667 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30786750 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20192625 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54660208 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76065000 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119503541 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30937750 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20760917 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54004208 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76113083 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119200875 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30881625 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20828959 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53919542 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=78453750 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=120132625 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30879458 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20416958 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54055708 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=77271750 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118131166 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30316000 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20044292 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54256917 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76255084 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119800916 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31044000 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20834291 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54259583 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76167791 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119671208 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30854250 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20884375 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53861500 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76485750 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119206458 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30847291 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20342958 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54031500 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76124000 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=120138416 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30731167 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20092958 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53357166 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75783791 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120454667 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30774000 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20901292 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53675875 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76024083 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120292542 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30818167 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20734959 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53726375 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75589042 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118944667 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30394250 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20340041 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54502375 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76044500 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119611041 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30469917 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20220291 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53841125 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75063625 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119027791 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30888667 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20583875 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53635292 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76270167 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119462000 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30852875 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20807417 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54059459 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76866375 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119399625 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30770292 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20265958 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53787458 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75678833 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=117567959 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30722791 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20492750 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53080666 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75701584 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120054000 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30724125 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20675333 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=54047250 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76560666 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=120983708 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30479084 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=21040292 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53995750 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76119792 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118862709 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30682083 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20373083 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53299292 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=76131083 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119288083 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30727500 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=19823334 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53121167 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75447166 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=121715042 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30849625 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20673458 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53521167 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76275584 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=119816584 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30596833 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20823416 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53317250 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75265042 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=119705125 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30835542 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20616500 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=53439125 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75728042 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=117995791 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30707334 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=20432416 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53739375 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=75228667 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=118962875 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=31148916 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20422084 ops=25000
+S050_CPU variant=baseline profile=debug axis=ascii ns=53710708 ops=25000
+S050_CPU variant=baseline profile=debug axis=non_ascii ns=76087459 ops=25000
+S050_CPU variant=baseline profile=debug axis=dec_graphics ns=118585125 ops=25000
+S050_CPU variant=baseline profile=debug axis=designation ns=30250084 ops=25000
+S050_CPU variant=baseline profile=debug axis=recovery ns=20684125 ops=25000
+S050_CPU variant=final profile=debug axis=ascii ns=54197416 ops=25000
+S050_CPU variant=final profile=debug axis=non_ascii ns=75781834 ops=25000
+S050_CPU variant=final profile=debug axis=dec_graphics ns=118503792 ops=25000
+S050_CPU variant=final profile=debug axis=designation ns=30427250 ops=25000
+S050_CPU variant=final profile=debug axis=recovery ns=19810000 ops=25000
+S050_ALLOC variant=baseline profile=debug axis=ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=debug axis=non_ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=debug axis=dec_graphics allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=debug axis=designation allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=debug axis=recovery allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=debug axis=ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=debug axis=non_ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=debug axis=dec_graphics allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=debug axis=designation allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=debug axis=recovery allocations=0 requested_bytes=0 deallocations=0
+S050_SCALE variant=baseline profile=debug axis=ascii one_ns=10779750 eight_ns=76756833 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=non_ascii one_ns=15166750 eight_ns=114971875 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=dec_graphics one_ns=23861875 eight_ns=179460833 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=designation one_ns=6166375 eight_ns=56504583 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=recovery one_ns=4243375 eight_ns=39042625 iterations=5000
+S050_SCALE variant=final profile=debug axis=ascii one_ns=10824959 eight_ns=76713917 iterations=5000
+S050_SCALE variant=final profile=debug axis=non_ascii one_ns=15272833 eight_ns=114817875 iterations=5000
+S050_SCALE variant=final profile=debug axis=dec_graphics one_ns=23858167 eight_ns=179888084 iterations=5000
+S050_SCALE variant=final profile=debug axis=designation one_ns=5850208 eight_ns=57686417 iterations=5000
+S050_SCALE variant=final profile=debug axis=recovery one_ns=3798833 eight_ns=39006959 iterations=5000
+S050_RSS variant=baseline profile=debug cold_kib=2352 steady_kib=23936 peak_kib=23952 after_kib=23952 held_terms=1280
+S050_RSS variant=final profile=debug cold_kib=2320 steady_kib=23952 peak_kib=23968 after_kib=23968 held_terms=1280
+S050_SCALE variant=final profile=debug axis=ascii one_ns=10646792 eight_ns=76751167 iterations=5000
+S050_SCALE variant=final profile=debug axis=non_ascii one_ns=15039167 eight_ns=114876042 iterations=5000
+S050_SCALE variant=final profile=debug axis=dec_graphics one_ns=23494667 eight_ns=180153958 iterations=5000
+S050_SCALE variant=final profile=debug axis=designation one_ns=5750125 eight_ns=56952875 iterations=5000
+S050_SCALE variant=final profile=debug axis=recovery one_ns=3802792 eight_ns=37600292 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=ascii one_ns=10462250 eight_ns=75152167 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=non_ascii one_ns=14715791 eight_ns=114201625 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=dec_graphics one_ns=23483375 eight_ns=178811166 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=designation one_ns=5923583 eight_ns=56096292 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=recovery one_ns=4088333 eight_ns=39371208 iterations=5000
+S050_RSS variant=final profile=debug cold_kib=2320 steady_kib=23920 peak_kib=23936 after_kib=23936 held_terms=1280
+S050_RSS variant=baseline profile=debug cold_kib=2352 steady_kib=23952 peak_kib=23968 after_kib=23968 held_terms=1280
+S050_SCALE variant=baseline profile=debug axis=ascii one_ns=10761667 eight_ns=78418458 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=non_ascii one_ns=14935417 eight_ns=113103375 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=dec_graphics one_ns=23786458 eight_ns=179812667 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=designation one_ns=5778083 eight_ns=56827750 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=recovery one_ns=4114208 eight_ns=39262208 iterations=5000
+S050_SCALE variant=final profile=debug axis=ascii one_ns=10616708 eight_ns=75639208 iterations=5000
+S050_SCALE variant=final profile=debug axis=non_ascii one_ns=15314084 eight_ns=115478375 iterations=5000
+S050_SCALE variant=final profile=debug axis=dec_graphics one_ns=23731500 eight_ns=179559084 iterations=5000
+S050_SCALE variant=final profile=debug axis=designation one_ns=6033875 eight_ns=56840750 iterations=5000
+S050_SCALE variant=final profile=debug axis=recovery one_ns=4078125 eight_ns=38286583 iterations=5000
+S050_RSS variant=baseline profile=debug cold_kib=2352 steady_kib=23952 peak_kib=23952 after_kib=23952 held_terms=1280
+S050_RSS variant=final profile=debug cold_kib=2320 steady_kib=23936 peak_kib=23952 after_kib=23952 held_terms=1280
+S050_SCALE variant=final profile=debug axis=ascii one_ns=10678417 eight_ns=76976125 iterations=5000
+S050_SCALE variant=final profile=debug axis=non_ascii one_ns=14811459 eight_ns=113486417 iterations=5000
+S050_SCALE variant=final profile=debug axis=dec_graphics one_ns=23603750 eight_ns=178375334 iterations=5000
+S050_SCALE variant=final profile=debug axis=designation one_ns=5577167 eight_ns=56763500 iterations=5000
+S050_SCALE variant=final profile=debug axis=recovery one_ns=4115458 eight_ns=38330792 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=ascii one_ns=10437709 eight_ns=76745625 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=non_ascii one_ns=14737750 eight_ns=112994458 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=dec_graphics one_ns=23232542 eight_ns=176772041 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=designation one_ns=5802792 eight_ns=56576791 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=recovery one_ns=3863209 eight_ns=39144209 iterations=5000
+S050_RSS variant=final profile=debug cold_kib=2320 steady_kib=23904 peak_kib=23904 after_kib=23904 held_terms=1280
+S050_RSS variant=baseline profile=debug cold_kib=2352 steady_kib=23952 peak_kib=23968 after_kib=23968 held_terms=1280
+S050_SCALE variant=baseline profile=debug axis=ascii one_ns=10734459 eight_ns=76285958 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=non_ascii one_ns=14516375 eight_ns=113097500 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=dec_graphics one_ns=23657750 eight_ns=179051042 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=designation one_ns=6055250 eight_ns=56792000 iterations=5000
+S050_SCALE variant=baseline profile=debug axis=recovery one_ns=4165625 eight_ns=38971250 iterations=5000
+S050_SCALE variant=final profile=debug axis=ascii one_ns=10887833 eight_ns=75583625 iterations=5000
+S050_SCALE variant=final profile=debug axis=non_ascii one_ns=14750375 eight_ns=114258250 iterations=5000
+S050_SCALE variant=final profile=debug axis=dec_graphics one_ns=23750250 eight_ns=179898875 iterations=5000
+S050_SCALE variant=final profile=debug axis=designation one_ns=6241584 eight_ns=55307250 iterations=5000
+S050_SCALE variant=final profile=debug axis=recovery one_ns=4179792 eight_ns=37287375 iterations=5000
+S050_RSS variant=baseline profile=debug cold_kib=2352 steady_kib=23968 peak_kib=23984 after_kib=23984 held_terms=1280
+S050_RSS variant=final profile=debug cold_kib=2320 steady_kib=23968 peak_kib=23968 after_kib=23968 held_terms=1280
+S050_CPU variant=baseline profile=release axis=ascii ns=35753959 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=101281166 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147111458 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32651292 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24525042 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=36451041 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=100033584 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147048084 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34108250 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=24904083 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22534375 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95622708 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147786625 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34919167 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=24969041 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=21924375 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95607792 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147234333 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32653042 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24505042 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22425500 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95397750 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=146605000 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33168458 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25262959 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22104500 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95432792 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147485125 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34248375 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25782208 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22373292 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94992750 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=146620084 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35046792 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25617834 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22142209 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94177084 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=150545916 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33456625 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25773542 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22271500 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95351417 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147783000 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33230500 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25006458 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22429750 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94343667 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147486125 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35359917 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=26094584 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22537750 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94970834 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147077666 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34621916 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25562791 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22079208 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95919166 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=148377166 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32443792 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24643709 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22316083 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94868583 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=146325584 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32837542 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25118041 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=23269709 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95741750 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=146920875 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34792417 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25660208 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22593500 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95907166 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=148312500 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35568000 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25074584 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22189959 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96188708 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=148656417 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32975083 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25186375 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22202584 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95724125 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147424542 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32906542 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24711667 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22703541 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95346916 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147496375 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35896417 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25330542 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22268958 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95755792 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147341083 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34216250 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25829375 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22143500 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94325000 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=146921209 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32943167 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24995833 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22133334 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94551000 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147438917 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33048125 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24548625 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22207666 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95479250 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147622709 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34507459 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25919375 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22353750 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94184000 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=145335292 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=33568667 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=26066000 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=21856000 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96064584 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=146747125 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33448166 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24994667 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22361625 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95278958 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=146222750 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33196042 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25355291 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22217208 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94941333 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=146902500 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35494625 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25144583 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22463500 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95786250 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147346625 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35646416 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25125375 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22111875 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95728125 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147587166 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32927417 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24388167 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22792459 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=97205959 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=150049000 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32774584 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24976708 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22349291 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95537000 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=146948666 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34350750 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=26055458 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22250209 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95993209 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147468625 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35165667 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25559000 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22656041 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96112708 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=146781291 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33034875 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24966167 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22531750 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94030125 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147482542 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33089292 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25042625 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22056834 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94546875 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147544834 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34483875 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25717750 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22605208 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95566708 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147294583 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34552583 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25720500 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22212708 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95568708 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147752750 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32256833 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24452250 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22334208 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96052750 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=149046459 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33776500 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25185750 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22185709 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95527042 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147883500 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35071000 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25563375 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22292167 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95443458 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=146669292 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35618667 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25358334 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22405916 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94992167 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147426250 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33157917 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25694625 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22335750 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96632792 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147080125 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32609208 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24851750 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22205167 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95241625 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147790041 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=36052333 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25283333 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22439042 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95107000 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=148331209 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34950167 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25778958 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22354875 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94876416 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=148103625 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33255000 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24200042 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22273667 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=94651250 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147111959 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32088458 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24663000 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22178917 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95524583 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147114292 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35438042 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25437708 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22582208 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95352959 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=148087875 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35477167 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25597000 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22239625 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95942459 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147812334 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33126416 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24901500 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22465208 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95831417 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=148351542 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=33329125 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24795417 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=23087958 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=96638042 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=150861708 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34536833 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25771833 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22298375 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=96155542 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=148909958 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35626209 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=26046417 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22092416 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95058833 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147672333 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32381792 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25018250 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22394042 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96525042 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=148020292 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32868666 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25342292 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22357916 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=94979416 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=148917542 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35034375 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25604250 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22693291 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=96648167 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147642625 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35112667 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25987500 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22246292 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96710291 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147630667 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32080625 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=25476916 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22310584 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=96104666 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=148446792 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=34417000 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24974667 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22298208 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=96368625 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=150084959 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=34876083 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25630917 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=21998167 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=96330792 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=147716041 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35448084 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=25811583 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22456792 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95949083 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147969250 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32730292 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24500958 ops=250000
+S050_CPU variant=baseline profile=release axis=ascii ns=22269291 ops=250000
+S050_CPU variant=baseline profile=release axis=non_ascii ns=95345458 ops=250000
+S050_CPU variant=baseline profile=release axis=dec_graphics ns=147932042 ops=250000
+S050_CPU variant=baseline profile=release axis=designation ns=32550459 ops=250000
+S050_CPU variant=baseline profile=release axis=recovery ns=24561542 ops=250000
+S050_CPU variant=final profile=release axis=ascii ns=22096375 ops=250000
+S050_CPU variant=final profile=release axis=non_ascii ns=95481625 ops=250000
+S050_CPU variant=final profile=release axis=dec_graphics ns=148341375 ops=250000
+S050_CPU variant=final profile=release axis=designation ns=35441333 ops=250000
+S050_CPU variant=final profile=release axis=recovery ns=26027250 ops=250000
+S050_ALLOC variant=baseline profile=release axis=ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=release axis=non_ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=release axis=dec_graphics allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=release axis=designation allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=baseline profile=release axis=recovery allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=release axis=ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=release axis=non_ascii allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=release axis=dec_graphics allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=release axis=designation allocations=0 requested_bytes=0 deallocations=0
+S050_ALLOC variant=final profile=release axis=recovery allocations=0 requested_bytes=0 deallocations=0
+S050_SCALE variant=baseline profile=release axis=ascii one_ns=4514750 eight_ns=30772916 iterations=50000
+S050_SCALE variant=baseline profile=release axis=non_ascii one_ns=18874208 eight_ns=150853416 iterations=50000
+S050_SCALE variant=baseline profile=release axis=dec_graphics one_ns=29403500 eight_ns=232068625 iterations=50000
+S050_SCALE variant=baseline profile=release axis=designation one_ns=6611417 eight_ns=54212834 iterations=50000
+S050_SCALE variant=baseline profile=release axis=recovery one_ns=5058000 eight_ns=41796334 iterations=50000
+S050_SCALE variant=final profile=release axis=ascii one_ns=4467500 eight_ns=30758959 iterations=50000
+S050_SCALE variant=final profile=release axis=non_ascii one_ns=19130750 eight_ns=150213500 iterations=50000
+S050_SCALE variant=final profile=release axis=dec_graphics one_ns=29783791 eight_ns=231264708 iterations=50000
+S050_SCALE variant=final profile=release axis=designation one_ns=7186042 eight_ns=59294666 iterations=50000
+S050_SCALE variant=final profile=release axis=recovery one_ns=5119125 eight_ns=40389917 iterations=50000
+S050_RSS variant=baseline profile=release cold_kib=2080 steady_kib=23696 peak_kib=23712 after_kib=23712 held_terms=1280
+S050_RSS variant=final profile=release cold_kib=2080 steady_kib=23600 peak_kib=23616 after_kib=23616 held_terms=1280
+S050_SCALE variant=final profile=release axis=ascii one_ns=4402500 eight_ns=30333167 iterations=50000
+S050_SCALE variant=final profile=release axis=non_ascii one_ns=18975334 eight_ns=151377500 iterations=50000
+S050_SCALE variant=final profile=release axis=dec_graphics one_ns=29255083 eight_ns=236060125 iterations=50000
+S050_SCALE variant=final profile=release axis=designation one_ns=7063834 eight_ns=58203792 iterations=50000
+S050_SCALE variant=final profile=release axis=recovery one_ns=5184166 eight_ns=39620416 iterations=50000
+S050_SCALE variant=baseline profile=release axis=ascii one_ns=4504667 eight_ns=30830708 iterations=50000
+S050_SCALE variant=baseline profile=release axis=non_ascii one_ns=19516333 eight_ns=150303667 iterations=50000
+S050_SCALE variant=baseline profile=release axis=dec_graphics one_ns=29610875 eight_ns=232119833 iterations=50000
+S050_SCALE variant=baseline profile=release axis=designation one_ns=6804833 eight_ns=55195666 iterations=50000
+S050_SCALE variant=baseline profile=release axis=recovery one_ns=4775166 eight_ns=42550333 iterations=50000
+S050_RSS variant=final profile=release cold_kib=2080 steady_kib=23632 peak_kib=23664 after_kib=23664 held_terms=1280
+S050_RSS variant=baseline profile=release cold_kib=2080 steady_kib=23648 peak_kib=23680 after_kib=23680 held_terms=1280
+S050_SCALE variant=baseline profile=release axis=ascii one_ns=4453666 eight_ns=30167333 iterations=50000
+S050_SCALE variant=baseline profile=release axis=non_ascii one_ns=18876417 eight_ns=151769625 iterations=50000
+S050_SCALE variant=baseline profile=release axis=dec_graphics one_ns=29445458 eight_ns=232391875 iterations=50000
+S050_SCALE variant=baseline profile=release axis=designation one_ns=6654791 eight_ns=54880875 iterations=50000
+S050_SCALE variant=baseline profile=release axis=recovery one_ns=5019209 eight_ns=41871542 iterations=50000
+S050_SCALE variant=final profile=release axis=ascii one_ns=4578166 eight_ns=30277500 iterations=50000
+S050_SCALE variant=final profile=release axis=non_ascii one_ns=19226916 eight_ns=150378750 iterations=50000
+S050_SCALE variant=final profile=release axis=dec_graphics one_ns=29450417 eight_ns=236846625 iterations=50000
+S050_SCALE variant=final profile=release axis=designation one_ns=7155750 eight_ns=59110000 iterations=50000
+S050_SCALE variant=final profile=release axis=recovery one_ns=5285209 eight_ns=40881667 iterations=50000
+S050_RSS variant=baseline profile=release cold_kib=2064 steady_kib=23648 peak_kib=23696 after_kib=23696 held_terms=1280
+S050_RSS variant=final profile=release cold_kib=2080 steady_kib=23616 peak_kib=23632 after_kib=23632 held_terms=1280
+S050_SCALE variant=final profile=release axis=ascii one_ns=4367750 eight_ns=30029250 iterations=50000
+S050_SCALE variant=final profile=release axis=non_ascii one_ns=19165500 eight_ns=151075208 iterations=50000
+S050_SCALE variant=final profile=release axis=dec_graphics one_ns=29828333 eight_ns=231190500 iterations=50000
+S050_SCALE variant=final profile=release axis=designation one_ns=6591416 eight_ns=59008042 iterations=50000
+S050_SCALE variant=final profile=release axis=recovery one_ns=5269541 eight_ns=40597333 iterations=50000
+S050_SCALE variant=baseline profile=release axis=ascii one_ns=4538542 eight_ns=30757666 iterations=50000
+S050_SCALE variant=baseline profile=release axis=non_ascii one_ns=19253333 eight_ns=150626791 iterations=50000
+S050_SCALE variant=baseline profile=release axis=dec_graphics one_ns=29952292 eight_ns=232030208 iterations=50000
+S050_SCALE variant=baseline profile=release axis=designation one_ns=6675042 eight_ns=54795916 iterations=50000
+S050_SCALE variant=baseline profile=release axis=recovery one_ns=5099750 eight_ns=42459083 iterations=50000
+S050_RSS variant=final profile=release cold_kib=2080 steady_kib=23632 peak_kib=23648 after_kib=23648 held_terms=1280
+S050_RSS variant=baseline profile=release cold_kib=2064 steady_kib=23616 peak_kib=23664 after_kib=23664 held_terms=1280
+S050_SCALE variant=baseline profile=release axis=ascii one_ns=4560209 eight_ns=30442459 iterations=50000
+S050_SCALE variant=baseline profile=release axis=non_ascii one_ns=19695042 eight_ns=150960875 iterations=50000
+S050_SCALE variant=baseline profile=release axis=dec_graphics one_ns=29732833 eight_ns=231512583 iterations=50000
+S050_SCALE variant=baseline profile=release axis=designation one_ns=6753791 eight_ns=54364250 iterations=50000
+S050_SCALE variant=baseline profile=release axis=recovery one_ns=5038375 eight_ns=42805250 iterations=50000
+S050_SCALE variant=final profile=release axis=ascii one_ns=4460833 eight_ns=30167917 iterations=50000
+S050_SCALE variant=final profile=release axis=non_ascii one_ns=18982875 eight_ns=152626500 iterations=50000
+S050_SCALE variant=final profile=release axis=dec_graphics one_ns=29836333 eight_ns=231815084 iterations=50000
+S050_SCALE variant=final profile=release axis=designation one_ns=6940500 eight_ns=59502167 iterations=50000
+S050_SCALE variant=final profile=release axis=recovery one_ns=5191416 eight_ns=39936542 iterations=50000
+S050_RSS variant=baseline profile=release cold_kib=2064 steady_kib=23696 peak_kib=23712 after_kib=23712 held_terms=1280
+S050_RSS variant=final profile=release cold_kib=2080 steady_kib=23648 peak_kib=23680 after_kib=23680 held_terms=1280

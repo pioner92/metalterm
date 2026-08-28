@@ -118,10 +118,11 @@ fn the_settings_reset_chord_is_only_claimed_while_that_screen_is_up() {
 use super::STARTUP_GRACE_SECONDS;
 use super::claims_pane_chord;
 use super::divider_position;
+use super::input::{mouse_device_coordinates, rounded_grid_mouse_pixel};
 use super::input_loss_is_audible;
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
-    EffectiveOptionMode, ExitDisposition, FocusDirection, FontSizeChord, MouseEvent,
+    EffectiveOptionMode, ExitDisposition, FocusDirection, FontSizeChord, Ivars, MouseEvent,
     NSEventModifierFlags, PaneRect, PaneRemoval, RESIZE_SPLIT_STEP_POINTS, ReleaseOwed,
     ScrollHistoryKey, SplitAxis, SplitPlacement, SplitSide, TabTarget, autoscroll_lines_per_second,
     content_layout_top_inset, display_frame_delta, divider_move, dock_selection_arrow,
@@ -140,7 +141,77 @@ use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title
 use crate::keys::{Modifiers, vk};
 use mt_core::ChildExit;
 use mt_core::mouse::Tracking;
+use mt_gpu::Renderer;
 use mt_gpu::grid::TITLEBAR_POINTS;
+
+#[test]
+fn s082_mouse_layout_baseline_is_visible() {
+    let renderer = std::mem::size_of::<Renderer>();
+    let release_owed = std::mem::size_of::<ReleaseOwed>();
+    let ivars = std::mem::size_of::<Ivars>();
+    assert_eq!(
+        renderer, 10_224,
+        "Renderer layout changed from S082 baseline"
+    );
+    assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");
+    assert!(ivars <= 10_728, "view ivars grew from S082 baseline");
+    println!("s082_size_Renderer={renderer}");
+    println!("s082_size_ReleaseOwed={release_owed}");
+    println!("s082_size_Ivars={ivars}");
+}
+
+#[inline(always)]
+fn s082_baseline_button_mapping(button_number: isize) -> Button {
+    match button_number {
+        1 => Button::Right,
+        2 => Button::Middle,
+        _ => Button::Left,
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release-only S082 host mapping baseline")]
+fn s082_mouse_host_mapping_release_sample() {
+    const OPS: usize = 20_000_000;
+    for index in 0..100_000 {
+        std::hint::black_box(s082_baseline_button_mapping((index % 11) as isize));
+    }
+    let started = std::time::Instant::now();
+    for index in 0..OPS {
+        std::hint::black_box(s082_baseline_button_mapping((index % 11) as isize));
+    }
+    let ns = started.elapsed().as_secs_f64() * 1_000_000_000.0 / OPS as f64;
+    println!("s082_host_button_mapping_ns_per_op={ns:.9}");
+}
+
+#[test]
+fn sgr_pixel_mouse_rounds_one_fractionally_scaled_device_sample_like_ghostty() {
+    let device = mouse_device_coordinates(10.25, 20.25, 100.0, 1.5);
+    assert_eq!(device, [15.375, 119.625]);
+    assert_eq!(rounded_grid_mouse_pixel(device[0], 7.5), Some(8));
+    assert_eq!(rounded_grid_mouse_pixel(device[1], 9.5), Some(110));
+
+    assert_eq!(rounded_grid_mouse_pixel(0.25, 0.0), Some(0));
+    assert_eq!(rounded_grid_mouse_pixel(0.75, 0.0), Some(1));
+    assert_eq!(rounded_grid_mouse_pixel(21.25, 0.0), Some(21));
+    assert_eq!(rounded_grid_mouse_pixel(41.75, 0.0), Some(42));
+}
+
+#[test]
+fn sgr_pixel_mouse_subtracts_grid_padding_and_fails_closed_outside_u32() {
+    assert_eq!(rounded_grid_mouse_pixel(28.5, 7.0), Some(22));
+    assert_eq!(rounded_grid_mouse_pixel(52.5, 11.0), Some(42));
+    assert_eq!(rounded_grid_mouse_pixel(3.0, 7.0), None);
+    assert_eq!(rounded_grid_mouse_pixel(f64::NAN, 0.0), None);
+    assert_eq!(
+        rounded_grid_mouse_pixel(f64::from(u32::MAX), 0.0),
+        Some(u32::MAX)
+    );
+    assert_eq!(
+        rounded_grid_mouse_pixel(f64::from(u32::MAX) + 1.0, 0.0),
+        None
+    );
+}
 
 /// Inside the grid nothing scrolls — this zero is what ends an autoscroll when the
 /// pointer comes back, and it has to be exactly zero rather than merely small.
@@ -339,13 +410,8 @@ fn asymmetric_option_settings_follow_the_pressed_side() {
 
 #[test]
 fn mouse_dragged_reports_to_the_child_only_when_drag_is_actually_wanted() {
-    let buttons_only = Tracking {
-        buttons: true,
-        drag: false,
-        any_motion: false,
-        sgr: false,
-        ..Tracking::default()
-    };
+    let mut buttons_only = Tracking::default();
+    assert!(buttons_only.set_mode(1000, true));
     assert!(
         !buttons_only.wants(MouseEvent::Drag),
         "button-only tracking (1000 alone) does not want Drag events"
@@ -355,16 +421,11 @@ fn mouse_dragged_reports_to_the_child_only_when_drag_is_actually_wanted() {
         "…while still being active, which is what `mouse_tracking_active()` reported \
          and why the old gate swallowed the drag"
     );
-    for wants_motion in [
-        Tracking {
-            drag: true,
-            ..Tracking::default()
-        },
-        Tracking {
-            any_motion: true,
-            ..Tracking::default()
-        },
-    ] {
+    let mut drag = Tracking::default();
+    assert!(drag.set_mode(1002, true));
+    let mut any_motion = Tracking::default();
+    assert!(any_motion.set_mode(1003, true));
+    for wants_motion in [drag, any_motion] {
         assert!(wants_motion.wants(MouseEvent::Drag));
     }
 }

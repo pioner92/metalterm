@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "session": "S012",
+  "ghostty": "libghostty-vt 0.2.1",
+  "cases": [
+    {
+      "name": "enabled-primary-reflow-pending-wrap",
+      "actions": [
+        { "kind": "bytes", "hex": "1b5b3f3230323668" },
+        { "kind": "bytes", "hex": "6162636465666768" },
+        { "kind": "checkpoint", "label": "primary-enabled-pending-wrap" },
+        { "kind": "bytes", "hex": "5a" },
+        { "kind": "checkpoint", "label": "primary-wrap-materialized" },
+        { "kind": "resize", "cols": 5, "rows": 3 },
+        { "kind": "checkpoint", "label": "primary-reflow-closed" },
+        { "kind": "bytes", "hex": "51" },
+        { "kind": "bytes", "hex": "1b5b3f323032362470" },
+        { "kind": "checkpoint", "label": "primary-reflow-query" }
+      ]
+    },
+    {
+      "name": "disabled-primary-same-size-repeated-reset",
+      "actions": [
+        { "kind": "bytes", "hex": "1b5b3f323032366c1b5b3f323032366c" },
+        { "kind": "checkpoint", "label": "primary-disabled" },
+        { "kind": "resize", "cols": 8, "rows": 4 },
+        { "kind": "checkpoint", "label": "primary-same-size-disabled" },
+        { "kind": "bytes", "hex": "52" },
+        { "kind": "bytes", "hex": "1b5b3f323032362470" },
+        { "kind": "checkpoint", "label": "primary-same-size-query" }
+      ]
+    },
+    {
+      "name": "repeated-enable-same-size",
+      "actions": [
+        { "kind": "bytes", "hex": "1b5b3f32303236681b5b3f3230323668" },
+        { "kind": "checkpoint", "label": "primary-repeated-enabled" },
+        { "kind": "resize", "cols": 8, "rows": 4 },
+        { "kind": "checkpoint", "label": "primary-repeated-enable-closed" },
+        { "kind": "bytes", "hex": "1b5b3f323032362470" },
+        { "kind": "checkpoint", "label": "primary-repeated-enable-query" }
+      ]
+    },
+    {
+      "name": "enabled-alternate-same-size-pending-wrap",
+      "actions": [
+        { "kind": "bytes", "hex": "1b5b3f31303439681b5b3f3230323668" },
+        { "kind": "bytes", "hex": "3132333435363738" },
+        { "kind": "checkpoint", "label": "alternate-enabled-pending-wrap" },
+        { "kind": "bytes", "hex": "5a" },
+        { "kind": "checkpoint", "label": "alternate-wrap-materialized" },
+        { "kind": "resize", "cols": 8, "rows": 4 },
+        { "kind": "checkpoint", "label": "alternate-same-size-closed" },
+        { "kind": "bytes", "hex": "1b5b3f323032362470" },
+        { "kind": "checkpoint", "label": "alternate-same-size-query" },
+        { "kind": "bytes", "hex": "1b5b3f313034396c" },
+        { "kind": "checkpoint", "label": "primary-after-alternate" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "unicode_version": "17.0.0",
+  "sources": [
+    {
+      "name": "derived_east_asian_width",
+      "path": "extracted/DerivedEastAsianWidth.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedEastAsianWidth.txt",
+      "sha256": "0b5523a2217cb318d20b329a05d31eec5af5686ba09d263b85bb75a28989a3a8",
+      "version_markers": ["DerivedEastAsianWidth-17.0.0.txt"]
+    },
+    {
+      "name": "grapheme_break_property",
+      "path": "auxiliary/GraphemeBreakProperty.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakProperty.txt",
+      "sha256": "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89",
+      "version_markers": ["GraphemeBreakProperty-17.0.0.txt"]
+    },
+    {
+      "name": "derived_core_properties",
+      "path": "DerivedCoreProperties.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt",
+      "sha256": "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
+      "version_markers": ["DerivedCoreProperties-17.0.0.txt"]
+    },
+    {
+      "name": "emoji_data",
+      "path": "emoji/emoji-data.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt",
+      "sha256": "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b",
+      "version_markers": ["Emoji Data for UTS #51", "Version: 17.0"]
+    },
+    {
+      "name": "emoji_variation_sequences",
+      "path": "emoji/emoji-variation-sequences.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-variation-sequences.txt",
+      "sha256": "bb3d09ef03f206012c7532dd52dc0a21c9efddba0135ea4cf0d9201b8b9bba7e",
+      "version_markers": ["Emoji Variation Sequences for UTS #51", "Version: 17.0"]
+    },
+    {
+      "name": "grapheme_break_test",
+      "path": "auxiliary/GraphemeBreakTest.txt",
+      "url": "https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt",
+      "sha256": "e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec",
+      "version_markers": ["GraphemeBreakTest-17.0.0.txt"]
+    }
+  ],
+  "ghostty": {
+    "libghostty_vt_version": "0.2.1",
+    "commit": "a887df42c56f6de86c0fe6da9c4eeca37931e083",
+    "uucode_version": "0.2.0",
+    "uucode_url": "https://deps.files.ghostty.org/uucode-0.2.0-ZZjBPqZVVABQepOqZHR7vV_NcaN-wats0IB6o-Exj6m9.tar.gz",
+    "uucode_zig_hash": "uucode-0.2.0-ZZjBPqZVVABQepOqZHR7vV_NcaN-wats0IB6o-Exj6m9",
+    "uucode_archive_sha256": "ce9ea6da93cca1b7d7af23036d0ecf217d8566f1279b4c6ea6ebbbde229c6a76",
+    "unicode_version": "17.0.0"
+  },
+  "mt_core_runtime": {
+    "crate": "unicode-width",
+    "crate_version": "0.2.2",
+    "unicode_version": "17.0.0"
+  }
+}

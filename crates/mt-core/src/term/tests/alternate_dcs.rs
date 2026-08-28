@@ -74,6 +74,56 @@ fn mode_1049_restores_cursor_and_rendition() {
     );
 }
 
+#[test]
+fn mode_1049_restores_complete_primary_cursor_state() {
+    let mut t = term(4, 6);
+    feed(
+        &mut t,
+        "\x1b[2;5r\x1b[?6h\x1b(B\x1b)0\x0eabcd\x1b[?1049h\
+         \x1b[?6l\x1b(B\x1b)B\x0f\x1b[?1049l",
+    );
+    assert!(t.state.origin_mode);
+    assert!(t.state.wrap_pending);
+    assert!(!t.state.g0_is_dec_graphics);
+    assert!(t.state.g1_is_dec_graphics);
+    assert!(t.state.shifted_out);
+    assert_eq!(t.cursor(), (3, 1));
+}
+
+#[test]
+fn primary_and_alternate_have_persistent_independent_dec_save_slots() {
+    let mut t = term(12, 6);
+    feed(
+        &mut t,
+        "\x1b[2;2H\x1b7\x1b[?1047h\x1b[4;4H\x1b7\x1b[?1047l\x1b8P",
+    );
+    assert_eq!(t.cell(1, 1).unwrap().ch, 'P');
+
+    feed(&mut t, "\x1b[?1047h\x1b8A");
+    assert_eq!(t.cell(3, 3).unwrap().ch, 'A');
+}
+
+#[test]
+fn mode_1049_overwrites_the_primary_dec_slot_with_its_entry_state() {
+    let mut t = term(12, 6);
+    feed(
+        &mut t,
+        "\x1b[2;2H\x1b7\x1b[3;3H\x1b[?1049h\x1b[4;4H\x1b7\x1b[?1049l\x1b8X",
+    );
+    assert_eq!(t.cell(2, 2).unwrap().ch, 'X');
+    assert_ne!(t.cell(1, 1).map(|cell| cell.ch), Some('X'));
+}
+
+#[test]
+fn mode_1049_keeps_the_alternate_dec_slot_while_clearing_its_grid() {
+    let mut t = term(12, 6);
+    feed(
+        &mut t,
+        "\x1b[?1047h\x1b[4;4H\x1b7\x1b[?1047l\x1b[?1049h\x1b8X",
+    );
+    assert_eq!(t.cell(3, 3).unwrap().ch, 'X');
+}
+
 // --- DECRQM ---
 
 #[test]

@@ -82,6 +82,8 @@ impl Screen {
         if (cols, rows) == (self.cols, self.rows) && drop_top == 0 {
             return;
         }
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
         // Rebuilds the arrays row by row against the old geometry, so the old geometry has
         // to be the plain one. Also leaves `row_map` in storage order, which the new grid
         // needs. (Named `row_base` until the ring became a permutation table — SCR-04.)
@@ -202,6 +204,21 @@ impl Screen {
         first_line: u64,
         anchor: ViewAnchor,
     ) -> Reflowed {
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
+        self.reflow_inner(cols, rows, cursor, window, first_line, anchor)
+    }
+
+    #[inline(never)]
+    fn reflow_inner(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cursor: (u16, u16),
+        window: Option<usize>,
+        first_line: u64,
+        anchor: ViewAnchor,
+    ) -> Reflowed {
         let (cols, rows) = (cols.max(1), rows.max(1));
         // Rewraps the whole buffer and lays it back down against a new geometry; the ring
         // has no meaning across that, and the rows it writes back start at logical zero.
@@ -295,13 +312,20 @@ impl Screen {
             // was just cleared away. A screen that merely scrolled everything off is a
             // different thing: there the cursor does continue from the content that left,
             // which is the branch below.
-            (base + out.len() as u64 + u64::from(cursor.1), cursor.0)
+            (
+                base + out.len() as u64 + u64::from(cursor.1),
+                cursor.0 % cols,
+            )
         } else if cursor_below {
             // `gap` counts from the *last* content row, so the new anchor is the last
             // emitted row — not one past it.
             (
                 base + (out.len() as u64).saturating_sub(1) + u64::from(gap),
-                cursor.0,
+                if live_used == 0 {
+                    cursor.0 % cols
+                } else {
+                    cursor.0
+                },
             )
         } else {
             map.point(
@@ -716,6 +740,10 @@ impl Screen {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.view_offset = 0;
+        // A history clear is a cold owner-exclusive boundary. Allocation failure leaves
+        // the old table and the remaining live lane coherent, so the user-visible clear
+        // still succeeds and a later explicit compaction may retry.
+        let _ = self.compact_clusters_if_needed();
         self.mark_all_dirty();
     }
 
@@ -752,6 +780,9 @@ impl Screen {
         while self.history.len() > self.history_limit {
             self.history.pop_front();
         }
+        // Trimming is the other cold boundary that can make thousands of payloads dead.
+        // The policy's early size test makes the ordinary small-table call allocation-free.
+        let _ = self.compact_clusters_if_needed();
         self.clamp_view();
     }
 
@@ -798,6 +829,8 @@ impl Screen {
 
     /// Copies row 0 into history, trimming the blank tail, before it is scrolled away.
     pub(super) fn push_history(&mut self, row: u16) {
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
         if self.mode == ScreenMode::Alternate || self.history_limit == 0 {
             return;
         }

@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) struct EventGridLocation {
+    pub(super) point: NSPoint,
+    pub(super) cell: Option<(u16, u16)>,
+    pub(super) pixel: Option<(u32, u32)>,
+    pub(super) device: Option<[f64; 2]>,
+}
+
+pub(super) fn mouse_device_coordinates(x: f64, y: f64, bounds_height: f64, scale: f64) -> [f64; 2] {
+    [x * scale, (bounds_height - y) * scale]
+}
+
+pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32> {
+    let pixel = (position - origin).round();
+    (pixel.is_finite() && pixel >= 0.0 && pixel <= f64::from(u32::MAX)).then_some(pixel as u32)
+}
+
 impl TerminalView {
     /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, the child
     /// enabled DECSET 1003, or the header Settings button needs hover feedback.
@@ -82,6 +98,23 @@ impl TerminalView {
         pane.set_link_cursor(over_link);
     }
 
+    /// The mouse-reporting path already resolved this pane's cell from its sole backing
+    /// scale sample. Reusing it keeps 1016 from asking AppKit a second time when ⌘ is held.
+    pub(super) fn sync_link_hover_cell(&self, armed: bool, cell: Option<(u16, u16)>) {
+        let target = armed.then(|| (self.retain(), cell));
+        if let Some(stale) = crate::app::claim_link_hover(target.as_ref().map(|(pane, _)| &**pane))
+        {
+            stale.clear_link_hover();
+        }
+        let Some((pane, cell)) = target else { return };
+        let over_link = pane
+            .ivars()
+            .renderer
+            .borrow_mut()
+            .set_link_hover(cell, current_time());
+        pane.set_link_cursor(over_link);
+    }
+
     /// Puts this pane's hover out, wherever the pointer has gone.
     pub(super) fn clear_link_hover(&self) {
         self.ivars()
@@ -107,15 +140,42 @@ impl TerminalView {
         let scale = self
             .window()
             .map_or(2.0, |window| window.backingScaleFactor());
-        [
-            point.x * scale,
-            (self.bounds().size.height - point.y) * scale,
-        ]
+        mouse_device_coordinates(point.x, point.y, self.bounds().size.height, scale)
     }
 
-    pub(super) fn event_grid_location(&self, event: &NSEvent) -> (NSPoint, Option<(u16, u16)>) {
+    pub(super) fn event_grid_location(&self, event: &NSEvent) -> EventGridLocation {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
-        (point, self.cell_at(point))
+        if !self.ivars().renderer.borrow().mouse_reports_pixels() {
+            return EventGridLocation {
+                point,
+                cell: self.cell_at(point),
+                pixel: None,
+                device: None,
+            };
+        }
+
+        // The 1016 path asks AppKit for the scale once, then reuses the device point for
+        // both the existing cell hit test and the grid-relative pixel coordinate. The
+        // overwhelmingly common non-1016 path above retains the old single-query shape.
+        let bounds = self.bounds();
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        let device = mouse_device_coordinates(point.x, point.y, bounds.size.height, scale);
+        let renderer = self.ivars().renderer.borrow();
+        let cell = renderer.grid_cell_at(device[0], device[1]);
+        let pixel = cell.and_then(|_| {
+            Some((
+                rounded_grid_mouse_pixel(device[0], renderer.layout().pad_x)?,
+                rounded_grid_mouse_pixel(device[1], renderer.layout().pad_y)?,
+            ))
+        });
+        EventGridLocation {
+            point,
+            cell,
+            pixel,
+            device: Some(device),
+        }
     }
 
     /// The grid cell under a point in this view's own coordinates, or `None` when the
@@ -143,11 +203,13 @@ impl TerminalView {
         } else {
             None
         };
-        if let Some(cell) = release_report_cell(self.event_grid_location(event).1, owed) {
+        let location = self.event_grid_location(event);
+        if let Some(cell) = release_report_cell(location.cell, owed) {
             let reported = iv.renderer.borrow_mut().report_mouse(
                 kind,
                 button,
                 cell,
+                location.pixel,
                 modifiers_of(event),
                 current_time(),
             );

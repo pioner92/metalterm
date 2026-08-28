@@ -15,6 +15,15 @@ impl Term {
         }
     }
 
+    /// Applies the explicit profile used by shipped MetalTerm sessions.
+    ///
+    /// Hosts call this once after construction and before the first input byte. It is a
+    /// pair of boolean stores rather than a parser round-trip, so it is O(1), allocates
+    /// nothing, and cannot leak a synthetic `?2027h` reply or parser state into input.
+    pub fn apply_metalterm_profile(&mut self) {
+        self.state.apply_metalterm_profile();
+    }
+
     /// Feeds bytes from the pty.
     pub fn advance(&mut self, bytes: &[u8], now_ms: u32) {
         self.state.now_ms = now_ms;
@@ -95,6 +104,12 @@ impl Term {
         anchor: crate::screen::ViewAnchor,
     ) {
         self.state.resize(cols, rows, window, anchor);
+        // libghostty-vt gives up on an open synchronized-output block for every resize,
+        // including a same-grid report. A window event is an external presentation boundary,
+        // so preserving the bit would let a stale child block suppress all later frames.
+        // This remains the compact O(1) state transition: one existing boolean store after
+        // the resize work, with no scan, allocation, or renderer interaction.
+        self.state.end_synchronized_output();
     }
 
     pub fn cursor(&self) -> (u16, u16) {

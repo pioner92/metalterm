@@ -1,6 +1,13 @@
 use super::*;
 
 impl Screen {
+    /// Whether this live cell is the invisible margin spacer left by a wrapped wide glyph.
+    #[must_use]
+    pub fn is_wide_spacer(&self, col: u16, row: u16) -> bool {
+        self.index(col, row)
+            .is_some_and(|index| self.cells[index].ext() & ext_flags::WIDE_SPACER != 0)
+    }
+
     // ---- combining marks -------------------------------------------------------
     //
     // Every one of these is a no-op while `marks` is empty, which is the case for any
@@ -81,14 +88,13 @@ impl Screen {
 
     /// Interns a cluster's scalars, handing back the id its cells carry.
     ///
-    /// `None` once [`MAX_CLUSTERS`](crate::inline::MAX_CLUSTERS) distinct clusters have
-    /// been seen; the caller then stores the base character alone and the tail spells
-    /// itself out per codepoint, exactly as this engine did before B5 — degradation, never
-    /// a recycled id pointing a cell at somebody else's text.
-    ///
     /// One hash probe per cluster printed; **one allocation on first sight of that text and
     /// none ever again**, so a `git log` whose every line carries the same emoji pays once.
-    pub fn intern_cluster(&mut self, text: &[char]) -> Option<ClusterId> {
+    pub fn intern_cluster(
+        &mut self,
+        text: &[char],
+    ) -> Result<ClusterId, crate::inline::ClusterStorageError> {
+        self.finish_pending_cluster()?;
         self.cluster_table.intern(text)
     }
 
@@ -106,24 +112,145 @@ impl Screen {
         self.cluster_table.len()
     }
 
+    /// Scalar payload retained by the owner-local cluster table.
+    #[must_use]
+    pub fn cluster_payload_bytes(&self) -> usize {
+        self.cluster_table.payload_bytes()
+    }
+
+    /// Bytes in history cluster-id lanes; lines without ids contribute zero.
+    #[must_use]
+    pub fn history_cluster_storage_bytes(&self) -> usize {
+        self.history
+            .iter()
+            .filter_map(|line| line.extras.as_ref()?.clusters.as_ref())
+            .map(|ids| ids.len() * size_of::<ClusterId>())
+            .sum()
+    }
+
     /// Marks one cell as showing grapheme cluster `id`, allocating the table on first use.
     ///
     /// [`Self::set_link`]'s shape exactly, and it is called on the same schedule — once
     /// per printed cell — so the common case (no cluster, `id == NO_CLUSTER`, table empty)
     /// costs **one comparison and no branch anything else can see**.
     #[inline]
-    pub fn set_cluster(&mut self, col: u16, row: u16, id: ClusterId) {
+    pub fn set_cluster(
+        &mut self,
+        col: u16,
+        row: u16,
+        id: ClusterId,
+    ) -> Result<(), crate::inline::ClusterStorageError> {
+        self.finish_pending_cluster()?;
         if id == NO_CLUSTER && self.clusters.is_empty() {
-            return;
+            return Ok(());
+        }
+        if id != NO_CLUSTER && self.cluster_table.text(id).is_none() {
+            return Err(crate::inline::ClusterStorageError::InvalidId);
         }
         let Some(index) = self.index(col, row) else {
-            return;
+            return Ok(());
         };
         self.reach(row, col);
         if self.clusters.is_empty() {
-            self.clusters = vec![NO_CLUSTER; self.cells.len()];
+            self.clusters
+                .try_reserve_exact(self.cells.len())
+                .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+            self.clusters.resize(self.cells.len(), NO_CLUSTER);
         }
         self.clusters[index] = id;
+        Ok(())
+    }
+
+    /// Appends one scalar to the cluster owned by a cell without a terminal-local mirror.
+    ///
+    /// The common path appends to the table's existing pending buffer. A cluster finalized
+    /// by a cold lifecycle boundary (for example resize) is resumed directly from its
+    /// immutable owner-local payload; no temporary full-cluster copy is constructed.
+    pub(crate) fn append_growing_cluster(
+        &mut self,
+        col: u16,
+        row: u16,
+        scalar: char,
+    ) -> Result<(), crate::inline::ClusterStorageError> {
+        let Some(index) = self.index(col, row) else {
+            return Ok(());
+        };
+        self.reach(row, col);
+
+        let pending_id = self.cluster_table.pending_id();
+        if pending_id != NO_CLUSTER
+            && self.pending_cluster_cell == index
+            && self.clusters.get(index).copied() == Some(pending_id)
+        {
+            let id = self.cluster_table.append_pending(scalar)?;
+            self.clusters[index] = id;
+            if id != pending_id {
+                self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
+            }
+            return Ok(());
+        }
+
+        self.finish_pending_cluster()?;
+        let existing = self.clusters.get(index).copied().unwrap_or(NO_CLUSTER);
+        let id = if existing != NO_CLUSTER {
+            self.cluster_table.resume_pending(existing, scalar)?
+        } else {
+            let cell = self.cells[index];
+            if !cell.written() {
+                return Err(crate::inline::ClusterStorageError::InvalidId);
+            }
+            let marks = self.marks.get(index).copied().unwrap_or(NO_MARKS);
+            let mut seed = ['\0'; MAX_MARKS + 2];
+            seed[0] = cell.ch();
+            let mut length = 1;
+            for mark in marks.into_iter().filter(|&mark| mark != '\0') {
+                seed[length] = mark;
+                length += 1;
+            }
+            seed[length] = scalar;
+            length += 1;
+            self.cluster_table.start_pending(&seed[..length])?
+        };
+        if self.clusters.is_empty() {
+            self.clusters
+                .try_reserve_exact(self.cells.len())
+                .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+            self.clusters.resize(self.cells.len(), NO_CLUSTER);
+        }
+        self.clusters[index] = id;
+        self.pending_cluster_cell = if id == self.cluster_table.pending_id() {
+            index
+        } else {
+            NO_PENDING_CLUSTER_CELL
+        };
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn finish_pending_cluster(
+        &mut self,
+    ) -> Result<(), crate::inline::ClusterStorageError> {
+        if self.pending_cluster_cell == NO_PENDING_CLUSTER_CELL {
+            debug_assert_eq!(self.cluster_table.pending_id(), NO_CLUSTER);
+            return Ok(());
+        }
+        self.finish_pending_cluster_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_pending_cluster_slow(&mut self) -> Result<(), crate::inline::ClusterStorageError> {
+        let old_id = self.cluster_table.pending_id();
+        debug_assert_ne!(old_id, NO_CLUSTER);
+        let index = self.pending_cluster_cell;
+        if self.clusters.get(index).copied() != Some(old_id) {
+            return Err(crate::inline::ClusterStorageError::InvalidId);
+        }
+        if let Some((_, id)) = self.cluster_table.finish_pending()? {
+            self.clusters[index] = id;
+        }
+        self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
+        Ok(())
     }
 
     /// The grapheme cluster id under a cell in buffer coordinates, or [`NO_CLUSTER`].
@@ -132,6 +259,393 @@ impl Screen {
         self.index(col, row)
             .and_then(|index| self.clusters.get(index).copied())
             .unwrap_or(NO_CLUSTER)
+    }
+
+    #[must_use]
+    pub(crate) fn cluster_seed(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<(char, [char; MAX_MARKS], bool)> {
+        let index = self.index(col, row)?;
+        Some((
+            self.cells[index].ch(),
+            self.marks.get(index).copied().unwrap_or(NO_MARKS),
+            self.cells[index].written(),
+        ))
+    }
+
+    /// Last scalar stored by one live grapheme owner. Pending S061 storage exposes the
+    /// same slice as an interned entry, so `.last()` is O(1) and does not scan or copy it.
+    #[inline]
+    pub(crate) fn cluster_last_scalar(&self, col: u16, row: u16) -> Option<char> {
+        let index = self.index(col, row)?;
+        let id = self.clusters.get(index).copied().unwrap_or(NO_CLUSTER);
+        if id != NO_CLUSTER {
+            return self.cluster_table.text(id)?.last().copied();
+        }
+        self.marks
+            .get(index)
+            .and_then(|marks| marks.iter().rfind(|&&mark| mark != '\0').copied())
+            .or_else(|| self.cells[index].written().then(|| self.cells[index].ch()))
+    }
+
+    /// Changes only a grapheme owner's grid occupancy. The lead and all of its side data
+    /// stay in place; promotion creates one trail from the selector-time pen, while
+    /// demotion clears only a verified owned trail.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_grapheme_width(
+        &mut self,
+        col: u16,
+        row: u16,
+        wide: bool,
+        trail_fg: u32,
+        trail_bg: u32,
+        trail_attrs: u16,
+        trail_ext: u8,
+        trail_birth: u32,
+        trail_link: LinkId,
+        trail_ul_colour: u32,
+    ) -> bool {
+        let Some(lead_index) = self.index(col, row) else {
+            return false;
+        };
+        let lead = self.cells[lead_index];
+        let is_wide = lead.flags() & flags::WIDE != 0;
+        if wide == is_wide {
+            return true;
+        }
+        let Some(trail_col) = col.checked_add(1).filter(|&trail| trail < self.cols) else {
+            return false;
+        };
+        let trail_index = self.index(trail_col, row).expect("in-bounds trail");
+
+        if wide {
+            let trail = self.cells[trail_index];
+            if trail.written() && trail.flags() & flags::WIDE_TRAIL == 0 {
+                return false;
+            }
+            let lead_flags = (lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL)) | flags::WIDE;
+            self.replace_cell(
+                lead_index,
+                row,
+                col,
+                Cell::new(
+                    lead.ch(),
+                    lead.fg(),
+                    lead.bg(),
+                    lead_flags,
+                    lead.ext(),
+                    lead.written(),
+                ),
+            );
+            self.clear_side(trail_index);
+            self.replace_cell(
+                trail_index,
+                row,
+                trail_col,
+                Cell::new(
+                    ' ',
+                    trail_fg,
+                    trail_bg,
+                    (trail_attrs & ATTR_MASK) | flags::WIDE_TRAIL,
+                    trail_ext,
+                    true,
+                ),
+            );
+            self.birth[trail_index] = trail_birth;
+            self.set_link(trail_col, row, trail_link);
+            self.set_ul_colour(trail_col, row, trail_ul_colour);
+        } else {
+            if self.cells[trail_index].flags() & flags::WIDE_TRAIL == 0 {
+                return false;
+            }
+            let lead_flags = lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL);
+            self.replace_cell(
+                lead_index,
+                row,
+                col,
+                Cell::new(
+                    lead.ch(),
+                    lead.fg(),
+                    lead.bg(),
+                    lead_flags,
+                    lead.ext(),
+                    lead.written(),
+                ),
+            );
+            self.clear_side(trail_index);
+            self.replace_cell(
+                trail_index,
+                row,
+                trail_col,
+                Cell::erased(self.default_fg, Blank::bg(lead.bg())),
+            );
+            self.birth[trail_index] = 0;
+        }
+        self.touch_row(row);
+        true
+    }
+
+    /// Moves an already-extended narrow owner off the right margin and installs its wide
+    /// pair at column zero of the following row. The pending S061 id is moved, not resolved
+    /// or re-interned, so this stays O(1) and allocation-free after the selector append.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wrap_grapheme_wide(
+        &mut self,
+        from_col: u16,
+        from_row: u16,
+        to_row: u16,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        birth: u32,
+        link: LinkId,
+        ul_colour: u32,
+    ) -> bool {
+        if self.cols < 2 {
+            return false;
+        }
+        let Some(from) = self.index(from_col, from_row) else {
+            return false;
+        };
+        let Some(to) = self.index(0, to_row) else {
+            return false;
+        };
+        let trail = self.index(1, to_row).expect("two-column destination");
+        let lead = self.cells[from];
+        let marks = self.marks.get(from).copied().unwrap_or(NO_MARKS);
+        let cluster = self.clusters.get(from).copied().unwrap_or(NO_CLUSTER);
+        let owner_link = self.links.get(from).copied().unwrap_or(NO_LINK);
+        let owner_ul = self.ul_colours.get(from).copied().unwrap_or(NO_UL_COLOUR);
+        let owner_birth = self.birth[from];
+
+        self.clear_side(to);
+        self.clear_side(trail);
+        self.replace_cell(
+            to,
+            to_row,
+            0,
+            Cell::new(
+                lead.ch(),
+                lead.fg(),
+                lead.bg(),
+                (lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL)) | flags::WIDE,
+                lead.ext(),
+                lead.written(),
+            ),
+        );
+        self.replace_cell(
+            trail,
+            to_row,
+            1,
+            Cell::new(
+                ' ',
+                fg,
+                bg,
+                (attrs & ATTR_MASK) | flags::WIDE_TRAIL,
+                ext,
+                true,
+            ),
+        );
+        self.birth[to] = owner_birth;
+        self.birth[trail] = birth;
+        if !self.marks.is_empty() {
+            self.marks[to] = marks;
+        }
+        if !self.clusters.is_empty() {
+            self.clusters[to] = cluster;
+            if self.pending_cluster_cell == from {
+                self.pending_cluster_cell = to;
+            }
+        }
+        if !self.links.is_empty() {
+            self.links[to] = owner_link;
+            self.links[trail] = link;
+        }
+        if !self.ul_colours.is_empty() {
+            self.ul_colours[to] = owner_ul;
+            self.ul_colours[trail] = ul_colour;
+        }
+
+        if !self.marks.is_empty() {
+            self.marks[from] = NO_MARKS;
+        }
+        if !self.clusters.is_empty() {
+            self.clusters[from] = NO_CLUSTER;
+        }
+        if !self.links.is_empty() {
+            self.links[from] = NO_LINK;
+        }
+        if !self.ul_colours.is_empty() {
+            self.ul_colours[from] = NO_UL_COLOUR;
+        }
+        self.replace_cell(
+            from,
+            from_row,
+            from_col,
+            Cell::new(
+                ' ',
+                fg,
+                bg,
+                attrs & ATTR_MASK,
+                ext | ext_flags::WIDE_SPACER,
+                true,
+            ),
+        );
+        self.birth[from] = birth;
+        self.touch_row(from_row);
+        self.touch_row(to_row);
+        true
+    }
+
+    /// Atomically removes unreachable cluster payload and remaps live/history ids.
+    ///
+    /// This is a cold owner-exclusive operation. It allocates and validates a complete
+    /// replacement generation before installing any lane or table, and is never called by
+    /// print, scroll, reflow-copy, snapshot or renderer paths.
+    pub fn compact_clusters(
+        &mut self,
+    ) -> Result<ClusterCompaction, crate::inline::ClusterStorageError> {
+        self.finish_pending_cluster()?;
+        let live = self.cluster_live_entries()?;
+        self.compact_clusters_with_live(live)
+    }
+
+    /// Applies the cold policy: at least 2,048 dead entries and at least 50% dead.
+    pub fn compact_clusters_if_needed(
+        &mut self,
+    ) -> Result<Option<ClusterCompaction>, crate::inline::ClusterStorageError> {
+        if self.cluster_table.len() < CLUSTER_COMPACTION_MIN_DEAD {
+            return Ok(None);
+        }
+        self.finish_pending_cluster()?;
+        let live = self.cluster_live_entries()?;
+        let live_count = live.iter().filter(|&&entry| entry).count();
+        let dead_count = live.len() - live_count;
+        if dead_count < CLUSTER_COMPACTION_MIN_DEAD || dead_count < live_count {
+            return Ok(None);
+        }
+        self.compact_clusters_with_live(live).map(Some)
+    }
+
+    fn cluster_live_entries(&self) -> Result<Vec<bool>, crate::inline::ClusterStorageError> {
+        let mut live = Vec::new();
+        live.try_reserve_exact(self.cluster_table.len())
+            .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+        live.resize(self.cluster_table.len(), false);
+        let mut mark = |id: ClusterId| {
+            if id == NO_CLUSTER {
+                return Ok(());
+            }
+            let index = usize::try_from(id)
+                .ok()
+                .and_then(|id| id.checked_sub(1))
+                .ok_or(crate::inline::ClusterStorageError::InvalidId)?;
+            *live
+                .get_mut(index)
+                .ok_or(crate::inline::ClusterStorageError::InvalidId)? = true;
+            Ok(())
+        };
+        for &id in &self.clusters {
+            mark(id)?;
+        }
+        for line in &self.history {
+            if let Some(ids) = line
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.clusters.as_deref())
+            {
+                for &id in ids {
+                    mark(id)?;
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    fn compact_clusters_with_live(
+        &mut self,
+        live: Vec<bool>,
+    ) -> Result<ClusterCompaction, crate::inline::ClusterStorageError> {
+        let entries_before = self.cluster_table.len();
+        let payload_bytes_before = self.cluster_table.payload_bytes();
+        let lane_bytes_before = self.cluster_storage_bytes() + self.history_cluster_storage_bytes();
+        let live_entries = live.iter().filter(|&&entry| entry).count();
+        let dead_entries = entries_before - live_entries;
+        let (table, remap) = self.cluster_table.compacted(&live)?;
+
+        let remap_lane = |source: &[ClusterId]| {
+            let mut target = Vec::new();
+            target
+                .try_reserve_exact(source.len())
+                .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+            target.extend_from_slice(source);
+            for id in &mut target {
+                if *id == NO_CLUSTER {
+                    continue;
+                }
+                *id = *remap
+                    .get(
+                        usize::try_from(*id)
+                            .map_err(|_| crate::inline::ClusterStorageError::InvalidId)?,
+                    )
+                    .ok_or(crate::inline::ClusterStorageError::InvalidId)?;
+                if *id == NO_CLUSTER {
+                    return Err(crate::inline::ClusterStorageError::InvalidId);
+                }
+            }
+            Ok::<_, crate::inline::ClusterStorageError>(target)
+        };
+
+        let clusters = if self.clusters.iter().any(|&id| id != NO_CLUSTER) {
+            remap_lane(&self.clusters)?
+        } else {
+            Vec::new()
+        };
+
+        let mut history_clusters = Vec::new();
+        history_clusters
+            .try_reserve_exact(self.history.len())
+            .map_err(|_| crate::inline::ClusterStorageError::AllocationFailed)?;
+        for line in &self.history {
+            let replacement = line
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.clusters.as_deref())
+                .map(&remap_lane)
+                .transpose()?
+                .map(Vec::into_boxed_slice);
+            history_clusters.push(replacement);
+        }
+
+        self.cluster_table = table;
+        self.clusters = clusters;
+        for (line, replacement) in self.history.iter_mut().zip(history_clusters) {
+            let mut empty = false;
+            if let Some(extras) = line.extras.as_mut() {
+                extras.clusters = replacement;
+                empty = extras.marks.is_none()
+                    && extras.links.is_none()
+                    && extras.clusters.is_none()
+                    && extras.ul_colours.is_none();
+            }
+            if empty {
+                line.extras = None;
+            }
+        }
+
+        Ok(ClusterCompaction {
+            entries_before,
+            entries_after: self.cluster_table.len(),
+            live_entries,
+            dead_entries,
+            payload_bytes_before,
+            payload_bytes_after: self.cluster_table.payload_bytes(),
+            lane_bytes_before,
+            lane_bytes_after: self.cluster_storage_bytes() + self.history_cluster_storage_bytes(),
+        })
     }
 
     /// The hyperlink id under a cell, in buffer coordinates, plus the columns the run
@@ -181,8 +695,11 @@ impl Screen {
         // The cluster id joins the same call for the same reason, one axis over: a cell
         // left pointing at a family emoji whose character has been overwritten draws
         // somebody else's text.
-        if let Some(slot) = self.clusters.get_mut(index) {
-            *slot = NO_CLUSTER;
+        if !self.clusters.is_empty() {
+            if self.pending_cluster_cell == index {
+                self.discard_pending_cluster_at(index);
+            }
+            self.clusters[index] = NO_CLUSTER;
         }
         // And the underline colour, one axis further over, for the third time the same
         // sentence: a cell whose character was replaced must not keep the previous
@@ -201,6 +718,10 @@ impl Screen {
             self.links[range.clone()].fill(NO_LINK);
         }
         if !self.clusters.is_empty() {
+            let pending = self.pending_cluster_cell;
+            if pending != NO_PENDING_CLUSTER_CELL && range.start <= pending && pending < range.end {
+                self.discard_pending_cluster_at(pending);
+            }
             self.clusters[range.clone()].fill(NO_CLUSTER);
         }
         if !self.ul_colours.is_empty() {
@@ -214,6 +735,17 @@ impl Screen {
         // under-counts the batch and makes a repaint less likely to be recognised.
         self.batch_mark[range.clone()].fill(0);
         self.deletion_mark[range].fill(0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn discard_pending_cluster_at(&mut self, index: usize) {
+        debug_assert_eq!(
+            self.clusters.get(index).copied(),
+            Some(self.cluster_table.pending_id())
+        );
+        self.cluster_table.discard_pending();
+        self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
     }
 
     #[inline]
@@ -488,11 +1020,14 @@ impl Screen {
         let attrs = attrs & ATTR_MASK;
         // Marks count as content: re-printing a bare `e` over an `e` that carries an
         // acute must produce a bare `e`, not silently keep the accent.
+        // Cluster ids count as content too: re-printing the same bare base must retire the
+        // old complete owner instead of resuming it when a new continuation arrives.
         // `ext` belongs in this test as much as `attrs` do: concealing a character that
         // is already there changes nothing else about the cell, and without it SGR 8 over
         // identical text would be dropped as a write that changed nothing.
         if old.matches_write(ch, fg, bg, attrs, ext)
             && (self.marks.is_empty() || self.marks[i] == NO_MARKS)
+            && (self.clusters.is_empty() || self.clusters[i] == NO_CLUSTER)
         {
             return;
         }
@@ -611,11 +1146,9 @@ impl Screen {
         let base = self.row_start(row) + usize::from(col);
         debug_assert!(base + len <= self.cells.len());
         let marked = !self.marks.is_empty();
+        let clustered = !self.clusters.is_empty();
         let alt = self.mode == ScreenMode::Alternate;
-        let any_side = marked
-            || !self.links.is_empty()
-            || !self.clusters.is_empty()
-            || !self.ul_colours.is_empty();
+        let any_side = marked || !self.links.is_empty() || clustered || !self.ul_colours.is_empty();
         if self.batch_repaint
             && !any_side
             && !self.cells[base..base + len]
@@ -641,10 +1174,11 @@ impl Screen {
             // range above. Keeping that proof at the run boundary removes repeated bounds
             // checks from every parallel array in the hottest loop of the parser.
             let old = unsafe { *self.cells.get_unchecked(i) };
-            // Same test as `put_ext`, and for the same reasons — marks count as content,
-            // and `ext` belongs in it as much as `attrs` do.
+            // Same test as `put_ext`, and for the same reasons — marks and cluster ids
+            // count as content, and `ext` belongs in it as much as `attrs` do.
             if old.matches_write(ch, fg, bg, attrs, ext)
                 && (!marked || unsafe { *self.marks.get_unchecked(i) == NO_MARKS })
+                && (!clustered || unsafe { *self.clusters.get_unchecked(i) == NO_CLUSTER })
             {
                 continue;
             }
@@ -1014,6 +1548,8 @@ impl Screen {
         if row >= self.rows || col >= self.cols || n == 0 {
             return;
         }
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
         let n = n.min(self.cols - col);
         self.reach_all(row);
         let base = self.row_start(row);
@@ -1068,6 +1604,8 @@ impl Screen {
         if row >= self.rows || col >= self.cols || n == 0 {
             return;
         }
+        self.finish_pending_cluster()
+            .unwrap_or_else(|error| panic!("lossless grapheme finalization failed: {error}"));
         let n = n.min(self.cols - col);
         self.reach_all(row);
         let base = self.row_start(row);
@@ -1136,6 +1674,8 @@ impl Screen {
         // The per-cell ids go with the marks; **the table stays**. History lines keep their
         // own packed id arrays and a `clear` does not touch history, so dropping the pool
         // would leave every cluster scrolled above the screen resolving to nothing.
+        self.cluster_table.discard_pending();
+        self.pending_cluster_cell = NO_PENDING_CLUSTER_CELL;
         self.clusters.clear();
         self.clusters.shrink_to_fit();
         self.touch_rows(0, self.rows);

@@ -1037,6 +1037,7 @@ fn a_family_emoji_draws_as_one_colour_cell_with_the_next_character_beside_it() {
         return;
     };
     let mut term = Term::new(h.layout.cols, h.layout.rows);
+    term.apply_metalterm_profile();
     // White pen for `R9k`'s reason: the old failure produced the emoji's own luminance in
     // the pen colour, so only a real colour sample can make this cell chromatic.
     // `M` at column 2 is the fold; the monochrome **control** is the second `M`, four
@@ -1100,6 +1101,7 @@ fn a_family_emoji_draws_as_one_colour_cell_with_the_next_character_beside_it() {
     // rest painted over it at the same origin.
     let family_block = h.cell_bytes(&pixels, 0, 0);
     let mut lone = Term::new(h.layout.cols, h.layout.rows);
+    lone.apply_metalterm_profile();
     lone.advance("\x1b[38;2;255;255;255m\u{1F468}M   M".as_bytes(), 0);
     let lone_pixels = h.draw_source(&lone, SETTLED_MS);
     let lone_block = h.cell_bytes(&lone_pixels, 0, 0);
