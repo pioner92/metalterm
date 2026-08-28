@@ -245,7 +245,7 @@ impl CharsetState {
     #[cfg(test)]
     const SINGLE_MASK: u16 = 0b111 << Self::SINGLE_SHIFT;
     pub(super) const DEFAULT: Self =
-        Self((Charset::Utf8 as u16) * 0b0101_0101 | (CharsetSlot::G2 as u16) << Self::GR_SHIFT);
+        Self(((Charset::Utf8 as u16) * 0b0101_0101) | ((CharsetSlot::G2 as u16) << Self::GR_SHIFT));
 
     #[cfg(test)]
     const fn designation_shift(slot: CharsetSlot) -> u32 {
