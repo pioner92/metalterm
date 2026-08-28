@@ -728,6 +728,13 @@ fn the_opacity_row_reaches_the_clear_the_window_is_painted_with() {
     let (min, _, _) = mt_core::settings::range(mt_core::Field::WindowOpacity);
     assert_eq!(renderer.window_opacity(), min);
 
+    set(&mut renderer, f64::NAN);
+    assert_eq!(
+        renderer.window_opacity(),
+        1.0,
+        "a non-finite opacity must not leave the layer cache permanently unstable"
+    );
+
     set(&mut renderer, 1.0);
     assert_eq!(
         renderer.clear_color_rgba(),

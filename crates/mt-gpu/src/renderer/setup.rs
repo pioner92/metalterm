@@ -479,9 +479,13 @@ impl Renderer {
 
     /// Writes one setting through to the file. There is no Save button (§1.1).
     pub(super) fn write_setting(&mut self, field: mt_core::Field, value: mt_core::Value) {
-        self.settings.borrow_mut().set(field, &value);
-        self.settings_changed = true;
-        self.overlay.touch();
+        // A slider can send many mouse positions that snap to the same stop. Do not turn
+        // those into whole-application broadcasts: `Settings::set` is also the authority
+        // on whether an invalid/raw value needed normalising even when `get` looked equal.
+        if self.settings.borrow_mut().set(field, &value) {
+            self.settings_changed = true;
+            self.overlay.touch();
+        }
     }
 
     /// Whether a screen has written since this was last called, for the window to push to
@@ -503,7 +507,10 @@ impl Renderer {
     /// Reads every row out of the file and applies it. Startup, `⌘⇧R`, and a reload.
     pub(super) fn apply_all_settings(&mut self) {
         for field in mt_core::Field::ALL {
-            if env_override(field) {
+            // Background blur has no renderer state: the shell synchronizes the one
+            // compositor radius per window after pane adoption. Avoid even constructing
+            // and parsing its Value once per renderer on unrelated settings broadcasts.
+            if env_override(field) || field == mt_core::Field::BackgroundBlur {
                 continue;
             }
             let value = self.settings.borrow().get(field);
@@ -763,6 +770,9 @@ impl Renderer {
             // The shell layer owns AppKit restoration and synchronizes every terminal
             // window after this settings adoption completes.
             Field::WindowRestoreWindows => {}
+            // AppKit owns the one per-window compositor radius. The settings broadcast
+            // synchronizes stable window containers after every terminal has adopted.
+            Field::BackgroundBlur => {}
             // The window itself is AppKit's, so this arm holds the number and marks the
             // frame: `view.rs` reads it back through `Self::window_opacity` and sets
             // `isOpaque` and the layer with it. Clamped to the row's own range — a
@@ -770,7 +780,12 @@ impl Renderer {
             // window with no way back to the settings screen.
             Field::WindowOpacity => {
                 let (min, max, _) = mt_core::settings::range(Field::WindowOpacity);
-                self.window_opacity = value.as_float().unwrap_or(max).clamp(min, max);
+                let raw = value.as_float().unwrap_or(max);
+                self.window_opacity = if raw.is_finite() {
+                    raw.clamp(min, max)
+                } else {
+                    max
+                };
                 self.mark_dirty();
             }
             Field::Bell => {

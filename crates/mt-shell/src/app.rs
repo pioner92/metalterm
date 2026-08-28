@@ -529,6 +529,12 @@ pub(crate) fn broadcast_settings() {
     for view in views {
         view.adopt_settings();
     }
+    // Opacity still has a per-pane half (each CAMetalLayer), but blur, the NSWindow
+    // surface and Reduce Transparency belong to the window. Synchronize them after all
+    // panes have adopted the shared document, exactly once per window instead of once per
+    // split child. Settings and terminal auxiliary windows are harmless no-ops because
+    // only terminal windows own a WindowContentView.
+    crate::window_background::sync_all();
     sync_window_restoration();
 }
 
@@ -700,7 +706,7 @@ fn open_initial_window(mtm: MainThreadMarker) {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
     let (window, restored) = make_window(mtm, frame, true, None);
     let view = TerminalView::new(mtm, frame, renderer);
-    window.setContentView(Some(&view));
+    crate::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
 
     // An explicit bring-up placement outranks the restored frame: a saved frame on
@@ -1129,7 +1135,7 @@ fn restore_terminal_window(identifier: &NSString) -> Option<RestoredTerminal> {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
     let (window, _) = make_window(mtm, frame, false, Some(identifier));
     let view = TerminalView::new(mtm, frame, renderer);
-    window.setContentView(Some(&view));
+    crate::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     // State restoration preserves only the container. Every restored terminal begins a
     // fresh shell; PTY/process/scrollback state is neither serialized nor promised.
@@ -1163,7 +1169,7 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
     // A tab takes its parent's geometry, so it claims no saved-frame slot at all.
     let (window, _restored) = make_window(mtm, frame, false, None);
     let view = TerminalView::new(mtm, window.contentLayoutRect(), renderer);
-    window.setContentView(Some(&view));
+    crate::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
     window.makeKeyAndOrderFront(None);
@@ -1178,8 +1184,7 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
                 .firstResponder()
                 .and_then(|responder| responder.downcast::<TerminalView>().ok())
                 .or_else(|| {
-                    parent
-                        .contentView()
+                    crate::window_background::pane_root(parent)
                         .and_then(|content| content.downcast::<TerminalView>().ok())
                 })
                 .and_then(|pane| pane.session_cwd());
@@ -1255,7 +1260,7 @@ fn open_window_starting(
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
     let (window, restored) = make_window(mtm, frame, true, None);
     let view = TerminalView::new(mtm, frame, renderer);
-    window.setContentView(Some(&view));
+    crate::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     if !restored {
         window.center();

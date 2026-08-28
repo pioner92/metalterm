@@ -23,15 +23,15 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+    NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{
     MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
 };
 
-use mt_gpu::{GpuContext, Renderer, DRAWABLE_FORMAT};
-use mt_shell::view::guard_failures;
+use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 use mt_shell::TerminalView;
+use mt_shell::view::guard_failures;
 
 fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
@@ -88,7 +88,7 @@ fn install_pane(
     let renderer = Renderer::new(std::rc::Rc::clone(ctx), 2.0).expect("no renderer");
     let size = window.contentLayoutRect().size;
     let view = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
-    window.setContentView(Some(&view));
+    mt_shell::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     window.makeKeyAndOrderFront(None);
     view.start_clock_in(Some(cwd));
@@ -124,6 +124,35 @@ fn is_selected(group_window: &NSWindow, expected: &NSWindow) -> bool {
         .tabGroup()
         .and_then(|group| group.selectedWindow())
         .is_some_and(|selected| std::ptr::eq(&*selected, expected))
+}
+
+fn traffic_lights_frontmost(window: &NSWindow) -> bool {
+    let Some(frame_view) = window
+        .contentView()
+        .and_then(|content| unsafe { content.superview() })
+    else {
+        return false;
+    };
+    let Some(mut branch) = window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .and_then(|button| unsafe { button.superview() })
+    else {
+        return false;
+    };
+    loop {
+        let Some(parent) = (unsafe { branch.superview() }) else {
+            return false;
+        };
+        if std::ptr::eq(&*parent, &*frame_view) {
+            break;
+        }
+        branch = parent;
+    }
+    frame_view
+        .subviews()
+        .iter()
+        .last()
+        .is_some_and(|front| std::ptr::eq(&*front, &*branch))
 }
 
 fn main() {
@@ -186,6 +215,11 @@ fn main() {
         is_selected(&one, &one),
         format!("selectedWindow is first: {}", is_selected(&one, &one)),
     );
+    expect(
+        "the first tab keeps its traffic lights above the Metal content",
+        traffic_lights_frontmost(&one),
+        format!("titlebar frontmost={}", traffic_lights_frontmost(&one)),
+    );
     let claimed = send_command_digit(&one, "2", 19);
     pump(0.2);
     expect(
@@ -195,6 +229,11 @@ fn main() {
             "claimed={claimed}, second selected={}",
             is_selected(&one, &two)
         ),
+    );
+    expect(
+        "the selected second tab keeps its traffic lights above the Metal content",
+        traffic_lights_frontmost(&two),
+        format!("titlebar frontmost={}", traffic_lights_frontmost(&two)),
     );
 
     // 1. The folder reaches the tab. Both windows, because only the *key* pane writes a

@@ -103,7 +103,10 @@ impl TerminalView {
             model_pump_started: Cell::new(false),
             exit_close_scheduled: Cell::new(false),
             kept_for_failed_start: Cell::new(false),
-            window_opacity: Cell::new(1.0),
+            // Unknown until the first settings adoption. Positive infinity keeps the
+            // pre-window `isOpaque` answer on the shipped fast path while still making
+            // the first sync configure CAMetalLayer when the 1.0 default is selected.
+            window_opacity: Cell::new(f64::INFINITY),
             window_appearance: Cell::new(None),
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
@@ -307,53 +310,36 @@ impl TerminalView {
         iv.layer.setBackgroundColor(Some(&color));
     }
 
-    /// Applies `window.opacity` to the three things that have to agree about it.
+    /// Applies the pane-owned half of `window.opacity`.
     ///
-    /// `isOpaque` is a promise to AppKit that every pixel of this view is drawn, and the
-    /// window's own is the same promise one level up; a translucent drawable under either
-    /// of them composites over whatever the window server last had there. The layer's
-    /// background is the third, and it is why `layer_bg` is cleared here — that cache is
-    /// keyed on the packed colour, which does not move when only the alpha does.
+    /// `CAMetalLayer.isOpaque` and its background alpha must agree with the drawable.
+    /// The stable content container separately applies the NSWindow-level surface once per
+    /// window after a broadcast. `layer_bg` is keyed on the packed colour, which does not
+    /// move when only opacity does, so an opacity change explicitly invalidates that cache.
     ///
-    /// **Applies unconditionally; the gate lives in each caller, because there are two
-    /// different reasons to call and only one of them is about the value.** A pane can be
-    /// taken out of one window and put into another — `close_pane` does that with a split's
-    /// survivor — and the new window inherits none of this, so `viewDidMoveToWindow`
-    /// re-applies at an unchanged value. An early return keyed on the value alone would
-    /// leave that window opaque around a translucent drawable.
+    /// A pane carries its layer when it moves between windows, so unchanged opacity needs
+    /// no Core Animation work. Theme changes still reach `sync_layer_background`, whose own
+    /// colour cache decides whether a new `CGColor` is required.
     ///
     /// The three routes to the value: `adopt_settings` (the settings window and `⌘⇧R`,
     /// through the broadcast), `viewDidMoveToWindow` (a pane arriving in a window), and the
     /// model pump, which is the only one that sees an edit made in `$EDITOR` —
     /// `Renderer::poll_settings_file` re-applies every row **inside** the renderer and
     /// tells nothing, so without the pump's check a live edit would move the clear alpha
-    /// and leave `isOpaque` saying the window is solid (`R9e-06`).
+    /// and leave the layer saying it is solid (`R9e-06`).
     pub(super) fn sync_window_opacity(&self, opacity: f64) {
         let iv = self.ivars();
-        let opaque = window_is_opaque(opacity);
-        iv.window_opacity.set(opacity);
-        iv.layer.setOpaque(opaque);
-        iv.layer_bg.set(None);
+        let opacity_changed = iv.window_opacity.replace(opacity) != opacity;
+        if opacity_changed {
+            iv.layer.setOpaque(window_is_opaque(opacity));
+            iv.layer_bg.set(None);
+        }
         if let Some(theme_bg) = self.theme_background() {
             self.sync_layer_background(theme_bg);
         }
-        if let Some(window) = self.window() {
-            window.setOpaque(opaque);
-            // Clear, not the theme colour: an opaque window background is painted by the
-            // window server *behind* the layer, so leaving it in place would show through
-            // every translucent pixel instead of the desktop. Restored to AppKit's own
-            // when the setting goes back to 100 %.
-            let colour = if opaque {
-                unsafe { objc2_app_kit::NSColor::windowBackgroundColor() }
-            } else {
-                unsafe { objc2_app_kit::NSColor::clearColor() }
-            };
-            window.setBackgroundColor(Some(&colour));
-            // The shadow is cast from the opaque region, so it has to be re-derived or the
-            // window keeps a rectangular shadow around a window you can see through.
-            window.invalidateShadow();
+        if opacity_changed {
+            self.setNeedsDisplay(true);
         }
-        self.setNeedsDisplay(true);
     }
 
     /// Makes AppKit chrome follow the terminal palette, not the macOS-wide appearance.

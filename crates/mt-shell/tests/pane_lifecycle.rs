@@ -30,7 +30,8 @@ use objc2::{MainThreadOnly, Message, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
     NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPasteboardTypeFileURL, NSSplitView,
-    NSView, NSWindow, NSWindowStyleMask,
+    NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
@@ -190,7 +191,7 @@ fn main() {
 
     let renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("no renderer");
     let first = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
-    window.setContentView(Some(&first));
+    mt_shell::window_background::install(&window, &first, mtm);
     window.makeFirstResponder(Some(&first));
     // On screen, off screen: the layer has to be real, or `resize_drawable` never gets
     // past its one-pixel floor and the callback under test does nothing at all.
@@ -221,6 +222,165 @@ fn main() {
         ),
     );
 
+    let frame_view = window
+        .contentView()
+        .and_then(|content| unsafe { content.superview() })
+        .expect("the content view has no frame view");
+    let mut traffic_light_branch = window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .and_then(|button| unsafe { button.superview() })
+        .expect("the close button has no titlebar host");
+    loop {
+        let parent = unsafe { traffic_light_branch.superview() }
+            .expect("the titlebar branch never reached the frame view");
+        if std::ptr::eq(&*parent, &*frame_view) {
+            break;
+        }
+        traffic_light_branch = parent;
+    }
+    let traffic_light_frontmost = frame_view
+        .subviews()
+        .iter()
+        .last()
+        .is_some_and(|view| std::ptr::eq(&*view, &*traffic_light_branch));
+    expect(
+        "the titlebar controls stay above the layer-backed terminal",
+        traffic_light_frontmost,
+        format!("titlebar branch frontmost {traffic_light_frontmost}"),
+    );
+
+    // One stable container owns one optional system backdrop for the entire window.
+    // Off and a fully opaque surface must both release it, which is the structural
+    // guarantee that those paths retain no NSVisualEffectView compositor work.
+    let initial_backdrop = mt_shell::window_background::backdrop_snapshot(&window);
+    expect(
+        "the default opaque path has no compositor backdrop",
+        initial_backdrop.installed
+            && initial_backdrop.count == 0
+            && initial_backdrop.applied_radius == 0
+            && !initial_backdrop.private_api_initialized
+            && window.hasShadow()
+            && window.isOpaque(),
+        format!("{initial_backdrop:?}, window opaque {}", window.isOpaque()),
+    );
+    {
+        let settings = mt_gpu::settings_store::shared();
+        let mut settings = settings.borrow_mut();
+        settings.set(
+            mt_core::Field::WindowOpacity,
+            &mt_core::Value::Float(f64::NAN),
+        );
+        settings.set(mt_core::Field::BackgroundBlur, &mt_core::Value::Int(64));
+    }
+    mt_shell::window_background::sync(&window);
+    let non_finite_opacity = mt_shell::window_background::backdrop_snapshot(&window);
+    expect(
+        "a non-finite opacity stays on the opaque allocation-free path",
+        non_finite_opacity.count == 0
+            && non_finite_opacity.applied_radius == 0
+            && !non_finite_opacity.private_api_initialized
+            && window.hasShadow()
+            && window.isOpaque(),
+        format!(
+            "{non_finite_opacity:?}, window opaque {}",
+            window.isOpaque()
+        ),
+    );
+    {
+        let settings = mt_gpu::settings_store::shared();
+        let mut settings = settings.borrow_mut();
+        settings.set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.7));
+        settings.set(mt_core::Field::BackgroundBlur, &mt_core::Value::Int(32));
+    }
+    // Apple posts accessibility display changes on NSWorkspace's dedicated notification
+    // centre, not NSNotificationCenter.default. Posting the real notification here proves
+    // the live path re-reads all three background inputs without an explicit sync call.
+    let workspace = NSWorkspace::sharedWorkspace();
+    unsafe {
+        workspace.notificationCenter().postNotificationName_object(
+            NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+            Some(workspace.as_ref()),
+        );
+    }
+    let subtle = mt_shell::window_background::backdrop_snapshot(&window);
+    let subtle_ok = if subtle.reduce_transparency {
+        subtle.count == 0 && subtle.applied_radius == 0 && window.hasShadow() && window.isOpaque()
+    } else if subtle.applied_radius == 32 {
+        subtle.count == 0
+            && subtle.private_api_initialized
+            && !window.hasShadow()
+            && !window.isOpaque()
+    } else {
+        subtle.count == 1
+            && !window.hasShadow()
+            && subtle.alpha == Some(1.0)
+            && subtle.material == Some(objc2_app_kit::NSVisualEffectMaterial::UnderWindowBackground)
+            && subtle.blending_mode == Some(objc2_app_kit::NSVisualEffectBlendingMode::BehindWindow)
+            && subtle.state == Some(objc2_app_kit::NSVisualEffectState::Active)
+    };
+    expect(
+        "the blur setting reaches the WindowServer or its semantic fallback",
+        subtle_ok,
+        format!("{subtle:?}, window opaque {}", window.isOpaque()),
+    );
+    {
+        let settings = mt_gpu::settings_store::shared();
+        settings
+            .borrow_mut()
+            .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(1.0));
+    }
+    mt_shell::window_background::sync(&window);
+    let hidden_by_opaque = mt_shell::window_background::backdrop_snapshot(&window);
+    expect(
+        "a fully opaque surface releases even an enabled backdrop",
+        hidden_by_opaque.count == 0
+            && hidden_by_opaque.applied_radius == 0
+            && window.hasShadow()
+            && window.isOpaque(),
+        format!("{hidden_by_opaque:?}, window opaque {}", window.isOpaque()),
+    );
+    {
+        let settings = mt_gpu::settings_store::shared();
+        let mut settings = settings.borrow_mut();
+        settings.set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.7));
+        settings.set(mt_core::Field::BackgroundBlur, &mt_core::Value::Int(48));
+    }
+    mt_shell::window_background::sync(&window);
+    let reenabled = mt_shell::window_background::backdrop_snapshot(&window);
+    let reenabled_ok = if reenabled.reduce_transparency {
+        reenabled.count == 0
+            && reenabled.applied_radius == 0
+            && window.hasShadow()
+            && window.isOpaque()
+    } else {
+        (reenabled.applied_radius == 48 || reenabled.count == 1) && !window.hasShadow()
+    };
+    expect(
+        "blur can be enabled again after the zero-radius transition",
+        reenabled_ok,
+        format!("{reenabled:?}, window opaque {}", window.isOpaque()),
+    );
+    {
+        let settings = mt_gpu::settings_store::shared();
+        settings
+            .borrow_mut()
+            .set(mt_core::Field::BackgroundBlur, &mt_core::Value::Int(0));
+    }
+    mt_shell::window_background::sync(&window);
+    let off = mt_shell::window_background::backdrop_snapshot(&window);
+    expect(
+        "turning blur off releases the compositor backdrop",
+        off.count == 0 && off.applied_radius == 0 && window.hasShadow(),
+        format!("{off:?}"),
+    );
+    {
+        let settings = mt_gpu::settings_store::shared();
+        let mut settings = settings.borrow_mut();
+        settings.set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(1.0));
+        settings.set(mt_core::Field::BackgroundBlur, &mt_core::Value::Int(0));
+    }
+    mt_shell::window_background::sync(&window);
+
     // ⌘D #1 — the content view is moved *out* of the window into a detached split.
     let _: () = unsafe { msg_send![&*first, splitRight: std::ptr::null::<AnyObject>()] };
     pump(0.6);
@@ -234,11 +394,16 @@ fn main() {
         panes(&window).len() == 2,
         format!("{} panes (want 2)", panes(&window).len()),
     );
+    let after_split_backdrop = mt_shell::window_background::backdrop_snapshot(&window);
+    expect(
+        "splitting preserves the one stable window container",
+        after_split_backdrop.installed && after_split_backdrop.count == 0,
+        format!("{after_split_backdrop:?}"),
+    );
 
     // R9f-11: the real split, the real menu-owned chords, and AppKit's actual divider.
     // Unit tests previously stopped at `divider_move`/`equalize_moves` arithmetic.
-    let split = window
-        .contentView()
+    let split = mt_shell::window_background::pane_root(&window)
         .and_then(|content| content.downcast::<NSSplitView>().ok())
         .expect("the first split did not install an NSSplitView");
     for pane in panes(&window) {

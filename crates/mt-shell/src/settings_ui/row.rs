@@ -960,10 +960,15 @@ impl RowView {
         let palette = self.ivars().palette.borrow();
         let font = fonts::body(fonts::VALUE_PT);
 
-        // Reserved against the row's widest value, not its current one, so the track keeps
-        // its length while the number under the knob gains a digit.
+        // Reserve against the row's widest value, not its current one, so the track keeps
+        // its length while the value changes. Blur is the sole slider whose minimum label
+        // (`Off`) is wider than its numeric maximum; keep every other row on the original
+        // one-format/one-measure hot path.
         let widest = format_value(field, &max_value(field));
-        let reserve = text_width(&widest, &font, &palette.fg);
+        let mut reserve = text_width(&widest, &font, &palette.fg);
+        if field == Field::BackgroundBlur {
+            reserve = reserve.max(text_width("Off", &font, &palette.fg));
+        }
         let track_w = (width - reserve - sc(SLIDER_VALUE_GAP)).max(sc(SLIDER_TRACK));
         let track = NSRect::new(
             NSPoint::new(x, centre - sc(SLIDER_TRACK) / 2.0),

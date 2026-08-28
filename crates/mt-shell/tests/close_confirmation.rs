@@ -13,9 +13,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
-use mt_gpu::{GpuContext, Renderer, DRAWABLE_FORMAT};
-use mt_shell::view::guard_failures;
+use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 use mt_shell::TerminalView;
+use mt_shell::view::guard_failures;
 
 fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
@@ -48,7 +48,7 @@ fn install_pane(
     let renderer = Renderer::new(std::rc::Rc::clone(ctx), 2.0).expect("renderer");
     let size = window.contentLayoutRect().size;
     let view = TerminalView::new(mtm, NSRect::new(NSPoint::ZERO, size), renderer);
-    window.setContentView(Some(&view));
+    mt_shell::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     window.makeKeyAndOrderFront(None);
     view.start_clock();
