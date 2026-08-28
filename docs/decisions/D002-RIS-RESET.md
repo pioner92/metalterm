@@ -1,20 +1,37 @@
 # D002 — Strict RIS reset
 
-Status: PROPOSED
+Status: ACCEPTED
 
-## Proposed decision
+## Accepted decision
 
 `ESC c` получает явный reset profile:
 
-1. standalone/oracle profile соответствует наблюдаемой библиотечной семантике
-   Ghostty и сбрасывает screen/history, cursor и saved state, modes, margins,
-   tabs, charset, title/CWD, links и ancillary side state;
-2. shipped MetalTerm product profile сохраняет primary scrollback и feed
-   continuity. Пользовательский reset не должен молча уничтожать историю.
+1. standalone/oracle profile соответствует измеренной библиотечной семантике
+   Ghostty: сбрасывает primary/alternate screens и primary history, cursor и
+   saved state, modes, margins, tabs, charset, title/CWD, active hyperlink и
+   semantic/command state;
+2. shipped MetalTerm product profile сохраняет только primary scrollback и
+   feed continuity как пользовательский product-инвариант. Остальные
+   terminal-visible поля сбрасываются так же, как в strict profile;
+3. оба профиля сохраняют OSC 4 palette overrides и OSC 10/11/12 dynamic-color
+   overrides, как измерено на pinned Ghostty. User theme также не является
+   terminal-owned reset state;
+4. active hyperlink сбрасывается. Бounded interned URI storage может остаться
+   как неактивный внутренний dedup cache: его наличие не считается
+   terminal-visible retention и не должно оживлять ссылку после RIS;
+5. title и title stack, CWD и CWD marks, SemanticTracker/command blocks,
+   bell, clipboard request, notification и аналогичное ещё не потреблённое
+   ancillary terminal state очищаются в обоих профилях;
+6. reply/effect, уже произведённый обработкой более ранней последовательности,
+   не отзывается: синхронный Ghostty callback уже наблюдаем host-ом, поэтому
+   накопленные до RIS outbound bytes/effect records сохраняются. RIS не должен
+   создавать отдельную очередь или повторно доставлять их;
+7. profile выбирается явным API/state contract до первого входного байта.
+   Нельзя выводить его из call-site identity или скрытого product-only branch.
 
-Dynamic color overrides могут иметь отдельную семантику и не должны
-сбрасываться по предположению. Различия профилей должны быть видимы в API и
-тестах, а не выводиться из вызывающего кода неявно.
+Повторный RIS идемпотентен. Product profile не имеет права сканировать или
+копировать сохранённую history; strict profile может линейно освободить её, но
+не выполнять prefix rescans или дополнительный полный проход.
 
 ## Required evidence
 
@@ -31,7 +48,10 @@ and grid semantic state. Contrary to the earlier assumption, Ghostty preserves
 OSC 4 palette overrides and OSC 10/11/12 dynamic-color overrides across RIS
 and repeated RIS; the strict profile must preserve them too.
 
-Before this decision becomes `ACCEPTED`, the product profile must explicitly
-choose retention or clearing for title/CWD, interned link storage,
-SemanticTracker/command blocks, bell/clipboard ancillary state and already
-pending replies. Current mt-core retention is evidence, not an implicit policy.
+S005 evidence принято как достаточное. Product-policy для title/CWD, links,
+SemanticTracker/command blocks, ancillary state и outbound replies закреплена
+выше; S011 не переоткрывает её и обязана доказать оба профиля отдельно.
+
+Accepted by curator/product direction on `2026-08-28`: preserve product
+scrollback/feed continuity, otherwise clear live terminal metadata/state while
+leaving already-produced host output/effects intact.
