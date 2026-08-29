@@ -101,6 +101,7 @@ fn high_water_rss_bytes() -> u64 {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn sync_output_resize_layout_measurement() {
     println!("size_of_Term={}", size_of::<Term>());
     println!("size_of_TermState={}", size_of::<TermState>());
@@ -116,6 +117,10 @@ fn sync_output_resize_hot_path_is_allocation_free() {
     if cfg!(debug_assertions) {
         panic!("synchronized-output resize timings require --release");
     }
+
+    println!("size_of_Term={}", size_of::<Term>());
+    println!("size_of_TermState={}", size_of::<TermState>());
+    println!("size_of_Screen={}", size_of::<Screen>());
 
     let mut samples = [0; SAMPLE_COUNT];
     let mut allocations = 0;
