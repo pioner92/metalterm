@@ -12565,13 +12565,10 @@ fn j8_osc_colour_resets_return_each_engine_to_its_own_default() {
     );
 }
 
-/// **RIS restores the dynamic colours too, and it did not before `R7-02e`.** The palette was
-/// already restored (`t.ansi = t.theme.ansi()`); `theme.fg`/`theme.bg`/`cursor_colour` were
-/// not, so a program that set `OSC 11` and died holding it left every later program on a
-/// background the user never chose and `reset` could not undo it. wezterm restores all of
-/// them, which is what makes this a defect of ours rather than a difference.
+/// D002 preserves mt-core's OSC 10/11/12 overrides across RIS. WezTerm restores its defaults,
+/// so it is a witness for the alternate policy rather than an equality oracle on this axis.
 #[test]
-fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
+fn j8_ris_preserves_mt_core_dynamic_colours_where_wezterm_restores_defaults() {
     for (name, set, query) in [
         (
             "foreground",
@@ -12590,6 +12587,7 @@ fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
         ),
     ] {
         let baseline = reset_probe(b"", query);
+        let changed = reset_probe(set, query);
         let mut prefix = set.to_vec();
         prefix.extend_from_slice(b"\x1bc");
         let after = reset_probe(&prefix, query);
@@ -12600,7 +12598,10 @@ fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
             show(&after.wez),
             show(&baseline.wez)
         );
-        assert_eq!(after.mt, baseline.mt, "RIS must restore the default {name}");
+        assert_eq!(
+            after.mt, changed.mt,
+            "RIS must preserve mt-core's overridden {name}"
+        );
         assert_eq!(
             after.wez, baseline.wez,
             "wezterm's RIS must restore the default {name} — the witness moved"
