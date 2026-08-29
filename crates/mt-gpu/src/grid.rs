@@ -1146,6 +1146,7 @@ pub fn build_instance_rows(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_instance_rows_with_buckets(
     atlas: &mut Atlas,
     layout: &GridLayout,
@@ -1181,6 +1182,7 @@ pub(crate) fn build_instance_rows_with_buckets(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_row(
     atlas: &mut Atlas,
     layout: &GridLayout,

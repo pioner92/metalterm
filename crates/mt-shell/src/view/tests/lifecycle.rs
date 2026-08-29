@@ -426,6 +426,7 @@ fn a_shell_that_reports_no_prompt_still_closes_once_it_is_past_the_grace() {
 /// 202 ms and the warm median 158 ms, so a real prompt lands an order of magnitude
 /// inside it. This pins the two sides of the boundary rather than the number itself.
 #[test]
+#[allow(clippy::assertions_on_constants)]
 fn the_startup_grace_covers_a_real_shells_start_by_a_wide_margin() {
     assert!(
         STARTUP_GRACE_SECONDS > 0.202 * 5.0,

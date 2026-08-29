@@ -525,10 +525,10 @@ impl Renderer {
                 // `MT_INPUT` types a command at startup. Bring-up only: it is how the
                 // input → shell → grid → pixels loop gets verified without driving the
                 // GUI. `\n` in the value becomes a newline.
-                if let Ok(script) = std::env::var("MT_INPUT") {
-                    if !session.write(script.replace("\\n", "\r").as_bytes()) {
-                        eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
-                    }
+                if let Ok(script) = std::env::var("MT_INPUT")
+                    && !session.write(script.replace("\\n", "\r").as_bytes())
+                {
+                    eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
                 }
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());

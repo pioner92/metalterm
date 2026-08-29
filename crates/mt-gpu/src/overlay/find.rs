@@ -603,9 +603,11 @@ mod tests {
     #[test]
     fn the_switches_toggle_and_requery() {
         let mut ui = ui();
-        let mut mods = Mods::default();
-        mods.command = true;
-        mods.shift = true;
+        let mods = Mods {
+            command: true,
+            shift: true,
+            ..Mods::default()
+        };
         assert!(!ui.options().case);
         assert_eq!(ui.key(Key::Char('c'), mods).1, Some(FindAction::Requery));
         assert!(ui.options().case);

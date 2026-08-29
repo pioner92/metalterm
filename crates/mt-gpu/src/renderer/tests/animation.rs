@@ -297,7 +297,7 @@ fn does_the_keypress_animation_ever_fire_in_a_tui() {
     // different question from "did it ever get set" — the first version of this probe
     // compared one arm against the other and reported a difference that was the
     // sampling, not the feature.
-    let mut sample = |renderer: &mut Renderer, byte: u8, force_zero: bool| -> (bool, usize) {
+    let sample = |renderer: &mut Renderer, byte: u8, force_zero: bool| -> (bool, usize) {
         renderer.typed_run = None;
         renderer.send_input(&[byte], epoch.elapsed().as_secs_f64(), false);
         let start = std::time::Instant::now();

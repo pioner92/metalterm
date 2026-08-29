@@ -1198,9 +1198,8 @@ mod tests {
         #[test]
         fn nothing_is_allowed_by_default() {
             let set = Allowed::default();
-            for one in [Allowed::SPINNER] {
-                assert!(!set.contains(one), "a default build enabled {one:?}");
-            }
+            let one = Allowed::SPINNER;
+            assert!(!set.contains(one), "a default build enabled {one:?}");
             assert_eq!(set, Allowed::none());
         }
 

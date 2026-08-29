@@ -283,9 +283,7 @@ fn strip_strings_and_comments(mode: &mut Mode, line: &str) -> String {
                             }
                         }
                         if chars.get(j) == Some(&'\'') {
-                            for k in ci..=j {
-                                out.push(chars[k]);
-                            }
+                            out.extend(chars[ci..=j].iter().copied());
                             ci = j;
                         } else {
                             out.push(c);

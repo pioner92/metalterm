@@ -182,6 +182,7 @@ fn measure(pt: f64) -> Option<()> {
 
 #[test]
 #[ignore = "measurement: run with --release; needs a Metal device and a shell"]
+#[allow(clippy::assertions_on_constants)]
 fn repack_frame_cost_at_two_sizes() {
     assert!(
         !cfg!(debug_assertions),

@@ -496,9 +496,11 @@ fn the_find_panel_searches_and_esc_puts_the_caret_back() {
     assert_eq!(r.cursor_cell(), before, "walking a match moved the caret");
 
     // The three switches are reachable from the keyboard and each re-runs the search.
-    let mut chord = Mods::default();
-    chord.command = true;
-    chord.shift = true;
+    let chord = Mods {
+        command: true,
+        shift: true,
+        ..Mods::default()
+    };
     assert!(!r.find_panel().options().word);
     r.overlay_key(Key::Char('w'), chord, 0.0);
     assert!(r.find_panel().options().word, "⌘⇧W did not toggle `word`");

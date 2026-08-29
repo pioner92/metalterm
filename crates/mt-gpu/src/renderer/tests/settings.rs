@@ -507,7 +507,7 @@ fn a_bel_rings_once_and_only_while_the_row_is_on() {
         clock += 1.0;
         renderer.poll_session(clock);
     };
-    let mut set = |renderer: &mut Renderer, chip: &str| {
+    let set = |renderer: &mut Renderer, chip: &str| {
         renderer.settings.borrow_mut().set(
             mt_core::Field::Bell,
             &mt_core::Value::Text(String::from(chip)),

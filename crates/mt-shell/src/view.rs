@@ -82,16 +82,14 @@ fn post_desktop_notification(notification: &mt_core::Notification) {
     {
         return;
     }
-    let centre = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
-    unsafe {
-        centre.requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &block2::RcBlock::new(
-                |_granted: objc2::runtime::Bool, _err: *mut objc2_foundation::NSError| {},
-            ),
-        );
-    }
-    let content = unsafe { UNMutableNotificationContent::new() };
+    let centre = UNUserNotificationCenter::currentNotificationCenter();
+    centre.requestAuthorizationWithOptions_completionHandler(
+        UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+        &block2::RcBlock::new(
+            |_granted: objc2::runtime::Bool, _err: *mut objc2_foundation::NSError| {},
+        ),
+    );
+    let content = UNMutableNotificationContent::new();
     // `OSC 9` carries no title of its own, so the app's name stands in rather than an
     // empty line: a banner with a blank title reads as a system message, not as ours.
     let title = if notification.title.is_empty() {
@@ -99,10 +97,8 @@ fn post_desktop_notification(notification: &mt_core::Notification) {
     } else {
         &notification.title
     };
-    unsafe {
-        content.setTitle(&NSString::from_str(title));
-        content.setBody(&NSString::from_str(&notification.body));
-    }
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(&notification.body));
     // A fresh identifier per post: reusing one *replaces* the banner already on screen,
     // which would silently collapse two finished builds into one.
     let identifier = NSString::from_str(&format!(
@@ -111,10 +107,9 @@ fn post_desktop_notification(notification: &mt_core::Notification) {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    let request = unsafe {
-        UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None)
-    };
-    unsafe { centre.addNotificationRequest_withCompletionHandler(&request, None) };
+    let request =
+        UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None);
+    centre.addNotificationRequest_withCompletionHandler(&request, None);
 }
 
 use crate::split::PaneSplitView;

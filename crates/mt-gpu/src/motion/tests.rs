@@ -427,7 +427,7 @@ fn warp_stretches_between_its_two_edges_and_closes_up() {
         c.update(0.0, 1.0 / 60.0, false);
         if let Some((left, width)) = c.warp_span() {
             widest = widest.max(width);
-            assert!(left >= -1e-9 && left <= 20.0 + 1e-9, "span left at {left}");
+            assert!((-1e-9..=20.0 + 1e-9).contains(&left), "span left at {left}");
         }
     }
     assert!(

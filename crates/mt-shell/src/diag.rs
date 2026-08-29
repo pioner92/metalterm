@@ -97,9 +97,7 @@ fn build_id() -> String {
 fn bundle_commit() -> Option<String> {
     let bundle = objc2_foundation::NSBundle::mainBundle();
     let key = objc2_foundation::NSString::from_str("MTBuildCommit");
-    // SAFETY: reading an Info.plist value; the key is a plain string and the result is
-    // either an `NSString` or nil.
-    let value = unsafe { bundle.objectForInfoDictionaryKey(&key) }?;
+    let value = bundle.objectForInfoDictionaryKey(&key)?;
     let text = value
         .downcast::<objc2_foundation::NSString>()
         .ok()?

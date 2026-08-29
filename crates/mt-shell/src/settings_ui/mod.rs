@@ -27,7 +27,9 @@ use objc2_foundation::{
     MainThreadMarker, NSDictionary, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
 };
 
-use mt_core::settings::{Field, Section, Value};
+#[cfg(test)]
+use mt_core::settings::Section;
+use mt_core::settings::{Field, Value};
 
 /// §2's metrics, in points. The design's numbers, not this implementation's — the Metal
 /// screen holds the same list.
@@ -82,7 +84,9 @@ pub(crate) const SECTION_HEAD_H: f64 = 14.0;
 /// `flex-direction:column;gap:13px` between the rows of a group.
 pub(crate) const ROW_GAP: f64 = 13.0;
 /// §2's content grid: `repeat(auto-fit, minmax(300px, 1fr))`.
+#[cfg(test)]
 pub(crate) const CELL_MIN_W: f64 = 300.0;
+#[cfg(test)]
 pub(crate) const CELL_GAP_X: f64 = 28.0;
 /// §2: the label column is a fixed gutter **in Motion**, so its chip runs line up down the
 /// section. Everywhere else the label and its control sit at opposite ends of the cell.
@@ -263,7 +267,7 @@ pub(crate) fn titlebar_h(mtm: MainThreadMarker) -> f64 {
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable;
-    let frame = unsafe { NSWindow::frameRectForContentRect_styleMask(NSRect::ZERO, mask, mtm) };
+    let frame = NSWindow::frameRectForContentRect_styleMask(NSRect::ZERO, mask, mtm);
     if frame.size.height > 0.0 {
         frame.size.height
     } else {
@@ -273,18 +277,21 @@ pub(crate) fn titlebar_h(mtm: MainThreadMarker) -> f64 {
 
 /// The content column's width for a window width.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn content_width(window: f64) -> f64 {
     (window - sc(SIDEBAR_W) - 2.0 * sc(CONTENT_PAD_X)).max(0.0)
 }
 
 /// §2's `repeat(auto-fit, minmax(300px, 1fr))`, on the content column.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn columns_for(content: f64) -> usize {
     (((content + CELL_GAP_X) / (CELL_MIN_W + CELL_GAP_X)).floor() as usize).max(1)
 }
 
 /// Every field, in section order — §3's one scrolling document rather than five pages.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn rows_in_order() -> Vec<Field> {
     Section::ALL
         .iter()

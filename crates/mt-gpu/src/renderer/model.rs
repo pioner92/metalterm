@@ -284,10 +284,10 @@ impl Renderer {
                 // The handoff is over. A prediction raw input never confirmed was wrong
                 // — a learned launcher ran something ordinary — and unlearning it here
                 // makes a bad entry cost one command instead of every one after it.
-                if !self.inline_agent_confirmed {
-                    if let Some(executable) = self.inline_agent_executable.as_deref() {
-                        unlearn_agent(executable);
-                    }
+                if !self.inline_agent_confirmed
+                    && let Some(executable) = self.inline_agent_executable.as_deref()
+                {
+                    unlearn_agent(executable);
                 }
                 self.inline_agent_executable = None;
                 self.inline_agent_confirmed = false;
@@ -349,12 +349,11 @@ impl Renderer {
             .git_watcher
             .as_ref()
             .and_then(mt_core::GitStatusWatcher::poll)
+            && status != self.git_status
         {
-            if status != self.git_status {
-                self.git_status = status;
-                self.chrome_dirty = true;
-                status_changed = true;
-            }
+            self.git_status = status;
+            self.chrome_dirty = true;
+            status_changed = true;
         }
         if status_changed {
             // The watcher is allowed to update while this pane is not key. Treat the
@@ -418,13 +417,11 @@ impl Renderer {
             self.dock_removed.clear();
         }
 
-        if semantic_changed {
-            if let Some((block, phase)) = semantic_event {
-                self.semantic_event_ms = self.clock.time_ms();
-                self.semantic_event_block = block;
-                self.semantic_event_phase = phase;
-                self.pacer.note_animation(now, 0.48);
-            }
+        if semantic_changed && let Some((block, phase)) = semantic_event {
+            self.semantic_event_ms = self.clock.time_ms();
+            self.semantic_event_block = block;
+            self.semantic_event_phase = phase;
+            self.pacer.note_animation(now, 0.48);
         }
         let dock_ownership_changed = self.dock_is_input() != dock_owned_before;
         if dock_ownership_changed && !self.dock_is_input() && self.dock_selection.take().is_some() {

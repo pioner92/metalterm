@@ -94,6 +94,7 @@ fn settings_update_badge_geometry(glyph: [f64; 4], backing_scale: f64) -> [f64; 
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod settings_button_tests {
     use super::*;
 
@@ -662,19 +663,20 @@ impl Renderer {
         let metrics = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h)
             .with_device_scale(self.layout.scale);
         let baseline = caret[1] + self.layout.baseline;
-        let mut kit = Kit::new(
-            atlas,
-            &mut self.ui_faces,
-            &mut self.top,
-            &self.theme,
-            metrics,
-        );
-        let width = kit.body(
-            &self.preedit,
-            [caret[0], baseline],
-            Role::Fg.color(&self.theme),
-        );
-        drop(kit);
+        let width = {
+            let mut kit = Kit::new(
+                atlas,
+                &mut self.ui_faces,
+                &mut self.top,
+                &self.theme,
+                metrics,
+            );
+            kit.body(
+                &self.preedit,
+                [caret[0], baseline],
+                Role::Fg.color(&self.theme),
+            )
+        };
         if width > 0.0 {
             self.top.shapes.push(ShapeInstance {
                 origin: [

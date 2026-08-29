@@ -1110,13 +1110,13 @@ fn an_unfocused_pane_washes_itself_in_its_own_background() {
             "the wash's own alpha is the mix, not the window's"
         );
         let clear = renderer.clear_color_rgba();
-        for i in 0..3 {
+        for (i, clear_channel) in clear.iter().enumerate().take(3) {
             assert!(
-                (wash.color[i] as f64 - clear[i]).abs() < 1e-6,
+                (wash.color[i] as f64 - clear_channel).abs() < 1e-6,
                 "at opacity {opacity} channel {i} washed toward {} and the drawable \
                  already holds {}",
                 wash.color[i],
-                clear[i]
+                clear_channel
             );
         }
     }

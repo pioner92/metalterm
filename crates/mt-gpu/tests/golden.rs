@@ -4294,9 +4294,7 @@ fn a_rule_has_no_background_pixel_at_any_cell_seam() {
         return;
     };
     let cols = h.layout.cols;
-    let rule: String = std::iter::repeat('\u{2500}')
-        .take(usize::from(cols))
-        .collect();
+    let rule = "\u{2500}".repeat(usize::from(cols));
     // Row 1 stays empty and is the background reference, so the threshold comes from this
     // frame rather than from a constant that a theme change would silently invalidate.
     let pixels = h.draw(&[rule.as_str(), ""], 0xC8D0E0FF);

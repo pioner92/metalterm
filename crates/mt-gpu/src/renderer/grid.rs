@@ -199,7 +199,7 @@ impl RunningStatusTick {
         let bucket = if pulse {
             elapsed_ms / 1_000
         } else {
-            0x8000_0000 | elapsed_ms / 1_000
+            0x8000_0000 | (elapsed_ms / 1_000)
         };
         let next = u64::from(block_id) << 32 | u64::from(bucket);
         if self.0 == next {

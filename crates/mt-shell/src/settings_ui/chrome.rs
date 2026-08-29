@@ -110,7 +110,7 @@ impl RootView {
         scroll.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Overlay);
         // The content scrolls **under** the drawn titlebar and footer, as §2 shows it.
         // AppKit's own inset guessing would fight this, so it is switched off.
-        unsafe { scroll.setAutomaticallyAdjustsContentInsets(false) };
+        scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setContentInsets(NSEdgeInsets {
             top: super::titlebar_h(mtm),
             left: 0.0,
@@ -158,9 +158,9 @@ impl RootView {
     pub(crate) fn repaint_update_available(&self) {
         if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
             sidebar.setNeedsDisplay(true);
-            sidebar
-                .window()
-                .map(|window| window.invalidateCursorRectsForView(sidebar));
+            if let Some(window) = sidebar.window() {
+                window.invalidateCursorRectsForView(sidebar);
+            }
         }
     }
 
@@ -393,13 +393,11 @@ impl PickerListView {
         let palette = Palette::for_theme(&super::current_theme());
         let font = fonts::body(fonts::VALUE_PT);
 
-        let path = unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                bounds,
-                sc(TEXT_RADIUS),
-                sc(TEXT_RADIUS),
-            )
-        };
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            bounds,
+            sc(TEXT_RADIUS),
+            sc(TEXT_RADIUS),
+        );
         palette.bg_up.setFill();
         path.fill();
         palette.line.setStroke();
@@ -612,13 +610,11 @@ impl SidebarView {
             let on = index == selected;
             if on {
                 Palette::wash(&palette.fg, 0.07).setFill();
-                unsafe {
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        rect,
-                        sc(SIDEBAR_ROW_RADIUS),
-                        sc(SIDEBAR_ROW_RADIUS),
-                    )
-                }
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect,
+                    sc(SIDEBAR_ROW_RADIUS),
+                    sc(SIDEBAR_ROW_RADIUS),
+                )
                 .fill();
             }
             // Every row carries the dot; the accent is what says *which* row. Lighting it
@@ -629,15 +625,13 @@ impl SidebarView {
             } else {
                 Palette::wash(&palette.fg, 0.12).setFill();
             }
-            unsafe {
-                NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                    NSPoint::new(
-                        rect.origin.x + sc(SIDEBAR_DOT_X),
-                        rect.origin.y + rect.size.height / 2.0 - sc(SIDEBAR_DOT) / 2.0,
-                    ),
-                    NSSize::new(sc(SIDEBAR_DOT), sc(SIDEBAR_DOT)),
-                ))
-            }
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(
+                    rect.origin.x + sc(SIDEBAR_DOT_X),
+                    rect.origin.y + rect.size.height / 2.0 - sc(SIDEBAR_DOT) / 2.0,
+                ),
+                NSSize::new(sc(SIDEBAR_DOT), sc(SIDEBAR_DOT)),
+            ))
             .fill();
             // No tab is drawn unavailable, whatever is inside it. "Not yet" is a fact about
             // one setting, so it is said on that setting's own row — dimming `Keys` here
@@ -678,13 +672,11 @@ impl SidebarView {
         if update_button_visible() {
             let button = self.update_button_rect();
             palette.accent.setFill();
-            unsafe {
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    button,
-                    sc(SIDEBAR_UPDATE_RADIUS),
-                    sc(SIDEBAR_UPDATE_RADIUS),
-                )
-            }
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                button,
+                sc(SIDEBAR_UPDATE_RADIUS),
+                sc(SIDEBAR_UPDATE_RADIUS),
+            )
             .fill();
             let label = update_button_label();
             let label_font = fonts::medium(fonts::SUBLABEL_PT);

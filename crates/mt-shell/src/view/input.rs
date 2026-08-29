@@ -232,7 +232,7 @@ impl TerminalView {
             // A view can briefly have no input context while it is being attached to a
             // window. Keep the historical policy for that transient state; the input
             // source notification (and `viewDidMoveToWindow`) resolves it afterwards.
-            .map_or(true, |source| is_us_input_source_id(&source.to_string()));
+            .is_none_or(|source| is_us_input_source_id(&source.to_string()));
         let settings = mt_gpu::settings_store::shared();
         let settings = settings.borrow();
         let left =

@@ -193,8 +193,7 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
     fn last_line_start(renderer: &Renderer) -> u16 {
         logical_lines(renderer)
             .iter()
-            .filter(|(text, _)| !text.is_empty())
-            .next_back()
+            .rfind(|(text, _)| !text.is_empty())
             .map_or(0, |&(_, start)| start)
     }
 

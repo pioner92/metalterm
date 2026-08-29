@@ -740,10 +740,7 @@ impl RowView {
         let font = fonts::body(fonts::VALUE_PT);
         // The fill is already set by the caller; `pill` sets its own inert one first.
         let cap = |rect: NSRect, radius: f64| {
-            unsafe {
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius)
-            }
-            .fill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius).fill();
         };
         let pill = |rect: NSRect, radius: f64| {
             off_bg.setFill();
@@ -762,13 +759,11 @@ impl RowView {
                         // Still the accent, at the strength the rest of the row is drawn
                         // at: which one is chosen is real, and only the choosing is not.
                         Palette::wash(&palette.accent, 0.10).setFill();
-                        unsafe {
-                            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                                rect,
-                                sc(CHIP_RADIUS),
-                                sc(CHIP_RADIUS),
-                            )
-                        }
+                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                            rect,
+                            sc(CHIP_RADIUS),
+                            sc(CHIP_RADIUS),
+                        )
                         .fill();
                     } else {
                         pill(rect, sc(CHIP_RADIUS));
@@ -800,13 +795,11 @@ impl RowView {
                 } else {
                     off_bg.setFill();
                 }
-                unsafe {
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        rect,
-                        sc(TOGGLE_H) / 2.0,
-                        sc(TOGGLE_H) / 2.0,
-                    )
-                }
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect,
+                    sc(TOGGLE_H) / 2.0,
+                    sc(TOGGLE_H) / 2.0,
+                )
                 .fill();
                 let inset = 2.0;
                 let d = sc(TOGGLE_H) - 2.0 * inset;
@@ -814,12 +807,10 @@ impl RowView {
                 // The knob carries no accent even when the switch reads on: a switch that
                 // cannot be thrown should not look like the live one two rows above it.
                 off.setFill();
-                unsafe {
-                    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                        NSPoint::new(rect.origin.x + knob_x, rect.origin.y + inset),
-                        NSSize::new(d, d),
-                    ))
-                }
+                NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(rect.origin.x + knob_x, rect.origin.y + inset),
+                    NSSize::new(d, d),
+                ))
                 .fill();
             }
             Stub::Keycap(keys) => {
@@ -864,13 +855,11 @@ impl RowView {
             t,
         )
         .setFill();
-        let path = unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                track,
-                sc(TOGGLE_RADIUS),
-                sc(TOGGLE_RADIUS),
-            )
-        };
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            track,
+            sc(TOGGLE_RADIUS),
+            sc(TOGGLE_RADIUS),
+        );
         path.fill();
         Palette::mix(
             &palette.tier(0.12),
@@ -886,12 +875,10 @@ impl RowView {
         let knob_x = inset + t * (sc(TOGGLE_W) - d - 2.0 * inset);
         // `#75726b` off, the accent on — a knob that stays one colour reads as a pill.
         Palette::mix(&palette.tier(0.44), &palette.accent, t).setFill();
-        unsafe {
-            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                NSPoint::new(track.origin.x + knob_x, track.origin.y + inset),
-                NSSize::new(d, d),
-            ))
-        }
+        NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+            NSPoint::new(track.origin.x + knob_x, track.origin.y + inset),
+            NSSize::new(d, d),
+        ))
         .fill();
         drop(palette);
         self.ivars().hits.replace(vec![(track, Value::Bool(!on))]);
@@ -923,13 +910,11 @@ impl RowView {
                 } else {
                     palette.tier(0.06).setFill();
                 }
-                unsafe {
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        rect,
-                        sc(CHIP_RADIUS),
-                        sc(CHIP_RADIUS),
-                    )
-                }
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect,
+                    sc(CHIP_RADIUS),
+                    sc(CHIP_RADIUS),
+                )
                 .fill();
                 let ink = if selected {
                     palette.accent.clone()
@@ -975,39 +960,33 @@ impl RowView {
             NSSize::new(track_w, sc(SLIDER_TRACK)),
         );
         palette.tier(0.12).setFill();
-        unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                track,
-                sc(SLIDER_TRACK) / 2.0,
-                sc(SLIDER_TRACK) / 2.0,
-            )
-        }
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            track,
+            sc(SLIDER_TRACK) / 2.0,
+            sc(SLIDER_TRACK) / 2.0,
+        )
         .fill();
 
         let t = ((now - min) / (max - min)).clamp(0.0, 1.0);
         palette.accent.setFill();
-        unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                NSRect::new(
-                    track.origin,
-                    NSSize::new((track_w * t).max(sc(SLIDER_TRACK)), sc(SLIDER_TRACK)),
-                ),
-                sc(SLIDER_TRACK) / 2.0,
-                sc(SLIDER_TRACK) / 2.0,
-            )
-        }
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            NSRect::new(
+                track.origin,
+                NSSize::new((track_w * t).max(sc(SLIDER_TRACK)), sc(SLIDER_TRACK)),
+            ),
+            sc(SLIDER_TRACK) / 2.0,
+            sc(SLIDER_TRACK) / 2.0,
+        )
         .fill();
 
         palette.fg.setFill();
-        unsafe {
-            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                NSPoint::new(
-                    x + track_w * t - sc(SLIDER_KNOB) / 2.0,
-                    centre - sc(SLIDER_KNOB) / 2.0,
-                ),
-                NSSize::new(sc(SLIDER_KNOB), sc(SLIDER_KNOB)),
-            ))
-        }
+        NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+            NSPoint::new(
+                x + track_w * t - sc(SLIDER_KNOB) / 2.0,
+                centre - sc(SLIDER_KNOB) / 2.0,
+            ),
+            NSSize::new(sc(SLIDER_KNOB), sc(SLIDER_KNOB)),
+        ))
         .fill();
 
         let text = format_value(field, &value);
@@ -1038,8 +1017,7 @@ impl RowView {
         steps.reserve_exact(2);
         let button = |rect: NSRect, glyph: &str, enabled: bool, palette: &Palette| {
             palette.tier(if enabled { 0.06 } else { 0.025 }).setFill();
-            unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0) }
-                .fill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0).fill();
             let font = fonts::body(fonts::VALUE_PT);
             let w = text_width(glyph, &font, &palette.fg);
             draw_text(
@@ -1204,7 +1182,7 @@ impl RowView {
     /// up the document refuses to scroll (`SettingsDocument::scrollWheel:`), which is
     /// what keeps the list attached to its row without re-anchoring it on every frame.
     fn show_picker_list(&self) {
-        let rows = self.picker_matches().len().min(PICKER_VISIBLE_ROWS).max(1);
+        let rows = self.picker_matches().len().clamp(1, PICKER_VISIBLE_ROWS);
         let box_y = (sc(super::ROW_H) - sc(TEXT_H)) / 2.0;
         let (x, width) = self.control_box(self.bounds().size.width);
         let below_box = NSRect::new(
@@ -1212,7 +1190,7 @@ impl RowView {
             NSSize::new(width.max(sc(TEXT_H)), rows as f64 * sc(PICKER_ROW_H)),
         );
         super::with_root(|root| {
-            let anchor = unsafe { self.convertRect_toView(below_box, Some(root)) };
+            let anchor = self.convertRect_toView(below_box, Some(root));
             root.show_picker(self, anchor);
         });
     }
@@ -1261,7 +1239,8 @@ impl RowView {
         // here and handed to `edit::Line`, which is where the arithmetic and the tests are.
         let shift = flags.contains(objc2_app_kit::NSEventModifierFlags::Shift);
         let word = flags.contains(objc2_app_kit::NSEventModifierFlags::Option);
-        let chars = unsafe { event.charactersIgnoringModifiers() }
+        let chars = event
+            .charactersIgnoringModifiers()
             .map(|s| s.to_string())
             .unwrap_or_default();
         let Some(first) = chars.chars().next() else {
@@ -1554,13 +1533,11 @@ impl RowView {
             NSPoint::new(x, centre - sc(TEXT_H) / 2.0),
             NSSize::new(width.max(sc(TEXT_H)), sc(TEXT_H)),
         );
-        let path = unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                rect,
-                sc(TEXT_RADIUS),
-                sc(TEXT_RADIUS),
-            )
-        };
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            rect,
+            sc(TEXT_RADIUS),
+            sc(TEXT_RADIUS),
+        );
         if editing {
             Palette::wash(&palette.accent, 0.10).setFill();
         } else {
@@ -1686,13 +1663,11 @@ impl RowView {
             NSPoint::new(x, box_y),
             NSSize::new(width.max(sc(TEXT_H)), sc(TEXT_H)),
         );
-        let path = unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                rect,
-                sc(TEXT_RADIUS),
-                sc(TEXT_RADIUS),
-            )
-        };
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            rect,
+            sc(TEXT_RADIUS),
+            sc(TEXT_RADIUS),
+        );
         if editing {
             Palette::wash(&palette.accent, 0.10).setFill();
         } else {

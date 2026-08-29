@@ -400,7 +400,7 @@ impl BlockFold {
                 FoldRow {
                     delay: (index - middle).abs() * 0.016,
                     span: 0.210,
-                    offset: [if i % 2 == 0 { 26.0 } else { -26.0 }, 0.0],
+                    offset: [if i.is_multiple_of(2) { 26.0 } else { -26.0 }, 0.0],
                     from_alpha: 0.0,
                     wipe: false,
                 }
@@ -598,7 +598,7 @@ mod tests {
         for i in [0, 5, 50, 299] {
             let offset = BlockFold::Height.row(i, 300).offset[1];
             assert!(
-                offset <= 0.0 && offset >= -FOLD_CASCADE_MAX,
+                (-FOLD_CASCADE_MAX..=0.0).contains(&offset),
                 "row {i} travels {offset} px"
             );
         }

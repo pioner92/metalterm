@@ -873,7 +873,7 @@ impl Renderer {
         let mut size = [size[0] * along, size[1] * across];
         if let Some((left, width)) = self.cursor.warp_span() {
             x = geometry.text_x + left * geometry.cell + offset[0];
-            size[0] = width * geometry.cell + size[0];
+            size[0] += width * geometry.cell;
         }
 
         let fg = cursor_colour(&self.theme, None, self.caret_is_parked());
@@ -985,7 +985,7 @@ impl Renderer {
         let mut size = [size[0] * along, size[1] * across];
         if let Some((left, width)) = self.cursor.warp_span() {
             x = l.pad_x + left * l.cell_w + offset[0];
-            size[0] = width * l.cell_w + size[0];
+            size[0] += width * l.cell_w;
         }
 
         let requested = self
