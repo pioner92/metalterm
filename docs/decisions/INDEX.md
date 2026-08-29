@@ -13,6 +13,7 @@
 | [D009](D009-S011-PTY-GATE-ATTRIBUTION.md) | ACCEPTED | Fail-closed attribution for the named S011R PTY timeout |
 | [D010](D010-OSC133-SEMANTIC-MODEL.md) | ACCEPTED | OSC 133 wire/anchor parity with product-owned semantic zones |
 | [D011](D011-KEYBOARD-PRESS-ROUTE-MEASUREMENT.md) | ACCEPTED | Integrated keyboard press-route measurement profile |
+| [D012](D012-KEYBOARD-CORE-BINARY-BUDGET.md) | PROPOSED | Bounded current-toolchain core metadata budget for required keyboard foundation |
 
 Новые решения создаются только для поведения, влияющего на несколько задач,
 публичную совместимость, безопасность либо архитектуру хранения.
