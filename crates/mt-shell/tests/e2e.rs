@@ -541,26 +541,24 @@ fn send_chord(
         ));
     };
     let text = NSString::from_str(chars);
-    let event = unsafe {
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,
-            NSPoint::ZERO,
-            mask,
-            0.0,
-            fixture.window.windowNumber(),
-            None,
-            &text,
-            &text,
-            false,
-            code,
-        )
-    };
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        mask,
+        0.0,
+        fixture.window.windowNumber(),
+        None,
+        &text,
+        &text,
+        false,
+        code,
+    );
     let Some(event) = event else {
         return Err("NSEvent::keyEventWithType… returned nil".to_owned());
     };
     let app = NSApplication::sharedApplication(mtm);
     if let Some(main) = app.mainMenu()
-        && unsafe { main.performKeyEquivalent(&event) }
+        && main.performKeyEquivalent(&event)
     {
         return Ok("claimed by the menu bar".to_owned());
     }
@@ -624,11 +622,11 @@ fn menu_entries(menu: &NSMenu, prefix: &str, out: &mut Vec<MenuEntry>) {
         };
         if let Some(submenu) = item.submenu() {
             menu_entries(&submenu, &path, out);
-        } else if let Some(action) = unsafe { item.action() } {
+        } else if let Some(action) = item.action() {
             out.push(MenuEntry {
                 path,
                 action,
-                target: unsafe { item.target() },
+                target: item.target(),
                 key: item.keyEquivalent().to_string(),
                 mask: item.keyEquivalentModifierMask(),
             });

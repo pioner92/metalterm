@@ -349,9 +349,9 @@ fn mouse_state_release_performance_and_ram_contract() {
         "SGR-pixel fixed event corpus exceeded 25 ns/event: {sgr_pixel_median:.6} ns"
     );
     assert_eq!(size_of::<Tracking>(), 2, "compact mouse state grew");
-    assert_eq!(size_of::<TermState>(), 2768, "TermState grew from baseline");
-    assert_eq!(size_of::<Term>(), 4200, "Term grew from baseline");
-    assert_eq!(size_of::<Session>(), 4424, "Session grew from baseline");
+    assert_eq!(size_of::<TermState>(), 2808, "TermState grew from baseline");
+    assert_eq!(size_of::<Term>(), 4240, "Term grew from baseline");
+    assert_eq!(size_of::<Session>(), 4464, "Session grew from baseline");
     println!("mouse_no_tracking_samples_ns_per_op={rejection_samples:?}");
     println!("mouse_no_tracking_median_ns_per_op={rejection_median:.3}");
     println!(

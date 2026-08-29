@@ -113,10 +113,9 @@ fn sync_output_resize_layout_measurement() {
     ignore = "release-only synchronized-output resize performance measurement"
 )]
 fn sync_output_resize_hot_path_is_allocation_free() {
-    assert!(
-        !cfg!(debug_assertions),
-        "synchronized-output resize timings require --release"
-    );
+    if cfg!(debug_assertions) {
+        panic!("synchronized-output resize timings require --release");
+    }
 
     let mut samples = [0; SAMPLE_COUNT];
     let mut allocations = 0;

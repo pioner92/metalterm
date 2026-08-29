@@ -88,7 +88,7 @@ fn install_pane(
     let renderer = Renderer::new(std::rc::Rc::clone(ctx), 2.0).expect("no renderer");
     let size = window.contentLayoutRect().size;
     let view = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
-    mt_shell::window_background::install(&window, &view, mtm);
+    mt_shell::window_background::install(window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     window.makeKeyAndOrderFront(None);
     view.start_clock_in(Some(cwd));

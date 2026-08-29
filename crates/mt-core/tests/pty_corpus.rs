@@ -570,12 +570,12 @@ fn the_claude_frame_leaves_a_cleared_band_under_it() {
         rule > bottom + 1,
         "the frame and the rule are adjacent — no band to check"
     );
-    for row in bottom + 1..rule {
+    for (row, text) in rows.iter().enumerate().take(rule).skip(bottom + 1) {
         assert!(
-            rows[row].is_empty(),
+            text.is_empty(),
             "claude-welcome: row {row} is between the frame and the prompt rule, which \
              Claude cleared, and it holds {:?}",
-            rows[row]
+            text
         );
     }
     assert!(

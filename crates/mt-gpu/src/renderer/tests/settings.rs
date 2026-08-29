@@ -1139,14 +1139,9 @@ fn drawable_paths_do_not_prepare_a_half_drawn_synchronized_frame() {
     );
 }
 
-/// Mouse-up runs the unbounded rewrap at the columns the last bounded step already had,
-/// so the live rows map to themselves and only history above the bounded window is
-/// rewrapped — and history sources carry `NO_PREV`. That is read off the model's own
-/// settle table here, because the renderer no longer arms a settle for a pass whose
-/// columns did not change (`flush_pty_resize`), and the old reading — "no row's
-/// `prev_y` differs from its `y` after the release" — is true of an unarmed settle
-/// whatever the table held. The second half pins that policy: a real mouse-up leaves
-/// nothing to animate, so it animates nothing.
+/// The last bounded drag step already owns the final geometry. Mouse-up reports those
+/// same columns again, so the model's same-grid fast path must not manufacture an
+/// identity settle or leave anything for the renderer to animate.
 #[test]
 fn a_real_drag_leaves_the_settle_nothing_to_travel() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -1183,8 +1178,8 @@ fn a_real_drag_leaves_the_settle_nothing_to_travel() {
         renderer.resize(1200.0 - f64::from(step) * 60.0, 700.0, 2.0);
     }
 
-    // The unbounded pass the release would run, taken on the model so its table can be
-    // read before `arm_settle` drains it.
+    // The unbounded pass mouse-up requests is a same-grid report. It must remain the
+    // allocation-free no-op rather than manufacturing an identity settle table.
     let size = renderer.win_size();
     let session = renderer.session.as_mut().unwrap();
     assert!(
@@ -1192,28 +1187,9 @@ fn a_real_drag_leaves_the_settle_nothing_to_travel() {
         "the setup left no history above the bounded window"
     );
     session.resize_model(size, false, mt_core::ViewAnchor::LiveBottom);
-    let settle = session
-        .take_settle()
-        .expect("the unbounded pass recorded no settle");
-    let cols = usize::from(size.cols);
     assert!(
-        settle
-            .prev_row
-            .iter()
-            .any(|&from| from != mt_core::screen::NO_PREV),
-        "the table names no live source at all, so identity below would be vacuous"
-    );
-    let identity = settle
-        .prev_row
-        .iter()
-        .enumerate()
-        .all(|(row, &from)| from == mt_core::screen::NO_PREV || usize::from(from) == row)
-        && settle.prev_col.iter().enumerate().all(|(index, &from)| {
-            from == mt_core::screen::NO_PREV || usize::from(from) == index % cols
-        });
-    assert!(
-        identity,
-        "the release still had distance to animate — the drag no longer keeps up"
+        session.take_settle().is_none(),
+        "the same-grid unbounded pass manufactured an identity settle"
     );
 
     // Mouse-up. AppKit sends the size the drag already ended on.
@@ -1390,10 +1366,10 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
 
 /// The wiring, not the helper: `resize` is not the only path that reflows.
 ///
-/// Mouse-up does not always arrive with another resize event, so ending the live
-/// resize must perform its unbounded pass immediately. A font-size step reflows from
-/// another place. Both move `view_offset` exactly as a window resize does, so both
-/// have to hand it to the animator.
+/// Mouse-up does not always arrive with another resize event. The final bounded drag
+/// step now completes the visible anchor, so the same-grid unbounded pass is a no-op;
+/// a font-size step still reflows from another place. Both leave model and animator
+/// on the same offset.
 #[test]
 fn the_other_reflow_paths_keep_the_scroll_animator_in_sync() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -1419,22 +1395,21 @@ fn the_other_reflow_paths_keep_the_scroll_animator_in_sync() {
     renderer.session = Some(session);
     renderer.refresh_row_infos();
 
-    // Deep enough that the anchor sits outside the drag's bounded window, which is
-    // what leaves the unbounded pass something left to move.
+    // Deep enough to exercise the bounded anchor rather than the live-bottom shortcut.
     let back = renderer.scrollback_lines() - 8.0;
     assert!(back > 0.0, "the setup produced no history to scroll into");
     renderer.scroll_drag(back, 0.0);
 
-    // A drag, then mouse-up at the size the drag ended on — no resize event or frame
-    // rebuild follows, so the release itself must finish the reflow.
+    // A drag, then mouse-up at the size the drag ended on. The bounded step has already
+    // moved the anchor; the repeated geometry must not move it a second time.
     renderer.set_live_resizing(true);
     renderer.resize(600.0, 700.0, 2.0);
     let before = renderer.session.as_ref().expect("no session").view_offset();
     renderer.set_live_resizing(false);
     let after = renderer.session.as_ref().expect("no session").view_offset();
-    assert_ne!(
+    assert_eq!(
         after, before,
-        "the unbounded pass moved nothing, so this proves nothing"
+        "the same-grid mouse-up repeated the completed bounded reflow"
     );
     assert_eq!(
         renderer.scroll.placement(renderer.layout.cell_h).lines,

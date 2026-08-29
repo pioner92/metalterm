@@ -364,10 +364,9 @@ fn measure_scaling() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release-only S020F numerical harness")]
 fn cursor_reflow_residual_numerical_harness() {
-    assert!(
-        !cfg!(debug_assertions),
-        "S020F measurements require --release"
-    );
+    if cfg!(debug_assertions) {
+        panic!("S020F measurements require --release");
+    }
     let Some(phase) = std::env::var("S020F_PHASE").ok() else {
         println!("s020f_harness dormant: set S020F_PHASE=cpu|alloc|ram|scaling");
         return;

@@ -1000,12 +1000,8 @@ impl TermState {
                 state
             };
         let variation_effect = if variation_selector {
-            let Some(previous) = self.screen.cluster_last_scalar(lead, self.row) else {
-                return None;
-            };
-            let Some(effect) = crate::width::variation_selector_effect(previous, c) else {
-                return None;
-            };
+            let previous = self.screen.cluster_last_scalar(lead, self.row)?;
+            let effect = crate::width::variation_selector_effect(previous, c)?;
             Some(effect)
         } else {
             None

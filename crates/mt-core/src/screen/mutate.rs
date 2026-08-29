@@ -1224,13 +1224,14 @@ impl Screen {
             if any_side {
                 self.clear_side(i);
             }
-            if rewrite && !self.batch_repaint {
-                if unsafe { *self.batch_mark.get_unchecked(i) != self.batch_id } {
-                    unsafe { *self.batch_mark.get_unchecked_mut(i) = self.batch_id };
-                    self.batch_rewrites.push(i as u32);
-                    if self.batch_rewrites.len() > repaint_limit {
-                        self.promote_repaint();
-                    }
+            if rewrite
+                && !self.batch_repaint
+                && unsafe { *self.batch_mark.get_unchecked(i) != self.batch_id }
+            {
+                unsafe { *self.batch_mark.get_unchecked_mut(i) = self.batch_id };
+                self.batch_rewrites.push(i as u32);
+                if self.batch_rewrites.len() > repaint_limit {
+                    self.promote_repaint();
                 }
             }
         }
@@ -1381,10 +1382,12 @@ impl Screen {
         // screen. R2x-02's editing primitives are unaffected: they *move* the column rather than
         // erasing it, which is `shift_wrap`'s job.
         let to = to_col.min(self.cols);
-        if let Some(&at) = self.wrap_col.get(usize::from(row)) {
-            if at != NO_WRAP && at >= from_col && at < to {
-                self.wrap_col[usize::from(row)] = NO_WRAP;
-            }
+        if let Some(&at) = self.wrap_col.get(usize::from(row))
+            && at != NO_WRAP
+            && at >= from_col
+            && at < to
+        {
+            self.wrap_col[usize::from(row)] = NO_WRAP;
         }
         // Blanking a whole row, in one pass instead of a call per column.
         //

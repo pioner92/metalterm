@@ -97,7 +97,7 @@ fn generate(kind: Corpus, bytes: usize, seed: u32) -> Vec<u8> {
                 let col = 1 + rng.next() % 180;
                 out.extend_from_slice(format!("\x1b[{row};{col}H\x1b[{fg}m").as_bytes());
                 out.extend_from_slice(b"compiling something\x1b[0m\r\n");
-                if rng.next() % 16 == 0 {
+                if rng.next().is_multiple_of(16) {
                     out.extend_from_slice(b"\x1b[2J\x1b[H");
                 }
             }
@@ -112,7 +112,7 @@ fn generate(kind: Corpus, bytes: usize, seed: u32) -> Vec<u8> {
                 for _ in 0..2000 {
                     out.push(b'0' + (rng.next() % 10) as u8);
                 }
-                if rng.next() % 4 == 0 {
+                if rng.next().is_multiple_of(4) {
                     out.extend_from_slice(b"\r\n");
                 }
             }
@@ -373,12 +373,12 @@ fn sustained_output_does_not_grow_memory_after_warm_up() {
 
     // One "command" per 40 lines — the OSC 133 shape a shell with integration emits, so
     // the semantic machinery is exercised rather than left at rest.
-    let mut run_for = |session: &mut Session, now: &mut u32, line: &mut u64, d: Duration| -> u64 {
+    let run_for = |session: &mut Session, now: &mut u32, line: &mut u64, d: Duration| -> u64 {
         let start = *line;
         let until = Instant::now() + d;
         while Instant::now() < until {
             for _ in 0..256 {
-                if *line % 40 == 0 {
+                if (*line).is_multiple_of(40) {
                     session
                         .feed_bytes(b"\x1b]133;A\x07$ cargo build\x1b]133;B\x07\r\n\x1b]133;C\x07");
                 }

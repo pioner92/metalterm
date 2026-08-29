@@ -771,7 +771,7 @@ mod tests {
 
         let blank: Vec<String> = (FIRST as u32..=LAST as u32)
             .chain(POWERLINE_FIRST as u32..=POWERLINE_LAST as u32)
-            .filter_map(|cp| char::from_u32(cp))
+            .filter_map(char::from_u32)
             .filter(|c| is_synthesised(*c))
             .filter(|c| match render(*c, w, h) {
                 None => true,

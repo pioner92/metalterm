@@ -280,7 +280,9 @@ fn the_alt_screen_and_a_resize_commute_and_rio_is_the_one_that_puts_it_elsewhere
 // engines have to say the same thing about it or someone is guessing.
 
 /// Where the cursor lands after each `HT`, in all three engines.
-fn tab_walk(t: &mut Trio, count: usize) -> Vec<((u16, u16), (u16, u16), (u16, u16))> {
+type CursorTriplet = ((u16, u16), (u16, u16), (u16, u16));
+
+fn tab_walk(t: &mut Trio, count: usize) -> Vec<CursorTriplet> {
     (0..count)
         .map(|_| {
             t.feed(b"\t");

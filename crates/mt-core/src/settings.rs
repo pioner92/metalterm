@@ -835,9 +835,8 @@ impl MacosOptionMode {
 #[must_use]
 pub fn row_notes(field: Field) -> Vec<&'static str> {
     let mut notes = vec![field.sublabel()];
-    match field {
-        Field::ShellStartupCommand => notes.push(STARTUP_NEEDS_INTEGRATION),
-        _ => {}
+    if field == Field::ShellStartupCommand {
+        notes.push(STARTUP_NEEDS_INTEGRATION);
     }
     notes
 }

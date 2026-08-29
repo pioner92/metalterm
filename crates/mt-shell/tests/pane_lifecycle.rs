@@ -142,7 +142,7 @@ fn send_menu_chord(
     let Some(responder) = window.firstResponder() else {
         return false;
     };
-    let previous = unsafe { item.target() };
+    let previous = item.target();
     unsafe { item.setTarget(Some(&*responder)) };
     let claimed = menu.performKeyEquivalent(&event);
     unsafe { item.setTarget(previous.as_deref()) };

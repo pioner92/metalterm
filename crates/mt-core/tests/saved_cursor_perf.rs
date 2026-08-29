@@ -69,10 +69,9 @@ fn measured_allocations(term: &mut Term, count: usize) -> (usize, usize) {
     ignore = "release-only saved-cursor performance measurement"
 )]
 fn saved_cursor_release_performance_and_ram_contract() {
-    assert!(
-        !cfg!(debug_assertions),
-        "saved-cursor timings require --release"
-    );
+    if cfg!(debug_assertions) {
+        panic!("saved-cursor timings require --release");
+    }
 
     let mut term = Term::new(80, 24);
     run_round_trips(&mut term, 10_000);

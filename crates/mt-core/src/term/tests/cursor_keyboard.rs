@@ -628,10 +628,12 @@ fn the_kitty_query_answers_with_the_flags_in_effect() {
     t.state.reply.clear();
     feed(&mut t, "\x1b[<u\x1b[?u");
     assert_eq!(t.state.reply, b"\x1b[?0u", "and it tracks the pop");
-    assert!(
-        KITTY_KEYBOARD_ADVERTISED,
-        "the const is what makes the answer true; it names the encoder that honours it"
-    );
+    const {
+        assert!(
+            KITTY_KEYBOARD_ADVERTISED,
+            "the const is what makes the answer true; it names the encoder that honours it"
+        );
+    }
 }
 
 #[test]
