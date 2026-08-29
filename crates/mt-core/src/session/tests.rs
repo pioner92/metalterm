@@ -959,6 +959,18 @@ fn the_shared_session_constructor_keeps_clustering_across_product_ris() {
 }
 
 #[test]
+fn the_shared_session_constructor_preserves_scrollback_across_product_ris() {
+    let mut term = product_term(size(), default_theme());
+    for line in 0..40 {
+        term.advance(format!("line-{line}\r\n").as_bytes(), line);
+    }
+    let before = term.state.screen.scrollback_len();
+    assert!(before > 0, "fixture did not create product history");
+    term.advance(b"\x1bc", 100);
+    assert_eq!(term.state.screen.scrollback_len(), before);
+}
+
+#[test]
 fn session_reports_cursor_appearance_and_cwd() {
     let mut session = Session::spawn(size()).expect("could not spawn a session");
     // Untouched by the child, so the user's own setting still stands.

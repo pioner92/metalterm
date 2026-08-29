@@ -62,12 +62,23 @@ struct ProbeSnapshot {
 
 struct MtProbeEngine {
     terminal: Term,
+    name: &'static str,
 }
 
 impl MtProbeEngine {
-    fn new() -> Self {
+    fn strict() -> Self {
         Self {
             terminal: Term::new(COLS, ROWS),
+            name: "mt-core-strict",
+        }
+    }
+
+    fn product() -> Self {
+        let mut terminal = Term::new(COLS, ROWS);
+        terminal.apply_metalterm_profile();
+        Self {
+            terminal,
+            name: "mt-core-product",
         }
     }
 }
@@ -94,7 +105,7 @@ impl ScenarioEngine for MtProbeEngine {
     }
 
     fn snapshot(&mut self) -> Result<Self::Snapshot, String> {
-        Ok(mt_snapshot(&self.terminal))
+        Ok(mt_snapshot(&self.terminal, self.name))
     }
 }
 
@@ -138,7 +149,8 @@ impl ScenarioEngine for GhosttyProbeEngine {
 
 fn engines() -> Vec<EngineSpec<'static, ProbeSnapshot>> {
     vec![
-        EngineSpec::new("mt-core", MtProbeEngine::new),
+        EngineSpec::new("mt-core-strict", MtProbeEngine::strict),
+        EngineSpec::new("mt-core-product", MtProbeEngine::product),
         EngineSpec::new("libghostty-vt", GhosttyProbeEngine::new),
     ]
 }
@@ -209,8 +221,8 @@ fn ris_field_contract_is_captured_for_primary_and_alternate_screens() {
     let primary = run(&primary_scenario());
     let alternate = run(&alternate_scenario());
 
-    assert_eq!(primary.runs().len(), 8);
-    assert_eq!(alternate.runs().len(), 8);
+    assert_eq!(primary.runs().len(), 12);
+    assert_eq!(alternate.runs().len(), 12);
     assert_primary_history_divergence(&primary);
     assert_alternate_reset(&alternate);
     assert_repeated_ris(&primary, "after-ris");
@@ -247,7 +259,7 @@ fn pointer<'a>(snapshot: &'a ProbeSnapshot, path: &str) -> &'a Value {
 }
 
 fn assert_primary_history_divergence(report: &ScenarioReport<ProbeSnapshot>) {
-    for engine in ["mt-core", "libghostty-vt"] {
+    for engine in ["mt-core-strict", "mt-core-product", "libghostty-vt"] {
         let dirty = whole_checkpoint(report, engine, "dirty-primary");
         assert!(
             pointer(dirty, "/screens/primary/scrollback_rows")
@@ -256,14 +268,13 @@ fn assert_primary_history_divergence(report: &ScenarioReport<ProbeSnapshot>) {
             "{engine} dirty primary must contain measured history"
         );
     }
-    assert!(
+    assert_eq!(
         pointer(
-            whole_checkpoint(report, "mt-core", "after-ris"),
+            whole_checkpoint(report, "mt-core-strict", "after-ris"),
             "/screens/primary/scrollback_rows"
-        )
-        .as_u64()
-        .is_some_and(|rows| rows > 0),
-        "the current shipped mt-core profile must preserve primary history"
+        ),
+        0,
+        "strict mt-core RIS must wipe history"
     );
     assert_eq!(
         pointer(
@@ -273,10 +284,19 @@ fn assert_primary_history_divergence(report: &ScenarioReport<ProbeSnapshot>) {
         0,
         "strict standalone Ghostty RIS must wipe history"
     );
+    assert!(
+        pointer(
+            whole_checkpoint(report, "mt-core-product", "after-ris"),
+            "/screens/primary/scrollback_rows"
+        )
+        .as_u64()
+        .is_some_and(|rows| rows > 0),
+        "the shipped mt-core profile must preserve primary history"
+    );
 }
 
 fn assert_alternate_reset(report: &ScenarioReport<ProbeSnapshot>) {
-    for engine in ["mt-core", "libghostty-vt"] {
+    for engine in ["mt-core-strict", "mt-core-product", "libghostty-vt"] {
         assert_eq!(
             pointer(
                 whole_checkpoint(report, engine, "dirty-alternate"),
@@ -295,7 +315,7 @@ fn assert_alternate_reset(report: &ScenarioReport<ProbeSnapshot>) {
 }
 
 fn assert_repeated_ris(report: &ScenarioReport<ProbeSnapshot>, first_label: &str) {
-    for engine in ["mt-core", "libghostty-vt"] {
+    for engine in ["mt-core-strict", "mt-core-product", "libghostty-vt"] {
         let first = whole_checkpoint(report, engine, first_label);
         let second = whole_checkpoint(report, engine, "after-second-ris");
         for path in [
@@ -321,7 +341,7 @@ fn assert_repeated_ris(report: &ScenarioReport<ProbeSnapshot>, first_label: &str
 }
 
 fn assert_post_ris_behavior(report: &ScenarioReport<ProbeSnapshot>) {
-    for engine in ["mt-core", "libghostty-vt"] {
+    for engine in ["mt-core-strict", "mt-core-product", "libghostty-vt"] {
         let after = whole_checkpoint(report, engine, "post-ris-behavior-probes");
         assert_eq!(pointer(after, "/behavior_probes/saved_restore_origin"), "S");
         assert_eq!(pointer(after, "/behavior_probes/margins_cup_row_3"), "M");
@@ -331,36 +351,43 @@ fn assert_post_ris_behavior(report: &ScenarioReport<ProbeSnapshot>) {
 }
 
 fn assert_metadata_colors_links_and_ancillary(report: &ScenarioReport<ProbeSnapshot>) {
-    let mt_dirty = whole_checkpoint(report, "mt-core", "dirty-primary");
-    let mt_after = whole_checkpoint(report, "mt-core", "after-ris");
     let ghostty_dirty = whole_checkpoint(report, "libghostty-vt", "dirty-primary");
     let ghostty_after = whole_checkpoint(report, "libghostty-vt", "after-ris");
 
-    assert_eq!(pointer(mt_after, "/metadata/title"), "ris-dirty-title");
-    assert_eq!(pointer(mt_after, "/metadata/cwd"), "/tmp/ris-dirty");
+    for engine in ["mt-core-strict", "mt-core-product"] {
+        let dirty = whole_checkpoint(report, engine, "dirty-primary");
+        let after = whole_checkpoint(report, engine, "after-ris");
+        assert_eq!(pointer(after, "/metadata/title"), "");
+        assert_eq!(pointer(after, "/metadata/cwd"), &Value::Null);
+        assert_eq!(pointer(dirty, "/colors"), pointer(after, "/colors"));
+        assert!(
+            pointer(dirty, "/links/active_cell_links")
+                .as_array()
+                .is_some_and(|links| !links.is_empty())
+        );
+        assert_eq!(
+            pointer(after, "/links/active_cell_links")
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(pointer(after, "/links/interned_uri_count"), 1);
+        assert_eq!(pointer(after, "/semantic_ancillary/bell"), false);
+        assert_eq!(
+            pointer(after, "/semantic_ancillary/clipboard_request"),
+            &Value::Null
+        );
+        assert_eq!(pointer(after, "/semantic_ancillary/command_blocks"), "[]");
+    }
     assert_eq!(pointer(ghostty_after, "/metadata/title/data"), &Value::Null);
     assert_eq!(pointer(ghostty_after, "/metadata/cwd/data"), &Value::Null);
 
-    assert_ne!(pointer(mt_dirty, "/colors"), pointer(mt_after, "/colors"));
-    assert_eq!(pointer(mt_after, "/colors/effective_cursor"), &Value::Null);
     assert_eq!(
         pointer(ghostty_dirty, "/colors/reports"),
         pointer(ghostty_after, "/colors/reports"),
         "Ghostty RIS preserves OSC palette/dynamic-color overrides"
     );
 
-    assert!(
-        pointer(mt_dirty, "/links/active_cell_links")
-            .as_array()
-            .is_some_and(|links| !links.is_empty())
-    );
-    assert_eq!(
-        pointer(mt_after, "/links/active_cell_links")
-            .as_array()
-            .map(Vec::len),
-        Some(0)
-    );
-    assert_eq!(pointer(mt_after, "/links/interned_uri_count"), 1);
     assert_eq!(
         pointer(ghostty_after, "/links/active_cell_links")
             .as_array()
@@ -368,15 +395,6 @@ fn assert_metadata_colors_links_and_ancillary(report: &ScenarioReport<ProbeSnaps
         Some(0)
     );
 
-    assert_eq!(pointer(mt_after, "/semantic_ancillary/bell"), true);
-    assert_eq!(
-        pointer(mt_after, "/semantic_ancillary/clipboard_request"),
-        "Hello"
-    );
-    assert_ne!(
-        pointer(mt_after, "/semantic_ancillary/command_blocks"),
-        "[]"
-    );
     assert!(
         pointer(ghostty_after, "/semantic_ancillary/effects/data")
             .as_array()
@@ -384,7 +402,11 @@ fn assert_metadata_colors_links_and_ancillary(report: &ScenarioReport<ProbeSnaps
         "S001 cumulative callback log must remain explicit after RIS"
     );
 
-    for snapshot in [mt_after, ghostty_after] {
+    for snapshot in [
+        whole_checkpoint(report, "mt-core-strict", "after-ris"),
+        whole_checkpoint(report, "mt-core-product", "after-ris"),
+        ghostty_after,
+    ] {
         for field in ["saved_state", "margins", "tab_stops", "charsets"] {
             let value = pointer(snapshot, &format!("/{field}"));
             let serialized = serde_json::to_string(value).expect("serialize unsupported field");
@@ -398,7 +420,7 @@ fn assert_metadata_colors_links_and_ancillary(report: &ScenarioReport<ProbeSnaps
 }
 
 fn assert_screen_cursor_attributes_modes_and_replies(report: &ScenarioReport<ProbeSnapshot>) {
-    for engine in ["mt-core", "libghostty-vt"] {
+    for engine in ["mt-core-strict", "mt-core-product", "libghostty-vt"] {
         let dirty = whole_checkpoint(report, engine, "dirty-primary");
         let after = whole_checkpoint(report, engine, "after-ris");
         assert!(
@@ -415,7 +437,7 @@ fn assert_screen_cursor_attributes_modes_and_replies(report: &ScenarioReport<Pro
         assert!(dirty_cells.contains("ris-link") || dirty_cells.contains("\"P\""));
     }
 
-    let mt_after = whole_checkpoint(report, "mt-core", "after-ris");
+    let mt_after = whole_checkpoint(report, "mt-core-strict", "after-ris");
     assert_eq!(pointer(mt_after, "/cursor/position/row"), 0);
     assert_eq!(pointer(mt_after, "/cursor/position/column"), 0);
     assert_eq!(pointer(mt_after, "/cursor/visible"), true);
@@ -708,7 +730,7 @@ fn ghostty_grapheme(buffer: &ScreenBufferSnapshot, column: usize, row: usize) ->
         .unwrap_or_else(|| unsupported("Ghostty probe grapheme unobservable"))
 }
 
-fn mt_snapshot(term: &Term) -> ProbeSnapshot {
+fn mt_snapshot(term: &Term, engine: &'static str) -> ProbeSnapshot {
     let active = match term.state.screen.mode() {
         ScreenMode::Primary => "primary",
         ScreenMode::Alternate => "alternate",
@@ -780,10 +802,7 @@ fn mt_snapshot(term: &Term) -> ProbeSnapshot {
             "ascii_g0_q": mt_grapheme(term, 0, 1),
         },
     });
-    ProbeSnapshot {
-        engine: "mt-core",
-        fields,
-    }
+    ProbeSnapshot { engine, fields }
 }
 
 fn mt_buffer(term: &Term) -> Value {
@@ -932,20 +951,31 @@ fn mt_color_replies(term: &Term) -> Vec<String> {
 
 fn split_osc_replies(bytes: &[u8]) -> Vec<&[u8]> {
     let mut replies = Vec::new();
-    let mut start = 0;
     let mut index = 0;
+
     while index + 1 < bytes.len() {
-        if bytes[index] == 0x1b && bytes[index + 1] == b'\\' {
-            replies.push(&bytes[start..index + 2]);
-            start = index + 2;
-            index += 2;
-        } else {
+        if bytes[index] != 0x1b || bytes[index + 1] != b']' {
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        index += 2;
+        while index < bytes.len() {
+            if bytes[index] == b'\x07' {
+                index += 1;
+                replies.push(&bytes[start..index]);
+                break;
+            }
+            if index + 1 < bytes.len() && bytes[index] == 0x1b && bytes[index + 1] == b'\\' {
+                index += 2;
+                replies.push(&bytes[start..index]);
+                break;
+            }
             index += 1;
         }
     }
-    if start < bytes.len() {
-        replies.push(&bytes[start..]);
-    }
+
     replies
 }
 
@@ -989,4 +1019,21 @@ fn dirty_stream_exercises_the_attribute_bits_mt_core_can_expose() {
     }
     assert!(cells.iter().any(|cell| cell.ext & ext_flags::BLINK != 0));
     assert!(cells.iter().any(|cell| cell.ext & ext_flags::HIDDEN != 0));
+}
+
+#[test]
+fn osc_reply_splitter_ignores_non_osc_prefixes_and_incomplete_trailing_input() {
+    const EXPECTED: [&[u8]; 4] = [
+        b"\x1b]4;1;rgb:1111/2222/3333\x1b\\",
+        b"\x1b]10;rgb:2222/4444/6666\x07",
+        b"\x1b]11;rgb:3333/5555/7777\x1b\\",
+        b"\x1b]12;rgb:4444/6666/8888\x1b\\",
+    ];
+    let mut stream = b"\x1b[1;2Rnon-OSC prefix".to_vec();
+    for reply in EXPECTED {
+        stream.extend_from_slice(reply);
+    }
+    stream.extend_from_slice(b"\x1b]4;2;incomplete");
+
+    assert_eq!(split_osc_replies(&stream), EXPECTED);
 }
