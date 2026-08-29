@@ -1342,6 +1342,28 @@ impl Screen {
         self.erase_cells(row, from_col, to_col, blank);
     }
 
+    /// Clears the live canvas for RIS and optionally discards primary history.
+    ///
+    /// This deliberately uses the allocation-free whole-row erase rather than `clear`,
+    /// whose row-ring normalization allocates replacement grids. Product RIS never reads
+    /// history; strict RIS drops its owners only after every live cluster id is gone, so
+    /// the cluster table can be released without a remap or replacement allocation.
+    pub(crate) fn reset_for_ris(&mut self, blank: Blank, discard_history: bool) {
+        for row in 0..self.rows {
+            self.erase_screen_cells(row, 0, self.cols, blank);
+        }
+        self.marks = Vec::new();
+        self.links = Vec::new();
+        self.clusters = Vec::new();
+        self.ul_colours = Vec::new();
+        self.view_offset = 0;
+        self.history_joins_screen = false;
+        if discard_history {
+            self.history = VecDeque::new();
+            self.cluster_table = crate::inline::ClusterTable::default();
+        }
+    }
+
     fn erase_cells_inner(
         &mut self,
         row: u16,

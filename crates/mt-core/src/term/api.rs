@@ -1,6 +1,7 @@
 use super::*;
 
 impl Term {
+    /// Constructs the reusable standalone terminal with the strict/oracle RIS profile.
     pub fn new(cols: u16, rows: u16) -> Self {
         Self {
             parser: vte::Parser::new(),
@@ -8,6 +9,7 @@ impl Term {
         }
     }
 
+    /// Constructs a themed standalone terminal with the strict/oracle RIS profile.
     pub fn with_theme(cols: u16, rows: u16, theme: Theme) -> Self {
         Self {
             parser: vte::Parser::new(),
@@ -18,10 +20,15 @@ impl Term {
     /// Applies the explicit profile used by shipped MetalTerm sessions.
     ///
     /// Hosts call this once after construction and before the first input byte. It is a
-    /// pair of boolean stores rather than a parser round-trip, so it is O(1), allocates
-    /// nothing, and cannot leak a synthetic `?2027h` reply or parser state into input.
+    /// bounded boolean stores rather than a parser round-trip, so it is O(1), allocates
+    /// nothing, cannot leak a synthetic `?2027h` reply or parser state into input, and
+    /// selects product RIS history retention. A reusable standalone [`Term`] keeps the
+    /// strict/oracle RIS profile. Hosts must choose here before feeding the first byte.
     pub fn apply_metalterm_profile(&mut self) {
         self.state.apply_metalterm_profile();
+        self.state
+            .private_modes
+            .set(PrivateModeBits::PRESERVE_HISTORY_ON_RIS, true);
     }
 
     /// Feeds bytes from the pty.

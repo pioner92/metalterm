@@ -50,17 +50,18 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
                 t.designate_charset(slot, byte & 0b11);
             }
         }
-        // RIS: what `reset` sends when a wedged program has left the terminal
-        // stuck. Every mode a program can leave behind clears, the screen goes
-        // blank and the cursor homes — but scrollback and the user's chosen
-        // theme are left alone. `clear_screen_and_history` documents the same
-        // split for ⌘K vs. `clear`'s ED 3: a command meant to fix the terminal
-        // must not cost the user their history, and `reset` is exactly that kind
-        // of command.
+        // RIS: the reusable strict profile matches Ghostty and discards history; the
+        // explicitly selected MetalTerm profile preserves the user's primary transcript.
+        // Both clear the live terminal state while retaining measured OSC colour overrides.
         b'c' if intermediates.is_empty() => {
+            let preserve_history = t
+                .private_modes
+                .contains(PrivateModeBits::PRESERVE_HISTORY_ON_RIS);
             if t.alternate_active() {
                 t.leave_alternate(1047);
             }
+            t.inactive_alternate = None;
+            t.alternate_cursor = None;
             t.bracketed_paste = false;
             t.mouse = Tracking::default();
             t.application_cursor = false;
@@ -103,32 +104,43 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.grapheme_clustering = t
                 .private_modes
                 .contains(PrivateModeBits::GRAPHEME_CLUSTER_DEFAULT);
-            t.reset_tab_stops();
+            let tab_cols = t.tab_stops.len();
+            for (col, stop) in t.tab_stops.iter_mut().enumerate() {
+                *stop = col != 0 && col + 1 < tab_cols && col % 8 == 0;
+            }
             t.cursor_shape = None;
             t.cursor_blink = None;
             t.shifted_out = false;
             t.g0_is_dec_graphics = false;
             t.g1_is_dec_graphics = false;
+            t.charset = CharsetState::DEFAULT;
             t.pen = Pen::new(&t.theme);
-            // Any OSC 4 customization resets to the current theme's own palette —
-            // the same granularity real RIS resets, without touching the theme
-            // choice itself (that is a user setting, not terminal state).
-            t.ansi = t.theme.ansi();
-            // The dynamic colours go back with the palette, which is what wezterm
-            // does and what this arm did **not** do until `R7-02e`: a program that
-            // set `OSC 11` and then died holding it left every later program on a
-            // background the user never chose, and `reset` could not undo it.
-            // Measured — wezterm answers its own default background after
-            // `OSC 11 ; rgb:ff/00/00 ST` `ESC c`, and we answered `ff0000`.
-            t.theme.fg = t.base_fg;
-            t.theme.bg = t.base_bg;
-            t.cursor_colour = None;
-            t.retint_default_foreground(t.base_fg);
-            // The parked titles go with it, as rio's full reset does
-            // (`crosswords/mod.rs:3329`). DECSTR deliberately does not: the soft
-            // reset's list is DEC's, and a program using it to unstick a mode has not
-            // asked to lose the titles it parked.
-            t.title_stack.clear();
+            // Pinned Ghostty preserves OSC 4 and OSC 10/11/12 overrides. The current
+            // theme, ANSI table and cursor colour therefore remain the reset palette.
+            if !t.title.is_empty() {
+                t.title = String::new();
+                t.title_revision = t.title_revision.wrapping_add(1);
+            }
+            t.title_stack = Vec::new();
+            t.cwd = None;
+            t.cwd_local = false;
+            t.cwd_marks = VecDeque::new();
+            t.cwd_mark_bytes = 0;
+            t.forget_edit_line();
+            t.link_id = NO_LINK;
+            t.semantic = SemanticTracker::default();
+            t.objects = ObjectTable::default();
+            t.objects_trimmed_to = 0;
+            t.clipboard_request = None;
+            t.notification = None;
+            t.bell = false;
+            t.dcs = None;
+            t.dcs_payload = Vec::new();
+            t.last_printed = None;
+            t.grapheme_state.reset();
+            t.open_grapheme_at = None;
+            t.settle = None;
+            t.reflow_map = None;
             t.wrap_pending = false;
             t.col = 0;
             t.row = 0;
@@ -137,9 +149,11 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             // later `ESC 8` resurrect exactly the stuck state RIS just cleared.
             t.saved_cursor = SavedCursor::new(&t.theme);
             t.inactive_saved_cursor = SavedCursor::new(&t.theme);
-            let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.blank(&t.theme));
-            for r in 0..rows {
-                t.screen.erase_screen_cells(r, 0, cols, bg);
+            let bg = t.pen.blank(&t.theme);
+            t.screen.reset_for_ris(bg, !preserve_history);
+            if !preserve_history {
+                t.viewport_line = 0;
+                t.high_line = 0;
             }
         }
         _ => {}

@@ -1459,10 +1459,6 @@ impl TermState {
         }
     }
 
-    pub(super) fn reset_tab_stops(&mut self) {
-        self.tab_stops = default_tab_stops(self.cols());
-    }
-
     #[inline(always)]
     pub(super) fn designate_charset(&mut self, slot: u8, charset: u8) {
         self.charset.designate_raw(slot, charset);

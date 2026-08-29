@@ -104,7 +104,9 @@ impl PrivateModeBits {
     const EXTENDED: u8 = 1 << 2;
     const COLOR_SCHEME_DARK: u8 = 1 << 3;
     const GRAPHEME_CLUSTER_DEFAULT: u8 = 1 << 4;
-    const HOST_STATE: u8 = Self::COLOR_SCHEME_DARK | Self::GRAPHEME_CLUSTER_DEFAULT;
+    const PRESERVE_HISTORY_ON_RIS: u8 = 1 << 5;
+    const HOST_STATE: u8 =
+        Self::COLOR_SCHEME_DARK | Self::GRAPHEME_CLUSTER_DEFAULT | Self::PRESERVE_HISTORY_ON_RIS;
     const DEFAULT: Self = Self(Self::COLOR_SCHEME_DARK);
 
     #[inline(always)]
