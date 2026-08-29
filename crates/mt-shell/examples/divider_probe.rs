@@ -180,8 +180,9 @@ fn main() {
     // The divider's own column, computed from the frames: the panes are Metal-backed and
     // cache as nothing, so there is no "not a pane" colour to search for.
     let x = ((edge + split.dividerThickness() * 0.5) * scale) as isize;
-    let mut runs: Vec<(isize, isize, (u8, u8, u8, u8))> = Vec::new();
-    for y in 0..px_h as isize {
+    type PixelRun = (isize, isize, (u8, u8, u8, u8));
+    let mut runs: Vec<PixelRun> = Vec::new();
+    for y in 0..px_h {
         let px = pixel(&rep, x, y);
         match runs.last_mut() {
             Some(last) if last.2 == px => last.1 = y,

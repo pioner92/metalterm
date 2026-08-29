@@ -356,10 +356,9 @@ fn extract_fn_body<'a>(src: &'a str, name: &str) -> &'a str {
 #[test]
 #[ignore = "measurement: run with --release, see this file's header"]
 fn every_engine_on_one_corpus() {
-    assert!(
-        !cfg!(debug_assertions),
-        "this is a debug build and the numbers would be meaningless — rerun with --release"
-    );
+    if cfg!(debug_assertions) {
+        panic!("this is a debug build and the numbers would be meaningless — rerun with --release");
+    }
 
     let stream = build_output();
     let n = stream.len();

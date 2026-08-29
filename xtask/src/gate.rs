@@ -433,7 +433,7 @@ fn run(step: &Step) -> Result<Outcome, String> {
             None => skips.push((cap, reason, 1)),
         }
     }
-    skips.sort_by(|a, b| b.2.cmp(&a.2));
+    skips.sort_by_key(|entry| std::cmp::Reverse(entry.2));
     Ok(Outcome {
         name: step.name,
         code,
@@ -599,8 +599,8 @@ fn compose(
     let _ = writeln!(summary, "\n\x1b[1m════ gate ════\x1b[0m\n");
     let _ = writeln!(
         summary,
-        "{:<14} {:>6} {:>7} {:>8} {:>6}  {}",
-        "step", "ran", "failed", "skipped", "exit", "verdict"
+        "{:<14} {:>6} {:>7} {:>8} {:>6}  verdict",
+        "step", "ran", "failed", "skipped", "exit"
     );
 
     let (mut any_failed, mut any_unwaived, mut any_waived) = (false, false, false);

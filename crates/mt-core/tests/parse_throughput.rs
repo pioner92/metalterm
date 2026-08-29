@@ -257,10 +257,8 @@ fn allocations_of<F: FnMut()>(mut run: F) -> (usize, usize) {
 }
 
 fn require_release() {
-    assert!(
-        !cfg!(debug_assertions),
-        "this is a debug build and the number would be meaningless — rerun with --release"
-    );
+    #[cfg(debug_assertions)]
+    panic!("this is a debug build and the number would be meaningless — rerun with --release");
 }
 
 #[derive(Clone, Copy)]
@@ -633,10 +631,10 @@ fn what_a_real_stream_is_made_of() {
             }
         }
         // `claude-welcome` is stored without a part number.
-        if joined.is_empty() {
-            if let Ok(bytes) = std::fs::read(dir.join(format!("{name}.bytes"))) {
-                joined = bytes;
-            }
+        if joined.is_empty()
+            && let Ok(bytes) = std::fs::read(dir.join(format!("{name}.bytes")))
+        {
+            joined = bytes;
         }
         assert!(
             !joined.is_empty(),

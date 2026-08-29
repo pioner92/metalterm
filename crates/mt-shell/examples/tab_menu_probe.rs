@@ -122,7 +122,11 @@ fn overrides_menu_for_event(view: &NSView) -> bool {
             .instance_method(objc2::sel!(menuForEvent:))
             .map(objc2::runtime::Method::implementation)
     };
-    imp(obj.class()) != imp(NSView::class())
+    match (imp(obj.class()), imp(NSView::class())) {
+        (Some(actual), Some(base)) => !std::ptr::fn_addr_eq(actual, base),
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 /// The tab bar dies when a group drops to one window. Does the menu — and an item added to

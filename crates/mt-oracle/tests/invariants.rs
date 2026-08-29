@@ -24,7 +24,7 @@
 
 mod engines;
 use engines::{Op, SWEEP_COLS, SWEEP_ROWS, Trio, sweep_ops, sweep_seeds};
-use mt_core::{GridSource, Term};
+use mt_core::Term;
 
 /// Applies one op to all three engines.
 fn step(t: &mut Trio, op: &Op) {

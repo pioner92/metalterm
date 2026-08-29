@@ -60,7 +60,9 @@ fn fuzz_line() -> Vec<u8> {
 #[test]
 #[ignore = "measurement: run with --release"]
 fn parse_timing_bare_vs_batched() {
-    assert!(!cfg!(debug_assertions), "release only");
+    if cfg!(debug_assertions) {
+        panic!("release only");
+    }
     let stream = build_output();
     let mut best_bare = f64::INFINITY;
     let mut best_batched = f64::INFINITY;
@@ -114,7 +116,9 @@ fn parse_timing_bare_vs_batched() {
 #[test]
 #[ignore = "measurement: run with --release"]
 fn cjk_print_cost_aligned_vs_straddling() {
-    assert!(!cfg!(debug_assertions), "release only");
+    if cfg!(debug_assertions) {
+        panic!("release only");
+    }
     const N_LINES: usize = 10_000;
     // Same rows (2 per line), same characters (1 narrow + 100 wide): `aligned` breaks the
     // line explicitly before the last wide char, `straddling` lets it hit the spacer at

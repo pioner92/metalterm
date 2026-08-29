@@ -27,7 +27,7 @@ mod ghostty {
     ];
 
     #[derive(Debug, PartialEq, Eq)]
-    enum Prompt {
+    enum PromptState {
         None,
         Prompt,
         Continuation,
@@ -35,7 +35,7 @@ mod ghostty {
 
     #[derive(Debug, PartialEq, Eq)]
     struct RowSnapshot {
-        prompt: Prompt,
+        prompt: PromptState,
         wrapped: bool,
         wrap_continuation: bool,
         text: String,
@@ -77,9 +77,9 @@ mod ghostty {
                 .and_then(|grid| grid.row())
                 .expect("read Ghostty row");
             let prompt = match row.semantic_prompt().expect("read row semantic prompt") {
-                RowSemanticPrompt::None => Prompt::None,
-                RowSemanticPrompt::Prompt => Prompt::Prompt,
-                RowSemanticPrompt::Continuation => Prompt::Continuation,
+                RowSemanticPrompt::None => PromptState::None,
+                RowSemanticPrompt::Prompt => PromptState::Prompt,
+                RowSemanticPrompt::Continuation => PromptState::Continuation,
             };
             let mut text = String::with_capacity(usize::from(cols));
             let mut semantic = String::with_capacity(usize::from(cols));
@@ -154,11 +154,11 @@ mod ghostty {
             .collect()
     }
 
-    fn parse_prompt(value: char) -> Prompt {
+    fn parse_prompt(value: char) -> PromptState {
         match value {
-            'N' => Prompt::None,
-            'P' => Prompt::Prompt,
-            'C' => Prompt::Continuation,
+            'N' => PromptState::None,
+            'P' => PromptState::Prompt,
+            'C' => PromptState::Continuation,
             other => panic!("unknown prompt fixture code {other}"),
         }
     }

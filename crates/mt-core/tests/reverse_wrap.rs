@@ -482,10 +482,9 @@ fn measure_layouts() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release-only S015 numerical harness")]
 fn reverse_wrap_numerical_harness() {
-    assert!(
-        !cfg!(debug_assertions),
-        "S015 measurements require --release"
-    );
+    if cfg!(debug_assertions) {
+        panic!("S015 measurements require --release");
+    }
     let Some(phase) = std::env::var("S015_PHASE").ok() else {
         println!("s015_harness dormant: set S015_PHASE=cpu|alloc|ram|layout");
         return;

@@ -1224,13 +1224,14 @@ impl Screen {
             if any_side {
                 self.clear_side(i);
             }
-            if rewrite && !self.batch_repaint {
-                if unsafe { *self.batch_mark.get_unchecked(i) != self.batch_id } {
-                    unsafe { *self.batch_mark.get_unchecked_mut(i) = self.batch_id };
-                    self.batch_rewrites.push(i as u32);
-                    if self.batch_rewrites.len() > repaint_limit {
-                        self.promote_repaint();
-                    }
+            if rewrite
+                && !self.batch_repaint
+                && unsafe { *self.batch_mark.get_unchecked(i) != self.batch_id }
+            {
+                unsafe { *self.batch_mark.get_unchecked_mut(i) = self.batch_id };
+                self.batch_rewrites.push(i as u32);
+                if self.batch_rewrites.len() > repaint_limit {
+                    self.promote_repaint();
                 }
             }
         }
@@ -1341,6 +1342,28 @@ impl Screen {
         self.erase_cells(row, from_col, to_col, blank);
     }
 
+    /// Clears the live canvas for RIS and optionally discards primary history.
+    ///
+    /// This deliberately uses the allocation-free whole-row erase rather than `clear`,
+    /// whose row-ring normalization allocates replacement grids. Product RIS never reads
+    /// history; strict RIS drops its owners only after every live cluster id is gone, so
+    /// the cluster table can be released without a remap or replacement allocation.
+    pub(crate) fn reset_for_ris(&mut self, blank: Blank, discard_history: bool) {
+        for row in 0..self.rows {
+            self.erase_screen_cells(row, 0, self.cols, blank);
+        }
+        self.marks = Vec::new();
+        self.links = Vec::new();
+        self.clusters = Vec::new();
+        self.ul_colours = Vec::new();
+        self.view_offset = 0;
+        self.history_joins_screen = false;
+        if discard_history {
+            self.history = VecDeque::new();
+            self.cluster_table = crate::inline::ClusterTable::default();
+        }
+    }
+
     fn erase_cells_inner(
         &mut self,
         row: u16,
@@ -1381,10 +1404,12 @@ impl Screen {
         // screen. R2x-02's editing primitives are unaffected: they *move* the column rather than
         // erasing it, which is `shift_wrap`'s job.
         let to = to_col.min(self.cols);
-        if let Some(&at) = self.wrap_col.get(usize::from(row)) {
-            if at != NO_WRAP && at >= from_col && at < to {
-                self.wrap_col[usize::from(row)] = NO_WRAP;
-            }
+        if let Some(&at) = self.wrap_col.get(usize::from(row))
+            && at != NO_WRAP
+            && at >= from_col
+            && at < to
+        {
+            self.wrap_col[usize::from(row)] = NO_WRAP;
         }
         // Blanking a whole row, in one pass instead of a call per column.
         //

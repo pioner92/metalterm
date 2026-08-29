@@ -589,31 +589,42 @@ fn a_theme_switch_moves_what_osc_110_restores() {
     );
 }
 
-/// **RIS restores the dynamic colours, and did not before `R7-02e`.** A program that
-/// set `OSC 11` and died holding it left every later program on a background the
-/// user never chose, and `reset` could not undo it. wezterm restores all three.
+/// S005 measured pinned Ghostty preserving OSC 4 and OSC 10/11/12 across RIS. These
+/// overrides are terminal-visible but deliberately outside both reset profiles.
 #[test]
-fn ris_restores_the_dynamic_colours_as_well_as_the_palette() {
-    let mut t = term(20, 5);
-    feed(
-        &mut t,
-        "\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07",
-    );
-    feed(&mut t, "\x1bc");
-    assert_eq!(
-        t.state.theme.fg,
-        default_theme().fg,
-        "RIS restores the foreground"
-    );
-    assert_eq!(
-        t.state.theme.bg,
-        default_theme().bg,
-        "RIS restores the background"
-    );
-    assert_eq!(
-        t.state.cursor_colour, None,
-        "RIS restores the cursor colour"
-    );
+fn ris_preserves_palette_and_dynamic_colours_including_repeated_ris() {
+    for product in [false, true] {
+        let profile = if product { "product" } else { "strict" };
+        let mut t = term(20, 5);
+        if product {
+            t.apply_metalterm_profile();
+        }
+        feed(
+            &mut t,
+            "\x1b]4;1;#aabbcc\x07\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07",
+        );
+        feed(&mut t, "\x1bc\x1bc\x1b[31mP");
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            pack(0xaa, 0xbb, 0xcc),
+            "repeated {profile} RIS changed the OSC 4 override"
+        );
+        assert_eq!(
+            t.state.theme.fg,
+            pack(0x11, 0x22, 0x33),
+            "repeated {profile} RIS changed the OSC 10 override"
+        );
+        assert_eq!(
+            t.state.theme.bg,
+            pack(0x44, 0x55, 0x66),
+            "repeated {profile} RIS changed the OSC 11 override"
+        );
+        assert_eq!(
+            t.state.cursor_colour,
+            Some(pack(0x77, 0x88, 0x99)),
+            "repeated {profile} RIS changed the OSC 12 override"
+        );
+    }
 }
 
 /// base16-shell and similar palette scripts set the whole 16-colour table in one

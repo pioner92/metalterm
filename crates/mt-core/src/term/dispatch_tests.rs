@@ -41,3 +41,6 @@ fn replies_remain_in_stream_order_across_protocol_handlers() {
         b"\x1b[0n\x1b]10;rgb:1111/2222/3333\x1b\\\x1bP1+r436f=323536\x1b\\\x1b[?62;22c"
     );
 }
+
+#[path = "ris_tests.rs"]
+mod ris_tests;

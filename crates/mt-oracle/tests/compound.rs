@@ -280,7 +280,9 @@ fn the_alt_screen_and_a_resize_commute_and_rio_is_the_one_that_puts_it_elsewhere
 // engines have to say the same thing about it or someone is guessing.
 
 /// Where the cursor lands after each `HT`, in all three engines.
-fn tab_walk(t: &mut Trio, count: usize) -> Vec<((u16, u16), (u16, u16), (u16, u16))> {
+type CursorTriplet = ((u16, u16), (u16, u16), (u16, u16));
+
+fn tab_walk(t: &mut Trio, count: usize) -> Vec<CursorTriplet> {
     (0..count)
         .map(|_| {
             t.feed(b"\t");
@@ -373,7 +375,7 @@ fn osc_state(stream: &[u8]) -> (String, String, Vec<String>, Vec<String>) {
 }
 
 #[test]
-fn neither_reset_takes_the_title_down_and_only_one_takes_the_screen() {
+fn ris_clears_live_title_where_decstr_and_wezterm_preserve_it() {
     const TITLE: &str = "metalterm oracle";
     const SET: &[u8] = b"\x1b]0;metalterm oracle\x07visible text";
 
@@ -395,20 +397,13 @@ fn neither_reset_takes_the_title_down_and_only_one_takes_the_screen() {
     println!("RIS    mt {mt_ris:?} wez {wez_ris:?} rows {ris_rows:?}");
     println!("DECSTR mt {mt_str:?} wez {wez_str:?} rows {str_rows:?}");
 
-    // **The measured answer, and it is not the one the sequence names suggest: neither reset
-    // touches the title, in either engine.** Two unrelated lineages agreeing, and the reading
-    // is only worth that much because the knob below shows the resets are being executed.
-    assert_eq!(
-        mt_ris, wez_ris,
-        "`RIS`: mt-core and wezterm must agree about the title"
-    );
+    // D002 deliberately clears mt-core's live metadata on RIS. WezTerm remains a witness for
+    // the alternate policy rather than an equality oracle on this accepted divergence.
+    assert!(mt_ris.is_empty(), "`RIS` kept mt-core's live title");
+    assert_eq!(wez_ris, TITLE, "wezterm changed its RIS title policy");
     assert_eq!(
         mt_str, wez_str,
         "`DECSTR`: mt-core and wezterm must agree about the title"
-    );
-    assert_eq!(
-        mt_ris, TITLE,
-        "`RIS` took the title down in mt-core and wezterm keeps it"
     );
     assert_eq!(mt_str, TITLE, "`DECSTR` took the title down");
     assert_eq!(
@@ -417,11 +412,9 @@ fn neither_reset_takes_the_title_down_and_only_one_takes_the_screen() {
         "a title set after `RIS`"
     );
 
-    // **The knob, and this axis needed a second piece of state to get one.** The title alone
-    // reads the same under both resets, which is indistinguishable from a reset that never ran
-    // — METHOD §6's `0 vs 0` exactly. The screen separates them: `RIS` clears it, `DECSTR` does
-    // not, in both engines. So both sequences reach the engine, and the title's survival is a
-    // reading rather than an absence.
+    // The screen is the control proving both reset sequences reached each engine: RIS clears it
+    // and DECSTR does not. The title assertions above therefore measure policy, not a missed
+    // dispatch.
     assert!(
         !ris_rows.concat().contains("visible text"),
         "`RIS` did not clear the screen: {ris_rows:?}"

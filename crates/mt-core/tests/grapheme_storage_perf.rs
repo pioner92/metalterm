@@ -5,6 +5,7 @@
 //! the session card records seven alternating baseline/result invocations and their medians.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,12 +33,20 @@ const CLUSTER_FRAMES: usize = 200;
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    // Libtest may run the two tests concurrently. Count only allocations made
+    // by the thread whose hot interval is active, not by libtest or its peer.
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
+}
+
 struct CountingAllocator;
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        if MEASURING.with(Cell::get) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -46,8 +55,10 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        if MEASURING.with(Cell::get) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -67,9 +78,11 @@ where
     F: FnOnce() -> T,
 {
     let before = allocations();
+    MEASURING.with(|measuring| measuring.set(true));
     let started = Instant::now();
     let value = run();
     let elapsed = started.elapsed().as_secs_f64() * 1_000_000_000.0;
+    MEASURING.with(|measuring| measuring.set(false));
     let after = allocations();
     (elapsed, after.0 - before.0, after.1 - before.1, value)
 }

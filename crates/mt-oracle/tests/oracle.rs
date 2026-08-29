@@ -1319,13 +1319,13 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
         rio_attrs(&rio_term, 0, 0).bold,
         wez[0][0].bold,
     );
-    assert_eq!(
-        control.0, false,
+    assert!(
+        !control.0,
         "control: our reader can say `not bold` on this very stream"
     );
-    assert_eq!(control.1, false, "control: so can rio's");
-    assert_eq!(
-        control.2, true,
+    assert!(!control.1, "control: so can rio's");
+    assert!(
+        control.2,
         "control: wezterm's answers differently again — none of the three is stuck"
     );
 }
@@ -2406,9 +2406,9 @@ fn the_qwertty_and_alacritty_attribute_readers_see_each_axis_on_and_off() {
     // qwertty, through the same snapshot walk the rewrap witness uses.
     let snap = qw_snapshot_of(bytes, 20, 3);
     let row = &snap.all_rows[snap.active_start].cells;
-    for col in 0..7 {
+    for (col, cell) in row.iter().enumerate().take(7) {
         assert_eq!(
-            qw_attrs(&row[col].style),
+            qw_attrs(&cell.style),
             expected(col),
             "qwertty reader at col {col}: the axis planted there must be on and the others off"
         );
@@ -4407,7 +4407,7 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
 
         let mut wez_term = wez_term(&bytes, SWEEP_COLS, SWEEP_ROWS);
         let wez_before =
-            wez_history_of(&mut wez_term, SWEEP_COLS).len() as i64 + wez_term.cursor_pos().y as i64;
+            wez_history_of(&mut wez_term, SWEEP_COLS).len() as i64 + wez_term.cursor_pos().y;
         wez_term.resize(TerminalSize {
             rows: SWEEP_ROWS as usize,
             cols: NARROW as usize,
@@ -4415,8 +4415,7 @@ fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs
             pixel_height: 0,
             dpi: 0,
         });
-        let wez = wez_history_of(&mut wez_term, NARROW).len() as i64
-            + wez_term.cursor_pos().y as i64
+        let wez = wez_history_of(&mut wez_term, NARROW).len() as i64 + wez_term.cursor_pos().y
             - wez_before;
 
         // The third and fourth witnesses. alacritty is rio's own ancestor, so it is not an
@@ -5028,7 +5027,7 @@ fn probe_wez_replies() {
 #[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
 fn probe_wez_autowrap_default() {
     let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
-    term.advance_bytes(&"a".repeat(SWEEP_COLS as usize + 5).into_bytes());
+    term.advance_bytes("a".repeat(SWEEP_COLS as usize + 5).into_bytes());
     let screen = term.screen_mut();
     let row1: String = (0..SWEEP_COLS)
         .map(|c| {
@@ -5170,9 +5169,7 @@ fn prompt_stream(seed: u64, commands: usize) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(b"\x1b]133;C\x07");
         for _ in 0..rng.below(3) {
-            for _ in 0..rng.below(25) {
-                out.push(b'x');
-            }
+            out.extend(std::iter::repeat_n(b'x', rng.below(25)));
             out.extend_from_slice(b"\r\n");
         }
         let status = if rng.below(4) == 0 { 1 } else { 0 };
@@ -5554,9 +5551,7 @@ fn link_stream(seed: u64, runs: usize) -> Vec<u8> {
         out.extend_from_slice(b"\x1b]8;;\x07");
         // Unlinked text after the close: a reader that keeps the pen's link instead of
         // reading the cell will claim these are linked too.
-        for _ in 0..rng.below(10) {
-            out.push(b'.');
-        }
+        out.extend(std::iter::repeat_n(b'.', rng.below(10)));
         if rng.below(3) == 0 {
             out.extend_from_slice(b"\r\n");
         }
@@ -5567,9 +5562,7 @@ fn link_stream(seed: u64, runs: usize) -> Vec<u8> {
         if rng.below(4) == 0 {
             let col = 1 + rng.below(9);
             out.extend_from_slice(format!("\x1b[{col}G").as_bytes());
-            for _ in 0..1 + rng.below(5) {
-                out.push(b'#');
-            }
+            out.extend(std::iter::repeat_n(b'#', 1 + rng.below(5)));
             out.extend_from_slice(b"\r\n");
         }
     }
@@ -7720,13 +7713,13 @@ fn probe_the_r4f06_rows_as_ink() {
         }
         let our_tail: String = (*col..SWEEP_COLS).map(|x| ours(&mine, x, *row)).collect();
         println!("  our tail from the cell: {:?}", our_tail.trim_end());
-        for rr in 0..usize::from(SWEEP_ROWS) {
+        for (rr, wez_row) in wez.iter().enumerate().take(usize::from(SWEEP_ROWS)) {
             println!(
                 "    grid row {rr}: mt {:?} | wez {:?}",
                 (0..SWEEP_COLS)
                     .map(|x| ours(&mine, x, rr as u16))
                     .collect::<String>(),
-                wez[rr].concat()
+                wez_row.concat()
             );
         }
         let wez_hist = wez_history(bytes, SWEEP_COLS, SWEEP_ROWS);

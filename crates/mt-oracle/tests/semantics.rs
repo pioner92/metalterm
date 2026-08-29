@@ -234,7 +234,7 @@ fn qw_cursor(bytes: &[u8], cols: u16, rows: u16) -> (u16, u16) {
     let mut stream = qw_stream(cols, rows);
     stream.feed(bytes);
     let cursor = &stream.handler.terminal.screen().cursor;
-    (cursor.x as u16, cursor.y as u16)
+    (cursor.x, cursor.y)
 }
 
 // -------------------------------------- the fourth lineage: libghostty ---
@@ -456,10 +456,6 @@ impl<T: PartialEq + std::fmt::Debug> Four<T> {
     /// The witnesses disagree among themselves, so there is no consensus to be wrong about.
     fn witnesses_split(&self) -> bool {
         !self.witnesses().iter().all(|w| **w == self.rio)
-    }
-    /// See `Three::ours_against_the_majority` — same rule, one more witness.
-    fn ours_against_the_majority(&self) -> Option<usize> {
-        majority_against(&self.mt, &self.witnesses())
     }
 }
 
@@ -720,8 +716,7 @@ fn rio_reply(bytes: &[u8]) -> Vec<u8> {
     );
     let mut parser = Processor::default();
     parser.advance(&mut term, bytes);
-    let out = collector.0.borrow().clone();
-    out
+    collector.0.borrow().clone()
 }
 
 #[derive(Clone, Default)]
@@ -768,6 +763,7 @@ impl std::io::Write for WezReplies {
 /// - **Row 4, column 17 is reserved.** No probe in this file may query CPR from that cell,
 ///   which is the invariant that keeps this sentinel unambiguous where the previous two were
 ///   not. `control_the_wez_sentinel_survives_a_probe_that_answers_like_it` guards it.
+///
 /// The reserved cell, and the two byte strings that bracket every wezterm reply.
 const SENTINEL_REQUEST: &[u8] = b"\x1b[?6l\x1b[4;17H\x1b[6n";
 const SENTINEL_ANSWER: &[u8] = b"\x1b[4;17R";
@@ -1244,7 +1240,7 @@ fn k7_unterminated_apc_pm_sos_swallow_the_rest() {
 #[test]
 fn a10_a_long_apc_string_still_ends_cleanly() {
     let mut bytes = b"\x1b_".to_vec();
-    bytes.extend(std::iter::repeat(b'x').take(100_000));
+    bytes.extend(std::iter::repeat_n(b'x', 100_000));
     bytes.extend_from_slice(b"\x1b\\OK");
     let three = three_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
     println!(
@@ -3077,6 +3073,7 @@ fn mt_mouse(
 /// the release alone, got nothing back, and reported a divergence that was the harness's own
 /// doing. `prelude` carries the events that establish the state; only the bytes produced by
 /// the **last** event are returned.
+#[allow(clippy::too_many_arguments)]
 fn wez_mouse_after(
     modes: &[u8],
     prelude: &[(MouseEventKind, MouseButton)],
@@ -4432,7 +4429,8 @@ fn g2_intensity_is_one_axis_where_the_witnesses_allow_the_question() {
 /// because they share a shape and nothing about them interacts.
 #[test]
 fn g3_g4_g9_g10_the_simple_axes_set_and_clear() {
-    let axes: [(&str, &str, &str, fn(&Attrs) -> bool); 4] = [
+    type AttrAxis = (&'static str, &'static str, &'static str, fn(&Attrs) -> bool);
+    let axes: [AttrAxis; 4] = [
         ("G3 italic", "3", "23", |a| a.italic),
         ("G4 underline", "4", "24", |a| a.underline),
         ("G9 hidden", "8", "28", |a| a.hidden),
@@ -7733,9 +7731,8 @@ fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
         honoured.mt[0], honoured.mt[2],
         "the control half: an honoured SGR must partition the row"
     );
-    assert_eq!(
+    assert!(
         honoured.wez[0] != honoured.wez[2],
-        true,
         "the control half: wezterm's reader must see it too"
     );
     // The measured state, asserted in Pass 2's idiom so it reddens the day either side moves.
@@ -8949,7 +8946,8 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
     // not for what is convenient. `ESC # 8` replaces it: a handler rio, wezterm and qwertty all
     // have and we do not (matrix row **R5**, `NO`/`MISSING`), so the reader still has to be
     // able to say "ours alone" for this test to mean anything.
-    for (row, bytes) in [("R5/DECALN", &b"\x1b#8"[..])] {
+    {
+        let (row, bytes) = ("R5/DECALN", &b"\x1b#8"[..]);
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("parser-corpus control {row}"));
         assert!(
@@ -10926,10 +10924,10 @@ impl<T: PartialEq + std::fmt::Debug> Panel<T> {
     /// between this and `Three::witnesses`.
     fn witnesses(&self, surface: Surface) -> Vec<&T> {
         let mut w = Vec::new();
-        if surface == Surface::Text {
-            if let Seen::Is(v) = &self.rio {
-                w.push(v);
-            }
+        if surface == Surface::Text
+            && let Seen::Is(v) = &self.rio
+        {
+            w.push(v);
         }
         if let Seen::Is(v) = &self.wez {
             w.push(v);
@@ -11972,7 +11970,7 @@ fn r3h_ink_on_a_trailing_space_survives_a_resize_into_scrollback() {
 
     // The other side of the decision: the witnesses keep italic on that column too, and we
     // deliberately do not. Asserted so that "copy what they do" reddens rather than passing.
-    let (mt, rio, wez) = r3h_col1("\x1b[3mX \x1b[m", true);
+    let (_mt, rio, wez) = r3h_col1("\x1b[3mX \x1b[m", true);
     assert!(
         rio.attrs.italic && wez.attrs.italic,
         "the witnesses stopped keeping italic on the trailing column — the mechanism claim in \
@@ -12104,9 +12102,7 @@ fn four_ul_colours(bytes: &[u8]) -> [UlColour; 4] {
     wez.advance_bytes(bytes);
     let wez_answer = {
         let screen = wez.screen_mut();
-        screen
-            .get_cell(0, 0)
-            .map_or(UlColour::None, |cell| wez_ul_colour(&cell))
+        screen.get_cell(0, 0).map_or(UlColour::None, wez_ul_colour)
     };
 
     let mut qw = qw_stream(COLS, ROWS);
@@ -12363,7 +12359,7 @@ fn a_scroll_exposed_row_keeps_the_underline_and_drops_its_colour_as_qwertty_does
         let screen = wez.screen_mut();
         screen
             .get_cell(0, i64::from(ROWS - 1))
-            .map_or(UlColour::None, |cell| wez_ul_colour(&cell))
+            .map_or(UlColour::None, wez_ul_colour)
     };
     let mut qw = qw_stream(COLS, ROWS);
     qw.feed(bytes);
@@ -12569,13 +12565,10 @@ fn j8_osc_colour_resets_return_each_engine_to_its_own_default() {
     );
 }
 
-/// **RIS restores the dynamic colours too, and it did not before `R7-02e`.** The palette was
-/// already restored (`t.ansi = t.theme.ansi()`); `theme.fg`/`theme.bg`/`cursor_colour` were
-/// not, so a program that set `OSC 11` and died holding it left every later program on a
-/// background the user never chose and `reset` could not undo it. wezterm restores all of
-/// them, which is what makes this a defect of ours rather than a difference.
+/// D002 preserves mt-core's OSC 10/11/12 overrides across RIS. WezTerm restores its defaults,
+/// so it is a witness for the alternate policy rather than an equality oracle on this axis.
 #[test]
-fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
+fn j8_ris_preserves_mt_core_dynamic_colours_where_wezterm_restores_defaults() {
     for (name, set, query) in [
         (
             "foreground",
@@ -12594,6 +12587,7 @@ fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
         ),
     ] {
         let baseline = reset_probe(b"", query);
+        let changed = reset_probe(set, query);
         let mut prefix = set.to_vec();
         prefix.extend_from_slice(b"\x1bc");
         let after = reset_probe(&prefix, query);
@@ -12604,7 +12598,10 @@ fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
             show(&after.wez),
             show(&baseline.wez)
         );
-        assert_eq!(after.mt, baseline.mt, "RIS must restore the default {name}");
+        assert_eq!(
+            after.mt, changed.mt,
+            "RIS must preserve mt-core's overridden {name}"
+        );
         assert_eq!(
             after.wez, baseline.wez,
             "wezterm's RIS must restore the default {name} — the witness moved"

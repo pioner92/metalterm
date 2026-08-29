@@ -194,7 +194,7 @@ fn generated_artifact_pins_inputs_and_whole_fixture_counts() {
     assert_eq!(EMOJI_VARIATION_BASE_COUNT, 371);
     assert_eq!(EMOJI_VARIATION_BASE_COUNT, EMOJI_VARIATION_BASES.len());
     assert_eq!(EMOJI_VARIATION_PAYLOAD_BYTES, 1_484);
-    assert!(EMOJI_VARIATION_PAYLOAD_BYTES < 4 * 1_024);
+    const { assert!(EMOJI_VARIATION_PAYLOAD_BYTES < 4 * 1_024) };
     assert_eq!(MANIFEST_SHA256.len(), 64);
     assert!(MANIFEST_SHA256.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(MANIFEST_FNV1A64, fnv1a64(MANIFEST));
