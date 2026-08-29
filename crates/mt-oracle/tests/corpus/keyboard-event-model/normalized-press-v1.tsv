@@ -1,0 +1,202 @@
+# S070F normalized press-to-PTY descriptor corpus v1
+# key rows freeze the complete pinned public libghostty-vt 0.2.1 Key code/name set.
+# route fields: name axis native-key-hex text mods cursor keypad newline kitty modify-other-keys option-policy expected-hex
+key	0	Unidentified
+key	1	Backquote
+key	2	Backslash
+key	3	BracketLeft
+key	4	BracketRight
+key	5	Comma
+key	6	Digit0
+key	7	Digit1
+key	8	Digit2
+key	9	Digit3
+key	10	Digit4
+key	11	Digit5
+key	12	Digit6
+key	13	Digit7
+key	14	Digit8
+key	15	Digit9
+key	16	Equal
+key	17	IntlBackslash
+key	18	IntlRo
+key	19	IntlYen
+key	20	A
+key	21	B
+key	22	C
+key	23	D
+key	24	E
+key	25	F
+key	26	G
+key	27	H
+key	28	I
+key	29	J
+key	30	K
+key	31	L
+key	32	M
+key	33	N
+key	34	O
+key	35	P
+key	36	Q
+key	37	R
+key	38	S
+key	39	T
+key	40	U
+key	41	V
+key	42	W
+key	43	X
+key	44	Y
+key	45	Z
+key	46	Minus
+key	47	Period
+key	48	Quote
+key	49	Semicolon
+key	50	Slash
+key	51	AltLeft
+key	52	AltRight
+key	53	Backspace
+key	54	CapsLock
+key	55	ContextMenu
+key	56	ControlLeft
+key	57	ControlRight
+key	58	Enter
+key	59	MetaLeft
+key	60	MetaRight
+key	61	ShiftLeft
+key	62	ShiftRight
+key	63	Space
+key	64	Tab
+key	65	Convert
+key	66	KanaMode
+key	67	NonConvert
+key	68	Delete
+key	69	End
+key	70	Help
+key	71	Home
+key	72	Insert
+key	73	PageDown
+key	74	PageUp
+key	75	ArrowDown
+key	76	ArrowLeft
+key	77	ArrowRight
+key	78	ArrowUp
+key	79	NumLock
+key	80	Numpad0
+key	81	Numpad1
+key	82	Numpad2
+key	83	Numpad3
+key	84	Numpad4
+key	85	Numpad5
+key	86	Numpad6
+key	87	Numpad7
+key	88	Numpad8
+key	89	Numpad9
+key	90	NumpadAdd
+key	91	NumpadBackspace
+key	92	NumpadClear
+key	93	NumpadClearEntry
+key	94	NumpadComma
+key	95	NumpadDecimal
+key	96	NumpadDivide
+key	97	NumpadEnter
+key	98	NumpadEqual
+key	99	NumpadMemoryAdd
+key	100	NumpadMemoryClear
+key	101	NumpadMemoryRecall
+key	102	NumpadMemoryStore
+key	103	NumpadMemorySubtract
+key	104	NumpadMultiply
+key	105	NumpadParenLeft
+key	106	NumpadParenRight
+key	107	NumpadSubtract
+key	108	NumpadSeparator
+key	109	NumpadUp
+key	110	NumpadDown
+key	111	NumpadRight
+key	112	NumpadLeft
+key	113	NumpadBegin
+key	114	NumpadHome
+key	115	NumpadEnd
+key	116	NumpadInsert
+key	117	NumpadDelete
+key	118	NumpadPageUp
+key	119	NumpadPageDown
+key	120	Escape
+key	121	F1
+key	122	F2
+key	123	F3
+key	124	F4
+key	125	F5
+key	126	F6
+key	127	F7
+key	128	F8
+key	129	F9
+key	130	F10
+key	131	F11
+key	132	F12
+key	133	F13
+key	134	F14
+key	135	F15
+key	136	F16
+key	137	F17
+key	138	F18
+key	139	F19
+key	140	F20
+key	141	F21
+key	142	F22
+key	143	F23
+key	144	F24
+key	145	F25
+key	146	Fn
+key	147	FnLock
+key	148	PrintScreen
+key	149	ScrollLock
+key	150	Pause
+key	151	BrowserBack
+key	152	BrowserFavorites
+key	153	BrowserForward
+key	154	BrowserHome
+key	155	BrowserRefresh
+key	156	BrowserSearch
+key	157	BrowserStop
+key	158	Eject
+key	159	LaunchApp1
+key	160	LaunchApp2
+key	161	LaunchMail
+key	162	MediaPlayPause
+key	163	MediaSelect
+key	164	MediaStop
+key	165	MediaTrackNext
+key	166	MediaTrackPrevious
+key	167	Power
+key	168	Sleep
+key	169	AudioVolumeDown
+key	170	AudioVolumeMute
+key	171	AudioVolumeUp
+key	172	WakeUp
+key	173	Copy
+key	174	Cut
+key	175	Paste
+invalid-key	176
+invalid-key	65535
+route	ascii-plain	ascii	0000	some:61	00	false	false	false	00	0	native	61
+route	ctrl-alt-text	ctrl_alt	0000	some:61	06	false	false	false	00	0	escape	1b01
+route	cursor-normal	cursor	007e	none	00	false	false	false	00	0	native	1b5b41
+route	cursor-application	-	007e	none	00	true	false	false	00	0	native	1b4f41
+route	function-f5	function	0060	none	00	false	false	false	00	0	native	1b5b31357e
+route	keypad-application	keypad	0052	some:30	00	false	true	false	00	0	native	1b4f70
+route	keypad-numeric	-	0052	some:30	00	false	false	false	00	0	native	30
+route	composed-utf8	composed_utf8	0000	some:65cc81	00	false	false	false	00	0	native	65cc81
+route	text-absent	-	0024	none	00	false	false	false	00	0	native	0d
+route	text-empty	-	0000	some:-	00	false	false	false	00	0	native	-
+route	text-nul	-	0000	some:00	00	false	false	false	00	0	native	00
+route	text-multibyte	-	0000	some:c3a9	00	false	false	false	00	0	native	c3a9
+route	option-native-layout-text	-	0000	some:c3a5	00	false	false	false	00	0	native	c3a5
+route	option-escape-prefix	-	0000	some:62	02	false	false	false	00	0	escape	1b62
+route	newline-return	-	0024	none	00	false	false	true	00	0	native	0d0a
+route	kitty-disambiguate-ctrl	-	0000	some:61	04	false	false	false	01	0	native	1b5b39373b3575
+route	modify-other-keys-ctrl	-	0000	some:61	04	false	false	false	00	2	native	1b5b32373b353b39377e
+route	unknown-native-with-text	-	ffff	some:78	00	false	false	false	00	0	native	78
+route	unknown-native-empty	-	ffff	some:-	00	false	false	false	00	0	native	-
+route	command-recovery	-	ffff	some:78	08	false	false	false	00	0	native	-
+route	unknown-protocol-bits	-	0000	some:61	04	false	false	false	ff	0	native	1b5b39373b353b393775

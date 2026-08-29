@@ -836,3 +836,306 @@ fn the_separator_is_not_written_before_the_first_word() {
     push_word(&mut out, "/tmp/a.txt", true);
     assert_eq!(out, "/tmp/a.txt");
 }
+
+// S070F freezes this descriptor reader and measurement entry point before the
+// production event model exists. Both baseline and candidate therefore exercise
+// `encode_with_keyboard`, the exact helper called by `TerminalView::on_key`.
+const S070F_PRESS_CORPUS: &str =
+    include_str!("../../../mt-oracle/tests/corpus/keyboard-event-model/normalized-press-v1.tsv");
+const S070F_PUBLIC_CORPUS: &str =
+    include_str!("../../../mt-oracle/tests/corpus/keyboard-event-model/pinned-ghostty-0.2.1.tsv");
+
+#[derive(Debug)]
+struct S070fRoute<'a> {
+    name: &'a str,
+    axis: &'a str,
+    key_code: u16,
+    text_kind: &'a str,
+    text: Vec<u8>,
+    mods: Modifiers,
+    application_cursor: bool,
+    application_keypad: bool,
+    newline_mode: bool,
+    keyboard: KeyboardProtocol,
+    option_policy: &'a str,
+    expected: Option<Vec<u8>>,
+}
+
+fn s070f_hex(value: &str) -> Vec<u8> {
+    if value == "-" {
+        return Vec::new();
+    }
+    assert_eq!(value.len() % 2, 0, "odd hex literal {value:?}");
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).expect("ASCII hex pair");
+            u8::from_str_radix(text, 16).unwrap_or_else(|_| panic!("invalid hex pair {text:?}"))
+        })
+        .collect()
+}
+
+fn s070f_bool(value: &str) -> bool {
+    match value {
+        "true" => true,
+        "false" => false,
+        _ => panic!("invalid boolean {value:?}"),
+    }
+}
+
+fn s070f_routes() -> Vec<S070fRoute<'static>> {
+    S070F_PRESS_CORPUS
+        .lines()
+        .filter(|line| line.starts_with("route\t"))
+        .map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 13, "malformed route row {line:?}");
+            let text_kind = fields[4];
+            let text = match text_kind {
+                "none" => Vec::new(),
+                value if value.starts_with("some:") => s070f_hex(&value[5..]),
+                _ => panic!("invalid text observation {text_kind:?}"),
+            };
+            let modifier_bits = u8::from_str_radix(fields[5], 16)
+                .unwrap_or_else(|_| panic!("invalid modifier bits {:?}", fields[5]));
+            assert_eq!(modifier_bits & !0x0f, 0, "unknown modifier bits");
+            let expected = (fields[12] != "-").then(|| s070f_hex(fields[12]));
+            S070fRoute {
+                name: fields[1],
+                axis: fields[2],
+                key_code: u16::from_str_radix(fields[3], 16)
+                    .unwrap_or_else(|_| panic!("invalid native key {:?}", fields[3])),
+                text_kind,
+                text,
+                mods: Modifiers {
+                    shift: modifier_bits & 0x01 != 0,
+                    option: modifier_bits & 0x02 != 0,
+                    control: modifier_bits & 0x04 != 0,
+                    command: modifier_bits & 0x08 != 0,
+                },
+                application_cursor: s070f_bool(fields[6]),
+                application_keypad: s070f_bool(fields[7]),
+                newline_mode: s070f_bool(fields[8]),
+                keyboard: KeyboardProtocol {
+                    kitty_flags: u8::from_str_radix(fields[9], 16)
+                        .unwrap_or_else(|_| panic!("invalid kitty flags {:?}", fields[9])),
+                    modify_other_keys: fields[10]
+                        .parse()
+                        .unwrap_or_else(|_| panic!("invalid modifyOtherKeys {:?}", fields[10])),
+                },
+                option_policy: fields[11],
+                expected,
+            }
+        })
+        .collect()
+}
+
+fn s070f_encode(route: &S070fRoute<'_>) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(&route.text).expect("descriptor text is UTF-8");
+    encode_with_keyboard(
+        route.key_code,
+        text,
+        route.mods,
+        route.application_cursor,
+        route.application_keypad,
+        route.newline_mode,
+        route.keyboard,
+    )
+}
+
+#[test]
+fn s070f_normalized_press_corpus_is_complete_and_exact() {
+    let public_keys: Vec<_> = S070F_PUBLIC_CORPUS
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            (fields.next() == Some("key")).then(|| {
+                (
+                    fields.next().expect("public key code"),
+                    fields.next().expect("public key name"),
+                )
+            })
+        })
+        .collect();
+    let frozen_keys: Vec<_> = S070F_PRESS_CORPUS
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            (fields.next() == Some("key")).then(|| {
+                (
+                    fields.next().expect("frozen key code"),
+                    fields.next().expect("frozen key name"),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(frozen_keys, public_keys, "all 176 public keys stay exact");
+    assert_eq!(frozen_keys.len(), 176);
+
+    let invalid: Vec<_> = S070F_PRESS_CORPUS
+        .lines()
+        .filter_map(|line| line.strip_prefix("invalid-key\t"))
+        .collect();
+    assert_eq!(invalid, ["176", "65535"]);
+
+    let routes = s070f_routes();
+    for route in &routes {
+        assert!(matches!(route.option_policy, "native" | "escape"));
+        assert_eq!(s070f_encode(route), route.expected, "{}", route.name);
+    }
+    for axis in [
+        "ascii",
+        "ctrl_alt",
+        "cursor",
+        "function",
+        "keypad",
+        "composed_utf8",
+    ] {
+        assert_eq!(
+            routes.iter().filter(|route| route.axis == axis).count(),
+            1,
+            "one frozen measurement descriptor for {axis}"
+        );
+    }
+    assert!(routes.iter().any(|route| route.text_kind == "none"));
+    assert!(routes.iter().any(|route| route.text_kind == "some:-"));
+    assert!(routes.iter().any(|route| route.text_kind == "some:00"));
+    assert!(routes.iter().any(|route| route.text_kind == "some:c3a9"));
+    assert!(routes.iter().any(|route| route.application_cursor));
+    assert!(routes.iter().any(|route| route.application_keypad));
+    assert!(routes.iter().any(|route| route.newline_mode));
+    assert!(routes.iter().any(|route| route.keyboard.kitty_flags != 0));
+    assert!(
+        routes
+            .iter()
+            .any(|route| route.keyboard.modify_other_keys != 0)
+    );
+    assert!(routes.iter().any(|route| route.key_code == u16::MAX));
+}
+
+struct S070fAllocator;
+
+static S070F_COUNT_ALLOCATIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static S070F_ALLOCATION_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static S070F_REQUESTED_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for S070fAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if S070F_COUNT_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+            S070F_ALLOCATION_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            S070F_REQUESTED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if S070F_COUNT_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+            S070F_ALLOCATION_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            S070F_REQUESTED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if S070F_COUNT_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+            S070F_ALLOCATION_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            S070F_REQUESTED_BYTES.fetch_add(new_size, std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static S070F_ALLOCATOR: S070fAllocator = S070fAllocator;
+
+fn s070f_measure_route(
+    route: &S070fRoute<'_>,
+    iterations: usize,
+    grid_cells: usize,
+) -> (f64, usize, usize) {
+    let warmup = iterations / 8;
+    for _ in 0..warmup {
+        std::hint::black_box(grid_cells);
+        std::hint::black_box(s070f_encode(route));
+    }
+    S070F_ALLOCATION_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    S070F_REQUESTED_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    S070F_COUNT_ALLOCATIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..iterations {
+        std::hint::black_box(grid_cells);
+        std::hint::black_box(s070f_encode(route));
+    }
+    S070F_COUNT_ALLOCATIONS.store(false, std::sync::atomic::Ordering::Relaxed);
+    let elapsed = start.elapsed();
+    (
+        elapsed.as_nanos() as f64 / iterations as f64,
+        S070F_ALLOCATION_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        S070F_REQUESTED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn s070f_rss_bytes() -> usize {
+    let pid = std::process::id().to_string();
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .expect("read resident set size with /bin/ps");
+    assert!(output.status.success(), "/bin/ps failed: {output:?}");
+    let kib: usize = std::str::from_utf8(&output.stdout)
+        .expect("/bin/ps output is UTF-8")
+        .trim()
+        .parse()
+        .expect("/bin/ps emitted an RSS integer");
+    kib * 1024
+}
+
+#[test]
+#[ignore = "S070F retained D011 sample; run only in the curator-approved window"]
+fn s070f_press_route_measurement_sample() {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let iterations = if cfg!(debug_assertions) { 4096 } else { 32768 };
+    let routes = s070f_routes();
+    let cold_rss = s070f_rss_bytes();
+    for axis in [
+        "ascii",
+        "ctrl_alt",
+        "cursor",
+        "function",
+        "keypad",
+        "composed_utf8",
+    ] {
+        let route = routes
+            .iter()
+            .find(|route| route.axis == axis)
+            .unwrap_or_else(|| panic!("missing route axis {axis}"));
+        let (ns, allocations, requested_bytes) = s070f_measure_route(route, iterations, 80 * 24);
+        println!(
+            "s070f\tprofile={profile}\taxis={axis}\tns_per_op={ns:.9}\tallocations={allocations}\trequested_bytes={requested_bytes}"
+        );
+    }
+    let ascii = routes
+        .iter()
+        .find(|route| route.axis == "ascii")
+        .expect("ASCII scaling route");
+    let (small_ns, _, _) = s070f_measure_route(ascii, iterations, 80 * 24);
+    let (large_ns, _, _) = s070f_measure_route(ascii, iterations, 400 * 200);
+    let steady_rss = s070f_rss_bytes();
+    println!("s070f\tprofile={profile}\trss_cold_bytes={cold_rss}\trss_steady_bytes={steady_rss}");
+    println!(
+        "s070f\tprofile={profile}\tscaling_small_ns={small_ns:.9}\tscaling_large_ns={large_ns:.9}\tratio={:.9}",
+        large_ns / small_ns
+    );
+}
