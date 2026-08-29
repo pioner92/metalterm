@@ -51,7 +51,7 @@ called by the shipped `TerminalView::on_key` path, rather than an isolated
   independent of terminal/grid/history size. For each measured route, F may not
   increase B allocation count or requested bytes; construction itself is
   exactly zero allocations and zero requested bytes after warmup.
-- Layouts remain exactly `KeyEvent<'static>=32`, `Key=2`, `Modifiers=2`,
+- Layouts remain exactly `KeyEvent<'static> = 32 B`, `Key=2 B`, `Modifiers=2 B`,
   `Action=1`, `Protocol=3`, `Cell=12`, `SourceCell=40`, `Screen=576`,
   `TermState=2808`, `Term=4240`, core `KeyboardProtocol=40`, and shell
   `KeyboardProtocol=2`. No persistent state, cache, table initialization or
