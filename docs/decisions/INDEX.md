@@ -11,6 +11,7 @@
 | [D007](D007-LR-MARGINS.md) | ACCEPTED | Defer DECLRMM/DECSLRM without a named consumer |
 | [D008](D008-PROTECTED-CELLS.md) | ACCEPTED | Defer DEC protected cells without a named consumer |
 | [D009](D009-S011-PTY-GATE-ATTRIBUTION.md) | ACCEPTED | Fail-closed attribution for the named S011R PTY timeout |
+| [D010](D010-OSC133-SEMANTIC-MODEL.md) | ACCEPTED | OSC 133 wire/anchor parity with product-owned semantic zones |
 
 Новые решения создаются только для поведения, влияющего на несколько задач,
 публичную совместимость, безопасность либо архитектуру хранения.
