@@ -16,7 +16,7 @@
 | [D012](D012-KEYBOARD-CORE-BINARY-BUDGET.md) | ACCEPTED | Bounded current-toolchain core metadata budget for required keyboard foundation |
 | [D013](D013-DECSCNM-OPAQUE-FEED-COST.md) | PROPOSED | Required DECSCNM semantics versus irreducible real-Metal opaque-feed cost |
 | [D014](D014-OSC8-ORACLE-IDENTITY-SEAM.md) | PROPOSED | Same-pinned-commit collision-safe OSC 8 oracle identity accessor |
-| [D015](D015-KEYBOARD-DEBUG-BOUNDS-EDGE.md) | PROPOSED | Guarded debug bounds edge versus pinned-toolchain keyboard codegen |
+| [D015](D015-KEYBOARD-DEBUG-BOUNDS-EDGE.md) | ACCEPTED | Guarded debug bounds edge versus pinned-toolchain keyboard codegen |
 
 Новые решения создаются только для поведения, влияющего на несколько задач,
 публичную совместимость, безопасность либо архитектуру хранения.

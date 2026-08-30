@@ -1,6 +1,7 @@
 # D015 — Keyboard guarded debug bounds edge
 
-Status: PROPOSED
+Status: **ACCEPTED by explicit user approval on 2026-08-30, before S070V was
+claimed and before any candidate, binary batch or numerical sample**.
 
 ## Decision boundary
 
@@ -63,5 +64,8 @@ unoptimized proof, and it avoids unsafe or placement manipulation.
 3. Remove keyboard/paste from the required product profile. This excludes
    S070–S073 and S093 and is not recommended.
 
-No threshold, product behavior, security rule, oracle version or required
-capability changes unless the user explicitly accepts one of these choices.
+The user explicitly accepted the recommended decision on 2026-08-30. This
+authorizes one fresh S070V recovery under the five conjunctive conditions
+above. It does not accept any earlier production, binary or sample and does not
+authorize a retained numerical window before curator review of functional,
+static and two-batch D012 evidence.
