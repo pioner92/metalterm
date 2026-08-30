@@ -1,7 +1,7 @@
 # D012 — Keyboard core binary budget on the pinned toolchain
 
-Status: **PROPOSED — explicit user decision required before any new card,
-candidate or sample**.
+Status: **ACCEPTED by explicit user approval on 2026-08-30, before S070J was
+claimed and before any new candidate or sample**.
 
 ## Decision boundary
 
@@ -54,5 +54,6 @@ unlocks four required descendants without weakening behavior or performance.
 2. Explicitly remove keyboard/paste from the required product profile. This
    would also exclude S071/S072/S073/S093 and is not recommended.
 
-No option is accepted by this document. Only an explicit user response may
-change this status and authorize a new production claim.
+The user explicitly accepted D012 on 2026-08-30. This authorizes one fresh
+S070J recovery under the recommended future-only ceilings. It does not accept
+any earlier candidate or sample and does not change any non-binary gate.
