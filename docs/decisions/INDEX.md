@@ -14,6 +14,7 @@
 | [D010](D010-OSC133-SEMANTIC-MODEL.md) | ACCEPTED | OSC 133 wire/anchor parity with product-owned semantic zones |
 | [D011](D011-KEYBOARD-PRESS-ROUTE-MEASUREMENT.md) | ACCEPTED | Integrated keyboard press-route measurement profile |
 | [D012](D012-KEYBOARD-CORE-BINARY-BUDGET.md) | ACCEPTED | Bounded current-toolchain core metadata budget for required keyboard foundation |
+| [D013](D013-DECSCNM-OPAQUE-FEED-COST.md) | PROPOSED | Required DECSCNM semantics versus irreducible real-Metal opaque-feed cost |
 
 Новые решения создаются только для поведения, влияющего на несколько задач,
 публичную совместимость, безопасность либо архитектуру хранения.
