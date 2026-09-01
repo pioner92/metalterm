@@ -12,7 +12,7 @@ impl TerminalView {
             self.resize_drawable();
         }
         let iv = self.ivars();
-        if iv.link.borrow().is_some() || !iv.sized.get() {
+        if iv.link.borrow().is_some() || !iv.sized.get() || iv.drawable_suspended.get() {
             crate::app::startup_mark("initial frame unavailable before display link");
             return false;
         }
@@ -72,7 +72,7 @@ impl TerminalView {
     /// until it finishes executing.
     pub(super) fn present_split_resize_frame(&self) -> bool {
         let iv = self.ivars();
-        if iv.link.borrow().is_some() || !iv.sized.get() {
+        if iv.link.borrow().is_some() || !iv.sized.get() || iv.drawable_suspended.get() {
             return false;
         }
         let now = current_time();
@@ -110,6 +110,7 @@ impl TerminalView {
             pane_sequence: NEXT_PANE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             last_timestamp: Cell::new(0.0),
             sized: Cell::new(false),
+            drawable_suspended: Cell::new(false),
             layer_bg: Cell::new(None),
             link: RefCell::new(None),
             link_down_for_resize: Cell::new(false),
@@ -497,7 +498,11 @@ impl TerminalView {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         iv.layer.setContentsScale(scale);
-        iv.layer.setDrawableSize(px);
+        iv.layer.setDrawableSize(if iv.drawable_suspended.get() {
+            NSSize::new(1.0, 1.0)
+        } else {
+            px
+        });
         CATransaction::commit();
 
         iv.sized.set(true);
@@ -541,6 +546,40 @@ impl TerminalView {
             iv.layer.setPresentsWithTransaction(false);
             self.start_display_link();
         }
+    }
+
+    /// Keeps only the selected member of a native tab group GPU-resident.
+    ///
+    /// AppKit models every tab as a complete `NSWindow`. Without an explicit residency
+    /// policy, each hidden window's `CAMetalLayer` retains two full-size IOSurfaces even
+    /// though only its terminal model and PTY need to remain live. Shrinking the backing
+    /// store does not resize or reflow the renderer; selecting the tab restores the real
+    /// pixel size before the pacer is woken by `sync_window_state`.
+    pub(super) fn sync_drawable_residency(&self, window: &NSWindow) {
+        let unselected = window
+            .tabGroup()
+            .and_then(|group| group.selectedWindow())
+            .is_some_and(|selected| !std::ptr::eq(&*selected, window));
+        let iv = self.ivars();
+        if iv.drawable_suspended.replace(unselected) == unselected {
+            return;
+        }
+
+        let scale = window.backingScaleFactor();
+        let bounds = self.bounds().size;
+        let size = if unselected {
+            NSSize::new(1.0, 1.0)
+        } else {
+            NSSize::new(bounds.width * scale, bounds.height * scale)
+        };
+        if size.width < 1.0 || size.height < 1.0 {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        iv.layer.setContentsScale(scale);
+        iv.layer.setDrawableSize(size);
+        CATransaction::commit();
     }
 
     /// Current AppKit-owned strip over the full-size content view, in window points.

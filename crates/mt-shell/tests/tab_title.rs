@@ -26,7 +26,8 @@ use objc2_app_kit::{
     NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+    MainThreadMarker, NSDate, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSRunLoop,
+    NSSize, NSString,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -126,6 +127,15 @@ fn is_selected(group_window: &NSWindow, expected: &NSWindow) -> bool {
         .is_some_and(|selected| std::ptr::eq(&*selected, expected))
 }
 
+fn post_window_state_changed(window: &NSWindow) {
+    unsafe {
+        NSNotificationCenter::defaultCenter().postNotificationName_object(
+            &NSString::from_str("NSWindowDidChangeOcclusionStateNotification"),
+            Some(window.as_ref()),
+        );
+    }
+}
+
 fn traffic_lights_frontmost(window: &NSWindow) -> bool {
     let Some(frame_view) = window
         .contentView()
@@ -191,11 +201,11 @@ fn main() {
     let name_two = dir_two.file_name().unwrap().to_string_lossy().into_owned();
 
     let one = make_window(mtm, "tab-one");
-    let _pane_one = install_pane(mtm, &ctx, &one, &dir_one);
+    let pane_one = install_pane(mtm, &ctx, &one, &dir_one);
 
     let two = make_window(mtm, "tab-two");
     one.addTabbedWindow_ordered(&two, NSWindowOrderingMode::Above);
-    let _pane_two = install_pane(mtm, &ctx, &two, &dir_two);
+    let pane_two = install_pane(mtm, &ctx, &two, &dir_two);
     pump(0.5);
 
     let mut problems: Vec<String> = Vec::new();
@@ -220,7 +230,24 @@ fn main() {
         traffic_lights_frontmost(&one),
         format!("titlebar frontmost={}", traffic_lights_frontmost(&one)),
     );
+    let first_selected = pane_one.resize_snapshot();
+    let second_hidden = pane_two.resize_snapshot();
+    expect(
+        "only the selected tab keeps a full-size Metal drawable",
+        first_selected.drawable_pixels[0] > 1.0
+            && first_selected.drawable_pixels[1] > 1.0
+            && second_hidden.drawable_pixels == [1.0, 1.0],
+        format!(
+            "selected {:?}, hidden {:?}",
+            first_selected.drawable_pixels, second_hidden.drawable_pixels
+        ),
+    );
     let claimed = send_command_digit(&one, "2", 19);
+    // Offscreen windows under Prohibited activation do not receive WindowServer
+    // occlusion transitions. Deliver the same notification production receives when a
+    // native tab changes so this fixture exercises the registered selector too.
+    post_window_state_changed(&one);
+    post_window_state_changed(&two);
     pump(0.2);
     expect(
         "⌘2 selects the second tab",
@@ -235,6 +262,42 @@ fn main() {
         traffic_lights_frontmost(&two),
         format!("titlebar frontmost={}", traffic_lights_frontmost(&two)),
     );
+    let first_hidden = pane_one.resize_snapshot();
+    let second_selected = pane_two.resize_snapshot();
+    expect(
+        "switching tabs transfers drawable residency without resizing either PTY",
+        first_hidden.drawable_pixels == [1.0, 1.0]
+            && second_selected.drawable_pixels == first_selected.drawable_pixels
+            && first_hidden.session_grid == first_selected.session_grid
+            && second_selected.session_grid == second_hidden.session_grid,
+        format!(
+            "first drawable {:?}, second drawable {:?}, grids {:?}/{:?}",
+            first_hidden.drawable_pixels,
+            second_selected.drawable_pixels,
+            first_hidden.session_grid,
+            second_selected.session_grid
+        ),
+    );
+    let switched_back = send_command_digit(&two, "1", 18);
+    post_window_state_changed(&one);
+    post_window_state_changed(&two);
+    pump(0.2);
+    let first_restored = pane_one.resize_snapshot();
+    expect(
+        "a suspended tab restores its exact drawable size when selected again",
+        switched_back
+            && is_selected(&two, &one)
+            && first_restored.drawable_pixels == first_selected.drawable_pixels,
+        format!(
+            "claimed={switched_back}, first selected={}, drawable {:?}",
+            is_selected(&two, &one),
+            first_restored.drawable_pixels
+        ),
+    );
+    let _ = send_command_digit(&one, "2", 19);
+    post_window_state_changed(&one);
+    post_window_state_changed(&two);
+    pump(0.2);
 
     // 1. The folder reaches the tab. Both windows, because only the *key* pane writes a
     //    title and a tab that lost focus keeps the last one it set.
@@ -328,12 +391,12 @@ fn main() {
     // `open_window`'s trick: shown in `Preferred` mode with the same tabbing identifier,
     // AppKit folds a new window straight into the existing group instead of starting one.
     three.setTabbingMode(NSWindowTabbingMode::Disallowed);
-    let _pane_three = install_pane(mtm, &ctx, &three, &dir_one);
+    let pane_three = install_pane(mtm, &ctx, &three, &dir_one);
     three.setTabbingMode(NSWindowTabbingMode::Preferred);
     pump(0.4);
     let four = make_window(mtm, "tab-four");
     three.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
-    let _pane_four = install_pane(mtm, &ctx, &four, &dir_two);
+    let pane_four = install_pane(mtm, &ctx, &four, &dir_two);
     pump(1.0);
 
     let second_group = mt_shell::tabmenu::context_menu_titles(&four);
@@ -347,6 +410,22 @@ fn main() {
         second_group.iter().filter(|t| *t == "Rename Tab…").count() == 1,
         format!("{second_group:?}"),
     );
+    if let Some(group) = four.tabGroup() {
+        group.setSelectedWindow(Some(&three));
+        post_window_state_changed(&three);
+        post_window_state_changed(&four);
+        pump(0.2);
+    }
+    expect(
+        "the unselected member of the second group also suspends its drawable",
+        pane_three.resize_snapshot().drawable_pixels[0] > 1.0
+            && pane_four.resize_snapshot().drawable_pixels == [1.0, 1.0],
+        format!(
+            "selected {:?}, hidden {:?}",
+            pane_three.resize_snapshot().drawable_pixels,
+            pane_four.resize_snapshot().drawable_pixels
+        ),
+    );
 
     // 6. Two windows that have *each* already been installed for, pulled out of their groups
     //    and tabbed together, form a group whose menu is new and has no item on it. This is
@@ -356,9 +435,17 @@ fn main() {
     if let (Some(group_one), Some(group_two)) = (two.tabGroup(), four.tabGroup()) {
         group_one.removeWindow(&two);
         group_two.removeWindow(&four);
+        post_window_state_changed(&four);
         pump(0.5);
+        expect(
+            "moving a hidden tab to its own window restores its full-size drawable",
+            pane_four.resize_snapshot().drawable_pixels == first_selected.drawable_pixels,
+            format!("detached {:?}", pane_four.resize_snapshot().drawable_pixels),
+        );
         two.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
         four.makeKeyAndOrderFront(None);
+        post_window_state_changed(&two);
+        post_window_state_changed(&four);
         pump(1.0);
     }
     let regrouped = mt_shell::tabmenu::context_menu_titles(&four);

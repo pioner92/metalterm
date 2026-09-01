@@ -308,6 +308,8 @@ pub struct Ivars {
     last_timestamp: Cell<f64>,
     /// Set once the layer has a non-zero drawable size.
     sized: Cell<bool>,
+    /// Whether an unselected native tab has released its full-size drawable pool.
+    drawable_suspended: Cell<bool>,
     /// Packed `0xRRGGBBAA` currently on the layer's `backgroundColor`, so
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,

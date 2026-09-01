@@ -842,7 +842,7 @@ impl TerminalView {
 
     fn present_low_latency_frame(&self, renderer: &mut Renderer, now: f64) -> bool {
         let iv = self.ivars();
-        if !iv.sized.get() {
+        if !iv.sized.get() || iv.drawable_suspended.get() {
             return false;
         }
         let Some(cpu_start) = renderer.prepare_frame(now, 0.0) else {
@@ -1399,6 +1399,7 @@ impl TerminalView {
     pub(super) fn sync_window_state(&self) {
         let Some(window) = self.window() else { return };
         let iv = self.ivars();
+        self.sync_drawable_residency(&window);
         let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
         let now = current_time();
         let mut renderer = iv.renderer.borrow_mut();
@@ -1472,7 +1473,7 @@ impl TerminalView {
         let iv = self.ivars();
         iv.ticks.set(iv.ticks.get() + 1);
 
-        if !iv.sized.get() {
+        if !iv.sized.get() || iv.drawable_suspended.get() {
             return;
         }
         if mt_core::latency::enabled() {
