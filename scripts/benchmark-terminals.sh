@@ -585,9 +585,16 @@ build_current_metalterm() {
   (cd "$ROOT" && env PATH="$build_path" "${cargo_driver[@]}" xtask "${build_args[@]}") >&2
 }
 
+metalterm_process_name=Metalterm
+if [[ -f $metalterm_app/Contents/Info.plist ]]; then
+  configured_executable=$(plutil -extract CFBundleExecutable raw \
+    "$metalterm_app/Contents/Info.plist" 2>/dev/null || true)
+  [[ -n $configured_executable ]] && metalterm_process_name=$configured_executable
+fi
+
 case $selected_app in
   all)
-    process_names=(ghostty rio Metalterm)
+    process_names=(ghostty rio "$metalterm_process_name")
     benchmark_apps=(Ghostty Rio Metalterm)
     ;;
   Ghostty)
@@ -599,7 +606,7 @@ case $selected_app in
     benchmark_apps=(Rio)
     ;;
   Metalterm)
-    process_names=(Metalterm)
+    process_names=("$metalterm_process_name")
     benchmark_apps=(Metalterm)
     ;;
   *) print -u2 "app must be all, Ghostty, Rio, or Metalterm"; exit 64 ;;
