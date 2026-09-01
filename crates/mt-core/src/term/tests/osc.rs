@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[test]
+fn startup_trace_marker_is_consumed_without_touching_the_grid() {
+    let mut t = term(20, 5);
+    feed(&mut t, "abc\x1b]7785;12.345;integration:end\x07def");
+    assert_eq!(line(&t, 0), "abcdef");
+}
+
 // --- OSC 4/10/11/12 ---
 
 #[test]

@@ -1119,7 +1119,7 @@ impl Renderer {
         // The dock's caret sits on the synthetic row just below the grid. That row is
         // correctly rejected by `cursor_view_row`, but the dock itself is on screen —
         // treating the two as the same thing disabled both its blink and its wakeups.
-        let dock_is_input = self.dock_is_input();
+        let dock_is_input = self.dock_surface_visible();
         let grid_caret_on_screen =
             cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows).is_some();
         let terminal_cursor_visible = self.session.as_ref().is_none_or(Session::cursor_visible);

@@ -10,7 +10,7 @@
 //! | `default.metallib`, read from disk | one file read | process |
 //! | Render pipelines | a compile apiece | process |
 //! | Glyph atlas texture, 4096² R8 | **16 MB** | family, size, effective row geometry and backing scale |
-//! | `FontSet`: four faces plus the system cascade | ~23 ms | family, size, effective row geometry and backing scale |
+//! | `FontSet`: regular face; variants and system cascade lazy | one CoreText face on the cold path | family, size, effective row geometry and backing scale |
 //!
 //! Building all of that per tab is what made a second tab cost 16 MB and a visible
 //! pause. Everything here is handed out as a shared handle instead.

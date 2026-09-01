@@ -110,7 +110,8 @@ fn an_existing_lang_is_left_untouched() {
 
 #[test]
 fn the_child_environment_carries_exactly_one_lang_entry() {
-    let exec = ShellExec::for_shell(&default_shell(), default_theme()).expect("shell exec");
+    let config = SpawnConfig::load_for_shell(&default_shell());
+    let exec = ShellExec::for_shell(&config, default_theme(), None).expect("shell exec");
     let count = exec
         .env
         .iter()

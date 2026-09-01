@@ -1,5 +1,78 @@
 use super::*;
 
+fn startup_bytes_must_reach_pty(bytes: &[u8]) -> bool {
+    // A completed line may be satisfying a deliberate interactive startup command;
+    // holding it for a prompt that command is itself blocking would deadlock startup.
+    // Job-control keys and software flow control must likewise retain their ordinary
+    // ability to interrupt or resume it.
+    bytes.iter().any(|byte| {
+        matches!(
+            *byte,
+            b'\r' | b'\n' | b'\x03' | b'\x04' | b'\x11' | b'\x13' | b'\x1a' | b'\x1c'
+        )
+    })
+}
+
+pub(super) fn startup_input_must_reach_pty(session: &Session, bytes: &[u8]) -> bool {
+    startup_bytes_must_reach_pty(bytes)
+        || session.is_alternate_screen()
+        || session.foreground_reads_raw_input()
+}
+
+/// A shell created off the main thread after real window geometry is known.
+pub struct PendingSession {
+    spawned_at: WinSize,
+    task: PendingSessionTask,
+}
+
+enum PendingSessionTask {
+    Running(std::thread::JoinHandle<std::io::Result<Session>>),
+    Failed(std::io::Error),
+}
+
+enum PendingCwd {
+    Policy(SessionStartPlan),
+    Exact(std::path::PathBuf),
+}
+
+struct SessionStartPlan {
+    policy: String,
+    inherited: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+}
+
+impl SessionStartPlan {
+    fn resolve(self) -> Option<std::path::PathBuf> {
+        if self.policy == "home" {
+            return self.home;
+        }
+        let same = self.inherited.or(self.home);
+        if self.policy != "repo" {
+            return same;
+        }
+        let from = same.clone()?;
+        let mut dir = Some(from.as_path());
+        while let Some(candidate) = dir {
+            if candidate.join(".git").exists() {
+                return Some(candidate.to_path_buf());
+            }
+            dir = candidate.parent();
+        }
+        same
+    }
+}
+
+impl PendingSession {
+    /// Whether joining the worker is now guaranteed not to block the renderer's thread.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        match &self.task {
+            PendingSessionTask::Running(task) => task.is_finished(),
+            PendingSessionTask::Failed(_) => true,
+        }
+    }
+}
+
 impl Renderer {
     /// The Metal device and queue this terminal draws with.
     pub fn gpu(&self) -> &crate::gpu::Gpu {
@@ -178,6 +251,7 @@ impl Renderer {
         header_controls_visible: bool,
         system_top_inset: f64,
     ) {
+        self.geometry_ready = true;
         if self.header_controls_visible != header_controls_visible {
             self.header_controls_visible = header_controls_visible;
             if !header_controls_visible {
@@ -427,6 +501,67 @@ impl Renderer {
         self.start_session_in(None);
     }
 
+    /// Begins the ordinary first session without performing fork/exec on the main thread.
+    ///
+    /// `Session::spawn_in` owns no AppKit or Metal state. All values crossing the thread
+    /// boundary are immutable spawn inputs, and the returned session is adopted back on
+    /// the renderer's owning thread before any model pump can observe it.
+    pub fn spawn_initial_session_async(&self) -> PendingSession {
+        self.spawn_initial_session_async_resolved(PendingCwd::Policy(self.session_start_plan(None)))
+    }
+
+    /// As [`Self::spawn_initial_session_async`], but preserves an externally requested
+    /// Finder/Services directory instead of applying the new-window directory policy.
+    pub fn spawn_initial_session_async_at(&self, cwd: &std::path::Path) -> PendingSession {
+        self.spawn_initial_session_async_resolved(PendingCwd::Exact(cwd.to_path_buf()))
+    }
+
+    fn spawn_initial_session_async_resolved(&self, cwd: PendingCwd) -> PendingSession {
+        if !self.geometry_ready {
+            return self.failed_initial_session(std::io::Error::other(
+                "initial terminal geometry was unavailable before shell spawn",
+            ));
+        }
+        let size = self.win_size();
+        let theme = self.theme;
+        let task = std::thread::Builder::new()
+            .name("mt-session-spawn".into())
+            .spawn(move || {
+                let cwd = match cwd {
+                    PendingCwd::Policy(plan) => plan.resolve(),
+                    PendingCwd::Exact(cwd) => Some(cwd),
+                };
+                Session::spawn_in(size, theme, cwd.as_deref())
+            })
+            .map_or_else(PendingSessionTask::Failed, PendingSessionTask::Running);
+        PendingSession {
+            spawned_at: size,
+            task,
+        }
+    }
+
+    /// Produces the ordinary deferred startup error without forking a child.
+    fn failed_initial_session(&self, error: std::io::Error) -> PendingSession {
+        PendingSession {
+            spawned_at: self.win_size(),
+            task: PendingSessionTask::Failed(error),
+        }
+    }
+
+    /// Adopts a shell started by [`Self::spawn_initial_session_async`].
+    pub fn finish_initial_session(&mut self, pending: PendingSession) {
+        let spawned_at = pending.spawned_at;
+        let result = match pending.task {
+            PendingSessionTask::Running(task) => task.join().unwrap_or_else(|_| {
+                Err(std::io::Error::other(
+                    "background session spawn thread panicked",
+                ))
+            }),
+            PendingSessionTask::Failed(error) => Err(error),
+        };
+        self.adopt_spawned_session(result, spawned_at);
+    }
+
     /// Where a new session actually starts: `shell.working_directory` applied to the
     /// directory the caller inherited.
     ///
@@ -449,6 +584,10 @@ impl Renderer {
         &self,
         inherited: Option<&std::path::Path>,
     ) -> Option<std::path::PathBuf> {
+        self.session_start_plan(inherited).resolve()
+    }
+
+    fn session_start_plan(&self, inherited: Option<&std::path::Path>) -> SessionStartPlan {
         let policy = self
             .settings
             .borrow()
@@ -457,25 +596,11 @@ impl Renderer {
             .unwrap_or_default()
             .to_string();
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        if policy == "home" {
-            return home;
+        SessionStartPlan {
+            policy,
+            inherited: inherited.map(std::path::Path::to_path_buf),
+            home,
         }
-        let same = inherited.map(std::path::Path::to_path_buf).or(home);
-        if policy != "repo" {
-            return same;
-        }
-        let from = same.clone()?;
-        let mut dir = Some(from.as_path());
-        while let Some(candidate) = dir {
-            if candidate.join(".git").exists() {
-                return Some(candidate.to_path_buf());
-            }
-            dir = candidate.parent();
-        }
-        // No repository above it. `same` rather than `None`: a pane that opens in the
-        // wrong directory is a papercut, and one that opens in `/` because the walk
-        // reached the root is worse than one that opens where you were.
-        same
     }
 
     /// As [`Self::start_session`], starting the shell in `cwd`.
@@ -514,24 +639,71 @@ impl Renderer {
         if self.session.is_some() {
             return;
         }
-        match Session::spawn_in(self.win_size(), self.theme, cwd.as_deref()) {
-            Ok(session) => {
+        let spawned_at = self.win_size();
+        let result = Session::spawn_in(spawned_at, self.theme, cwd.as_deref());
+        self.adopt_spawned_session(result, spawned_at);
+    }
+
+    fn adopt_spawned_session(&mut self, result: std::io::Result<Session>, spawned_at: WinSize) {
+        if self.session.is_some() {
+            return;
+        }
+        match result {
+            Ok(mut session) => {
+                // A renderer may be retried after a failed spawn. Preserve genuine
+                // typeahead, but retire the previous error the moment a child exists.
+                if self.startup_error.is_some() {
+                    self.startup_error.clear();
+                }
+                // Reconcile the settings-backed first-frame prediction with the exact
+                // child that was spawned. In the ordinary path they are identical. A
+                // settings edit racing the background spawn is allowed to correct the
+                // layout here instead of leaving a dock attached to the wrong shell.
+                let next = DockStartupState::configured(session.expects_edit_line());
+                let dock_state_changed = self.dock_startup != next;
+                self.dock_startup = next;
+                if (!session.expects_edit_line()
+                    || startup_bytes_must_reach_pty(self.startup_error.typeahead()))
+                    && !flush_startup_typeahead(&mut self.startup_error, &session)
+                {
+                    eprintln!("mt-gpu: startup typeahead exceeded the session input capacity");
+                }
+                let cell_px = (self.layout.cell_w as u16, self.layout.cell_h as u16);
+                session.set_cell_size(cell_px.0, cell_px.1);
                 self.cursor_source_ready = false;
                 // Reusing a renderer after a failed or explicitly closed session must not
                 // compare the new PTY's revision counter with the old PTY's counter. Both
                 // counters start at zero and can otherwise collide on the first report.
                 self.dock_revision = 0;
                 self.native_suggestion = "";
-                // `MT_INPUT` types a command at startup. Bring-up only: it is how the
-                // input → shell → grid → pixels loop gets verified without driving the
-                // GUI. `\n` in the value becomes a newline.
+                // `MT_INPUT` types a command immediately at startup. Bring-up only: it
+                // verifies input → shell → grid → pixels without GUI driving, and close
+                // confirmation E2E relies on the foreground process existing as soon as
+                // the session is adopted. `\n` in the value becomes a newline.
                 if let Ok(script) = std::env::var("MT_INPUT")
                     && !session.write(script.replace("\\n", "\r").as_bytes())
                 {
                     eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
                 }
+                self.startup_prompt_input_sent = false;
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());
+                // The child was born at `spawned_at`. Window restoration, a backing-scale
+                // move or an early resize may have changed the answer while the worker was
+                // running; only that difference owes a resize. An exact spawn must not get
+                // a redundant initial SIGWINCH on its first rendered frame.
+                self.pty_resize_pending = spawned_at != self.win_size();
+                if dock_state_changed && self.geometry_ready {
+                    let chrome_changed = self.chrome_wanted() != self.layout.chrome;
+                    self.rewrapped |= self.sync_chrome();
+                    if chrome_changed && !self.live_resizing {
+                        // `sync_chrome` just reshaped the new, history-free session to the
+                        // current layout and notified it. Nothing remains for a duplicate
+                        // unbounded pass.
+                        self.pty_resize_pending = false;
+                    }
+                }
+                self.flush_pty_resize();
                 // Started with the session it watches, not in `new`: a terminal whose pty
                 // never came up has no `cwd` to report, and a `close_session` that ended
                 // the watcher would have nothing to restart it from.
@@ -567,9 +739,14 @@ impl Renderer {
                 }
             }
             Err(e) => {
+                self.dock_startup = DockStartupState::Failed;
+                self.chrome_dirty = true;
+                if self.geometry_ready {
+                    self.rewrapped |= self.sync_chrome();
+                }
                 let msg = format!("could not start {}: {e}", shell_name());
                 eprintln!("metalterm: {msg}");
-                self.startup_error = Some(msg);
+                self.startup_error.set_error(&msg);
             }
         }
     }
@@ -582,6 +759,15 @@ impl Renderer {
     #[must_use]
     pub fn session_cwd(&self) -> Option<&str> {
         self.session.as_ref()?.cwd()
+    }
+
+    /// Whether the child has supplied content that makes the initial cursor/grid real.
+    /// Used by the launch profiler to distinguish a responsive themed window from the
+    /// first frame containing PTY output.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn startup_content_ready(&self) -> bool {
+        self.cursor_source_ready
     }
 
     /// Ends this terminal's session, for a close the user asked for.
@@ -613,6 +799,8 @@ impl Renderer {
         if let Some(session) = self.session.take() {
             session.close();
         }
+        self.dock_startup = DockStartupState::Failed;
+        self.startup_error.clear();
         self.inline_agent_dock = InlineAgentDock::Held;
         self.inline_agent_executable = None;
         self.inline_agent_raw_streak = 0;
@@ -671,6 +859,12 @@ impl Renderer {
         } else {
             self.clear_selection(now);
         }
+        if let Some(accepted) = self.route_startup_input(bytes) {
+            if accepted {
+                self.note_accepted_input(bytes, now, text_deletion);
+            }
+            return accepted;
+        }
         // The edit-line report trails the keystroke that changes it. Do not leave a
         // candidate computed for the previous revision accept-able in that gap: a fast
         // `a`, Right sequence against `git st` must not append `atus` to `git sta`.
@@ -724,6 +918,55 @@ impl Renderer {
             }
             return false;
         }
+        self.note_accepted_input(bytes, now, text_deletion);
+        true
+    }
+
+    /// Holds ordinary typeahead until the first real edit-line report, while preserving
+    /// the terminal semantics of Return, job control and an interactive startup program.
+    /// `None` means startup no longer owns routing and the normal send path should run.
+    fn route_startup_input(&mut self, bytes: &[u8]) -> Option<bool> {
+        // With asynchronous adoption the window is intentionally interactive before a
+        // child exists. Buffer every shell's early typeahead here; non-zsh children flush
+        // it immediately on adoption, while a dock-owning zsh waits for its real editor.
+        if self.session.is_none() {
+            return (self.dock_startup != DockStartupState::Failed)
+                .then(|| append_startup_typeahead(&mut self.startup_error, bytes));
+        }
+        if !self.dock_startup.pending() {
+            return None;
+        }
+        let direct = self
+            .session
+            .as_ref()
+            .is_some_and(|session| startup_input_must_reach_pty(session, bytes));
+        if !direct {
+            return Some(append_startup_typeahead(&mut self.startup_error, bytes));
+        }
+
+        // Usually both the queued prefix and this key fit in the small typeahead buffer,
+        // giving the session one atomic, ordered append. A bulk paste may not; flush the
+        // human-sized prefix first, then let Session's existing 1 MiB bound judge it.
+        if append_startup_typeahead(&mut self.startup_error, bytes) {
+            let accepted = self
+                .session
+                .as_ref()
+                .is_some_and(|session| flush_startup_typeahead(&mut self.startup_error, session));
+            // A full session queue has not lost the bytes: they remain in our bounded
+            // queue and the readiness pump will retry them.
+            return Some(accepted || !self.startup_error.typeahead().is_empty());
+        }
+        let session = self
+            .session
+            .as_ref()
+            .expect("direct startup input has a session");
+        if !flush_startup_typeahead(&mut self.startup_error, session) {
+            return Some(false);
+        }
+        Some(session.write(bytes))
+    }
+
+    fn note_accepted_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
         if self.focused_block.take().is_some() {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
@@ -742,7 +985,6 @@ impl Renderer {
         }
         self.cursor.note_keystroke(now);
         self.pacer.note_activity(now);
-        true
     }
 
     /// Inserts the native inline suffix through the PTY, so ZLE remains the single source

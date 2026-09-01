@@ -103,7 +103,7 @@ fn zsh_loads_a_live_palette_before_the_next_command() {
 }
 
 #[test]
-fn zsh_completion_is_ready_before_the_first_command() {
+fn zsh_completion_stays_lazy_before_the_first_tab() {
     if std::env::var_os("SHELL")
         .as_deref()
         .and_then(|shell| Path::new(shell).file_name())
@@ -114,10 +114,10 @@ fn zsh_completion_is_ready_before_the_first_command() {
     let pty = Pty::spawn(size()).expect("could not spawn zsh");
     pty.write(b"printf 'COMPDEF=%s\\n' ${+functions[compdef]}\n")
         .unwrap();
-    let out = read_until(&pty, "COMPDEF=1", Duration::from_secs(10));
+    let out = read_until(&pty, "COMPDEF=0", Duration::from_secs(10));
     assert!(
-        out.contains("COMPDEF=1"),
-        "zsh completion was not initialised:\n{out}"
+        out.contains("COMPDEF=0"),
+        "zsh completion was initialised before Tab asked for it:\n{out}"
     );
 }
 
@@ -308,6 +308,42 @@ fn zsh_tab_completes_git_subcommands_through_the_real_line_editor() {
 }
 
 #[test]
+fn zsh_lazy_completion_survives_err_return_and_a_user_shift_tab_binding() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let home = scratch_dir("zsh-err-return-lazy-completion");
+    std::fs::write(
+        home.join(".zshrc"),
+        "_user_shift_tab() { zle redisplay; }\n\
+         zle -N _user_shift_tab\n\
+         bindkey '^[[Z' _user_shift_tab\n\
+         setopt ERR_RETURN\n",
+    )
+    .unwrap();
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let pty = Pty::spawn(size()).expect("could not spawn zsh");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+    let initial = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+    assert!(
+        initial.contains("\x1b]7784;buf;0;;\x07"),
+        "ERR_RETURN aborted the line-editor integration during startup:\n{initial}"
+    );
+
+    pty.write(b"git st\t").unwrap();
+    let choices = read_until(&pty, "stripspace", Duration::from_secs(10));
+    assert!(
+        choices.contains("stash") && choices.contains("status"),
+        "ERR_RETURN or the user Shift-Tab binding aborted lazy completion:\n{choices}"
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
 fn the_child_sees_the_window_size() {
     let pty = Pty::spawn(size()).expect("could not spawn a pty");
     pty.write(b"printf 'SZ=%sx%s\\n' \"$(tput cols)\" \"$(tput lines)\"\n")
@@ -338,8 +374,14 @@ fn integration_speaks_osc_133(shell: &str) {
         eprintln!("no {shell}; skipping");
         return;
     }
-    let pty = Pty::spawn_shell(size(), default_theme(), None, std::ffi::OsStr::new(shell))
-        .expect("could not spawn a pty");
+    let pty = Pty::spawn_shell(
+        size(),
+        default_theme(),
+        None,
+        std::ffi::OsStr::new(shell),
+        None,
+    )
+    .expect("could not spawn a pty");
     let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
     assert!(
         prompt.contains("\x1b]133;A\x07") && prompt.contains("\x1b]133;B\x07"),

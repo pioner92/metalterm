@@ -38,6 +38,27 @@ const PARSE_BUDGET_MAX: Duration = Duration::from_millis(6);
 const READ_CHUNK: usize = 64 * 1024;
 const PARSE_CHUNK: usize = 16 * 1024;
 
+/// Prompt-end marker emitted by every shipped shell integration.
+///
+/// The startup reader watches it only when tracing is enabled. That observation happens
+/// before the main-thread parser and display link, so a hidden or occluded benchmark
+/// window can still separate shell configuration time from application first-frame time.
+const STARTUP_PROMPT_BOUNDARY: &[u8] = b"\x1b]133;B\x07";
+
+fn reaches_startup_prompt_boundary(matched: &mut usize, bytes: &[u8]) -> bool {
+    for &byte in bytes {
+        if byte == STARTUP_PROMPT_BOUNDARY[*matched] {
+            *matched += 1;
+            if *matched == STARTUP_PROMPT_BOUNDARY.len() {
+                return true;
+            }
+        } else {
+            *matched = usize::from(byte == STARTUP_PROMPT_BOUNDARY[0]);
+        }
+    }
+    false
+}
+
 /// How much unparsed output may queue before the reader stops reading.
 ///
 /// Unbounded, the queue grows whenever the consumer is slower than the producer — and an
@@ -229,6 +250,10 @@ impl Session {
     /// pane this one was opened from reported through OSC 7. See [`Pty::spawn_in`] for
     /// what happens when that directory has since gone.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
+        // Kept on this stack and copied into the reader closure: startup diagnostics must
+        // not add permanent bytes to every live Pty/Session/Renderer.
+        let startup_trace_started =
+            std::env::var_os("MT_STARTUP_TRACE").map(|_| std::time::Instant::now());
         let pty = Pty::spawn_in(size, theme, cwd)?;
         let term = product_term(size, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
@@ -252,6 +277,11 @@ impl Session {
                     use std::os::fd::AsRawFd;
                     let fd = reader_fd;
                     let mut buf = vec![0u8; READ_CHUNK];
+                    // Make the ordinary path one permanently-false branch per read, with
+                    // no environment lookup or pattern scan after construction.
+                    let mut reported_first_byte = startup_trace_started.is_none();
+                    let mut prompt_boundary_match = 0;
+                    let mut reported_prompt_boundary = startup_trace_started.is_none();
                     loop {
                         if stopping.load(Ordering::Acquire) {
                             break;
@@ -272,6 +302,30 @@ impl Session {
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                             Ok(_) | Err(_) => break,
                         };
+                        if !reported_first_byte {
+                            if let Some(started) = startup_trace_started {
+                                eprintln!(
+                                    "mt-shell-startup: {:>8.3} ms first PTY byte read",
+                                    started.elapsed().as_secs_f64() * 1_000.0
+                                );
+                            }
+                            reported_first_byte = true;
+                        }
+                        if !reported_prompt_boundary
+                            && startup_trace_started.is_some()
+                            && reaches_startup_prompt_boundary(
+                                &mut prompt_boundary_match,
+                                &buf[..n],
+                            )
+                        {
+                            if let Some(started) = startup_trace_started {
+                                eprintln!(
+                                    "mt-shell-startup: {:>8.3} ms first prompt boundary read",
+                                    started.elapsed().as_secs_f64() * 1_000.0
+                                );
+                            }
+                            reported_prompt_boundary = true;
+                        }
                         let (lock, cv) = &*queue;
                         let Ok(mut q) = lock.lock() else { break };
                         // Backpressure rather than unbounded growth.
@@ -359,6 +413,13 @@ impl Session {
                     }
                 })?
         };
+
+        if let Some(started) = startup_trace_started {
+            eprintln!(
+                "mt-shell-startup: {:>8.3} ms session IO threads ready",
+                started.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
 
         Ok(Self {
             pty,

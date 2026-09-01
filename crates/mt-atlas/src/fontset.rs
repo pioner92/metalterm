@@ -13,6 +13,7 @@
 //! Resolution is on the render path — once per cell per rebuild — so printable ASCII
 //! resolves through a direct table with no hashing and no round trip into CoreText.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use core_foundation::array::CFArray;
@@ -103,17 +104,23 @@ const ASCII_COUNT: usize = (ASCII_LAST - ASCII_FIRST) as usize + 1;
 pub struct FontSet {
     /// One per [`Style`]. A family without a real bold or italic reuses the regular
     /// face rather than faking one — synthetic slanting looks worse than no slant.
-    faces: Vec<Font>,
+    faces: Vec<OnceCell<Font>>,
     /// Fallback faces, opened as new scripts appear. Never a metrics authority.
     fallback: Vec<Font>,
-    /// The system cascade, in priority order. Descriptors are cheap; the fonts behind
-    /// them are not, so they are instantiated one at a time on demand.
-    cascade: CFArray<CTFontDescriptor>,
+    /// The system cascade, in priority order. Even building its descriptors enters
+    /// CoreText, so both the list and the fonts behind it are opened on demand.
+    cascade: Option<CFArray<CTFontDescriptor>>,
     /// Position in `fallback` of each cascade entry that has been opened.
     cascade_open: Vec<Option<u16>>,
-    /// Printable ASCII per style, resolved once at construction. This is the path
-    /// almost every cell takes, and it costs one array index.
+    /// Printable ASCII per style. Regular is resolved at construction; styled rows are
+    /// filled the first time that style appears. Afterwards this costs one array index.
     ascii: Vec<[Resolved; ASCII_COUNT]>,
+    /// Bit `Style::index()` is set only after that style's ASCII table is complete.
+    ///
+    /// A caller may ask [`Self::font`] for a well-known style id before it asks
+    /// [`Self::resolve`] for a glyph. That opens the face through `OnceCell`, but it must
+    /// not make `ensure_style` mistake the still-empty ASCII table for an initialized one.
+    ascii_ready: u8,
     /// Everything else, resolved on first sight and remembered — including misses, so
     /// a codepoint no font has is not re-queried on every frame.
     other: HashMap<(char, Style), Resolved>,
@@ -209,59 +216,81 @@ impl FontSet {
         scale: f64,
         line_height: f64,
     ) -> Result<Self, FontError> {
-        Self::from_regular(
-            Font::preferred_with_line_height(preferred, size, scale, line_height)?,
-            size,
-            scale,
-        )
+        let regular = Font::preferred_with_line_height(preferred, size, scale, line_height)?;
+        Self::from_regular(regular, size, scale)
     }
 
     fn from_regular(regular: Font, size: f64, scale: f64) -> Result<Self, FontError> {
-        let variants: Vec<Font> = [Style::Bold, Style::Italic, Style::BoldItalic]
-            .into_iter()
-            .map(|style| styled_face(&regular, style, size, scale))
-            .collect();
-
-        let cascade = cascade_list_for_languages(regular.ct(), &CFArray::from_CFTypes(&[]));
-        let cascade_open = vec![None; cascade.len() as usize];
         let mut faces = Vec::with_capacity(STYLES);
         // Keep the original regular wrapper: it alone may carry a user-selected line
         // height. Re-wrapping its CTFont as a variant would silently reset that to 1.0.
-        faces.push(regular);
-        faces.extend(variants);
+        let regular_cell = OnceCell::new();
+        let _ = regular_cell.set(regular);
+        faces.push(regular_cell);
+        faces.resize_with(STYLES, OnceCell::new);
 
         let mut set = Self {
             faces,
             fallback: Vec::new(),
-            cascade,
-            cascade_open,
+            cascade: None,
+            cascade_open: Vec::new(),
             ascii: vec![[Resolved::MISSING; ASCII_COUNT]; STYLES],
+            ascii_ready: 0,
             other: HashMap::new(),
             size,
             scale,
             emoji: None,
         };
-        set.fill_ascii();
+        set.fill_ascii_style(Style::Regular);
         Ok(set)
     }
 
-    fn fill_ascii(&mut self) {
-        for style in Style::ALL {
-            for i in 0..ASCII_COUNT {
+    fn fill_ascii_style(&mut self, style: Style) {
+        let index = style.index();
+        let table = {
+            let face = self.style_face(style);
+            std::array::from_fn(|i| {
                 let c = char::from(ASCII_FIRST + i as u8);
-                let id = style.index() as FontId;
-                let resolved = match self.faces[style.index()].glyph(c) {
-                    Some(glyph) => Resolved { font: id, glyph },
-                    None => Resolved::MISSING,
-                };
-                self.ascii[style.index()][i] = resolved;
-            }
+                face.glyph(c).map_or(Resolved::MISSING, |glyph| Resolved {
+                    font: index as FontId,
+                    glyph,
+                })
+            })
+        };
+        self.ascii[index] = table;
+        self.ascii_ready |= 1 << index;
+    }
+
+    fn ensure_style(&mut self, style: Style) {
+        let index = style.index();
+        if self.ascii_ready & (1 << index) != 0 {
+            return;
         }
+        self.fill_ascii_style(style);
+    }
+
+    fn style_face(&self, style: Style) -> &Font {
+        let index = style.index();
+        if style == Style::Regular {
+            return self.faces[index]
+                .get()
+                .expect("the regular face is always eager");
+        }
+        self.faces[index].get_or_init(|| styled_face(self.primary(), style, self.size, self.scale))
+    }
+
+    fn ensure_cascade(&mut self) {
+        if self.cascade.is_some() {
+            return;
+        }
+        let cascade = cascade_list_for_languages(self.primary().ct(), &CFArray::from_CFTypes(&[]));
+        self.cascade_open = vec![None; cascade.len() as usize];
+        self.cascade = Some(cascade);
     }
 
     /// The face the grid takes its metrics from. Nothing else may define the cell.
     pub fn primary(&self) -> &Font {
-        &self.faces[Style::Regular.index()]
+        self.style_face(Style::Regular)
     }
 
     pub fn size(&self) -> f64 {
@@ -275,14 +304,20 @@ impl FontSet {
     /// The font behind a [`FontId`]. Panics only on an id this set never issued.
     pub fn font(&self, id: FontId) -> &Font {
         let id = usize::from(id);
-        self.faces
-            .get(id)
-            .unwrap_or_else(|| &self.fallback[id - STYLES])
+        if id < STYLES {
+            self.style_face(Style::ALL[id])
+        } else {
+            &self.fallback[id - STYLES]
+        }
     }
 
     /// How many fonts this set has opened. Fallback discovery grows it.
     pub fn len(&self) -> usize {
-        self.faces.len() + self.fallback.len()
+        self.faces
+            .iter()
+            .filter(|face| face.get().is_some())
+            .count()
+            + self.fallback.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -296,6 +331,7 @@ impl FontSet {
     /// and box-drawing characters missing from a font would otherwise re-enter the
     /// CoreText cascade on every rebuild.
     pub fn resolve(&mut self, c: char, style: Style) -> Option<Resolved> {
+        self.ensure_style(style);
         // Fast path: printable ASCII in a table indexed by subtraction.
         if let Some(offset) = ascii_offset(c) {
             return self.ascii[style.index()][offset].found();
@@ -312,7 +348,11 @@ impl FontSet {
         // The requested face first, then the regular face of the same family: a bold
         // face often has narrower coverage, and the upright glyph beats a blank.
         for candidate in [style.index(), Style::Regular.index()] {
-            if let Some(glyph) = self.faces[candidate].glyph(c) {
+            if let Some(glyph) = self.faces[candidate]
+                .get()
+                .expect("resolution opens the requested style first")
+                .glyph(c)
+            {
                 return Resolved {
                     font: candidate as FontId,
                     glyph,
@@ -341,8 +381,10 @@ impl FontSet {
             return found;
         }
 
+        self.ensure_cascade();
         let mut last_resort = None;
-        for index in 0..self.cascade.len() as usize {
+        let cascade_len = self.cascade.as_ref().map_or(0, |cascade| cascade.len()) as usize;
+        for index in 0..cascade_len {
             let Some(font) = self.cascade_font(index) else {
                 continue;
             };
@@ -442,7 +484,7 @@ impl FontSet {
         if let Some(slot) = self.cascade_open[index] {
             return Some(usize::from(slot));
         }
-        let descriptor = self.cascade.get(index as isize)?;
+        let descriptor = self.cascade.as_ref()?.get(index as isize)?;
         let font = Font::from_variant(
             new_from_descriptor(&descriptor, self.size),
             self.size,
@@ -486,6 +528,16 @@ mod tests {
             .rasterize(font, glyph, 0)
             .expect("the glyph must rasterize");
         raster.coverage.iter().map(|&v| u32::from(v)).sum()
+    }
+
+    #[test]
+    fn an_initialized_empty_cascade_is_not_discovered_again() {
+        let mut set = FontSet::new(14.0, 2.0).unwrap();
+        set.cascade = Some(CFArray::from_CFTypes(&[]));
+
+        set.ensure_cascade();
+
+        assert!(set.cascade.as_ref().is_some_and(CFArray::is_empty));
     }
 
     /// The design wants weight 600 for every pill label and keycap.
@@ -540,6 +592,56 @@ mod tests {
         assert_eq!(Style::new(false, true), Style::Italic);
         assert_eq!(Style::new(true, true), Style::BoldItalic);
         assert_eq!(Style::ALL.len(), STYLES);
+    }
+
+    #[test]
+    fn construction_opens_only_the_regular_face() {
+        let s = set();
+        assert_eq!(s.len(), 1);
+        assert!(s.faces[Style::Regular.index()].get().is_some());
+        assert!(
+            Style::ALL[1..]
+                .iter()
+                .all(|style| s.faces[style.index()].get().is_none())
+        );
+        assert!(s.cascade.is_none());
+    }
+
+    #[test]
+    fn a_styled_ascii_glyph_opens_only_its_requested_face() {
+        let mut s = set();
+        let resolved = s.resolve('M', Style::Bold).expect("bold ASCII glyph");
+        assert_eq!(resolved.font, Style::Bold.index() as FontId);
+        assert_eq!(s.len(), 2);
+        assert!(s.faces[Style::Bold.index()].get().is_some());
+        assert!(s.faces[Style::Italic.index()].get().is_none());
+        assert!(s.faces[Style::BoldItalic.index()].get().is_none());
+    }
+
+    #[test]
+    fn opening_a_style_by_id_does_not_leave_its_ascii_table_empty() {
+        let mut s = set();
+        let _ = s.font(Style::Bold.index() as FontId);
+
+        let resolved = s.resolve('M', Style::Bold).expect("bold ASCII glyph");
+
+        assert_eq!(resolved.font, Style::Bold.index() as FontId);
+        assert_ne!(
+            s.ascii[Style::Bold.index()][ascii_offset('M').unwrap()],
+            Resolved::MISSING
+        );
+    }
+
+    #[test]
+    fn the_system_cascade_is_lazy() {
+        let mut s = set();
+        assert!(s.cascade.is_none());
+        s.ensure_cascade();
+        assert!(
+            s.cascade
+                .as_ref()
+                .is_some_and(|cascade| !cascade.is_empty())
+        );
     }
 
     #[test]
@@ -663,5 +765,6 @@ mod tests {
             let font = s.font(style.index() as FontId);
             assert!(font.cell_height() > 0.0);
         }
+        assert_eq!(s.len(), STYLES);
     }
 }

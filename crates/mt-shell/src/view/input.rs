@@ -1,5 +1,54 @@
 use super::*;
 
+thread_local! {
+    /// Off-main-thread first-session work waiting to be adopted by its view.
+    ///
+    /// This state exists only between first-frame submission and spawn completion. Keeping
+    /// it in the per-view ivars permanently charged every pane for a startup-only handle
+    /// and broke the repository's RAM baseline. All access is on AppKit's main thread;
+    /// teardown and the delayed selector both remove by the stable Objective-C address.
+    static PENDING_INITIAL_SESSIONS: RefCell<Vec<(usize, mt_gpu::PendingSession)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn pending_session_key(view: &TerminalView) -> usize {
+    std::ptr::from_ref(view).addr()
+}
+
+fn replace_pending_session(
+    view: &TerminalView,
+    session: mt_gpu::PendingSession,
+) -> Option<mt_gpu::PendingSession> {
+    let key = pending_session_key(view);
+    PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
+        if let Some((_, previous)) = pending.iter_mut().find(|(candidate, _)| *candidate == key) {
+            return Some(std::mem::replace(previous, session));
+        }
+        pending.push((key, session));
+        None
+    })
+}
+
+fn pending_session_is_finished(view: &TerminalView) -> bool {
+    let key = pending_session_key(view);
+    PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
+        pending
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .is_some_and(|(_, session)| session.is_finished())
+    })
+}
+
+fn take_pending_session(view: &TerminalView) -> Option<mt_gpu::PendingSession> {
+    let key = pending_session_key(view);
+    PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
+        let index = pending
+            .iter()
+            .position(|(candidate, _)| *candidate == key)?;
+        Some(pending.swap_remove(index).1)
+    })
+}
+
 pub(super) struct EventGridLocation {
     pub(super) point: NSPoint,
     pub(super) cell: Option<(u16, u16)>,
@@ -709,6 +758,76 @@ impl TerminalView {
         self.start_clock_in(None);
     }
 
+    /// Establishes real drawable geometry, then dispatches the first shell.
+    pub(crate) fn spawn_initial_session_async(&self) -> mt_gpu::PendingSession {
+        if !self.ivars().sized.get() {
+            self.resize_drawable();
+        }
+        self.ivars().renderer.borrow().spawn_initial_session_async()
+    }
+
+    /// As [`Self::spawn_initial_session_async`], preserving an exact external directory.
+    pub(crate) fn spawn_initial_session_async_at(
+        &self,
+        cwd: &std::path::Path,
+    ) -> mt_gpu::PendingSession {
+        if !self.ivars().sized.get() {
+            self.resize_drawable();
+        }
+        self.ivars()
+            .renderer
+            .borrow()
+            .spawn_initial_session_async_at(cwd)
+    }
+
+    /// Schedules adoption of an off-main-thread first shell without blocking AppKit.
+    pub(crate) fn start_clock_with_pending_session(&self, pending: mt_gpu::PendingSession) {
+        self.prepare_session_start();
+        if replace_pending_session(self, pending).is_some() {
+            eprintln!("mt-shell: replaced an unfinished initial session");
+        }
+        self.schedule_initial_session_adoption(0.0);
+    }
+
+    fn schedule_initial_session_adoption(&self, delay: f64) {
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(adoptInitialSession),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: delay,
+            ];
+        }
+    }
+
+    pub(super) fn on_initial_session_adoption(&self) {
+        // A delayed selector retains its target. If the window closed during filesystem
+        // preparation, detach the worker; its eventual Session result is then dropped on
+        // that worker and closes its child without ever touching this view.
+        if self.window().is_none() {
+            take_pending_session(self);
+            return;
+        }
+        if !pending_session_is_finished(self) {
+            if PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
+                let key = pending_session_key(self);
+                pending.iter().any(|(candidate, _)| *candidate == key)
+            }) {
+                self.schedule_initial_session_adoption(0.001);
+            }
+            return;
+        }
+        let Some(pending) = take_pending_session(self) else {
+            return;
+        };
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .finish_initial_session(pending);
+        crate::app::startup_mark("PTY session attached");
+        self.start_model_pump();
+    }
+
     /// As [`Self::start_clock`], with the directory the new shell should start in.
     ///
     /// The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current. `None`
@@ -1002,6 +1121,7 @@ impl TerminalView {
     pub(super) fn teardown_window_runtime(&self) {
         let iv = self.ivars();
         self.stop_observing_content_layout();
+        take_pending_session(self);
         iv.model_pump_started.set(false);
         if let Some(link) = iv.link.borrow_mut().take() {
             link.invalidate();
@@ -1270,7 +1390,16 @@ impl TerminalView {
 
         let drawable = update.drawable();
         renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
+        let startup_content_ready = renderer.startup_content_ready();
+        let startup_prompt_ready = renderer.shell_reached_prompt();
         iv.submitted.set(iv.submitted.get() + 1);
+        crate::app::startup_mark_first_frame();
+        if startup_content_ready {
+            crate::app::startup_mark_first_content_frame();
+        }
+        if startup_prompt_ready {
+            crate::app::startup_mark_first_prompt_frame();
+        }
     }
 
     /// Prints what the bring-up run measured, then quits.
@@ -1318,6 +1447,14 @@ impl TerminalView {
                     ),
                     None => println!("selection: none"),
                 }
+            }
+            if let Ok(needle) = std::env::var("MT_BUFFER_PROBE")
+                && !needle.is_empty()
+            {
+                println!(
+                    "startup-buffer-probe: {}",
+                    r.buffer_occurrences_for_test(&needle)
+                );
             }
         }
         if let Some(w) = self.window() {

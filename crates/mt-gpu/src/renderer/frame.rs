@@ -179,7 +179,7 @@ impl Renderer {
         // grid or the dock, but neither surface owns the status bar below it: restore
         // that surface's clip before drawing the body and every ghost.
         if let Some(quad) = self.cursor_quad() {
-            enc.setScissorRect(caret_scissor(&self.layout, self.dock_is_input()));
+            enc.setScissorRect(caret_scissor(&self.layout, self.dock_surface_visible()));
             let mut ghosts = [CursorQuad::default(); CURSOR_GHOST_MAX];
             for ghost in self.cursor_ghosts(quad, &mut ghosts) {
                 draw_calls += self.text.encode_cursor(&enc, *ghost, uniforms.viewport);
@@ -812,7 +812,7 @@ impl Renderer {
         caret: CursorQuad,
         out: &'a mut [CursorQuad; CURSOR_GHOST_MAX],
     ) -> &'a [CursorQuad] {
-        let (origin_x, cell_w) = match self.dock_geometry.filter(|_| self.dock_is_input()) {
+        let (origin_x, cell_w) = match self.dock_geometry.filter(|_| self.dock_surface_visible()) {
             Some(geometry) => (geometry.text_x, geometry.cell),
             None => (self.layout.pad_x, self.layout.cell_w),
         };
@@ -849,7 +849,7 @@ impl Renderer {
     /// grid's does: `Cursor::position` for where it has travelled to, `Cursor::squash`
     /// and `warp_span` for §5's variants, `resolved_cursor_shape` for its shape.
     pub(super) fn dock_cursor_quad(&self) -> Option<CursorQuad> {
-        let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
+        let geometry = self.dock_geometry.filter(|_| self.dock_surface_visible())?;
         let scale = self.layout.scale;
         let thickness = (CURSOR_THICKNESS_POINTS * scale).round().max(1.0);
         let metrics = CellMetrics {
@@ -905,8 +905,8 @@ impl Renderer {
         if self.session.as_ref().is_some_and(|s| !s.cursor_visible()) {
             return None;
         }
-        let dock_is_input = self.dock_is_input();
-        if !self.cursor_source_ready && !dock_is_input {
+        let dock_surface_visible = self.dock_surface_visible();
+        if !self.cursor_source_ready && !dock_surface_visible {
             return None;
         }
         // **There is one caret in this window**, and this is it — in the dock while the
@@ -920,7 +920,7 @@ impl Renderer {
         if let Some(quad) = self.dock_cursor_quad() {
             return Some(quad);
         }
-        if dock_is_input {
+        if dock_surface_visible {
             return None;
         }
         let [col, row] = self.cursor.position();

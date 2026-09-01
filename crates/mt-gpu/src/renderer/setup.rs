@@ -64,6 +64,7 @@ impl Renderer {
             hud: Hud::new(),
             text,
             layout,
+            geometry_ready: false,
             header_visible: true,
             system_top_inset: 0.0,
             header_controls_visible: true,
@@ -128,12 +129,14 @@ impl Renderer {
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
+            dock_startup: DockStartupState::Hidden,
             inline_agent_dock: InlineAgentDock::default(),
             inline_agent_executable: None,
             inline_agent_raw_streak: 0,
             inline_agent_confirmed: false,
             session_started: None,
-            startup_error: None,
+            startup_error: StartupError::default(),
+            startup_prompt_input_sent: false,
             last_batch_rewrites: 0,
             repaints: 0,
             batches: 0,
@@ -508,6 +511,13 @@ impl Renderer {
 
     /// Reads every row out of the file and applies it. Startup, `⌘⇧R`, and a reload.
     pub(super) fn apply_all_settings(&mut self) {
+        // `ShellCommand` and `InputDock` are already parsed by this pass. Capture their
+        // answer while those temporary Values are live instead of adding a second lookup,
+        // settings-file read or spawn plan to the first-frame path. These locals exist
+        // only during the pass; the lifecycle enum below remains the sole stored answer.
+        let configure_startup_dock = self.session.is_none() && self.startup_error.is_none();
+        let mut shell_supports_dock = false;
+        let mut input_dock_enabled = true;
         for field in mt_core::Field::ALL {
             // Background blur has no renderer state: the shell synchronizes the one
             // compositor radius per window after pane adoption. Avoid even constructing
@@ -516,7 +526,29 @@ impl Renderer {
                 continue;
             }
             let value = self.settings.borrow().get(field);
+            if configure_startup_dock {
+                match field {
+                    mt_core::Field::ShellCommand => {
+                        shell_supports_dock =
+                            mt_core::input_dock_expected(value.as_text().unwrap_or_default(), true);
+                    }
+                    mt_core::Field::InputDock => {
+                        input_dock_enabled = value.as_bool().unwrap_or(true);
+                    }
+                    _ => {}
+                }
+            }
             self.apply_setting(field, &value);
+        }
+        if configure_startup_dock {
+            let next = DockStartupState::configured(shell_supports_dock && input_dock_enabled);
+            if self.dock_startup != next {
+                self.dock_startup = next;
+                self.chrome_dirty = true;
+                if self.geometry_ready {
+                    self.rewrapped |= self.sync_chrome();
+                }
+            }
         }
         self.overlay.touch();
     }

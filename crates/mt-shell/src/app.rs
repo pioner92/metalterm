@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -186,11 +187,17 @@ define_class!(
             });
         }
 
-        /// Starts the display link only after the restoration callback returned and
-        /// AppKit had a run-loop turn to attach the decoded window to its saved screen.
+        /// Starts the restored window only after AppKit has applied its saved screen and
+        /// frame, so its first PTY is born with the real geometry too.
         #[unsafe(method(startRestoredDisplayLink:))]
         fn start_restored_display_link(&self, view: &TerminalView) {
-            guard("startRestoredDisplayLink:", || view.start_display_link());
+            guard("startRestoredDisplayLink:", || {
+                let _ = view.present_initial_frame();
+                let pending = view.spawn_initial_session_async();
+                view.start_clock_with_pending_session(pending);
+                view.start_display_link();
+                view.arm_bring_up_deadline();
+            });
         }
 
         /// Starts Sparkle's background schedule, off the launch path. See
@@ -315,6 +322,63 @@ thread_local! {
 
     /// Both halves of the gate can call the scheduler. This makes the enqueue exactly once.
     static INITIAL_WINDOW_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+
+    /// Bring-up-only process-entry timestamp for `MT_STARTUP_TRACE=1`.
+    static STARTUP_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+
+    /// Previous trace marker, so each line reports both cumulative and stage time.
+    static STARTUP_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+
+    /// A display link can submit many frames; the startup trace needs exactly the first.
+    static STARTUP_FIRST_FRAME_REPORTED: Cell<bool> = const { Cell::new(false) };
+
+    /// The first submitted frame backed by actual PTY output, rather than the themed shell.
+    static STARTUP_FIRST_CONTENT_REPORTED: Cell<bool> = const { Cell::new(false) };
+
+    /// The first submitted frame after the shell integration reached its prompt boundary.
+    static STARTUP_FIRST_PROMPT_REPORTED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn startup_trace_begin() {
+    if std::env::var_os("MT_STARTUP_TRACE").is_none() {
+        return;
+    }
+    let now = Instant::now();
+    STARTUP_STARTED.set(Some(now));
+    STARTUP_LAST.set(Some(now));
+    eprintln!("mt-startup: {:>8.3} ms (+{:>7.3}) process entry", 0.0, 0.0);
+}
+
+pub(crate) fn startup_mark(label: &str) {
+    let Some(started) = STARTUP_STARTED.get() else {
+        return;
+    };
+    let now = Instant::now();
+    let previous = STARTUP_LAST.replace(Some(now)).unwrap_or(started);
+    eprintln!(
+        "mt-startup: {:>8.3} ms (+{:>7.3}) {label}",
+        now.duration_since(started).as_secs_f64() * 1_000.0,
+        now.duration_since(previous).as_secs_f64() * 1_000.0,
+    );
+}
+
+pub(crate) fn startup_mark_first_frame() {
+    if STARTUP_STARTED.get().is_some() && !STARTUP_FIRST_FRAME_REPORTED.replace(true) {
+        startup_mark("first frame submitted");
+    }
+}
+
+pub(crate) fn startup_mark_first_content_frame() {
+    if STARTUP_STARTED.get().is_some() && !STARTUP_FIRST_CONTENT_REPORTED.replace(true) {
+        startup_mark("first PTY-content frame submitted");
+    }
+}
+
+pub(crate) fn startup_mark_first_prompt_frame() {
+    if STARTUP_STARTED.get().is_some() && !STARTUP_FIRST_PROMPT_REPORTED.replace(true) {
+        startup_mark("first prompt-ready frame submitted");
+        STARTUP_STARTED.set(None);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -610,20 +674,24 @@ pub(crate) fn context_if_built() -> Option<Rc<GpuContext>> {
 
 /// Runs the application. Returns only when the user quits.
 pub fn run() {
+    startup_trace_begin();
     // First thing, before any window exists: a failure during start-up is exactly the one
     // a tester cannot report, because nothing is on screen yet to report it from.
     crate::diag::init();
+    startup_mark("diagnostics ready");
     // The app is the process that *should* read the user's `shell.*`; a test binary is not,
     // and `mt-core` defaults to reading no file so that it cannot be. `R9e-07`.
     mt_core::set_shell_settings(mt_core::ShellSettings::UserConfig);
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    startup_mark("AppKit application ready");
     install_delegate(mtm, &app);
     prepare_window_restoration(&app);
     // Before the first window: a chord that is not in the menu when a window which is not
     // a terminal becomes key is a chord that does nothing at all.
     crate::menu::install(mtm, &app);
+    startup_mark("delegate, restoration and menus ready");
     // Armed here, run later: the schedule has to exist without the user opening a menu,
     // but `dlopen`-ing Sparkle is not something the first window should wait behind.
     schedule_updater_start(mtm);
@@ -658,12 +726,15 @@ pub fn run() {
             return;
         }
     }
+    startup_mark("shared GPU context ready");
     // Register only after the GPU is ready, but before `finishLaunching`: pbs may deliver
     // the pending Service during launch completion, and the exact-directory window should
     // win before the ordinary bootstrap is queued. Calling `finishLaunching` explicitly
     // also gives the delegate the documented launch-reason bit; `run` does not finish twice.
     crate::services::install(mtm, &app);
+    startup_mark("Services registered");
     app.finishLaunching();
+    startup_mark("finishLaunching returned");
     // Usually already handled by one of the two launch notifications. Kept as a cheap
     // safety call because both paths are idempotent through `INITIAL_WINDOW_SCHEDULED`.
     maybe_schedule_initial_window();
@@ -673,12 +744,14 @@ pub fn run() {
 /// Builds the ordinary first window after the run loop has offered a pending Service
 /// request the chance to create its exact-directory window first.
 fn open_initial_window(mtm: MainThreadMarker) {
+    startup_mark("initial-window callback entered");
     if has_terminal_window() {
         return;
     }
     let app = NSApplication::sharedApplication(mtm);
     let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
     let Some(ctx) = context() else { return };
+    startup_mark("screen and shared context selected");
     let renderer = match Renderer::new(ctx, scale) {
         Ok(r) => r,
         Err(e) => {
@@ -686,6 +759,7 @@ fn open_initial_window(mtm: MainThreadMarker) {
             return;
         }
     };
+    startup_mark("renderer and glyph atlas ready");
 
     // Which panels this machine has, and what each can do. A window opens on the main
     // screen, which is not necessarily the fastest one.
@@ -705,7 +779,9 @@ fn open_initial_window(mtm: MainThreadMarker) {
 
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
     let (window, restored) = make_window(mtm, frame, true, None);
+    startup_mark("NSWindow ready");
     let view = TerminalView::new(mtm, frame, renderer);
+    startup_mark("terminal view ready");
     crate::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
 
@@ -716,6 +792,7 @@ fn open_initial_window(mtm: MainThreadMarker) {
         window.center();
     }
     window.makeKeyAndOrderFront(None);
+    startup_mark("window ordered front");
     let activate_after_restart = std::env::args_os().any(|arg| arg == "--mt-restart-activate");
     if std::env::var_os("MT_FORCE_ACTIVE").is_some() || activate_after_restart {
         // Test bring-ups and a replacement after Input dock changes both need to come to the
@@ -727,9 +804,20 @@ fn open_initial_window(mtm: MainThreadMarker) {
         app.activate();
     }
 
-    // Only now does the view have a screen, which is what the display link binds to.
-    view.start_clock();
+    // Only now does the view have a screen, which is what both its backing scale and the
+    // display link bind to. Submit the themed first frame before forking, so no shell,
+    // startup file or plugin can contend with the window's critical path. The resize it
+    // performs also establishes the real grid: startup files may inspect TIOCGWINSZ
+    // immediately, and a corrective SIGWINCH after seeing the constructor's 1x1 grid is
+    // too late. Fork/exec then runs off the main thread while the already-committed frame
+    // reaches the display.
+    let _ = view.present_initial_frame();
+    let pending_session = view.spawn_initial_session_async();
+    startup_mark("PTY session spawn dispatched");
+    view.start_clock_with_pending_session(pending_session);
+    startup_mark("PTY session adoption scheduled");
     view.start_display_link();
+    startup_mark("display link started");
     view.arm_bring_up_deadline();
 
     // `MT_SETTINGS_WINDOW=1` opens the settings window at startup. Bring-up only, and the
@@ -1066,6 +1154,7 @@ fn make_window(
             | NSWindowStyleMask::Resizable
             | NSWindowStyleMask::FullSizeContentView,
     ));
+    startup_mark("NSWindow allocated");
     // The fallback, and only until the first pump: `sync_window_title` takes it over from
     // the focused pane's session within 50 ms of the window existing.
     window.setTitle(&NSString::from_str(crate::view::DEFAULT_TITLE));
@@ -1079,11 +1168,14 @@ fn make_window(
     // The 48 pt titlebar keeps native traffic lights while Metal paints its themed fill;
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
+    startup_mark("window titlebar configured");
     reposition_traffic_lights(&window);
+    startup_mark("traffic lights positioned");
     window.setTabbingMode(NSWindowTabbingMode::Preferred);
     window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
     window.setMinSize(NSSize::new(400.0, 240.0));
     unsafe { window.setReleasedWhenClosed(false) };
+    startup_mark("window behavior configured");
     // Remember where the window was. `setFrameAutosaveName` is the whole of it: AppKit
     // writes the frame to the user's defaults on every move and resize, and applies it on
     // the next `initWithContentRect:`. The rect passed above is therefore only ever the
@@ -1098,7 +1190,9 @@ fn make_window(
     } else {
         false
     };
+    startup_mark("window frame restored");
     configure_terminal_window_restoration(&window, mtm, restored_identifier);
+    startup_mark("window restoration configured");
     (window, saved)
 }
 
@@ -1138,8 +1232,9 @@ fn restore_terminal_window(identifier: &NSString) -> Option<RestoredTerminal> {
     crate::window_background::install(&window, &view, mtm);
     window.makeFirstResponder(Some(&view));
     // State restoration preserves only the container. Every restored terminal begins a
-    // fresh shell; PTY/process/scrollback state is neither serialized nor promised.
-    view.start_clock();
+    // fresh shell; PTY/process/scrollback state is neither serialized nor promised. The
+    // shell is dispatched by `startRestoredDisplayLink:` after AppKit applies the archive's
+    // actual frame and screen, rather than here against the placeholder rectangle.
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
     Some(RestoredTerminal { window, view })
 }
@@ -1275,11 +1370,13 @@ fn open_window_starting(
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     window.makeKeyAndOrderFront(None);
     window.setTabbingMode(NSWindowTabbingMode::Preferred);
-    if let Some(directory) = directory {
-        view.start_clock_at(directory);
+    let _ = view.present_initial_frame();
+    let pending = if let Some(directory) = directory {
+        view.spawn_initial_session_async_at(directory)
     } else {
-        view.start_clock();
-    }
+        view.spawn_initial_session_async()
+    };
+    view.start_clock_with_pending_session(pending);
     view.start_display_link();
     // Same reasoning as `open_tab`: AppKit's own retain of an on-screen window is not
     // something this code wants to depend on to keep it alive across the FFI boundary.

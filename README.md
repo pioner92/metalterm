@@ -116,11 +116,14 @@ All of these are read from the environment and unreachable from the UI.
 
 | Variable | Effect |
 |---|---|
+| `MT_STARTUP_TRACE=1` | Print app, spawn, rendered prompt and zsh-phase timings, including lazy first-Tab setup when exercised |
+| `MT_BUFFER_PROBE=text` | At the bring-up deadline, print how often text remains in the complete primary buffer, including history |
 | `MT_RUN_SECONDS=n` | Quit after n seconds and print the frame report |
 | `MT_FORCE_ACTIVE=1` | Hold the pacer in Active regardless of key/occlusion state |
 | `MT_CLEAR=rrggbb` | Override the clear colour, for probing the on-screen colour path |
 | `MT_FONT_SIZE=n` | Grid font size in points. Use 13 to exercise subpixel buckets 1 and 2, which the default 15 pt never reaches |
 | `MT_INPUT=cmd\n` | Type a command into the shell at startup, for verifying the input → shell → grid → pixels loop headlessly |
+| `MT_INPUT_AFTER_PROMPT=text` | Type after the first semantic prompt is ready, for deterministic line-editor probes such as first Tab |
 | `MT_OVERLAY=palette\|find` | Open `⌘⇧P` or `⌘F` at startup. The overlay is keyboard-driven, so this is the only way to see one from a headless run |
 | `MT_SETTINGS_WINDOW=1` | Open the settings window at startup. Same reason: it is reachable only by `⌘,` or a palette row |
 

@@ -55,6 +55,40 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -gri _metalterm_history_max=256
   typeset -ga _metalterm_history_recent=()
 
+  # zsh's `PROMPT_SP` repair paints `PROMPT_EOL_MARK` (a literal `%` by default) when a
+  # startup file writes without a trailing newline. That transient glyph can reach the
+  # terminal's scrollback before zsh erases its prompt row. Keep only startup prompts
+  # marker-free; line-init restores the user's exact value before editing begins.
+  typeset -gi _metalterm_restore_prompt_eol_mark=0
+  typeset -gi _metalterm_prompt_eol_mark_was_set=0
+  typeset -g _metalterm_saved_prompt_eol_mark=
+  if (( _metalterm_input_dock_mode )); then
+    if [[ ${(t)PROMPT_EOL_MARK} != *readonly* ]]; then
+      [[ -n ${PROMPT_EOL_MARK+x} ]] && _metalterm_prompt_eol_mark_was_set=1
+      _metalterm_saved_prompt_eol_mark=${PROMPT_EOL_MARK-}
+      PROMPT_EOL_MARK=
+      _metalterm_restore_prompt_eol_mark=1
+    elif [[ -o prompt_sp ]]; then
+      # A readonly custom marker cannot be replaced, and disabling PROMPT_SP lets zsh's
+      # prompt carriage-return overwrite the partial user output. Complete that one
+      # startup line instead: the output survives, the repair has nothing to decorate,
+      # and the user's option and readonly value never change.
+      printf '\n'
+    fi
+  fi
+
+  _metalterm_restore_startup_prompt_spacer() {
+    if (( _metalterm_restore_prompt_eol_mark )); then
+      _metalterm_restore_prompt_eol_mark=0
+      if (( _metalterm_prompt_eol_mark_was_set )); then
+        PROMPT_EOL_MARK=$_metalterm_saved_prompt_eol_mark
+      else
+        unset PROMPT_EOL_MARK
+      fi
+    fi
+    return 0
+  }
+
   # The shell palette is derived from the same eight roles as chrome.
   # The app exports `#rrggbb` values, which zsh-syntax-highlighting accepts directly;
   # GNU LS_COLORS needs the equivalent SGR components.
@@ -270,6 +304,13 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
 
   _metalterm_precmd_start() {
     local command_status=$?
+    if [[ -n ${METALTERM_STARTUP_EPOCH-} \
+      && -z ${_metalterm_startup_precmd_traced-} ]]; then
+      typeset -g _metalterm_startup_precmd_traced=1
+      zmodload -i zsh/datetime
+      printf '\e]7785;%.3f;%s\a' \
+        "$(( 1000.0 * (EPOCHREALTIME - METALTERM_STARTUP_EPOCH) ))" 'precmd:begin'
+    fi
     _metalterm_reload_theme
     # `precmd` survives what takes the zle hooks away — measured, and the same seam
     # ghostty's integration relies on — so this is where they get put back. It runs before
@@ -305,6 +346,13 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # the prompt keeps their override; it is only unset if the integration was sourced
   # without the wrapper, and then this touches nothing.
   _metalterm_precmd_prompt_end() {
+    if [[ -n ${METALTERM_STARTUP_EPOCH-} \
+      && -n ${_metalterm_startup_precmd_traced-} ]]; then
+      zmodload -i zsh/datetime
+      printf '\e]7785;%.3f;%s\a' \
+        "$(( 1000.0 * (EPOCHREALTIME - METALTERM_STARTUP_EPOCH) ))" 'precmd:end'
+      unset _metalterm_startup_precmd_traced
+    fi
     # `A` belongs immediately before the prompt, after every user precmd has finished.
     # Pure deliberately prints a newline from its precmd; emitting `A` in the status hook
     # above marked the blank row it left behind, so the semantic status colour was applied
@@ -367,41 +415,75 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     return 1
   }
 
-  # Initialise zsh's own semantic completion engine once. Completion functions already
-  # know git subcommands, command options, aliases, PATH and filesystem context; copying
-  # any of that into the terminal would be slower and less correct. The dump skips the
-  # expensive fpath/security scan after the first shell startup.
-  _metalterm_setup_completion() {
-    [[ ${MT_COMPLETION:-1} == 0 ]] && return 0
-    if (( $+functions[compdef] )); then
-      # The user's own config already ran `compinit`, so completion is theirs: their
-      # `zstyle`s, their Tab. Ours would be an override rather than a default, and a
-      # terminal that reads someone's config does not then rearrange it.
-      return 0
-    fi
+  # Finish zsh's semantic completion setup on demand. Completion functions already know
+  # git subcommands, command options, aliases, PATH and filesystem context; copying any
+  # of that into the terminal would be slower and less correct. A first-ever `compinit`
+  # can spend well over 100 ms scanning fpath, though, so it belongs to the first Tab that
+  # asks for completion rather than to every new window's prompt-critical path.
+  _metalterm_setup_completion_now() {
+    local completion_started=
     if (( ! $+functions[compdef] )); then
-      autoload -Uz compinit
+      if [[ -n ${MT_STARTUP_TRACE-} ]]; then
+        zmodload -i zsh/datetime
+        completion_started=$EPOCHREALTIME
+      fi
+      autoload -Uz compinit || return
       local cache_root=${METALTERM_USER_ZDOTDIR:-$HOME}
       local dump=${METALTERM_COMPLETION_DUMP:-"$cache_root/.zcompdump-metalterm-$ZSH_VERSION"}
       if [[ -s $dump ]]; then
-        compinit -C -d "$dump"
+        compinit -C -d "$dump" || return
       else
         # Ignore insecure third-party completion directories instead of stopping an
         # interactive app startup to ask a question on the hidden shell prompt.
-        compinit -i -d "$dump"
+        compinit -i -d "$dump" || return
       fi
     fi
-    zmodload -i zsh/complist 2>/dev/null
+    zmodload -i zsh/complist 2>/dev/null || true
     zstyle ':completion:*' menu select=1
     zstyle ':completion:*' group-name ''
     zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
     zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
     zstyle ':completion:*' use-cache yes
-    # Enter menu selection on the first Tab; another Tab cycles and Shift-Tab walks
-    # backwards. ZLE commits the highlighted match when the user accepts it, then the
-    # normal redraw hook publishes the resulting BUFFER to the custom dock.
-    _metalterm_bindkey_if_stock '^I' menu-complete expand-or-complete complete-word
-    _metalterm_bindkey_if_stock '^[[Z' reverse-menu-complete
+    # Replace only the lazy widget still owned by us. If a live config rebinds either key
+    # before its first use, that newer binding wins just as it did during startup.
+    _metalterm_bindkey_if_stock '^I' menu-complete \
+      _metalterm_lazy_complete expand-or-complete complete-word || true
+    _metalterm_bindkey_if_stock '^[[Z' reverse-menu-complete \
+      _metalterm_lazy_reverse_complete || true
+    if [[ -n $completion_started ]]; then
+      printf '\e]7785;%.3f;%s\a' \
+        "$(( 1000.0 * (EPOCHREALTIME - completion_started) ))" \
+        'completion:first-tab-ready'
+    fi
+    return 0
+  }
+
+  _metalterm_lazy_complete() {
+    _metalterm_setup_completion_now || return
+    zle menu-complete
+  }
+
+  _metalterm_lazy_reverse_complete() {
+    _metalterm_setup_completion_now || return
+    zle reverse-menu-complete
+  }
+
+  # Respect completion a user's config already installed. Otherwise register two tiny
+  # trampolines now and leave the fpath scan, dump creation and function loading until the
+  # first Tab or Shift-Tab. Enter then accepts the highlighted match exactly as before,
+  # and the ordinary redraw hook publishes the resulting BUFFER to the custom dock.
+  _metalterm_setup_completion() {
+    [[ ${MT_COMPLETION:-1} == 0 ]] && return 0
+    if (( $+functions[compdef] )); then
+      return 0
+    fi
+    zle -N _metalterm_lazy_complete
+    zle -N _metalterm_lazy_reverse_complete
+    _metalterm_bindkey_if_stock '^I' _metalterm_lazy_complete \
+      menu-complete expand-or-complete complete-word || true
+    _metalterm_bindkey_if_stock '^[[Z' _metalterm_lazy_reverse_complete \
+      reverse-menu-complete || true
+    return 0
   }
 
   _metalterm_remember_history() {
@@ -659,6 +741,18 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # Costs one report per prompt. The dedupe exists for redraws — highlighting, suggestions,
   # keymap changes — and those still hit it.
   _metalterm_report_line_init() {
+    if [[ -n ${METALTERM_STARTUP_EPOCH-} ]]; then
+      zmodload -i zsh/datetime
+      printf '\e]7785;%.3f;%s\a' \
+        "$(( 1000.0 * (EPOCHREALTIME - METALTERM_STARTUP_EPOCH) ))" \
+        'line-editor:first-report'
+      unset METALTERM_STARTUP_EPOCH
+    fi
+    # The first prompt has already been repaired and drawn when `line-init` runs. Restore
+    # the user's marker/option now, before they can edit or execute anything, instead of
+    # leaving a shell-visible option changed until the first `preexec` (or forever when
+    # the first action is Ctrl-D).
+    _metalterm_restore_startup_prompt_spacer
     _metalterm_reported_cursor=-1
     _metalterm_reported_buffer=
     _metalterm_reported_suggestion=
@@ -673,6 +767,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   _metalterm_setup_line_editor() {
     (( _metalterm_input_dock_mode )) || return 0
     (( ${_metalterm_line_editor_ready:-0} )) && return 0
+    # User options are global by default in zsh. `ERR_RETURN` makes harmless probes such
+    # as an empty history lookup or an unclaimed optional key abort the whole installer;
+    # keep their status local without changing the user's option after this function.
+    setopt localoptions no_err_return
     typeset -gi _metalterm_line_editor_ready=1
     _metalterm_setup_completion
 
@@ -691,16 +789,16 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       # runs `echoti smkx`, which oh-my-zsh installs and which nothing installed while the
       # user's config went unread. Binding only the `^[`-bracket form is why Right stopped
       # accepting a suggestion the moment a real config was loaded.
-      _metalterm_bindkey_if_stock '^[[C' _metalterm_accept_suggestion forward-char
-      _metalterm_bindkey_if_stock '^[OC' _metalterm_accept_suggestion forward-char
-      _metalterm_bindkey_if_stock '^[[F' _metalterm_accept_suggestion_end end-of-line
-      _metalterm_bindkey_if_stock '^[OF' _metalterm_accept_suggestion_end end-of-line
-      _metalterm_bindkey_if_stock '^E' _metalterm_accept_suggestion_end end-of-line
-      _metalterm_bindkey_if_stock '^[[1;3C' _metalterm_accept_suggestion_word forward-word
-      _metalterm_bindkey_if_stock '^[[A' history-beginning-search-backward up-line-or-history
-      _metalterm_bindkey_if_stock '^[OA' history-beginning-search-backward up-line-or-history
-      _metalterm_bindkey_if_stock '^[[B' history-beginning-search-forward down-line-or-history
-      _metalterm_bindkey_if_stock '^[OB' history-beginning-search-forward down-line-or-history
+      _metalterm_bindkey_if_stock '^[[C' _metalterm_accept_suggestion forward-char || true
+      _metalterm_bindkey_if_stock '^[OC' _metalterm_accept_suggestion forward-char || true
+      _metalterm_bindkey_if_stock '^[[F' _metalterm_accept_suggestion_end end-of-line || true
+      _metalterm_bindkey_if_stock '^[OF' _metalterm_accept_suggestion_end end-of-line || true
+      _metalterm_bindkey_if_stock '^E' _metalterm_accept_suggestion_end end-of-line || true
+      _metalterm_bindkey_if_stock '^[[1;3C' _metalterm_accept_suggestion_word forward-word || true
+      _metalterm_bindkey_if_stock '^[[A' history-beginning-search-backward up-line-or-history || true
+      _metalterm_bindkey_if_stock '^[OA' history-beginning-search-backward up-line-or-history || true
+      _metalterm_bindkey_if_stock '^[[B' history-beginning-search-forward down-line-or-history || true
+      _metalterm_bindkey_if_stock '^[OB' history-beginning-search-forward down-line-or-history || true
     fi
 
     _metalterm_install_zle_hooks
@@ -726,10 +824,14 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # terminal drops the edit line on each of those by design. One lost hook and the input
   # falls back into the grid for the rest of the session, on every command.
   _metalterm_install_zle_hooks() {
+    # `add-zle-hook-widget` internally probes zstyles that routinely do not exist. With a
+    # user's `ERR_RETURN` inherited those expected misses abort that stock helper before
+    # it can register its first hook.
+    setopt localoptions no_err_return
     zmodload -i zsh/parameter 2>/dev/null
     # Installed after .metaltermrc, so either our history hook updates its private suffix
     # or an autosuggestion plugin updates POSTDISPLAY before the report snapshots it.
-    if autoload -Uz add-zle-hook-widget 2>/dev/null \
+    if autoload -Uz +X add-zle-hook-widget 2>/dev/null \
       && (( $+functions[add-zle-hook-widget] )); then
       # Delete before adding. Re-installing a hook that is still registered would leave
       # two copies of it, and every keystroke would be reported twice.
@@ -744,20 +846,44 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       add-zle-hook-widget -d line-finish _metalterm_report_done 2>/dev/null
       add-zle-hook-widget line-finish _metalterm_report_done
     else
+      if [[ ${widgets[zle-line-init]-} == user:* \
+        && ${widgets[zle-line-init]-} != user:_metalterm_zle_line_init ]]; then
+        typeset -g _metalterm_prev_line_init=${widgets[zle-line-init]#user:}
+      fi
+      if [[ ${widgets[zle-line-finish]-} == user:* \
+        && ${widgets[zle-line-finish]-} != user:_metalterm_zle_line_finish ]]; then
+        typeset -g _metalterm_prev_line_finish=${widgets[zle-line-finish]#user:}
+      fi
       if [[ ${widgets[zle-line-pre-redraw]-} == user:* \
         && ${widgets[zle-line-pre-redraw]-} != user:_metalterm_zle_line_pre_redraw ]]; then
         typeset -g _metalterm_prev_redraw=${widgets[zle-line-pre-redraw]#user:}
       fi
+      _metalterm_zle_line_init() {
+        setopt localoptions no_err_return
+        [[ -n ${_metalterm_prev_line_init-} ]] && "$_metalterm_prev_line_init" "$@"
+        _metalterm_report_line_init
+        return 0
+      }
+      _metalterm_zle_line_finish() {
+        setopt localoptions no_err_return
+        [[ -n ${_metalterm_prev_line_finish-} ]] && "$_metalterm_prev_line_finish" "$@"
+        _metalterm_report_done
+        return 0
+      }
       _metalterm_zle_line_pre_redraw() {
+        setopt localoptions no_err_return
         (( _metalterm_owns_suggestion )) && _metalterm_history_suggest
         [[ -n ${_metalterm_prev_redraw-} ]] && "$_metalterm_prev_redraw" "$@"
         _metalterm_report_buffer
         return 0
       }
+      zle -N zle-line-init _metalterm_zle_line_init
+      zle -N zle-line-finish _metalterm_zle_line_finish
       zle -N zle-line-pre-redraw _metalterm_zle_line_pre_redraw
     fi
     _metalterm_zle_signature
     typeset -g _metalterm_zle_installed=$REPLY
+    return 0
   }
 
   # Status capture must run before user hooks; the prompt boundary and suffix must run

@@ -290,6 +290,33 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
                 t.edit_line_revision = t.edit_line_revision.wrapping_add(1);
             }
         }
+        // Opt-in shell-startup profiler markers. They are consumed here rather than
+        // painted into the grid; a trace must never change what the terminal displays.
+        b"7785" => {
+            if std::env::var_os("MT_STARTUP_TRACE").is_none() {
+                return;
+            }
+            let Some(elapsed) = params
+                .get(1)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+            else {
+                return;
+            };
+            let Some(label) = params
+                .get(2)
+                .and_then(|value| std::str::from_utf8(value).ok())
+            else {
+                return;
+            };
+            if label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            {
+                eprintln!("mt-shell-startup: {elapsed:>8.3} ms {label}");
+            }
+        }
         _ => {}
     }
 }

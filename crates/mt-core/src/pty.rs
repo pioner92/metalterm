@@ -2,11 +2,12 @@
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::theme::{Theme, default_theme, mix_oklab};
 
@@ -37,9 +38,34 @@ pub struct Pty {
     feed_bottom_anchor: bool,
 }
 
+#[derive(Clone, Copy)]
+struct StartupTrace {
+    started: Instant,
+    epoch_seconds: f64,
+}
+
+impl StartupTrace {
+    fn begin() -> Option<Self> {
+        std::env::var_os("MT_STARTUP_TRACE").map(|_| Self {
+            started: Instant::now(),
+            epoch_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64(),
+        })
+    }
+
+    fn mark(self, label: &str) {
+        eprintln!(
+            "mt-shell-startup: {:>8.3} ms {label}",
+            self.started.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
+}
+
 /// Grid geometry the child needs, including pixel dimensions — the inline-graphics
 /// protocol reads those.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinSize {
     pub cols: u16,
     pub rows: u16,
@@ -88,23 +114,44 @@ impl Pty {
     /// `chdir` fails, the child keeps the app's directory and the shell still starts. A
     /// pane in the wrong directory is a papercut; a pane that refuses to open is a bug.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
-        Self::spawn_shell(size, theme, cwd, &configured_shell())
+        let trace = StartupTrace::begin();
+        let config = SpawnConfig::load();
+        if let Some(trace) = trace {
+            trace.mark("shell settings resolved");
+        }
+        Self::spawn_shell_with_config(size, theme, cwd, &config, trace)
     }
 
     /// The one spawn implementation, with the program named rather than read from the
     /// environment. `$SHELL` is process-wide, so the tests that need a shell which cannot
     /// exec name it here instead of setting that variable under the tests spawning real
     /// shells beside them.
+    #[cfg(test)]
     fn spawn_shell(
         size: WinSize,
         theme: Theme,
         cwd: Option<&Path>,
         shell: &OsStr,
+        trace: Option<StartupTrace>,
+    ) -> io::Result<Self> {
+        let config = SpawnConfig::load_for_shell(shell);
+        if let Some(trace) = trace {
+            trace.mark("shell settings resolved");
+        }
+        Self::spawn_shell_with_config(size, theme, cwd, &config, trace)
+    }
+
+    fn spawn_shell_with_config(
+        size: WinSize,
+        theme: Theme,
+        cwd: Option<&Path>,
+        config: &SpawnConfig,
+        trace: Option<StartupTrace>,
     ) -> io::Result<Self> {
         // Build every allocation and environment lookup before `forkpty`. After fork,
         // another parent thread may own libc/Rust allocator locks; only async-signal-
         // safe calls are legal in the child until exec.
-        let exec = ShellExec::for_shell(shell, theme)?;
+        let exec = ShellExec::for_shell(config, theme, trace)?;
         // `chdir` itself is async-signal-safe; building its argument is not, so the
         // `CString` joins argv/envp on this side of the fork. A path with an interior
         // NUL cannot name a directory, so it becomes "no directory asked for".
@@ -198,6 +245,9 @@ impl Pty {
                 }
             }
             child => {
+                if let Some(trace) = trace {
+                    trace.mark("forkpty returned in parent");
+                }
                 // The parent's write end goes now: while it is open the read below can
                 // never reach EOF, and EOF is how a successful exec reports itself.
                 drop(errno_writer);
@@ -226,6 +276,9 @@ impl Pty {
                 if let Some(errno) = read_exec_errno(errno_reader.as_raw_fd()) {
                     drop(pty);
                     return Err(io::Error::from_raw_os_error(errno));
+                }
+                if let Some(trace) = trace {
+                    trace.mark("child exec confirmed");
                 }
                 Ok(pty)
             }
@@ -539,6 +592,39 @@ pub fn default_shell() -> OsString {
         .unwrap_or_else(|| "/bin/zsh".into())
 }
 
+/// Whether the configured shell will expose Metalterm's custom input dock.
+///
+/// This is intentionally answerable before a PTY exists: the first window frame is
+/// submitted before `forkpty`, and reserving the dock only after zsh's first edit-line
+/// report would visibly move the grid. `shell_command` is the setting's text value;
+/// empty has exactly the same meaning as the spawn path — [`default_shell`].
+///
+/// No settings file is read here. The renderer calls this while it is already applying
+/// its in-memory settings snapshot, keeping shell startup and filesystem work off the
+/// first-frame path.
+#[must_use]
+pub fn input_dock_expected(shell_command: &str, enabled: bool) -> bool {
+    let command = shell_command.trim();
+    if command.is_empty() {
+        let shell = default_shell();
+        return input_dock_expected_for_shell(&shell, enabled);
+    }
+    input_dock_expected_for_shell(OsStr::new(command), enabled)
+}
+
+fn input_dock_expected_for_shell(shell: &OsStr, enabled: bool) -> bool {
+    let leaf = shell
+        .as_bytes()
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .unwrap_or(b"sh");
+    enabled
+        && std::str::from_utf8(leaf)
+            .ok()
+            .and_then(Integration::for_shell)
+            == Some(Integration::Zsh)
+}
+
 /// The program [`Pty::spawn_in`] execs: `shell.command` from the settings file when it
 /// names one, otherwise [`default_shell`].
 ///
@@ -582,31 +668,62 @@ pub fn default_shell() -> OsString {
 /// exported, so such a shell *can* opt in from its own config. That limit is real and is
 /// the price of not typing into the pty; it is recorded in `R9b-03`'s row.
 ///
-/// One small file read per spawn, like [`configured_shell`], and for the same reason.
-fn configured_startup_command() -> Option<String> {
-    let value = spawn_settings().get(crate::settings::Field::ShellStartupCommand);
-    let command = value.as_text().unwrap_or_default().trim();
-    (!command.is_empty()).then(|| command.to_string())
-}
-
-/// Whether a new zsh session replaces its prompt with Metalterm's pinned input dock.
+/// The three `shell.*` values one child needs, captured from one settings snapshot.
 ///
-/// Read at the fork, like the other `shell.*` settings: an existing shell has already
-/// installed its prompt and ZLE hooks, so changing this row applies to new sessions.
-fn configured_input_dock() -> bool {
-    spawn_settings()
-        .get(crate::settings::Field::InputDock)
-        .as_bool()
-        .unwrap_or(true)
+/// A spawn used to call [`spawn_settings`] separately for the command, input dock and
+/// startup command. Besides doing three small file reads, that allowed an edit racing the
+/// spawn to combine values from different revisions. One snapshot is both cheaper and a
+/// coherent description of the child being created.
+struct SpawnConfig {
+    shell: OsString,
+    startup_command: Option<String>,
+    input_dock: bool,
 }
 
-fn configured_shell() -> OsString {
-    let value = spawn_settings().get(crate::settings::Field::ShellCommand);
-    let named = value.as_text().unwrap_or_default().trim();
-    if named.is_empty() {
-        default_shell()
-    } else {
-        OsString::from(named)
+impl SpawnConfig {
+    fn load() -> Self {
+        Self::from_settings(spawn_settings(), None)
+    }
+
+    /// Test-only and internal explicit-shell entry points still pin the executable while
+    /// reading the other two values from the same source production uses.
+    #[cfg(test)]
+    fn load_for_shell(shell: &OsStr) -> Self {
+        Self::from_settings(spawn_settings(), Some(shell.to_os_string()))
+    }
+
+    fn from_settings(
+        settings: crate::settings::Settings,
+        shell_override: Option<OsString>,
+    ) -> Self {
+        let named_shell = settings
+            .get(crate::settings::Field::ShellCommand)
+            .as_text()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let startup = settings
+            .get(crate::settings::Field::ShellStartupCommand)
+            .as_text()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let input_dock = settings
+            .get(crate::settings::Field::InputDock)
+            .as_bool()
+            .unwrap_or(true);
+        let shell = shell_override.unwrap_or_else(|| {
+            if named_shell.is_empty() {
+                default_shell()
+            } else {
+                OsString::from(named_shell)
+            }
+        });
+        Self {
+            shell,
+            startup_command: (!startup.is_empty()).then_some(startup),
+            input_dock,
+        }
     }
 }
 
@@ -626,10 +743,10 @@ fn configured_shell() -> OsString {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellSettings {
     /// §8's defaults, reading nothing from disk. `shell.command` is empty, so
-    /// [`configured_shell`] falls through to [`default_shell`].
+    /// [`SpawnConfig::load`] falls through to [`default_shell`].
     Defaults,
-    /// The user's `settings.toml`, re-read at every spawn — see [`configured_shell`] for why
-    /// the read is per-spawn rather than cached.
+    /// The user's `settings.toml`, re-read at every spawn so newly opened sessions see an
+    /// edit without restarting the app.
     UserConfig,
 }
 
@@ -723,7 +840,12 @@ fn spawn_settings() -> crate::settings::Settings {
 }
 
 impl ShellExec {
-    fn for_shell(shell: &OsStr, theme: Theme) -> io::Result<Self> {
+    fn for_shell(
+        config: &SpawnConfig,
+        theme: Theme,
+        trace: Option<StartupTrace>,
+    ) -> io::Result<Self> {
+        let shell = config.shell.as_os_str();
         let shell_bytes = shell.as_bytes();
         let path = CString::new(shell_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHELL contains NUL"))?;
@@ -749,10 +871,11 @@ impl ShellExec {
             .ok()
             .and_then(Integration::for_shell);
         let zsh_integration = (integration == Some(Integration::Zsh))
-            .then(prepare_zsh_integration)
+            .then(|| prepare_zsh_integration(trace.is_some()))
             .transpose()?;
         // Recorded before the fork, like everything else here.
-        let input_dock = zsh_integration.is_some() && configured_input_dock();
+        let input_dock = input_dock_expected_for_shell(shell, config.input_dock);
+        debug_assert_eq!(input_dock, zsh_integration.is_some() && config.input_dock);
         let zsh_reports = input_dock;
         // `shell.input_dock` changes zsh only. Bash, fish and unsupported shells retain
         // the bottom-anchor policy they had before the setting existed.
@@ -767,6 +890,9 @@ impl ShellExec {
         let fish_data_dir = (integration == Some(Integration::Fish))
             .then(prepare_fish_integration)
             .transpose()?;
+        if let Some(trace) = trace {
+            trace.mark("shell integration wrappers ready");
+        }
         let overridden = |key: &[u8]| {
             matches!(
                 key,
@@ -785,6 +911,7 @@ impl ShellExec {
                     | b"MT_OK"
                     | b"METALTERM_THEME_FILE"
                     | b"METALTERM_STARTUP"
+                    | b"METALTERM_STARTUP_EPOCH"
             ) || key.starts_with(b"MT_SHELL_")
                 || cfg!(test)
                     && matches!(
@@ -829,6 +956,13 @@ impl ShellExec {
             );
         }
         push_theme_env(&mut env, theme)?;
+        if let Some(trace) = trace {
+            push_env(
+                &mut env,
+                "METALTERM_STARTUP_EPOCH",
+                format!("{:.6}", trace.epoch_seconds).as_bytes(),
+            )?;
+        }
         let mut theme_file = None;
         if let Some(integration) = zsh_integration {
             push_env(
@@ -902,13 +1036,16 @@ impl ShellExec {
         }
 
         // `shell.startup_command`, handed to the shell integration rather than typed into
-        // the pty. See `configured_startup_command` for why, and for what it costs a shell
-        // that has no integration at all.
-        if let Some(startup) = configured_startup_command() {
+        // the pty. See `SpawnConfig::startup_command`'s documentation for why, and for
+        // what it costs a shell that has no integration at all.
+        if let Some(startup) = &config.startup_command {
             push_env(&mut env, "METALTERM_STARTUP", startup.as_bytes())?;
         }
 
         ensure_lang(&mut env);
+        if let Some(trace) = trace {
+            trace.mark("child environment ready");
+        }
 
         Ok(Self {
             path,
@@ -1056,7 +1193,7 @@ fn write_theme_file(path: &Path, theme: Theme) -> io::Result<()> {
 /// would have been.
 fn prepare_bash_integration() -> io::Result<PathBuf> {
     let dir = integration_dir("bash")?;
-    write_integration_file(
+    write_cached_integration_file(
         &dir.join("metalterm-integration.bash"),
         include_bytes!("shell_integration.bash"),
     )?;
@@ -1073,7 +1210,7 @@ done\n\
 [ -n \"$METALTERM_STARTUP\" ] && eval \"$METALTERM_STARTUP\"\n",
         dir.display()
     );
-    write_integration_file(&env_file, wrapper.as_bytes())?;
+    write_cached_integration_file(&env_file, wrapper.as_bytes())?;
     Ok(env_file)
 }
 
@@ -1082,7 +1219,7 @@ fn prepare_fish_integration() -> io::Result<PathBuf> {
     let dir = integration_dir("fish")?;
     let conf = dir.join("fish").join("vendor_conf.d");
     fs::create_dir_all(&conf)?;
-    write_integration_file(
+    write_cached_integration_file(
         &conf.join("metalterm.fish"),
         include_bytes!("shell_integration.fish"),
     )?;
@@ -1092,7 +1229,7 @@ fn prepare_fish_integration() -> io::Result<PathBuf> {
     // `metalterm.fish` (`_` is 0x5F, `.` is 0x2E), so the command runs with the
     // integration already in place. The second is that it keeps the shipped `.fish` file a
     // constant, the way zsh's and bash's wrappers are strings built here.
-    write_integration_file(
+    write_cached_integration_file(
         &conf.join("metalterm_startup.fish"),
         b"# Runs `shell.startup_command`, after the integration above and before the\n\
           # first prompt. Empty or unset means nothing runs at all.\n\
@@ -1484,7 +1621,7 @@ fn user_startup_dir() -> (Option<PathBuf>, bool) {
     )
 }
 
-fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
+fn prepare_zsh_integration(trace: bool) -> io::Result<ZshIntegration> {
     // `user_set_zdotdir` decides what the wrapper leaves behind once the startup files
     // have been read: the user's own value, or nothing. A plain zsh leaves it *unset*, and
     // configs are written for that — `${ZDOTDIR:-$HOME}` is the usual idiom, and it
@@ -1492,11 +1629,11 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
     let (user_zdotdir, user_set_zdotdir) = user_startup_dir();
     let integration = include_bytes!("shell_integration.zsh");
     let phase_files = [
-        (".zshenv", zsh_phase_wrapper(".zshenv")),
-        (".zprofile", zsh_phase_wrapper(".zprofile")),
-        (".zlogin", zsh_phase_wrapper(".zlogin")),
+        (".zshenv", zsh_phase_wrapper(".zshenv", trace)),
+        (".zprofile", zsh_phase_wrapper(".zprofile", trace)),
+        (".zlogin", zsh_phase_wrapper(".zlogin", trace)),
     ];
-    let interactive = zsh_interactive_wrapper();
+    let interactive = zsh_interactive_wrapper(trace);
     let cache_files = [
         ("metalterm-integration.zsh", integration.as_slice()),
         (phase_files[0].0, phase_files[0].1.as_bytes()),
@@ -1517,22 +1654,61 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
     fs::create_dir_all(&wrapper)?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
 
-    write_integration_file(&wrapper.join("metalterm-integration.zsh"), integration)?;
+    write_cached_integration_file(&wrapper.join("metalterm-integration.zsh"), integration)?;
     // One wrapper file per startup phase, each sourcing the user's own file for that
     // phase. `ZDOTDIR` points here, and zsh reads these in its own order, so the user's
     // files run exactly where zsh would have run them. Sourcing all four from a single
     // wrapper would not: that runs `.zshenv` *after* `/etc/zshrc`, which is the wrong way
     // round and breaks anything that expects the native order.
     for (phase, contents) in &phase_files {
-        write_integration_file(&wrapper.join(phase), contents.as_bytes())?;
+        write_cached_integration_file(&wrapper.join(phase), contents.as_bytes())?;
     }
-    write_integration_file(&wrapper.join(".zshrc"), interactive.as_bytes())?;
+    write_cached_integration_file(&wrapper.join(".zshrc"), interactive.as_bytes())?;
 
     Ok(ZshIntegration {
         wrapper,
         user_zdotdir,
         user_set_zdotdir,
     })
+}
+
+/// Reuses an integration file when its bytes and private mode are intact.
+///
+/// Reading before writing avoids temporary files and renames on every process cold start
+/// for zsh, bash, and fish. Comparing the exact bytes keeps the old self-healing guarantee
+/// if a file was truncated, modified, or came from another build with the same package
+/// version.
+fn write_cached_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    // Open the entry itself without following a symlink. Checking by path and reading in
+    // two operations leaves a race in which the cache entry can become a symlink between
+    // them; following a stale FIFO can also block startup indefinitely. Metadata and any
+    // permission repair stay attached to this one verified descriptor.
+    let cached = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path);
+    if let Ok(mut file) = cached
+        && let Ok(metadata) = file.metadata()
+        && metadata.file_type().is_file()
+        && metadata.len() == contents.len() as u64
+    {
+        let mut current = Vec::with_capacity(contents.len());
+        let read_limit = (contents.len() as u64).saturating_add(1);
+        if file
+            .by_ref()
+            .take(read_limit)
+            .read_to_end(&mut current)
+            .is_ok()
+            && current == contents
+            && (metadata.permissions().mode() & 0o777 == 0o600
+                || file
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .is_ok())
+        {
+            return Ok(());
+        }
+    }
+    write_integration_file(path, contents)
 }
 
 fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -1565,9 +1741,30 @@ fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// Deliberately not a shell function. A `source` inside a function body makes every bare
 /// `typeset` in the sourced file function-local, which silently breaks any startup file
 /// that declares its globals that way.
-fn zsh_phase_wrapper(phase: &str) -> String {
+fn zsh_trace_marker(label: &str) -> String {
     format!(
-        "if [[ -z ${{_metalterm_input_dock_mode+x}} ]]; then\n  \
+        "if [[ -n ${{METALTERM_STARTUP_EPOCH-}} ]]; then\n  \
+             zmodload -i zsh/datetime\n  \
+             printf '\\e]7785;%.3f;%s\\a' \
+               \"$(( 1000.0 * (EPOCHREALTIME - METALTERM_STARTUP_EPOCH) ))\" \
+               '{label}'\n\
+         fi\n"
+    )
+}
+
+fn zsh_phase_wrapper(phase: &str, trace: bool) -> String {
+    let begin = if trace {
+        zsh_trace_marker(&format!("{phase}:begin"))
+    } else {
+        String::new()
+    };
+    let end = if trace {
+        zsh_trace_marker(&format!("{phase}:end"))
+    } else {
+        String::new()
+    };
+    format!(
+        "{begin}if [[ -z ${{_metalterm_input_dock_mode+x}} ]]; then\n  \
              typeset -gr _metalterm_input_dock_mode=${{METALTERM_INPUT_DOCK:-1}}\n\
          fi\n\
          unset METALTERM_INPUT_DOCK\n\
@@ -1581,7 +1778,7 @@ fn zsh_phase_wrapper(phase: &str) -> String {
              fi\n\
          fi\n\
          ZDOTDIR=${{METALTERM_ZDOTDIR:-$ZDOTDIR}}\n\
-         unset METALTERM_PHASE_DIR\n"
+         {end}unset METALTERM_PHASE_DIR\n"
     )
 }
 
@@ -1611,7 +1808,7 @@ fn zsh_phase_wrapper(phase: &str) -> String {
 /// `PROMPT` on every prompt rather than once; and the environment variable above.
 ///
 /// `~/.metaltermrc` stays, now as the override that runs *after* the user's own files.
-fn zsh_interactive_wrapper() -> String {
+fn zsh_interactive_wrapper(trace: bool) -> String {
     // The user's `.zshrc` first and the integration after it, so a file that assigns
     // `precmd_functions=(...)` wholesale cannot strip our hooks — that would take OSC 133
     // and the OSC 7784 buffer reports with it, and the pinned input with those.
@@ -1634,21 +1831,48 @@ fn zsh_interactive_wrapper() -> String {
     // that overwrites it gets it back.
     rc.push_str("METALTERM_SAVED_TERM=$TERM\n");
     rc.push_str("METALTERM_SAVED_COLORTERM=$COLORTERM\n");
-    rc.push_str(&zsh_phase_wrapper(".zshrc"));
+    rc.push_str(&zsh_phase_wrapper(".zshrc", trace));
     rc.push_str("TERM=$METALTERM_SAVED_TERM\n");
     rc.push_str("COLORTERM=$METALTERM_SAVED_COLORTERM\n");
     rc.push_str("unset METALTERM_SAVED_TERM METALTERM_SAVED_COLORTERM\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("integration:begin"));
+    }
     rc.push_str("source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n");
-    rc.push_str("[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]");
-    rc.push_str(" && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n");
-    rc.push_str("(( _metalterm_input_dock_mode )) && _metalterm_apply_shell_colors\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("integration:end"));
+    }
+    rc.push_str("if [[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]; then\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker(".metaltermrc:begin"));
+    }
+    rc.push_str("  source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker(".metaltermrc:end"));
+    }
+    rc.push_str("fi\n");
+    rc.push_str("if (( _metalterm_input_dock_mode )); then\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("shell-colors:begin"));
+    }
+    rc.push_str("  _metalterm_apply_shell_colors\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("shell-colors:end"));
+    }
+    rc.push_str("fi\n");
     // The wrapper is cached by uid, version and contents, so the choice must still come
     // from this session's environment rather than from that shared file: on and off
     // sessions use the same build and therefore the same wrapper.
     // With the dock off zsh keeps the prompt and right prompt its own config installed,
     // and no ZLE buffer-reporting hooks are added.
     rc.push_str("if (( _metalterm_input_dock_mode )); then\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("line-editor-setup:begin"));
+    }
     rc.push_str("  _metalterm_setup_line_editor\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("line-editor-setup:end"));
+    }
     rc.push_str("  PROMPT='\u{276f} '\n");
     rc.push_str("  RPROMPT=''\n");
     rc.push_str("fi\n");
@@ -1657,7 +1881,15 @@ fn zsh_interactive_wrapper() -> String {
     // The value travels in the per-spawn environment, so sharing this content-addressed
     // wrapper does not make the command shared between sessions: the file is the same,
     // what it evaluates is not.
-    rc.push_str("[[ -n \"$METALTERM_STARTUP\" ]] && eval \"$METALTERM_STARTUP\"\n");
+    rc.push_str("if [[ -n \"$METALTERM_STARTUP\" ]]; then\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("startup-command:begin"));
+    }
+    rc.push_str("  eval \"$METALTERM_STARTUP\"\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("startup-command:end"));
+    }
+    rc.push_str("fi\n");
     // Whatever the prompt ended up as — ours, or the startup command's — is what the
     // per-prompt re-assertion restores. Captured rather than hardcoded so that override
     // keeps working against a theme that rebuilds `PROMPT` every time.
@@ -1665,6 +1897,9 @@ fn zsh_interactive_wrapper() -> String {
     rc.push_str("  typeset -g _metalterm_prompt=$PROMPT\n");
     rc.push_str("  typeset -g _metalterm_rprompt=$RPROMPT\n");
     rc.push_str("fi\n");
+    if trace {
+        rc.push_str(&zsh_trace_marker("wrapper:ready"));
+    }
     // Last of all, hand `ZDOTDIR` back. Every startup file has been read by now, so
     // nothing else needs it pointing here — and leaving ours there is a divergence from a
     // plain zsh that outlives startup: a function defined in the user's `.zshrc` that

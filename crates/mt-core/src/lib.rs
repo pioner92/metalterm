@@ -30,7 +30,9 @@ pub use inline::{
 };
 pub use material::Material;
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
-pub use pty::{Pty, ShellSettings, WinSize, set_shell_settings, shell_settings_declared};
+pub use pty::{
+    Pty, ShellSettings, WinSize, input_dock_expected, set_shell_settings, shell_settings_declared,
+};
 pub use reflow::ReflowMap;
 pub use screen::{
     CLUSTER_COMPACTION_MIN_DEAD, ClusterCompaction, ClusterId, Deletion, LinkId, NO_CLUSTER,

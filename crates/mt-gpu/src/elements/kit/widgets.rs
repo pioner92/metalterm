@@ -364,7 +364,7 @@ impl<'a> Kit<'a> {
     ///
     /// The step is computed, not searched: the face is monospaced, so advance is linear
     /// in size and the fitting size follows from one measurement. A loop would open a
-    /// `FontSet` — ~23 ms — per step it tried.
+    /// `FontSet` and its eager CoreText face per step it tried.
     pub fn caption(&mut self, text: &str, rect: Rect) -> f64 {
         const START_PT: f64 = 9.5;
         const FLOOR_PT: f64 = 6.5;

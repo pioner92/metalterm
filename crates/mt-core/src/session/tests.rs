@@ -1,4 +1,14 @@
 use super::*;
+
+#[test]
+fn startup_prompt_boundary_scanner_survives_read_boundaries() {
+    let mut matched = 0;
+    assert!(!reaches_startup_prompt_boundary(
+        &mut matched,
+        b"prompt\x1b]133"
+    ));
+    assert!(reaches_startup_prompt_boundary(&mut matched, b";B\x07tail"));
+}
 use std::time::{Duration, Instant};
 
 fn size() -> WinSize {

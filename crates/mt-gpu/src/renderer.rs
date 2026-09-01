@@ -1246,6 +1246,120 @@ impl InlineAgentDock {
     }
 }
 
+/// The custom input dock's startup lifecycle.
+///
+/// The first frame is deliberately earlier than the PTY. `Pending` is the renderer's
+/// configuration-backed promise that a zsh edit-line report is coming, so the final band
+/// and empty input surface can be drawn immediately. `Active` means the report has
+/// actually arrived. Both reserve identical geometry; their transition can therefore
+/// never regrid the child. Unsupported/dockless shells are `Hidden` from frame one, and
+/// `Failed` withdraws a prediction when the child could not start or exited before it
+/// could make the promise real.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum DockStartupState {
+    #[default]
+    Hidden,
+    Pending,
+    Active,
+    Failed,
+}
+
+impl DockStartupState {
+    fn configured(expected: bool) -> Self {
+        if expected {
+            Self::Pending
+        } else {
+            Self::Hidden
+        }
+    }
+
+    fn reserves_dock(self) -> bool {
+        matches!(self, Self::Pending | Self::Active)
+    }
+
+    fn pending(self) -> bool {
+        self == Self::Pending
+    }
+}
+
+/// Keystrokes held while zsh is initializing. This is intentionally much smaller than
+/// the session writer's 1 MiB bound: it covers human typeahead, not bulk transport.
+const STARTUP_TYPEAHEAD_CAP: usize = 64 * 1024;
+const STARTUP_TYPEAHEAD_TAG: u8 = 1;
+const STARTUP_ERROR_TAG: u8 = 2;
+
+/// The one allocation-capable startup payload.
+///
+/// An error and pre-ZLE typeahead cannot coexist: the latter is discarded if spawn fails,
+/// and a successful child has no error. Sharing the existing 24-byte `Vec` representation
+/// keeps [`Renderer`] at its established size instead of charging every pane for a second
+/// idle buffer. The leading tag keeps arbitrary terminal bytes valid without pretending
+/// they are UTF-8; only the error arm is exposed as text.
+#[derive(Debug, Default)]
+pub struct StartupError(Vec<u8>);
+
+impl StartupError {
+    #[must_use]
+    pub fn is_some(&self) -> bool {
+        self.0.first() == Some(&STARTUP_ERROR_TAG)
+    }
+
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+
+    #[must_use]
+    pub fn as_deref(&self) -> Option<&str> {
+        self.is_some()
+            .then(|| std::str::from_utf8(&self.0[1..]).ok())
+            .flatten()
+    }
+
+    fn typeahead(&self) -> &[u8] {
+        if self.0.first() == Some(&STARTUP_TYPEAHEAD_TAG) {
+            &self.0[1..]
+        } else {
+            &[]
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn set_error(&mut self, message: &str) {
+        self.0.clear();
+        self.0.reserve(message.len() + 1);
+        self.0.push(STARTUP_ERROR_TAG);
+        self.0.extend_from_slice(message.as_bytes());
+    }
+}
+
+fn append_startup_typeahead(payload: &mut StartupError, bytes: &[u8]) -> bool {
+    let queued = payload.typeahead().len();
+    if bytes.len() > STARTUP_TYPEAHEAD_CAP.saturating_sub(queued) {
+        return false;
+    }
+    if queued == 0 {
+        payload.0.clear();
+        payload.0.push(STARTUP_TYPEAHEAD_TAG);
+    }
+    payload.0.extend_from_slice(bytes);
+    true
+}
+
+fn flush_startup_typeahead(payload: &mut StartupError, session: &Session) -> bool {
+    if payload.typeahead().is_empty() {
+        return true;
+    }
+    if !session.write(payload.typeahead()) {
+        return false;
+    }
+    payload.clear();
+    true
+}
+
 pub struct Renderer {
     /// Device, queue, pipelines and the atlas cache, shared with every other terminal
     /// in the process.
@@ -1271,6 +1385,10 @@ pub struct Renderer {
     pub hud: Hud,
     text: TextResources,
     layout: GridLayout,
+    /// Whether AppKit has supplied a real drawable size. The constructor's 1x1 layout
+    /// exists only so GPU buffers can be built; it must never become a child's first
+    /// TIOCGWINSZ.
+    geometry_ready: bool,
     /// Whether this pane reaches the window's top edge and therefore owns titlebar chrome.
     /// Stored because font, UI-scale, dock, and alternate-screen changes all rebuild the
     /// layout independently of AppKit geometry callbacks.
@@ -1435,6 +1553,9 @@ pub struct Renderer {
     /// The live terminal. `None` when the pty could not be spawned; the window still
     /// opens and says so rather than vanishing.
     session: Option<Session>,
+    /// One source of truth for whether startup owes the dock a band and whether zsh has
+    /// made that prediction real. See [`DockStartupState`].
+    dock_startup: DockStartupState,
     /// A raw-input program owns the hidden dock band — from before Return is even
     /// written when its name has been learned, from its first observed raw pump
     /// otherwise — until the shell's next drawable prompt.
@@ -1454,7 +1575,14 @@ pub struct Renderer {
     /// its child died: one that never lived long enough to reach a prompt has to leave
     /// its window up rather than take it down with it.
     session_started: Option<std::time::Instant>,
-    pub startup_error: Option<String>,
+    /// Option-like error view backed by the startup payload described in [`StartupError`].
+    /// While the child is merely pending, the same bytes hold bounded typeahead and both
+    /// [`StartupError::is_some`] and [`StartupError::as_deref`] correctly report no error.
+    pub startup_error: StartupError,
+    /// Bring-up-only `MT_INPUT_AFTER_PROMPT` has been delivered to the first semantic
+    /// prompt. Kept separate from immediate `MT_INPUT`, whose E2E users depend on it
+    /// starting a foreground process synchronously with session adoption.
+    startup_prompt_input_sent: bool,
     /// Repaint-gate telemetry (spec §9f).
     pub last_batch_rewrites: usize,
     pub repaints: u32,
@@ -1857,6 +1985,7 @@ mod setup;
 
 #[path = "renderer/session.rs"]
 mod session;
+pub use session::PendingSession;
 
 mod dock_selection;
 #[path = "renderer/interaction.rs"]

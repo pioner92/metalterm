@@ -1,3 +1,4 @@
+use super::session::startup_input_must_reach_pty;
 use super::*;
 
 /// What the animator knew about the primary screen's view when a full-screen program
@@ -97,6 +98,64 @@ impl Renderer {
         let mut content_changed = false;
         if let Some(session) = &mut self.session {
             let update = session.pump(self.clock.time_ms());
+            // The first line-editor report makes the startup prediction real. Flush the
+            // bounded typeahead before any bring-up hook so real user bytes keep their
+            // order, then change only lifecycle state: Pending and Active reserve the
+            // same band, so the unconditional `sync_chrome` below is a geometry no-op.
+            if session.child_exited && self.dock_startup.pending() {
+                self.dock_startup = DockStartupState::Failed;
+                self.startup_error.clear();
+                self.chrome_dirty = true;
+            } else {
+                // A startup command may enter a TUI or raw reader instead of reaching
+                // zsh's first editor. Once the parsed terminal state says that happened,
+                // release queued input before any pointer/report scratch path can reuse
+                // the session and before the child blocks waiting for those bytes.
+                if self.dock_startup.pending() && session.edit_line().is_none() {
+                    // Seeing the semantic input phase in one pump without the line-init
+                    // report in the next means the integration reached its prompt but a
+                    // custom ZLE setup prevented the promised dock hook. Fail back to an
+                    // ordinary terminal instead of holding input or an empty dock forever.
+                    if self.startup_prompt_input_sent
+                        && session.semantic_phase() == SemanticPhase::Input
+                    {
+                        let _ = flush_startup_typeahead(&mut self.startup_error, session);
+                        self.dock_startup = DockStartupState::Hidden;
+                        self.chrome_dirty = true;
+                    } else if !self.startup_error.typeahead().is_empty()
+                        && startup_input_must_reach_pty(session, self.startup_error.typeahead())
+                    {
+                        let _ = flush_startup_typeahead(&mut self.startup_error, session);
+                    }
+                }
+                if session.edit_line().is_some()
+                    && self.dock_startup != DockStartupState::Active
+                    && flush_startup_typeahead(&mut self.startup_error, session)
+                {
+                    self.dock_startup = DockStartupState::Active;
+                    self.chrome_dirty = true;
+                }
+                // Unsupported shells flush on adoption, and the prompt fallback above
+                // flushes when it withdraws an incorrect zsh prediction. A saturated
+                // Session writer retains our bytes; retry them here instead of leaving
+                // already-accepted input stranded merely because no dock transition is
+                // pending any more.
+                if !self.startup_error.typeahead().is_empty() && !self.dock_startup.pending() {
+                    let _ = flush_startup_typeahead(&mut self.startup_error, session);
+                }
+            }
+            // The deferred bring-up input exists for line-editor probes such as first
+            // Tab. Writing those bytes at fork time races startup files and can leave a
+            // Tab in canonical input or let a plugin consume it. The first OSC 133 input
+            // phase is the earliest point at which ZLE is guaranteed to own the prompt.
+            if !self.startup_prompt_input_sent && session.semantic_phase() == SemanticPhase::Input {
+                self.startup_prompt_input_sent = true;
+                if let Ok(script) = std::env::var("MT_INPUT_AFTER_PROMPT")
+                    && !session.write(script.replace("\\n", "\r").as_bytes())
+                {
+                    eprintln!("mt-gpu: MT_INPUT_AFTER_PROMPT exceeded the session input capacity");
+                }
+            }
             if update.changed {
                 session.take_dirty_rows_into(&mut changed_rows);
                 self.pacer.note_content_activity(now);

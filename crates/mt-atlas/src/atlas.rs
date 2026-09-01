@@ -336,7 +336,7 @@ impl Atlas {
 
     /// Opens another size class in this atlas and returns its id.
     ///
-    /// Costs one `FontSet` (~23 ms, a few KB) and **no texture** — the pictures land in
+    /// Costs one `FontSet` (one eager CoreText face, a few KB) and **no texture** — the pictures land in
     /// the same 4096² sheet the grid uses, which is what lets one draw sample both.
     ///
     /// Prefer [`Self::face_set_for`], which will not open the same class twice.

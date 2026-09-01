@@ -784,11 +784,16 @@ impl Renderer {
             self.draw_exit_footer(atlas);
             return;
         }
-        // Not drawn at all when it is not the input surface — `nvim` gets the window and
+        // `Pending` is a real input surface backed by bounded typeahead: draw the exact
+        // empty dock before the PTY exists, so zsh readiness changes content rather than
+        // geometry or visibility. Not drawn at all when it is not the input surface — `nvim` gets the window and
         // the cursor, and the band it would have occupied has already gone back to the
         // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
         // §6's chevron and caret stand there with nothing typed.
-        if !self.dock_is_input() {
+        // A real report always wins, including in direct-model tests and in the narrow
+        // interval before `poll_session` records the lifecycle transition.
+        let pending = self.dock_startup.pending() && !self.dock_is_input();
+        if !self.dock_surface_visible() {
             self.dock_geometry = None;
             self.dock_selection = None;
             return;
@@ -799,7 +804,7 @@ impl Renderer {
         // screen. Behind `debug_assertions`, which is every `cargo test` — the counters
         // themselves are always compiled, the assertions over them are not.
         debug_assert!(
-            !self.rows_are_stale(),
+            pending || !self.rows_are_stale(),
             "the dock is drawing the edit line over rows built without it, so the shell's \
              echo is still visible underneath — see C2 and af4e1af"
         );
@@ -824,6 +829,7 @@ impl Renderer {
             &mut kit,
             rect,
             &crate::elements::dock::Dock {
+                pending,
                 command,
                 cursor,
                 suggestion,
@@ -836,7 +842,9 @@ impl Renderer {
         );
         self.dock_geometry = Some(geometry);
         self.dock_caret_birth_ms = now_ms;
-        self.spawn_input_decay(atlas, &geometry, now_ms, now);
+        if !pending {
+            self.spawn_input_decay(atlas, &geometry, now_ms, now);
+        }
     }
 
     /// Works out which rows the batch just brought, for §2's New line.
@@ -1004,6 +1012,13 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(|s| dock_owns_input(s, s.semantic_phase()))
+    }
+
+    /// Whether the visual dock surface, including its one shared caret, is on screen.
+    /// This is broader than [`Self::dock_is_input`] only during predicted zsh startup;
+    /// row hiding, selection and terminal ownership continue to use the narrower truth.
+    pub(super) fn dock_surface_visible(&self) -> bool {
+        self.layout.chrome.dock && (self.dock_startup.pending() || self.dock_is_input())
     }
 
     /// Whether a full-screen program owns the screen right now.
@@ -1186,10 +1201,8 @@ impl Renderer {
         // flipping it regrids and sends `SIGWINCH`. Measured: 27 rows before, 25 after,
         // and the dock visibly jumping at every startup. Whether a report is coming is
         // known at spawn, so ask that instead.
-        let has_dock = self
-            .session
-            .as_ref()
-            .is_some_and(|session| dock_can_render(session) || session.expects_edit_line());
+        let has_dock =
+            self.dock_startup.reserves_dock() || self.session.as_ref().is_some_and(dock_can_render);
         Chrome {
             dock: (has_dock && !self.inline_agent_dock.releases_dock() && !alt)
                 || self.session_dead(),

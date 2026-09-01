@@ -2,6 +2,33 @@
 
 use super::*;
 
+#[test]
+fn the_constructor_grid_cannot_become_a_childs_initial_window_size() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+
+    let pending = renderer.spawn_initial_session_async();
+    assert!(
+        pending.is_finished(),
+        "a local validation error spawned a worker"
+    );
+    renderer.finish_initial_session(pending);
+
+    assert!(
+        renderer
+            .startup_error
+            .as_deref()
+            .is_some_and(|message| message.contains("geometry was unavailable")),
+        "the placeholder grid must fail closed instead of forking a 1x1 PTY"
+    );
+}
+
 /// Preparing a quiet frame must not manufacture fresh activity from `apply_scroll`.
 /// Otherwise every frame extends the 400 ms active window and a key 120 Hz pane never
 /// reaches the zero-frame idle state after a gesture has finished.
@@ -568,6 +595,7 @@ fn sync_chrome_rebuilds_until_the_layout_matches_what_the_session_wants() {
     };
     // `Renderer::new` builds a 1x1 placeholder layout, so give it a real window
     // first — otherwise every row count below is clamped to one.
+    renderer.dock_startup = DockStartupState::Hidden;
     renderer.resize(1600.0, 1000.0, 2.0);
     // No session attached, so nothing owns the input and nothing owns the screen.
     assert_eq!(
@@ -989,6 +1017,9 @@ fn osc_12_reaches_the_rendered_grid_cursor() {
         eprintln!("no renderer; skipping");
         return;
     };
+    // OSC 12 belongs to the grid caret. Predicted startup deliberately gives the dock a
+    // caret before a session exists, so keep this fixture on the surface it is testing.
+    renderer.dock_startup = DockStartupState::Hidden;
     renderer.resize(1200.0, 700.0, 2.0);
     let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
         eprintln!("no shell; skipping");
@@ -1690,6 +1721,9 @@ fn the_startup_model_cursor_is_not_drawn_before_pty_output() {
         eprintln!("no renderer; skipping");
         return;
     };
+    // This test isolates the terminal model's placeholder cursor. Predicted-dock startup
+    // deliberately has its own real caret from frame one and is covered below.
+    renderer.dock_startup = DockStartupState::Hidden;
     renderer.resize(1200.0, 700.0, 2.0);
 
     assert!(renderer.cursor_quad().is_none());
@@ -1698,6 +1732,199 @@ fn the_startup_model_cursor_is_not_drawn_before_pty_output() {
     assert!(
         renderer.cursor_quad().is_some(),
         "the grid cursor did not return after terminal state became real"
+    );
+}
+
+#[test]
+fn the_pending_dock_is_drawn_before_a_session_and_activation_cannot_regrid_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.dock_startup = DockStartupState::Pending;
+    renderer.resize(1200.0, 700.0, 2.0);
+
+    assert!(renderer.session.is_none());
+    assert!(
+        renderer.layout.chrome.dock,
+        "the first layout omitted the dock"
+    );
+    let rows = renderer.layout.rows;
+    let atlas = Rc::clone(&renderer.atlas_handle.atlas);
+    {
+        let mut atlas = atlas.borrow_mut();
+        renderer.draw_input_dock(&mut atlas, 0.0);
+    }
+    assert!(
+        renderer.dock_geometry.is_some(),
+        "the pending band was reserved but its input surface was invisible"
+    );
+    assert!(
+        renderer.top.glyphs.is_empty(),
+        "pending startup rasterized dock text on the first-frame path"
+    );
+    assert!(
+        renderer.cursor_quad().is_some(),
+        "the pending input surface did not carry the shared caret"
+    );
+
+    renderer.dock_startup = DockStartupState::Active;
+    assert!(renderer.chrome_wanted().dock);
+    assert!(
+        !renderer.sync_chrome(),
+        "Pending to Active changed columns instead of only readiness"
+    );
+    assert_eq!(renderer.layout.rows, rows);
+}
+
+#[test]
+fn startup_typeahead_is_ordered_atomic_and_bounded() {
+    let mut payload = StartupError::default();
+    payload.set_error("spawn failed");
+    assert_eq!(payload.as_deref(), Some("spawn failed"));
+    payload.clear();
+    assert!(append_startup_typeahead(&mut payload, &[0xff, b'a']));
+    assert_eq!(payload.typeahead(), &[0xff, b'a']);
+    assert!(
+        payload.is_none(),
+        "arbitrary input bytes looked like an error"
+    );
+    payload.clear();
+
+    assert!(append_startup_typeahead(&mut payload, b"git "));
+    assert!(append_startup_typeahead(&mut payload, b"status"));
+    assert_eq!(payload.typeahead(), b"git status");
+    assert!(payload.is_none());
+
+    let before = payload.typeahead().to_vec();
+    let overflow = vec![b'x'; STARTUP_TYPEAHEAD_CAP - before.len() + 1];
+    assert!(!append_startup_typeahead(&mut payload, &overflow));
+    assert_eq!(
+        payload.typeahead(),
+        before,
+        "an oversized append was partially retained"
+    );
+}
+
+#[test]
+fn pre_session_input_survives_prediction_changes_and_control_bytes_flush_on_adoption() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+
+    assert!(append_startup_typeahead(
+        &mut renderer.startup_error,
+        b"queued-before-reload"
+    ));
+    renderer.dock_startup = DockStartupState::Failed;
+    renderer.apply_all_settings();
+    assert_eq!(
+        renderer.startup_error.typeahead(),
+        b"queued-before-reload",
+        "a settings-backed prediction change discarded accepted input"
+    );
+
+    renderer.resize(1200.0, 700.0, 2.0);
+    assert!(renderer.send_input(b"\x03", 0.0, false));
+    let pending = renderer.spawn_initial_session_async();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !pending.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(pending.is_finished(), "background spawn did not finish");
+    renderer.finish_initial_session(pending);
+    if renderer.startup_error.is_some() {
+        eprintln!("shell failed to start; skipping");
+        return;
+    }
+
+    assert!(
+        renderer.startup_error.typeahead().is_empty(),
+        "Ctrl-C was held for a line editor it may itself be interrupting"
+    );
+    assert!(
+        !renderer.pty_resize_pending,
+        "an exact initial spawn retained a redundant SIGWINCH"
+    );
+}
+
+#[test]
+fn input_typed_before_the_first_zle_report_is_flushed_once_without_a_regrid() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("shell failed to start; skipping");
+        return;
+    }
+    if !renderer
+        .session
+        .as_ref()
+        .is_some_and(Session::expects_edit_line)
+    {
+        eprintln!("the default shell has no edit-line integration; skipping");
+        return;
+    }
+    assert_eq!(renderer.dock_startup, DockStartupState::Pending);
+    let rows = renderer.layout.rows;
+    const INPUT: &str = "mt_startup_typeahead_probe";
+    assert!(renderer.send_input(INPUT.as_bytes(), 0.0, false));
+    assert_eq!(renderer.startup_error.typeahead(), INPUT.as_bytes());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        renderer.poll_session(0.0);
+        if renderer
+            .session
+            .as_ref()
+            .is_some_and(|session| dock_command(session).0 == INPUT)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        renderer
+            .session
+            .as_ref()
+            .map(dock_command)
+            .map(|dock| dock.0),
+        Some(INPUT),
+        "the queued bytes did not reach the first real line editor"
+    );
+    assert!(renderer.startup_error.typeahead().is_empty());
+    assert_eq!(renderer.dock_startup, DockStartupState::Active);
+    assert_eq!(renderer.layout.rows, rows, "readiness regridded the PTY");
+
+    // Give the shell several more reports: a queue that was not consumed exactly once
+    // would now show the token twice.
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        renderer.poll_session(0.0);
+    }
+    assert_eq!(
+        renderer
+            .session
+            .as_ref()
+            .map(dock_command)
+            .map(|dock| dock.0),
+        Some(INPUT)
     );
 }
 
@@ -1820,6 +2047,7 @@ fn chrome_wanted_reserves_the_dock_for_a_report_that_is_coming_not_only_one_that
          is the first few milliseconds"
     );
 
+    renderer.dock_startup = DockStartupState::configured(session.expects_edit_line());
     renderer.session = Some(session);
     assert!(
         renderer.chrome_wanted().dock,

@@ -4,8 +4,11 @@
 - Added the VS Code-compatible Palenight palette and kept the previous palette as Palenight Dark.
 ## Changed
 
+- Made cold starts show the terminal window and its stable input dock substantially faster.
+
 ## Fixed
 
+- Preserved the real initial terminal size and custom zsh key bindings without leaving stray prompt symbols during accelerated cold starts.
 - Reset terminal modes and live metadata completely while preserving MetalTerm scrollback and terminal color overrides.
 - Handled complete G0–G3 character-set designation sequences without increasing terminal memory use.
 - Matched reverse-wrap behavior for backspace and backward cursor movement across lines.

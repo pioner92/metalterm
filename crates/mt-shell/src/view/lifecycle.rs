@@ -1,6 +1,55 @@
 use super::*;
 
 impl TerminalView {
+    /// Submits the first drawable immediately after the window is visible.
+    ///
+    /// The layer is already sized and no display link owns drawable acquisition yet, so
+    /// waiting for the first display-link callback would add several run-loop/display
+    /// turns without changing the frame. Steady state still belongs exclusively to the
+    /// display link started immediately after this returns.
+    pub(crate) fn present_initial_frame(&self) -> bool {
+        if !self.ivars().sized.get() {
+            self.resize_drawable();
+        }
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() || !iv.sized.get() {
+            crate::app::startup_mark("initial frame unavailable before display link");
+            return false;
+        }
+        let now = current_time();
+        let mut renderer = iv.renderer.borrow_mut();
+        // `Renderer::new` has an epoch of zero. Comparing the host's absolute display
+        // time with it can put the very first caret straight into the off half of its
+        // blink cycle. Establish the visible epoch before preparing this manual frame;
+        // the normal session-start path may reset it a moment later without moving it.
+        renderer.start_clock(now);
+        renderer.motion_enabled = !reduce_motion();
+        renderer.pacer.note_activity(now);
+        // Do not consume PTY output here. A shell may open synchronized-output mode in
+        // its first write; polling it before this blank/theme frame would correctly hold
+        // presentation until the block closes, recreating the display-link wait this
+        // one-shot is meant to avoid. The normal model/display pumps consume that output
+        // immediately afterwards and retain the synchronization guarantee for content.
+        // `makeKeyAndOrderFront` has completed, while AppKit's occlusion notification is
+        // not delivered until the next turn. The window is presentable now; keeping the
+        // stale pre-ordering bit would make the pacer reject this one frame.
+        renderer.pacer.set_occluded(false);
+        renderer.pacer.wake_once(now);
+        let Some(cpu_start) = renderer.prepare_frame(now, 0.0) else {
+            crate::app::startup_mark("initial frame deferred by renderer");
+            return false;
+        };
+        let Some(drawable) = iv.layer.nextDrawable() else {
+            crate::app::startup_mark("initial drawable unavailable");
+            return false;
+        };
+        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
+        iv.submitted.set(iv.submitted.get() + 1);
+        drop(renderer);
+        crate::app::startup_mark_first_frame();
+        true
+    }
+
     /// Gives a discrete split-layout transaction temporary ownership of drawable
     /// acquisition. Returns whether a running link has to be restored afterwards.
     pub(super) fn suspend_display_link_for_split_resize(&self) -> bool {

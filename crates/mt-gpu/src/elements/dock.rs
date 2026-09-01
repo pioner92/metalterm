@@ -39,6 +39,10 @@ const HINT_INDENT_CELLS: f64 = 1.5;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dock<'a> {
+    /// The shell has not reported its real editor yet. Reserve and expose the final
+    /// surface/caret geometry, but do not rasterize prompt or placeholder glyphs on the
+    /// first-frame critical path.
+    pub pending: bool,
     /// What the user has typed and not yet run. Empty at a fresh prompt.
     pub command: &'a str,
     /// The caret, as a character offset into `command`. Drawing it at the end of the
@@ -252,6 +256,31 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
             anim: 0,
             square_corners: 0,
         });
+    }
+
+    // The band and the shared caret are the stable input surface. Text is shell-owned
+    // readiness decoration: shaping the chevron and placeholder here cost several
+    // milliseconds in a process-cold A/B, while their eventual arrival changes no
+    // coordinate. Keep the first frame allocation/rasterization-free beyond the chrome
+    // that was already being built.
+    if model.pending {
+        let m = kit.metrics();
+        let [text_x, baseline] = text_origin(kit, rect);
+        return DockGeometry {
+            text_x,
+            baseline,
+            cell: m.cell_w,
+            row_h: m.cell_h,
+            row_top: row_top(rect, &m),
+            caret_cells: 0.0,
+            hidden_cells: 0.0,
+            visible_byte_start: 0,
+            visible_byte_end: 0,
+            hidden_chars: 0,
+            // No glyph effect can consume pending geometry. The first active draw
+            // replaces this with the exact face it used for the command.
+            face_set: 0,
+        };
     }
 
     let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);

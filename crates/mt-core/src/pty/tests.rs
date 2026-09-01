@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 /// `R9h-04`: **the fold's guard, and it is not a comparison of two lists.**
@@ -28,7 +29,7 @@ fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
             kind.leaf()
         );
         let generated = match kind {
-            Integration::Zsh => zsh_interactive_wrapper(),
+            Integration::Zsh => zsh_interactive_wrapper(false),
             Integration::Bash => {
                 let env_file = prepare_bash_integration().expect("bash integration");
                 fs::read_to_string(env_file).expect("the bash env file")
@@ -77,7 +78,7 @@ fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
 /// guard rather than becoming unconditional cache state.
 #[test]
 fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
-    let rc = zsh_interactive_wrapper();
+    let rc = zsh_interactive_wrapper(false);
     assert!(
         rc.contains("METALTERM_USER_ZDOTDIR"),
         "the wrapper no longer sources the user's startup files:\n{rc}"
@@ -130,12 +131,36 @@ fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
 }
 
 #[test]
+fn ordinary_zsh_wrappers_pay_no_runtime_cost_for_profiler_markers() {
+    let ordinary = zsh_interactive_wrapper(false);
+    let traced = zsh_interactive_wrapper(true);
+
+    assert!(!ordinary.contains("METALTERM_STARTUP_EPOCH"));
+    assert!(traced.contains("METALTERM_STARTUP_EPOCH"));
+    assert!(!zsh_phase_wrapper(".zshenv", false).contains("METALTERM_STARTUP_EPOCH"));
+    assert!(zsh_phase_wrapper(".zshenv", true).contains("METALTERM_STARTUP_EPOCH"));
+}
+
+#[test]
 fn only_dockless_zsh_retires_the_existing_feed_anchor() {
     assert!(!feed_bottom_anchor_for(Some(Integration::Zsh), false));
     assert!(feed_bottom_anchor_for(Some(Integration::Zsh), true));
     assert!(feed_bottom_anchor_for(Some(Integration::Bash), false));
     assert!(feed_bottom_anchor_for(Some(Integration::Fish), false));
     assert!(feed_bottom_anchor_for(None, false));
+}
+
+#[test]
+fn input_dock_prediction_uses_the_same_shell_leaf_as_spawn() {
+    assert!(input_dock_expected("zsh", true));
+    assert!(input_dock_expected(" /opt/homebrew/bin/zsh ", true));
+    assert!(!input_dock_expected("/bin/zsh", false));
+    assert!(!input_dock_expected("/bin/bash", true));
+    assert!(!input_dock_expected("/tmp/zsh-wrapper", true));
+    assert!(input_dock_expected_for_shell(
+        OsStr::from_bytes(b"/tmp/\xff/zsh"),
+        true
+    ));
 }
 
 #[test]
@@ -157,6 +182,40 @@ fn zsh_wrapper_cache_key_tracks_every_generated_file() {
         zsh_wrapper_hash(&original),
         zsh_wrapper_hash(&changed_phase)
     );
+}
+
+#[test]
+fn integration_file_cache_reuses_exact_bytes_and_repairs_corruption() {
+    let path = std::env::temp_dir().join(format!(
+        "metalterm-zsh-cache-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    write_cached_integration_file(&path, b"expected").unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+
+    write_cached_integration_file(&path, b"expected").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    write_cached_integration_file(&path, b"expected").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    fs::write(&path, b"truncated").unwrap();
+    write_cached_integration_file(&path, b"expected").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"expected");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = fs::remove_file(path);
 }
 
 thread_local! {
@@ -274,6 +333,235 @@ fn a_newline_from_a_user_precmd_does_not_separate_the_prompt_mark_from_its_chevr
         );
     }
     let _ = fs::remove_dir_all(&home);
+}
+
+/// A startup file is allowed to print a partial line. zsh normally decorates that line
+/// with its `%` prompt-spacer before the first prompt; the dock must not preserve the
+/// decoration in the primary buffer, while the user's actual output remains untouched.
+#[test]
+fn a_partial_startup_line_does_not_leave_a_percent_in_history() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let home = scratch_dir("zsh-partial-startup-line");
+    fs::write(
+        home.join(".zshrc"),
+        "PROMPT_EOL_MARK='CUSTOM-%-MARK'; printf mt-startup-probe",
+    )
+    .unwrap();
+
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let mut session = crate::Session::spawn(size()).expect("could not spawn zsh");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut now_ms = 0u32;
+    while Instant::now() < deadline && session.edit_line().is_none() {
+        now_ms = now_ms.wrapping_add(5);
+        session.pump(now_ms);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        session.edit_line().is_some(),
+        "zsh never reached its prompt"
+    );
+
+    let mut buffer = String::new();
+    for line in session.line_range() {
+        if let Some(line) = session.absolute_line(line) {
+            line.write_text(0, crate::GridSource::cols(&session), &mut buffer);
+            buffer.push('\n');
+        }
+    }
+    assert!(
+        buffer.contains("mt-startup-probe"),
+        "the user's partial startup output was lost: {buffer:?}"
+    );
+    assert!(
+        !buffer.contains('%'),
+        "zsh's first prompt spacer leaked into terminal history: {buffer:?}"
+    );
+
+    assert!(
+        session.write(b"print -r -- EOL_SET=${+PROMPT_EOL_MARK} EOL=${PROMPT_EOL_MARK-}\r"),
+        "the restoration probe was not queued"
+    );
+    let restored = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < restored {
+        now_ms = now_ms.wrapping_add(5);
+        session.pump(now_ms);
+        buffer.clear();
+        for line in session.line_range() {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, crate::GridSource::cols(&session), &mut buffer);
+                buffer.push('\n');
+            }
+        }
+        if buffer.contains("EOL_SET=1 EOL=CUSTOM-%-MARK") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        buffer.contains("EOL_SET=1 EOL=CUSTOM-%-MARK"),
+        "the user's PROMPT_EOL_MARK was not restored before the first command: {buffer:?}"
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_readonly_prompt_marker_is_suppressed_only_for_startup() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let home = scratch_dir("zsh-readonly-prompt-marker");
+    fs::write(
+        home.join(".zshrc"),
+        "typeset -gr PROMPT_EOL_MARK='READONLY-%'; setopt prompt_sp; printf mt-readonly-probe",
+    )
+    .unwrap();
+
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let mut session = crate::Session::spawn(size()).expect("could not spawn zsh");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut now_ms = 0u32;
+    while Instant::now() < deadline && session.edit_line().is_none() {
+        now_ms = now_ms.wrapping_add(5);
+        session.pump(now_ms);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        session.edit_line().is_some(),
+        "zsh never reached its prompt"
+    );
+
+    let mut buffer = String::new();
+    for line in session.line_range() {
+        if let Some(line) = session.absolute_line(line) {
+            line.write_text(0, crate::GridSource::cols(&session), &mut buffer);
+            buffer.push('\n');
+        }
+    }
+    assert!(
+        buffer.contains("mt-readonly-probe"),
+        "the user's readonly-marker startup output was lost: {buffer:?}"
+    );
+    assert!(
+        !buffer.contains('%'),
+        "the readonly prompt marker leaked into startup history: {buffer:?}"
+    );
+
+    assert!(
+        session.write(b"print -r -- SP=$options[promptsp] TYPE=${(t)PROMPT_EOL_MARK}\r"),
+        "the readonly restoration probe was not queued"
+    );
+    let restored = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < restored {
+        now_ms = now_ms.wrapping_add(5);
+        session.pump(now_ms);
+        buffer.clear();
+        for line in session.line_range() {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, crate::GridSource::cols(&session), &mut buffer);
+                buffer.push('\n');
+            }
+        }
+        if buffer.contains("SP=on TYPE=scalar-readonly") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        buffer.contains("SP=on TYPE=scalar-readonly"),
+        "PROMPT_SP or the readonly marker type was not restored: {buffer:?}"
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+/// Some configs replace `fpath` wholesale. The stock add-zle helper then cannot load,
+/// but the dock must still reach its first report, preserve an existing user widget and
+/// restore the startup-only prompt-spacer suppression.
+#[test]
+fn zsh_line_editor_fallback_survives_a_missing_function_path() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let home = scratch_dir("zsh-missing-function-path");
+    fs::write(
+        home.join(".zshrc"),
+        "fpath=(/definitely/missing)\n\
+         PROMPT_EOL_MARK='CUSTOM-MARK'\n\
+         typeset -gi MT_USER_LINE_INIT=0\n\
+         _mt_user_line_init() { MT_USER_LINE_INIT=1; }\n\
+         zle -N zle-line-init _mt_user_line_init\n\
+         printf mt-fallback-probe",
+    )
+    .unwrap();
+
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let mut session = crate::Session::spawn(size()).expect("could not spawn zsh");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut now_ms = 0u32;
+    while Instant::now() < deadline && session.edit_line().is_none() {
+        now_ms = now_ms.wrapping_add(5);
+        session.pump(now_ms);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        session.edit_line().is_some(),
+        "the direct ZLE fallback never reported the first edit line"
+    );
+    assert!(
+        session.write(b"print -r -- FALLBACK=$MT_USER_LINE_INIT MARK=${PROMPT_EOL_MARK-unset}\r"),
+        "the fallback probe was not queued"
+    );
+
+    let restored = Instant::now() + Duration::from_secs(10);
+    let mut buffer = String::new();
+    while Instant::now() < restored {
+        now_ms = now_ms.wrapping_add(5);
+        session.pump(now_ms);
+        buffer.clear();
+        for line in session.line_range() {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, crate::GridSource::cols(&session), &mut buffer);
+                buffer.push('\n');
+            }
+        }
+        if buffer.contains("FALLBACK=1 MARK=CUSTOM-MARK") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        buffer.contains("mt-fallback-probe"),
+        "the user's partial startup output was lost: {buffer:?}"
+    );
+    assert!(
+        !buffer.contains('%'),
+        "the direct fallback leaked zsh's prompt spacer: {buffer:?}"
+    );
+    assert!(
+        buffer.contains("FALLBACK=1 MARK=CUSTOM-MARK"),
+        "the fallback lost the user's widget or prompt marker: {buffer:?}"
+    );
+    let _ = fs::remove_dir_all(home);
 }
 
 /// The whole point of loading the user's own files: what they configured is there, and
@@ -416,7 +704,7 @@ fn a_zsh_session_gets_the_users_config_and_none_of_their_prompt() {
 #[test]
 fn every_zsh_startup_phase_is_mirrored_to_the_users_own_file() {
     for phase in [".zshenv", ".zprofile", ".zlogin"] {
-        let wrapper = zsh_phase_wrapper(phase);
+        let wrapper = zsh_phase_wrapper(phase, false);
         assert!(
             wrapper.contains(&format!("source \"$METALTERM_PHASE_DIR/{phase}\"")),
             "{phase} wrapper does not source the user's own file:\n{wrapper}"
@@ -626,7 +914,7 @@ fn a_working_directory_that_no_longer_exists_does_not_sink_the_spawn() {
 #[test]
 fn a_shell_that_is_not_there_fails_the_spawn_with_enoent() {
     let missing = PathBuf::from("/nonexistent-metalterm-9134/zsh");
-    let err = Pty::spawn_shell(size(), default_theme(), None, missing.as_os_str())
+    let err = Pty::spawn_shell(size(), default_theme(), None, missing.as_os_str(), None)
         .err()
         .expect("a shell that does not exist must not spawn");
     assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "wrong error: {err}");
@@ -637,7 +925,7 @@ fn a_shell_that_is_not_there_fails_the_spawn_with_enoent() {
 #[test]
 fn a_shell_that_is_a_directory_fails_the_spawn() {
     let dir = scratch_dir("exec-dir-test");
-    let err = Pty::spawn_shell(size(), default_theme(), None, dir.as_os_str())
+    let err = Pty::spawn_shell(size(), default_theme(), None, dir.as_os_str(), None)
         .err()
         .expect("a directory must not spawn");
     assert_eq!(
@@ -658,6 +946,7 @@ fn a_program_that_execs_and_exits_at_once_is_still_a_successful_spawn() {
         default_theme(),
         None,
         std::ffi::OsStr::new("/usr/bin/false"),
+        None,
     )
     .expect("exec succeeded, so the spawn must succeed however fast the child exits");
     drop(pty);

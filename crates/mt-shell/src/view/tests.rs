@@ -163,6 +163,18 @@ fn s082_mouse_layout_baseline_is_visible() {
     println!("s082_size_Ivars={ivars}");
 }
 
+#[test]
+fn initial_session_adoption_selector_is_exported() {
+    use objc2::{ClassType, sel};
+
+    assert!(
+        super::TerminalView::class()
+            .instance_method(sel!(adoptInitialSession))
+            .is_some(),
+        "the delayed main-runloop adoption selector is not registered"
+    );
+}
+
 #[inline(always)]
 fn s082_baseline_button_mapping(button_number: isize) -> Button {
     match button_number {

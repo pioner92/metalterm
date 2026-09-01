@@ -31,10 +31,68 @@ mt-noise = { path = "crates/mt-noise" }
 # it lands in `__rust_foreign_exception`, which aborts and takes the name and reason with
 # it — a crash report with a full stack and no cause. `view::guard` catches it instead.
 objc2 = { version = "0.6", features = ["exception"] }
-objc2-app-kit = "0.3"
+# Keep the generated bindings exact: objc2's defaults make otherwise-unused SDKs direct
+# Mach-O dependencies, adding dyld work before Rust reaches `main`.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+    "NSAccessibility",
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSScreen",
+    "NSScrollView",
+    "NSScroller",
+    "NSSplitView",
+    "NSStringDrawing",
+    "NSTextField",
+    "NSTextInputClient",
+    "NSTextInputContext",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSUserInterfaceItemIdentification",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWindowRestoration",
+    "NSWindowTab",
+    "NSWindowTabGroup",
+    "NSWorkspace",
+] }
 # J9: `UNUserNotificationCenter`, the only supported route to a macOS notification
 # since `NSUserNotification` was removed. Same objc2 0.3 family as the frameworks above.
-objc2-user-notifications = "0.3"
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
 # The authorization request takes a completion block; `objc2` re-exports none.
 block2 = "0.6"
 objc2-foundation = "0.3"
