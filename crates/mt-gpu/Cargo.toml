@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+block2 = { workspace = true }
 mt-atlas = { workspace = true }
 mt-core = { workspace = true }
 objc2 = { workspace = true }

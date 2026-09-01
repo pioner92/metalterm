@@ -3,8 +3,8 @@ use super::*;
 impl TerminalView {
     /// Submits the first drawable immediately after the window is visible.
     ///
-    /// The layer is already sized and no display link owns drawable acquisition yet, so
-    /// waiting for the first display-link callback would add several run-loop/display
+    /// The layer is already sized and no periodic frame can compete for a drawable yet,
+    /// so waiting for the first display-link callback would add run-loop/display
     /// turns without changing the frame. Steady state still belongs exclusively to the
     /// display link started immediately after this returns.
     pub(crate) fn present_initial_frame(&self) -> bool {
@@ -150,6 +150,9 @@ impl TerminalView {
             split_test: std::env::var("MT_SPLIT_TEST").is_ok_and(|v| v == "1"),
             log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
+            input_poll_armed: Cell::new(false),
+            input_poll_attempts: Cell::new(0),
+            latency_autorun_armed: Cell::new(false),
             exit_close_scheduled: Cell::new(false),
             kept_for_failed_start: Cell::new(false),
             // Unknown until the first settings adoption. Positive infinity keeps the
@@ -513,19 +516,10 @@ impl TerminalView {
         let now = current_time();
         renderer.pacer.note_activity(now);
 
-        // A drawable may be taken here only while the display link is down, which is the
-        // state `viewWillStartLiveResize` puts the view in on purpose. `CAMetalDisplayLink`
-        // owns drawable acquisition (see `configure_layer`), and going behind it raises
-        // `CAMetalLayerInvalidOperation`, "-nextDrawable should not be called when using
-        // CAMetalDisplayLink". That is an Objective-C exception, so it does not panic and
-        // land in `guard` — it unwinds into `catch_unwind`, which cannot catch a foreign
-        // exception and aborts the process. 7be6630 drew here on every geometry change and
-        // took the app down on the first `⌘D`; `tests/pane_lifecycle.rs` is the test that
-        // now fails instead.
-        //
-        // The link being down is the real precondition, so it is what gets asked. Reading
-        // it off `inLiveResize()` was only ever true by the pairing those two callbacks
-        // keep, and a broken pairing should cost a missed frame, not the process.
+        // A drawable is taken here only while the periodic link is down, which is the
+        // state `viewWillStartLiveResize` puts the view in on purpose. That gives the
+        // resize transaction exclusive presentation ownership and prevents a periodic
+        // frame from landing between the new bounds and its matching contents.
         let link_down = iv.link.borrow().is_none();
         if self.inLiveResize() && link_down {
             // With the link down this is the only `poll_session` left, and the live

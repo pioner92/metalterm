@@ -241,10 +241,49 @@ impl Renderer {
         }
         enc.endEncoding();
 
-        if present == Present::OnCommandBuffer {
-            cb.presentDrawable(ProtocolObject::from_ref(drawable));
+        // The handlers exist only while the opt-in latency probe owns a parsed input
+        // sample. Metal's own GPU end and drawable presentation timestamps are host-clock
+        // values, so these measure completion/presentation rather than callback delivery.
+        let latency_id = if mt_core::latency::enabled() {
+            mt_core::latency::current_frame_id(self.latency_session_id())
+        } else {
+            None
+        };
+        if let Some(id) = latency_id {
+            let completed = block2::RcBlock::new(
+                move |buffer: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: Metal invokes the block with the live command buffer whose
+                    // handler was registered below.
+                    let buffer = unsafe { buffer.as_ref() };
+                    mt_core::latency::mark_gpu_completed(id, buffer.GPUEndTime());
+                },
+            );
+            // SAFETY: `RcBlock` is a valid Objective-C block. Metal copies it for the
+            // asynchronous callback before this local retain is dropped.
+            unsafe { cb.addCompletedHandler(block2::RcBlock::as_ptr(&completed)) };
+
+            let presented = block2::RcBlock::new(
+                move |value: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: the callback contract supplies the live presented drawable.
+                    let value = unsafe { value.as_ref() };
+                    mt_core::latency::mark_presented(id, value.presentedTime());
+                },
+            );
+            // SAFETY: same ownership contract as the command-buffer handler above.
+            unsafe { drawable.addPresentedHandler(block2::RcBlock::as_ptr(&presented)) };
+        }
+
+        match present {
+            Present::OnCommandBuffer => cb.presentDrawable(ProtocolObject::from_ref(drawable)),
+            Present::Deferred => {}
+        }
+        if let Some(id) = latency_id {
+            mt_core::latency::mark_commit_started(id);
         }
         cb.commit();
+        if let Some(id) = latency_id {
+            mt_core::latency::mark_commit_finished(id);
+        }
         if present == Present::Deferred {
             // Ordered against the transaction, not against the GPU: the contents only
             // have to be *scheduled* before the layer's new bounds commit.

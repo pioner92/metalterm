@@ -8,13 +8,13 @@ use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSEventPhase,
-    NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient,
-    NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
+    NSApplication, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
+    NSEventPhase, NSEventType, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSplitView,
+    NSTextInputClient, NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
     NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{
@@ -26,8 +26,7 @@ use objc2_foundation::{
 };
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{
-    CAFrameRateRange, CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
-    CAMetalDisplayLinkUpdate, CAMetalLayer, CATransaction, kCAGravityTopLeft,
+    CADisplayLink, CAFrameRateRange, CALayer, CAMetalLayer, CATransaction, kCAGravityTopLeft,
 };
 
 use mt_gpu::grid::TITLEBAR_POINTS;
@@ -44,11 +43,7 @@ fn content_layout_context() -> *mut c_void {
     std::ptr::addr_of!(CONTENT_LAYOUT_CONTEXT).cast_mut().cast()
 }
 
-fn window_appearance_is_current(
-    applied: Option<(usize, bool)>,
-    window: usize,
-    dark: bool,
-) -> bool {
+fn window_appearance_is_current(applied: Option<(usize, bool)>, window: usize, dark: bool) -> bool {
     applied == Some((window, dark))
 }
 
@@ -137,6 +132,16 @@ static SPLIT_TEST_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Monotonic pane identity for Ghostty-compatible previous/next navigation. View-tree
 /// order changes when a pane is split in place; creation order does not.
 static NEXT_PANE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Hardware-event timestamp carried across AppKit's synchronous `keyDown:` →
+    /// `insertText:` bridge. Thread-local rather than per-view: both callbacks are main
+    /// thread only, and an opt-in diagnostic must not permanently enlarge every pane.
+    static KEY_EVENT_TIMESTAMP: Cell<Option<f64>> = const { Cell::new(None) };
+    static LATENCY_AUTORUN_POSTED: Cell<usize> = const { Cell::new(0) };
+}
+
+static LATENCY_AUTORUN_KEYS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.
@@ -306,7 +311,7 @@ pub struct Ivars {
     /// Packed `0xRRGGBBAA` currently on the layer's `backgroundColor`, so
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,
-    link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+    link: RefCell<Option<Retained<CADisplayLink>>>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
     link_down_for_resize: Cell<bool>,
@@ -357,6 +362,11 @@ pub struct Ivars {
     /// cumulative `long` count can be told apart from drops spread through the run.
     log_long: bool,
     model_pump_started: Cell<bool>,
+    /// Short main-runloop polling armed only while accepted PTY input is awaiting its
+    /// usual local echo. This avoids a whole display interval without an idle timer.
+    input_poll_armed: Cell<bool>,
+    input_poll_attempts: Cell<u8>,
+    latency_autorun_armed: Cell<bool>,
     /// A close has been handed to the run loop and has not run yet, so the frames and
     /// pumps between now and then do not queue a second one.
     exit_close_scheduled: Cell<bool>,
@@ -553,11 +563,41 @@ define_class!(
                 // get the chance to swallow Return or an arrow, and this module already
                 // has the right encoding for them.
                 let option_mode = self.option_mode_for_event(event);
+                if mt_core::latency::enabled() {
+                    KEY_EVENT_TIMESTAMP.set(Some(event.timestamp()));
+                }
                 if self.route_through_input_method(event, option_mode) {
+                    // A synchronous `insertText:` has already consumed the timestamp.
+                    // If the IME only advanced an unfinished composition, discard the
+                    // unused value so a later programmatic/asynchronous insertion cannot
+                    // be attributed to this key.
+                    KEY_EVENT_TIMESTAMP.take();
                     return;
                 }
+                // A non-text editing key never enters `insertText:`. Do not let its
+                // diagnostic timestamp leak into a later programmatic/IME insertion.
+                KEY_EVENT_TIMESTAMP.take();
                 self.on_key(event, option_mode);
             });
+        }
+
+        /// VSync callback. The generic display link deliberately carries no drawable:
+        /// the view acquires one only after terminal state is ready, leaving Metal the
+        /// whole remainder of the current refresh interval instead of accepting the
+        /// multi-frame presentation horizon of `CAMetalDisplayLink`.
+        #[unsafe(method(displayLinkTick:))]
+        fn display_link_tick(&self, link: &CADisplayLink) {
+            guard("displayLinkTick:", || self.on_frame(link));
+        }
+
+        #[unsafe(method(pollInputEcho))]
+        fn poll_input_echo(&self) {
+            guard("pollInputEcho", || self.on_input_echo_poll());
+        }
+
+        #[unsafe(method(postLatencyProbeKey))]
+        fn post_latency_probe_key(&self) {
+            guard("postLatencyProbeKey", || self.on_latency_probe_key_timer());
         }
 
     }
@@ -659,8 +699,15 @@ define_class!(
                 }
                 let now = current_time();
                 let mut renderer = self.ivars().renderer.borrow_mut();
-                let accepted = renderer.send_input(text.as_bytes(), now, false);
-                if input_loss_is_audible(accepted, renderer.child_exited()) {
+                let event_timestamp = KEY_EVENT_TIMESTAMP.take().unwrap_or(now);
+                let accepted =
+                    renderer.send_input_event(text.as_bytes(), event_timestamp, now, false);
+                let audible = input_loss_is_audible(accepted, renderer.child_exited());
+                drop(renderer);
+                if accepted {
+                    self.schedule_input_echo_poll();
+                }
+                if audible {
                     objc2_app_kit::NSBeep();
                 }
             });
@@ -1381,8 +1428,7 @@ define_class!(
             guard("viewWillStartLiveResize", || {
                 let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
                 self.ivars().renderer.borrow_mut().set_live_resizing(true);
-                // The link owns drawable acquisition, so it has to let go before
-                // `resize_drawable` can take one for itself.
+                // Suspend periodic frames while resize owns transactional presentation.
                 if let Some(link) = self.ivars().link.borrow_mut().take() {
                     link.invalidate();
                     self.ivars().link_down_for_resize.set(true);
@@ -1801,16 +1847,6 @@ define_class!(
         }
     }
 
-    unsafe impl CAMetalDisplayLinkDelegate for TerminalView {
-        #[unsafe(method(metalDisplayLink:needsUpdate:))]
-        fn metal_display_link_needs_update(
-            &self,
-            _link: &CAMetalDisplayLink,
-            update: &CAMetalDisplayLinkUpdate,
-        ) {
-            guard("metalDisplayLink:needsUpdate:", || self.on_frame(update));
-        }
-    }
 );
 
 #[path = "view/lifecycle.rs"]

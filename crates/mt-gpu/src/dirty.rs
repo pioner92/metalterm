@@ -1,4 +1,4 @@
-//! Per-slot staleness bookkeeping for triple buffering.
+//! Per-slot staleness bookkeeping for the frames-in-flight ring.
 //!
 //! A row changes once on the CPU but must be copied into all `FRAMES_IN_FLIGHT`
 //! instance buffers, once each, as their turns come round. This tracks which slot still
@@ -231,7 +231,11 @@ mod tests {
         dirty.mark_rows(&[1, 2], GRID_ROWS);
         let rows = dirty.take_rows(0);
         assert_eq!(rows, vec![1, 2]);
-        assert_eq!(dirty.queued_rows(), 4, "the other two slots still owe them");
+        assert_eq!(
+            dirty.queued_rows(),
+            2 * (FRAMES_IN_FLIGHT - 1),
+            "every other slot still owes them"
+        );
 
         dirty.restore_rows(0, rows);
         assert_eq!(dirty.work(0), SlotWork::None);

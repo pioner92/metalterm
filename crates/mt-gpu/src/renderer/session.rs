@@ -828,6 +828,38 @@ impl Renderer {
         self.send_input_with_selection(bytes, now, text_deletion, false)
     }
 
+    /// Event-backed input entry point used by AppKit's key and text-input callbacks.
+    /// Keeping the hardware timestamp beside the ordinary send path lets the opt-in
+    /// latency probe cover IME/encoding time without adding timestamp fields to every
+    /// renderer or changing synthetic/test input.
+    pub fn send_input_event(
+        &mut self,
+        bytes: &[u8],
+        event_timestamp: f64,
+        now: f64,
+        text_deletion: bool,
+    ) -> bool {
+        let latency_session_id = if mt_core::latency::enabled() {
+            self.session.as_ref().map(Session::latency_session_id)
+        } else {
+            None
+        };
+        if let Some(session_id) = latency_session_id {
+            mt_core::latency::begin(session_id, event_timestamp, now);
+        }
+        let accepted = self.send_input_with_selection(bytes, now, text_deletion, false);
+        if !accepted && let Some(session_id) = latency_session_id {
+            mt_core::latency::cancel_unwritten(session_id);
+        }
+        accepted
+    }
+
+    /// Identifies the PTY which owns this renderer for the opt-in cross-thread latency
+    /// trace. `None` is the asynchronous-startup interval before a session is adopted.
+    pub fn latency_session_id(&self) -> Option<mt_core::latency::SessionId> {
+        self.session.as_ref().map(Session::latency_session_id)
+    }
+
     /// Sends the arrow which extends an input-dock selection without erasing the anchor
     /// that was armed immediately before this call.
     pub fn send_dock_selection_input(

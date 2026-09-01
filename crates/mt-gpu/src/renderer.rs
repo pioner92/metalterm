@@ -1943,7 +1943,7 @@ pub struct Renderer {
     last_resync: f64,
     frame_index: usize,
     /// The command buffer most recently submitted for each slot. Writing a slot waits
-    /// on its previous frame, which is the design's triple-buffering guarantee
+    /// on its previous frame, which is the design's frames-in-flight guarantee
     /// expressed with the objects we already hold rather than a semaphore and a block.
     in_flight: Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
     dropped_drawables: u32,

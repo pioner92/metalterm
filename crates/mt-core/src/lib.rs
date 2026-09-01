@@ -8,6 +8,7 @@ pub mod completion;
 pub mod editline;
 pub mod gitstatus;
 pub mod inline;
+pub mod latency;
 pub mod material;
 pub mod mouse;
 pub mod pty;

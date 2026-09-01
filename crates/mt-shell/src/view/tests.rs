@@ -118,7 +118,7 @@ fn the_settings_reset_chord_is_only_claimed_while_that_screen_is_up() {
 use super::STARTUP_GRACE_SECONDS;
 use super::claims_pane_chord;
 use super::divider_position;
-use super::input::{mouse_device_coordinates, rounded_grid_mouse_pixel};
+use super::input::{mouse_device_coordinates, next_presentation_target, rounded_grid_mouse_pixel};
 use super::input_loss_is_audible;
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
@@ -145,12 +145,32 @@ use mt_gpu::Renderer;
 use mt_gpu::grid::TITLEBAR_POINTS;
 
 #[test]
+fn low_latency_target_before_the_first_display_tick_is_one_interval_ahead() {
+    let now = 4_000_000.0;
+    let interval = 1.0 / 120.0;
+    let target = next_presentation_target(0.0, now, interval);
+    assert!((target - (now + interval)).abs() < f64::EPSILON);
+}
+
+#[test]
+fn low_latency_target_preserves_display_phase_without_iterating_from_boot() {
+    let interval = 1.0 / 120.0;
+    let previous = 10.0;
+    let now = previous + interval * 1_000_000.25;
+    let target = next_presentation_target(previous, now, interval);
+    assert!(target > now);
+    assert!(target - now <= interval);
+    let phase = (target - previous) / interval;
+    assert!((phase - phase.round()).abs() < 1e-7);
+}
+
+#[test]
 fn s082_mouse_layout_baseline_is_visible() {
     let renderer = std::mem::size_of::<Renderer>();
     let release_owed = std::mem::size_of::<ReleaseOwed>();
     let ivars = std::mem::size_of::<Ivars>();
     assert_eq!(
-        renderer, 10_336,
+        renderer, 10_176,
         "Renderer layout changed from integrated parity baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");

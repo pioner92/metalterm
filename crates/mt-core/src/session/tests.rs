@@ -453,7 +453,7 @@ fn a_stopped_child_cannot_grow_the_write_queue_past_its_cap() {
         .write_queue
         .0
         .lock()
-        .map(|q| q.len())
+        .map(|q| q.bytes.len())
         .unwrap_or(usize::MAX);
     unsafe { libc::kill(pid, libc::SIGCONT) };
 
@@ -496,7 +496,7 @@ fn typing_into_a_dead_session_queues_nothing() {
         .write_queue
         .0
         .lock()
-        .map(|q| q.len())
+        .map(|q| q.bytes.len())
         .unwrap_or(usize::MAX);
     assert_eq!(queued, 0, "keystrokes piled up behind a child that is gone");
     assert!(

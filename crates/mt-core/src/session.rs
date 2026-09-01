@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::inline::{ElementId, InlineObject};
+use crate::latency::{self, PtyWritePath};
 use crate::pty::{Pty, WinSize};
 use crate::screen::{Deletion, ViewAnchor};
 use crate::semantic::{CommandBlock, SemanticPhase};
@@ -204,18 +205,30 @@ struct Queue {
     finished: bool,
 }
 
+#[derive(Default)]
+struct WriteQueue {
+    bytes: VecDeque<u8>,
+    /// The writer has already drained older bytes and is sending them outside the lock.
+    /// A caller may write straight to the non-blocking master only while this is false;
+    /// otherwise it would overtake those bytes even though the deque itself is empty.
+    active: bool,
+}
+
 pub struct Session {
     pty: Pty,
     term: Term,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     /// Input on its way to the child. Bytes wait here rather than in a `write` syscall on
     /// the caller's thread.
-    write_queue: Arc<(Mutex<VecDeque<u8>>, Condvar)>,
+    write_queue: Arc<(Mutex<WriteQueue>, Condvar)>,
     stopping: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     queue_high_water: Arc<AtomicUsize>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+    /// Diagnostic A/B switch. Read once at spawn so ordinary writes never query the
+    /// process environment on their latency-sensitive path.
+    direct_write_enabled: bool,
     /// Reused across frames so a busy terminal does not allocate per update.
     parse_buf: Vec<u8>,
     title_revision: u64,
@@ -255,9 +268,10 @@ impl Session {
         let startup_trace_started =
             std::env::var_os("MT_STARTUP_TRACE").map(|_| std::time::Instant::now());
         let pty = Pty::spawn_in(size, theme, cwd)?;
+        let latency_session_id = pty.child_pid() as latency::SessionId;
         let term = product_term(size, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-        let write_queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let write_queue = Arc::new((Mutex::new(WriteQueue::default()), Condvar::new()));
         let stopping = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
         let queue_high_water = Arc::new(AtomicUsize::new(0));
@@ -302,6 +316,7 @@ impl Session {
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                             Ok(_) | Err(_) => break,
                         };
+                        latency::mark_shell_echo_read(latency_session_id);
                         if !reported_first_byte {
                             if let Some(started) = startup_trace_started {
                                 eprintln!(
@@ -372,7 +387,8 @@ impl Session {
                         {
                             let (lock, cv) = &*queue;
                             let Ok(mut q) = lock.lock() else { break };
-                            while q.is_empty() && !stopping.load(Ordering::Acquire) {
+                            while q.bytes.is_empty() && !stopping.load(Ordering::Acquire) {
+                                q.active = false;
                                 match cv.wait(q) {
                                     Ok(next) => q = next,
                                     Err(_) => return,
@@ -381,8 +397,9 @@ impl Session {
                             if stopping.load(Ordering::Acquire) {
                                 break;
                             }
+                            q.active = true;
                             chunk.clear();
-                            chunk.extend(q.drain(..));
+                            chunk.extend(q.bytes.drain(..));
                             // Let go of anyone the cap held off.
                             cv.notify_all();
                         }
@@ -396,9 +413,18 @@ impl Session {
                                 Ok(true) => {}
                                 Err(_) => break 'sending,
                             }
+                            latency::mark_pty_write_started(latency_session_id);
                             match Pty::write_fd(fd.as_raw_fd(), rest) {
-                                Ok(0) => break 'sending,
-                                Ok(n) => rest = &rest[n..],
+                                Ok(0) => {
+                                    latency::cancel_unwritten(latency_session_id);
+                                    break 'sending;
+                                }
+                                Ok(n) => {
+                                    if n == rest.len() {
+                                        latency::mark_pty_write_finished(latency_session_id);
+                                    }
+                                    rest = &rest[n..];
+                                }
                                 // Reported writable and then took nothing: the slave has
                                 // gone, or the room the poll saw was gone by the time we
                                 // asked for it. Pace the retry so it cannot spin.
@@ -407,7 +433,10 @@ impl Session {
                                 }
                                 // The pty is gone. What is left has nowhere to go, and
                                 // the reader is the one that reports the child exiting.
-                                Err(_) => break 'sending,
+                                Err(_) => {
+                                    latency::cancel_unwritten(latency_session_id);
+                                    break 'sending;
+                                }
                             }
                         }
                     }
@@ -431,6 +460,7 @@ impl Session {
             queue_high_water,
             reader: Some(reader),
             writer: Some(writer),
+            direct_write_enabled: std::env::var_os("MT_DISABLE_DIRECT_PTY_WRITE").is_none(),
             parse_buf: Vec::with_capacity(READ_CHUNK),
             title_revision: 0,
             semantic_revision: 0,
@@ -546,13 +576,17 @@ impl Session {
         let committed_blocks = self.term.take_committed_blocks();
         self.last_parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.max_parse_ms = self.max_parse_ms.max(self.last_parse_ms);
+        let changed = died
+            || self.term.state.screen.has_dirty_rows()
+            || self.term.cursor() != cursor_before
+            || self.term.state.cursor_visible != cursor_visible_before
+            || self.term.state.cursor_colour != cursor_colour_before;
+        if changed && latency::enabled() {
+            latency::mark_parse_dirty(self.latency_session_id());
+        }
 
         Update {
-            changed: died
-                || self.term.state.screen.has_dirty_rows()
-                || self.term.cursor() != cursor_before
-                || self.term.state.cursor_visible != cursor_visible_before
-                || self.term.state.cursor_colour != cursor_colour_before,
+            changed,
             repainted,
             title_changed,
             semantic_changed,
@@ -726,7 +760,7 @@ impl Session {
         {
             let (lock, cv) = &*self.write_queue;
             if let Ok(mut q) = lock.lock() {
-                q.clear();
+                q.bytes.clear();
             }
             cv.notify_all();
         }
@@ -777,13 +811,19 @@ impl Session {
         });
     }
 
-    /// Hands input to the writer thread. Returns without waiting on the child.
+    /// Stable identity for the lifetime of this PTY, used only to keep the opt-in latency
+    /// probe from attributing another pane's reader, parser, or frame to this input.
+    pub fn latency_session_id(&self) -> latency::SessionId {
+        self.pty.child_pid() as latency::SessionId
+    }
+
+    /// Hands input to the child without ever waiting for it.
     ///
     /// Every keystroke, paste, mouse report and terminal reply goes through here, from
     /// the thread the app draws from — so what it must never do is wait for the child to
-    /// read. That wait now belongs to the writer thread. What is left is a lock, a copy
-    /// into the queue, and a wakeup: no syscall, and no allocation once the queue has
-    /// grown to a session's usual burst.
+    /// read. The ordinary keystroke takes one non-blocking syscall immediately; only
+    /// backpressure or an older in-flight write takes the queue/thread handoff. No path
+    /// allocates once the queue has grown to a session's usual burst.
     pub fn write(&self, bytes: &[u8]) -> bool {
         // Past `stopping` the writer has gone and the child is being signalled; bytes
         // handed over now would have nowhere to go. A keystroke that races a closing tab
@@ -805,10 +845,64 @@ impl Session {
         // the complete write, so the bound is real rather than "cap plus the last
         // paste". Rejection is returned to the caller, which can make the loss visible
         // instead of silently pretending the child received bytes it did not.
-        if bytes.len() > WRITE_QUEUE_CAP.saturating_sub(q.len()) {
+        if bytes.len() > WRITE_QUEUE_CAP.saturating_sub(q.bytes.len()) {
             return false;
         }
-        q.extend(bytes);
+
+        // One cached branch is the entire probe cost in production. In particular, do
+        // not fetch the child pid or visit a hook for every ordinary keystroke when the
+        // opt-in measurement is disabled.
+        let latency_session_id = latency::enabled().then(|| self.latency_session_id());
+        let queue_was_idle = !q.active && q.bytes.is_empty();
+        if !queue_was_idle && let Some(session_id) = latency_session_id {
+            // An older syscall/echo cannot be distinguished from this one without
+            // per-byte acknowledgement from the child. Exclude the diagnostic sample
+            // instead of publishing a falsely correlated queued-write measurement.
+            latency::cancel_contended(session_id);
+        }
+
+        // The pty master is O_NONBLOCK, so this syscall cannot wait on a child that has
+        // stopped reading. Avoiding the unconditional writer wake/scheduling hop matters
+        // to the one- to four-byte writes produced by ordinary typing. Hold the queue lock
+        // across it: `active == false` then remains a stable proof that no older bytes can
+        // be drained concurrently and overtaken.
+        if self.direct_write_enabled && !q.active && q.bytes.is_empty() {
+            if let Some(session_id) = latency_session_id {
+                latency::mark_pty_path(session_id, PtyWritePath::Direct);
+                latency::mark_pty_write_started(session_id);
+            }
+            match Pty::write_fd(self.pty.raw_fd(), bytes) {
+                Ok(n) if n == bytes.len() => {
+                    if let Some(session_id) = latency_session_id {
+                        latency::mark_pty_write_finished(session_id);
+                    }
+                    return true;
+                }
+                Ok(0) => {
+                    return false;
+                }
+                Ok(n) => {
+                    if let Some(session_id) = latency_session_id {
+                        latency::mark_pty_fallback(session_id);
+                    }
+                    q.bytes.extend(&bytes[n..]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if let Some(session_id) = latency_session_id {
+                        latency::mark_pty_fallback(session_id);
+                    }
+                    q.bytes.extend(bytes);
+                }
+                Err(_) => {
+                    return false;
+                }
+            }
+        } else {
+            if queue_was_idle && let Some(session_id) = latency_session_id {
+                latency::mark_pty_path(session_id, PtyWritePath::Queued);
+            }
+            q.bytes.extend(bytes);
+        }
         cv.notify_all();
         true
     }

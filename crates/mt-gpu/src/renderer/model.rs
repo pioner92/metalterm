@@ -24,7 +24,7 @@ impl Renderer {
     /// frame slot. Called on every display-link tick, including Idle and Suspended, so
     /// delayed PTY output can wake the renderer and an occluded window keeps applying
     /// backpressure instead of accumulating an 8 MiB queue.
-    pub fn poll_session(&mut self, now: f64) {
+    pub fn poll_session(&mut self, now: f64) -> bool {
         self.clock.tick(now);
         if self.status_bar_cache.expire_motion(self.clock.time_ms()) {
             // One final rebuild removes expired exit instances and clears status anim
@@ -701,6 +701,7 @@ impl Renderer {
         // scan reaches it.
         self.advance_search(now);
         self.poll_path_link(now);
+        content_changed
     }
 
     /// Everything is stale: resize, first paint, a new glyph table.

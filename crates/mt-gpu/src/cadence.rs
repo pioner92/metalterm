@@ -21,11 +21,12 @@ pub enum Cadence {
     Held,
 }
 
-/// Idle threshold: how long after the last activity we stop submitting frames.
+/// How long a direct pointer gesture may keep an unfocused window presenting.
 ///
-/// The design specifies 400 ms. It matters for latency as well as power: a keystroke
-/// marks activity, and the shell's echo lands one or two frames later, so the window has
-/// to outlast the round trip comfortably.
+/// Foreground terminal output no longer needs a generic grace window: the display link
+/// keeps polling while the renderer is idle, every model change marks a frame dirty, and
+/// each real animation owns an explicit end timestamp. A grace window submitted dozens
+/// of unchanged frames after every key and put the eventual echo behind them.
 const IDLE_AFTER: f64 = 0.400;
 
 /// Visible background windows coalesce output into at most twenty presentations a second.
@@ -38,7 +39,6 @@ const COMMAND_STATUS_FRAME_INTERVAL: f64 = 1.0 / 30.0;
 
 pub struct Pacer {
     dirty: bool,
-    last_activity: f64,
     animations_live_until: f64,
     /// Next scheduled cursor-blink transition. On an otherwise idle terminal we wake
     /// only for its two transition instants rather than rendering continuously.
@@ -75,9 +75,9 @@ pub struct Pacer {
     /// pacer only reads the verdict.
     sync_block: bool,
     /// Last time the pointer itself acted on this view — click, drag, or wheel.
-    /// Kept apart from `last_activity` because that field is also written by PTY
-    /// output (`poll_session`'s `session.pump`), and the `!key` branch of
-    /// `cadence()` must tell the two apart: a program painting behind an
+    /// Kept apart from generic activity because PTY output (`poll_session`'s
+    /// `session.pump`) must not wake a background pane: the `!key` branch of
+    /// `cadence()` has to tell the two apart. A program painting behind an
     /// unfocused window must not wake it (that is what `Suspended` exists to
     /// prevent), but the pointer actually touching that window must, or it loses
     /// the hover-scroll every other terminal gets for free from AppKit's own
@@ -99,7 +99,6 @@ impl Pacer {
     pub fn new() -> Self {
         Self {
             dirty: true,
-            last_activity: 0.0,
             animations_live_until: 0.0,
             next_blink: None,
             next_cell_blink: None,
@@ -122,9 +121,8 @@ impl Pacer {
     }
 
     /// A keystroke, PTY output, or pointer movement over the grid.
-    pub fn note_activity(&mut self, now: f64) {
+    pub fn note_activity(&mut self, _now: f64) {
         self.dirty = true;
-        self.last_activity = now;
     }
 
     /// Visible terminal content changed. Unlike generic activity, this also buys a
@@ -230,9 +228,8 @@ impl Pacer {
     /// **not** what `note_activity` does — pty output arriving behind a settings window is
     /// exactly the traffic `Suspended` exists to skip. Only a change the user just made
     /// somewhere else buys a frame.
-    pub fn wake_once(&mut self, now: f64) {
+    pub fn wake_once(&mut self, _now: f64) {
         self.dirty = true;
-        self.last_activity = now;
         self.owed = true;
     }
 
@@ -275,7 +272,6 @@ impl Pacer {
         }
         if self.dirty
             || now < self.animations_live_until
-            || now - self.last_activity < IDLE_AFTER
             || self.next_blink.is_some_and(|t| now >= t)
             || self.next_cell_blink.is_some_and(|t| now >= t)
             || self.command_status_pulse
@@ -426,12 +422,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn goes_idle_after_the_threshold_with_no_animation() {
+    fn goes_idle_immediately_after_a_one_shot_change() {
         let mut p = Pacer::new();
         p.note_activity(1.0);
         assert!(p.should_render(1.0));
-        assert_eq!(p.cadence(1.2), Cadence::Active, "inside the idle window");
-        assert_eq!(p.cadence(1.5), Cadence::Idle, "past the idle window");
+        assert_eq!(p.cadence(1.001), Cadence::Idle);
     }
 
     #[test]
@@ -554,7 +549,7 @@ mod tests {
         let mut p = Pacer::new();
         p.note_activity(1.0);
         p.should_render(1.0);
-        assert_eq!(p.cadence(1.0), Cadence::Active, "inside the idle window");
+        assert_eq!(p.cadence(1.0), Cadence::Idle, "the change already landed");
 
         // The palette closes: dirty again, and not yet drawn.
         p.note_activity(1.0);

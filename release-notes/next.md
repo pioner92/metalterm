@@ -5,6 +5,7 @@
 ## Changed
 
 - Made cold starts show the terminal window and its stable input dock substantially faster.
+- Reduced typing latency by sending ready terminal input immediately and keeping fewer frames queued ahead of it.
 
 ## Fixed
 

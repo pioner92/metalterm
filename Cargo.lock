@@ -168,6 +168,7 @@ dependencies = [
 name = "mt-gpu"
 version = "0.1.8"
 dependencies = [
+ "block2",
  "mt-atlas",
  "mt-core",
  "mt-noise",

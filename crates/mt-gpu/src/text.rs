@@ -1,5 +1,5 @@
 //! GPU resources for the text grid: the coverage atlas, the glyph table, the per-row
-//! buffer, and the triple-buffered instance ring.
+//! buffer, and the frames-in-flight instance ring.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -20,13 +20,16 @@ use crate::shape::{ShapeInstance, ShapeUniforms};
 use crate::uitext::{UiGlyphInstance, UiTextUniforms};
 
 /// Frames in flight. The CPU must not overwrite a buffer the GPU is still reading.
-pub const FRAMES_IN_FLIGHT: usize = 3;
+/// Two slots match the layer's double-buffered drawable pool. The renderer is far below
+/// one 120 Hz frame of GPU work, so a third slot only permits an older command buffer to
+/// sit ahead of fresh input; it does not buy throughput in the measured product path.
+pub const FRAMES_IN_FLIGHT: usize = 2;
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
-/// One triple-buffered instance ring, guarded by a generation.
+/// One per-frame instance ring, guarded by a generation.
 ///
 /// Four of these existed as four copies of the same twenty lines. The guard is the part
 /// that matters: a slot already holding a generation is already correct, so a terminal
@@ -1139,7 +1142,7 @@ impl TextResources {
             // Inline rather than a buffer: at 32 bytes this is well inside the
             // `setVertexBytes` limit, and a single shared buffer would be rewritten by
             // the CPU while an earlier in-flight frame is still reading it — the exact
-            // hazard the triple-buffered instance ring exists to avoid.
+            // hazard the frames-in-flight instance ring exists to avoid.
             encoder.setVertexBytes_length_atIndex(
                 std::ptr::NonNull::from(&quad).cast(),
                 size_of::<CursorQuad>(),
