@@ -117,6 +117,7 @@ All of these are read from the environment and unreachable from the UI.
 | Variable | Effect |
 |---|---|
 | `MT_STARTUP_TRACE=1` | Print app, spawn, rendered prompt and zsh-phase timings, including lazy first-Tab setup when exercised |
+| `MT_TAB_TRACE=1` | Print the main-thread stages of each new tab and its asynchronous PTY attachment time |
 | `MT_BUFFER_PROBE=text` | At the bring-up deadline, print how often text remains in the complete primary buffer, including history |
 | `MT_RUN_SECONDS=n` | Quit after n seconds and print the frame report |
 | `MT_FORCE_ACTIVE=1` | Hold the pacer in Active regardless of key/occlusion state |

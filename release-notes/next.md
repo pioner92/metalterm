@@ -5,6 +5,7 @@
 ## Changed
 
 - Made cold starts show the terminal window and its stable input dock substantially faster.
+- Made new tabs appear immediately while their shell and integration are prepared off the UI thread.
 - Reduced typing latency by sending ready terminal input immediately and keeping fewer frames queued ahead of it.
 
 ## Fixed

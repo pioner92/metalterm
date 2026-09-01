@@ -23,11 +23,102 @@ pub(super) fn startup_input_must_reach_pty(session: &Session, bytes: &[u8]) -> b
 pub struct PendingSession {
     spawned_at: WinSize,
     task: PendingSessionTask,
+    completion: std::sync::Arc<PendingSessionCompletion>,
 }
 
 enum PendingSessionTask {
-    Running(std::thread::JoinHandle<std::io::Result<Session>>),
+    Running(std::sync::mpsc::Receiver<std::io::Result<Session>>),
     Failed(std::io::Error),
+}
+
+type PendingSessionCallback = Box<dyn FnOnce() + Send + 'static>;
+
+static TAB_TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[derive(Default)]
+struct PendingSessionCompletion {
+    completed: std::sync::atomic::AtomicBool,
+    callback: std::sync::Mutex<Option<PendingSessionCallback>>,
+}
+
+impl PendingSessionCompletion {
+    fn completed() -> Self {
+        Self {
+            completed: std::sync::atomic::AtomicBool::new(true),
+            callback: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn schedule(callback: PendingSessionCallback) {
+        let Some(run_loop) = objc2_core_foundation::CFRunLoop::main() else {
+            dispatch2::DispatchQueue::main().exec_async(move || Self::invoke(callback));
+            return;
+        };
+        // SAFETY: Core Foundation publishes this immortal mode constant for work that
+        // must also run while AppKit temporarily changes the loop's concrete mode.
+        let Some(mode) = (unsafe { objc2_core_foundation::kCFRunLoopCommonModes }) else {
+            dispatch2::DispatchQueue::main().exec_async(move || Self::invoke(callback));
+            return;
+        };
+        let callback = std::sync::Mutex::new(Some(callback));
+        let block = block2::RcBlock::new(move || {
+            if let Some(callback) = callback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                Self::invoke(callback);
+            }
+        });
+        // SAFETY: `mode` is Core Foundation's own run-loop mode and `perform_block`
+        // copies the block before this retained handle leaves scope.
+        unsafe {
+            run_loop.perform_block(Some(mode.as_ref()), Some(&block));
+        }
+        // `perform_block` schedules but deliberately does not wake the loop. Do both so a
+        // completed shell is adopted now, not on the next 8–16 ms display turn.
+        run_loop.wake_up();
+    }
+
+    fn invoke(callback: PendingSessionCallback) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr().lock(),
+                b"mt-gpu: initial session completion callback panicked\n",
+            );
+        }
+    }
+
+    fn is_completed(&self) -> bool {
+        self.completed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn register(&self, callback: PendingSessionCallback) {
+        let mut slot = self
+            .callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.completed.load(std::sync::atomic::Ordering::Acquire) {
+            drop(slot);
+            Self::schedule(callback);
+        } else {
+            debug_assert!(slot.is_none(), "completion callback registered twice");
+            *slot = Some(callback);
+        }
+    }
+
+    fn complete(&self) {
+        self.completed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let callback = self
+            .callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(callback) = callback {
+            Self::schedule(callback);
+        }
+    }
 }
 
 enum PendingCwd {
@@ -63,13 +154,16 @@ impl SessionStartPlan {
 }
 
 impl PendingSession {
-    /// Whether joining the worker is now guaranteed not to block the renderer's thread.
+    /// Whether receiving the result is now guaranteed not to block the renderer's thread.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        match &self.task {
-            PendingSessionTask::Running(task) => task.is_finished(),
-            PendingSessionTask::Failed(_) => true,
-        }
+        self.completion.is_completed()
+    }
+
+    /// Runs `callback` on the main run loop once the background result is ready.
+    /// Register once: registration may race completion, and exactly one side schedules it.
+    pub fn on_ready_main(&mut self, callback: impl FnOnce() + Send + 'static) {
+        self.completion.register(Box::new(callback));
     }
 }
 
@@ -507,7 +601,13 @@ impl Renderer {
     /// boundary are immutable spawn inputs, and the returned session is adopted back on
     /// the renderer's owning thread before any model pump can observe it.
     pub fn spawn_initial_session_async(&self) -> PendingSession {
-        self.spawn_initial_session_async_resolved(PendingCwd::Policy(self.session_start_plan(None)))
+        self.spawn_initial_session_async_in(None)
+    }
+
+    /// As [`Self::spawn_initial_session_async`], inheriting the directory reported by the
+    /// terminal that opened this one before applying the new-tab directory policy.
+    pub fn spawn_initial_session_async_in(&self, cwd: Option<&std::path::Path>) -> PendingSession {
+        self.spawn_initial_session_async_resolved(PendingCwd::Policy(self.session_start_plan(cwd)))
     }
 
     /// As [`Self::spawn_initial_session_async`], but preserves an externally requested
@@ -524,19 +624,48 @@ impl Renderer {
         }
         let size = self.win_size();
         let theme = self.theme;
-        let task = std::thread::Builder::new()
-            .name("mt-session-spawn".into())
-            .spawn(move || {
+        let trace_started = (*TAB_TRACE_ENABLED
+            .get_or_init(|| std::env::var_os("MT_TAB_TRACE").is_some()))
+        .then(std::time::Instant::now);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let completion = std::sync::Arc::new(PendingSessionCompletion::default());
+        let worker_completion = std::sync::Arc::clone(&completion);
+        dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::QualityOfService(
+            dispatch2::DispatchQoS::UserInitiated,
+        ))
+        .exec_async(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(started) = trace_started {
+                    eprintln!(
+                        "mt-tab-worker: {:>8.3} ms worker started",
+                        started.elapsed().as_secs_f64() * 1_000.0
+                    );
+                }
                 let cwd = match cwd {
                     PendingCwd::Policy(plan) => plan.resolve(),
                     PendingCwd::Exact(cwd) => Some(cwd),
                 };
+                if let Some(started) = trace_started {
+                    eprintln!(
+                        "mt-tab-worker: {:>8.3} ms working directory resolved",
+                        started.elapsed().as_secs_f64() * 1_000.0
+                    );
+                }
                 Session::spawn_in(size, theme, cwd.as_deref())
-            })
-            .map_or_else(PendingSessionTask::Failed, PendingSessionTask::Running);
+            }))
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::other(
+                    "background session spawn task panicked",
+                ))
+            });
+            let _ = sender.send(result);
+            worker_completion.complete();
+        });
+        let task = PendingSessionTask::Running(receiver);
         PendingSession {
             spawned_at: size,
             task,
+            completion,
         }
     }
 
@@ -545,6 +674,7 @@ impl Renderer {
         PendingSession {
             spawned_at: self.win_size(),
             task: PendingSessionTask::Failed(error),
+            completion: std::sync::Arc::new(PendingSessionCompletion::completed()),
         }
     }
 
@@ -552,9 +682,9 @@ impl Renderer {
     pub fn finish_initial_session(&mut self, pending: PendingSession) {
         let spawned_at = pending.spawned_at;
         let result = match pending.task {
-            PendingSessionTask::Running(task) => task.join().unwrap_or_else(|_| {
+            PendingSessionTask::Running(receiver) => receiver.recv().unwrap_or_else(|_| {
                 Err(std::io::Error::other(
-                    "background session spawn thread panicked",
+                    "background session spawn queue disconnected",
                 ))
             }),
             PendingSessionTask::Failed(error) => Err(error),
@@ -1361,5 +1491,24 @@ impl Renderer {
             srgb_to_linear(bg[2]) * a,
             a,
         ]
+    }
+}
+
+#[cfg(test)]
+mod pending_completion_tests {
+    use super::{PendingSessionCallback, PendingSessionCompletion};
+
+    #[test]
+    fn completion_state_changes_only_when_the_worker_finishes() {
+        let completion = PendingSessionCompletion::default();
+        assert!(!completion.is_completed());
+        completion.complete();
+        assert!(completion.is_completed());
+    }
+
+    #[test]
+    fn a_callback_panic_does_not_cross_the_system_callback_boundary() {
+        let callback: PendingSessionCallback = Box::new(|| panic!("contained callback panic"));
+        PendingSessionCompletion::invoke(callback);
     }
 }

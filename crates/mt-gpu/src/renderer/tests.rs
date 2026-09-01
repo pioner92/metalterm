@@ -3,6 +3,14 @@
 use super::*;
 
 #[test]
+fn the_pending_session_handle_stays_small() {
+    assert!(
+        std::mem::size_of::<PendingSession>() <= 64,
+        "startup-only state must not carry a Session-sized result on the UI thread"
+    );
+}
+
+#[test]
 fn the_constructor_grid_cannot_become_a_childs_initial_window_size() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");

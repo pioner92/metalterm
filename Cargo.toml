@@ -31,6 +31,11 @@ mt-noise = { path = "crates/mt-noise" }
 # it lands in `__rust_foreign_exception`, which aborts and takes the name and reason with
 # it — a crash report with a full stack and no cause. `view::guard` catches it instead.
 objc2 = { version = "0.6", features = ["exception"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFRunLoop",
+    "block2",
+] }
 # Keep the generated bindings exact: objc2's defaults make otherwise-unused SDKs direct
 # Mach-O dependencies, adding dyld work before Rust reaches `main`.
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -95,6 +100,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 ] }
 # The authorization request takes a completion block; `objc2` re-exports none.
 block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
 objc2-quartz-core = "0.3"

@@ -1534,14 +1534,6 @@ define_class!(
             guard("pumpSession", || self.on_model_pump());
         }
 
-        /// Polls only until the first background fork/exec has completed. A short
-        /// run-loop timer keeps the window, input method and display link responsive
-        /// without making the steady-state model pump carry startup-only work.
-        #[unsafe(method(adoptInitialSession))]
-        fn adopt_initial_session(&self) {
-            guard("adoptInitialSession", || self.on_initial_session_adoption());
-        }
-
         /// The Edit menu's two items. `⌘C` and `⌘V` are already handled in `keyDown:`;
         /// these exist so the menu entries are live rather than greyed out, which is what
         /// an item with an action nobody responds to becomes.

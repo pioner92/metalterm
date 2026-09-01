@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use objc2::rc::Retained;
@@ -27,6 +28,41 @@ use crate::view::{TerminalView, guard, guard_with};
 /// surfaces"); in the real app this is just the initial size of a normal resizable
 /// macOS window.
 const DEFAULT_SIZE: NSSize = NSSize::new(1240.0, 772.0);
+
+static TAB_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct TabOpenTrace {
+    started: Instant,
+    previous: Instant,
+}
+
+impl TabOpenTrace {
+    fn begin() -> Option<Self> {
+        if !*TAB_TRACE_ENABLED.get_or_init(|| std::env::var_os("MT_TAB_TRACE").is_some()) {
+            return None;
+        }
+        let now = Instant::now();
+        eprintln!(
+            "mt-tab-open: {:>8.3} ms (+{:>7.3}) request received",
+            0.0, 0.0
+        );
+        Some(Self {
+            started: now,
+            previous: now,
+        })
+    }
+
+    fn mark(&mut self, label: &str) {
+        let now = Instant::now();
+        eprintln!(
+            "mt-tab-open: {:>8.3} ms (+{:>7.3}) {label}",
+            now.duration_since(self.started).as_secs_f64() * 1_000.0,
+            now.duration_since(self.previous).as_secs_f64() * 1_000.0,
+        );
+        self.previous = now;
+    }
+}
 
 define_class!(
     // SAFETY: NSObject imposes no subclassing requirements, and this type has no Drop.
@@ -814,7 +850,7 @@ fn open_initial_window(mtm: MainThreadMarker) {
     let _ = view.present_initial_frame();
     let pending_session = view.spawn_initial_session_async();
     startup_mark("PTY session spawn dispatched");
-    view.start_clock_with_pending_session(pending_session);
+    let _ = view.start_clock_with_pending_session(pending_session);
     startup_mark("PTY session adoption scheduled");
     view.start_display_link();
     startup_mark("display link started");
@@ -1249,10 +1285,26 @@ pub(crate) fn open_tab(parent: &NSWindow) {
 }
 
 fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
+    let mut trace = TabOpenTrace::begin();
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
     let Some(ctx) = context() else { return false };
+    // Capture the old tab's directory before AppKit switches the selected window and first
+    // responder. The worker receives an owned copy, so no AppKit object crosses threads.
+    let inherited = matches!(directory, TabDirectory::Inherit)
+        .then(|| {
+            parent
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<TerminalView>().ok())
+                .or_else(|| {
+                    crate::window_background::pane_root(parent)
+                        .and_then(|content| content.downcast::<TerminalView>().ok())
+                })
+                .and_then(|pane| pane.session_cwd())
+                .map(std::path::PathBuf::from)
+        })
+        .flatten();
     let renderer = match Renderer::new(ctx, parent.backingScaleFactor()) {
         Ok(renderer) => renderer,
         Err(error) => {
@@ -1260,34 +1312,59 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
             return false;
         }
     };
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("renderer ready");
+    }
     let frame = parent.frame();
     // A tab takes its parent's geometry, so it claims no saved-frame slot at all.
     let (window, _restored) = make_window(mtm, frame, false, None);
     let view = TerminalView::new(mtm, window.contentLayoutRect(), renderer);
     crate::window_background::install(&window, &view, mtm);
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("window and terminal view ready");
+    }
     window.makeFirstResponder(Some(&view));
     parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("window joined native tab group");
+    }
+    // Joining the native group establishes its real content layout. Dispatch the shell
+    // from that exact grid now, while AppKit is still selecting/ordering the new member:
+    // fork/exec and the native tab transition then overlap instead of forming two serial
+    // waits. `present_initial_frame` below deliberately does not poll PTY output, so the
+    // worker can finish without competing for renderer state.
+    let pending = match directory {
+        TabDirectory::Inherit => view.spawn_initial_session_async_in(inherited.as_deref()),
+        TabDirectory::Exact(directory) => view.spawn_initial_session_async_at(directory),
+    };
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("PTY session spawn dispatched");
+    }
     window.makeKeyAndOrderFront(None);
-    // A new tab opens where the tab it came from is, the same as a new pane does. Read
-    // from the parent window's own pane, before this one's shell starts.
-    // The first responder, not the content view: in a split window the content view is an
-    // `NSSplitView` and the downcast would quietly fail, leaving the new tab in `/` with
-    // nothing to show for it.
-    match directory {
-        TabDirectory::Inherit => {
-            let inherited = parent
-                .firstResponder()
-                .and_then(|responder| responder.downcast::<TerminalView>().ok())
-                .or_else(|| {
-                    crate::window_background::pane_root(parent)
-                        .and_then(|content| content.downcast::<TerminalView>().ok())
-                })
-                .and_then(|pane| pane.session_cwd());
-            view.start_clock_in(inherited.as_deref().map(std::path::Path::new));
-        }
-        TabDirectory::Exact(directory) => view.start_clock_at(directory),
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("tab ordered front");
+    }
+    // The tab is already visible: submit its themed frame while the worker owns every
+    // filesystem, shell-integration, fork/exec and I/O-thread setup step. This mirrors the
+    // cold-window path and keeps even a pathological spawn from making the native tab
+    // switch feel hung.
+    let _ = view.present_initial_frame();
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("first frame submitted");
+    }
+    let attached = view
+        .start_clock_with_pending_session_from(pending, trace.as_ref().map(|trace| trace.started));
+    if let Some(trace) = trace.as_mut() {
+        trace.mark(if attached {
+            "PTY session attached before return"
+        } else {
+            "PTY session completion callback armed"
+        });
     }
     view.start_display_link();
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("display link started; request returned");
+    }
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
     true
 }
@@ -1376,7 +1453,7 @@ fn open_window_starting(
     } else {
         view.spawn_initial_session_async()
     };
-    view.start_clock_with_pending_session(pending);
+    let _ = view.start_clock_with_pending_session(pending);
     view.start_display_link();
     // Same reasoning as `open_tab`: AppKit's own retain of an on-screen window is not
     // something this code wants to depend on to keep it alive across the FFI boundary.

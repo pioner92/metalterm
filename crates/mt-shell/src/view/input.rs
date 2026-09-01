@@ -6,9 +6,16 @@ thread_local! {
     /// This state exists only between first-frame submission and spawn completion. Keeping
     /// it in the per-view ivars permanently charged every pane for a startup-only handle
     /// and broke the repository's RAM baseline. All access is on AppKit's main thread;
-    /// teardown and the delayed selector both remove by the stable Objective-C address.
-    static PENDING_INITIAL_SESSIONS: RefCell<Vec<(usize, mt_gpu::PendingSession)>> =
+    /// teardown and the completion callback both remove by the stable Objective-C address.
+    static PENDING_INITIAL_SESSIONS: RefCell<Vec<PendingInitialSession>> =
         const { RefCell::new(Vec::new()) };
+}
+
+struct PendingInitialSession {
+    key: usize,
+    view: Retained<TerminalView>,
+    session: mt_gpu::PendingSession,
+    tab_open_started: Option<std::time::Instant>,
 }
 
 fn pending_session_key(view: &TerminalView) -> usize {
@@ -18,15 +25,36 @@ fn pending_session_key(view: &TerminalView) -> usize {
 fn replace_pending_session(
     view: &TerminalView,
     session: mt_gpu::PendingSession,
+    tab_open_started: Option<std::time::Instant>,
 ) -> Option<mt_gpu::PendingSession> {
     let key = pending_session_key(view);
     PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
-        if let Some((_, previous)) = pending.iter_mut().find(|(candidate, _)| *candidate == key) {
-            return Some(std::mem::replace(previous, session));
+        if let Some(previous) = pending.iter_mut().find(|candidate| candidate.key == key) {
+            previous.tab_open_started = tab_open_started;
+            return Some(std::mem::replace(&mut previous.session, session));
         }
-        pending.push((key, session));
+        pending.push(PendingInitialSession {
+            key,
+            view: view.retain(),
+            session,
+            tab_open_started,
+        });
         None
     })
+}
+
+fn adopt_initial_session_for_key(key: usize) {
+    let view = PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
+        pending
+            .iter()
+            .find(|candidate| candidate.key == key)
+            .map(|candidate| candidate.view.clone())
+    });
+    if let Some(view) = view {
+        guard("initial session completion", || {
+            view.on_initial_session_adoption()
+        });
+    }
 }
 
 fn pending_session_is_finished(view: &TerminalView) -> bool {
@@ -34,18 +62,16 @@ fn pending_session_is_finished(view: &TerminalView) -> bool {
     PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
         pending
             .iter()
-            .find(|(candidate, _)| *candidate == key)
-            .is_some_and(|(_, session)| session.is_finished())
+            .find(|candidate| candidate.key == key)
+            .is_some_and(|candidate| candidate.session.is_finished())
     })
 }
 
-fn take_pending_session(view: &TerminalView) -> Option<mt_gpu::PendingSession> {
+fn take_pending_session(view: &TerminalView) -> Option<PendingInitialSession> {
     let key = pending_session_key(view);
     PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
-        let index = pending
-            .iter()
-            .position(|(candidate, _)| *candidate == key)?;
-        Some(pending.swap_remove(index).1)
+        let index = pending.iter().position(|candidate| candidate.key == key)?;
+        Some(pending.swap_remove(index))
     })
 }
 
@@ -883,6 +909,20 @@ impl TerminalView {
         self.ivars().renderer.borrow().spawn_initial_session_async()
     }
 
+    /// As [`Self::spawn_initial_session_async`], inheriting the opening pane's directory.
+    pub(crate) fn spawn_initial_session_async_in(
+        &self,
+        cwd: Option<&std::path::Path>,
+    ) -> mt_gpu::PendingSession {
+        if !self.ivars().sized.get() {
+            self.resize_drawable();
+        }
+        self.ivars()
+            .renderer
+            .borrow()
+            .spawn_initial_session_async_in(cwd)
+    }
+
     /// As [`Self::spawn_initial_session_async`], preserving an exact external directory.
     pub(crate) fn spawn_initial_session_async_at(
         &self,
@@ -897,51 +937,78 @@ impl TerminalView {
             .spawn_initial_session_async_at(cwd)
     }
 
-    /// Schedules adoption of an off-main-thread first shell without blocking AppKit.
-    pub(crate) fn start_clock_with_pending_session(&self, pending: mt_gpu::PendingSession) {
-        self.prepare_session_start();
-        if replace_pending_session(self, pending).is_some() {
-            eprintln!("mt-shell: replaced an unfinished initial session");
-        }
-        self.schedule_initial_session_adoption(0.0);
+    /// Adopts a ready first shell or schedules its completion without blocking AppKit.
+    pub(crate) fn start_clock_with_pending_session(&self, pending: mt_gpu::PendingSession) -> bool {
+        self.start_clock_with_pending_session_from(pending, None)
     }
 
-    fn schedule_initial_session_adoption(&self, delay: f64) {
-        unsafe {
-            let _: () = msg_send![
-                self,
-                performSelector: sel!(adoptInitialSession),
-                withObject: std::ptr::null::<AnyObject>(),
-                afterDelay: delay,
-            ];
+    /// The new-tab form retains the request timestamp only until the worker is adopted,
+    /// keeping diagnostics out of every live pane's permanent ivars.
+    pub(crate) fn start_clock_with_pending_session_from(
+        &self,
+        mut pending: mt_gpu::PendingSession,
+        tab_open_started: Option<std::time::Instant>,
+    ) -> bool {
+        self.prepare_session_start();
+        // The tab path overlaps spawn with AppKit's native selection work. Most shells
+        // are ready by the time its first frame is committed; avoid allocating a registry
+        // entry and scheduling a redundant run-loop wake in that hot case.
+        if pending.is_finished() {
+            if take_pending_session(self).is_some() {
+                eprintln!("mt-shell: replaced an unfinished initial session");
+            }
+            self.finish_pending_initial_session(pending, tab_open_started);
+            return true;
         }
+        let key = pending_session_key(self);
+        pending.on_ready_main(move || adopt_initial_session_for_key(key));
+        if replace_pending_session(self, pending, tab_open_started).is_some() {
+            eprintln!("mt-shell: replaced an unfinished initial session");
+        }
+        // Completion may have raced registration. Adopt without waiting for the queued
+        // callback; that callback will find no registry entry and become a cheap no-op.
+        if pending_session_is_finished(self) {
+            self.on_initial_session_adoption();
+            return true;
+        }
+        false
     }
 
     pub(super) fn on_initial_session_adoption(&self) {
-        // A delayed selector retains its target. If the window closed during filesystem
-        // preparation, detach the worker; its eventual Session result is then dropped on
-        // that worker and closes its child without ever touching this view.
+        // The pending registry retains its view until completion. If the window closed
+        // during filesystem preparation, detach the worker; its eventual Session result
+        // is then dropped on that worker and closes its child without touching this view.
         if self.window().is_none() {
             take_pending_session(self);
             return;
         }
         if !pending_session_is_finished(self) {
-            if PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
-                let key = pending_session_key(self);
-                pending.iter().any(|(candidate, _)| *candidate == key)
-            }) {
-                self.schedule_initial_session_adoption(0.001);
-            }
+            // Completion owns the next wake-up. Polling every millisecond made a quiet
+            // run loop wait until its next display turn and spent timers while it waited.
             return;
         }
         let Some(pending) = take_pending_session(self) else {
             return;
         };
+        self.finish_pending_initial_session(pending.session, pending.tab_open_started);
+    }
+
+    fn finish_pending_initial_session(
+        &self,
+        session: mt_gpu::PendingSession,
+        tab_open_started: Option<std::time::Instant>,
+    ) {
         self.ivars()
             .renderer
             .borrow_mut()
-            .finish_initial_session(pending);
+            .finish_initial_session(session);
         crate::app::startup_mark("PTY session attached");
+        if let Some(started) = tab_open_started {
+            eprintln!(
+                "mt-tab-open: {:>8.3} ms PTY session attached asynchronously",
+                started.elapsed().as_secs_f64() * 1_000.0
+            );
+        }
         self.start_model_pump();
     }
 
