@@ -745,4 +745,4 @@ fn push_ansi_c_quoted(out: &mut String, path: &str) {
 
 #[cfg(test)]
 #[path = "keys/tests.rs"]
-mod tests;
+pub(crate) mod tests;

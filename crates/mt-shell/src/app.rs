@@ -16,8 +16,8 @@ use objc2_app_kit::{
     NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSCoder, NSError, NSNotification, NSNotificationCenter, NSNumber,
-    NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSBundle, NSCoder, NSDictionary, NSError, NSNotification,
+    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -28,8 +28,21 @@ use crate::view::{TerminalView, guard, guard_with};
 /// surfaces"); in the real app this is just the initial size of a normal resizable
 /// macOS window.
 const DEFAULT_SIZE: NSSize = NSSize::new(1240.0, 772.0);
+const APPLE_PRESS_AND_HOLD_ENABLED: &str = "ApplePressAndHoldEnabled";
 
 static TAB_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn terminal_keyboard_defaults() -> Retained<NSDictionary<NSString, AnyObject>> {
+    let press_and_hold = NSString::from_str(APPLE_PRESS_AND_HOLD_ENABLED);
+    let disabled = NSNumber::new_bool(false);
+    NSDictionary::from_slices(&[&*press_and_hold], &[&disabled as &AnyObject])
+}
+
+fn register_terminal_keyboard_defaults() {
+    let defaults = terminal_keyboard_defaults();
+    // SAFETY: the dictionary has the documented NSString key and NSNumber value.
+    unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
+}
 
 #[derive(Clone, Copy)]
 struct TabOpenTrace {
@@ -719,6 +732,11 @@ pub fn run() {
     // and `mt-core` defaults to reading no file so that it cannot be. `R9e-07`.
     mt_core::set_shell_settings(mt_core::ShellSettings::UserConfig);
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
+    // A terminal is a raw-key surface, so held text keys repeat instead of opening the
+    // AppKit accent picker. Registering a fallback is process-local and non-persistent;
+    // the per-view transaction still guarantees repeats if a higher-priority user domain
+    // explicitly enables ApplePressAndHold.
+    register_terminal_keyboard_defaults();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     startup_mark("AppKit application ready");
@@ -1659,9 +1677,10 @@ fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppDelegate, INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule, LAUNCH_CONTEXT,
-        LaunchContext, RESTORATION_ENABLED, RESTORATION_FINISHED, initial_window_schedule,
-        restoration_identifier, restoration_session_allowed, restoration_slot,
+        APPLE_PRESS_AND_HOLD_ENABLED, AppDelegate, INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule,
+        LAUNCH_CONTEXT, LaunchContext, RESTORATION_ENABLED, RESTORATION_FINISHED,
+        initial_window_schedule, restoration_identifier, restoration_session_allowed,
+        restoration_slot, terminal_keyboard_defaults,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1669,7 +1688,25 @@ mod tests {
     use block2::RcBlock;
     use objc2::{AnyThread, ClassType, ProtocolType, msg_send, sel};
     use objc2_app_kit::{NSWindow, NSWindowRestoration};
-    use objc2_foundation::{NSError, NSKeyedArchiver, NSString};
+    use objc2_foundation::{NSError, NSKeyedArchiver, NSString, NSUserDefaults};
+
+    #[test]
+    fn terminal_keyboard_defaults_disable_press_and_hold_without_persisting_it() {
+        let suite = NSString::from_str("dev.metalterm.tests.keyboard-defaults");
+        let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite))
+            .expect("isolated user-defaults suite");
+        let registration = terminal_keyboard_defaults();
+        // SAFETY: terminal_keyboard_defaults owns NSString keys and NSNumber values.
+        unsafe { defaults.registerDefaults(&registration) };
+        let key = NSString::from_str(APPLE_PRESS_AND_HOLD_ENABLED);
+        assert!(defaults.objectForKey(&key).is_some());
+        assert!(!defaults.boolForKey(&key));
+        assert!(
+            defaults
+                .persistentDomainForName(&suite)
+                .is_none_or(|domain| domain.objectForKey(&key).is_none())
+        );
+    }
 
     #[test]
     fn a_cold_service_launch_gets_a_full_turn_before_home_fallback() {

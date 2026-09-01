@@ -11,6 +11,7 @@
 
 ## Fixed
 
+- Restored continuous text input when holding letter keys on macOS without duplicating IME or composed text.
 - Preserved the real initial terminal size and custom zsh key bindings without leaving stray prompt symbols during accelerated cold starts.
 - Reset terminal modes and live metadata completely while preserving MetalTerm scrollback and terminal color overrides.
 - Handled complete G0–G3 character-set designation sequences without increasing terminal memory use.

@@ -568,6 +568,86 @@ fn send_chord(
     Ok("claimed by nobody — falls through to AppKit".to_owned())
 }
 
+fn send_text_key_event(
+    mtm: MainThreadMarker,
+    fixture: &Fixture,
+    event_type: NSEventType,
+    repeated: bool,
+    key_code: u16,
+    text: &NSString,
+) -> Result<(), String> {
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        event_type,
+        NSPoint::ZERO,
+        NSEventModifierFlags::empty(),
+        0.0,
+        fixture.window.windowNumber(),
+        None,
+        text,
+        text,
+        repeated,
+        key_code,
+    )
+    .ok_or_else(|| "NSEvent::keyEventWithType… returned nil for text repeat".to_owned())?;
+    NSApplication::sharedApplication(mtm).sendEvent(&event);
+    Ok(())
+}
+
+/// The native bridge, not only the pure repeat state machine: AppKit receives one press,
+/// a run of real `isARepeat` events and the matching release. Depending on the host's
+/// press-and-hold policy, either `insertText:` or the guarded fallback owns each repeat;
+/// the PTY must observe exactly one character per event in both cases.
+fn keyboard_repeat_scenario(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
+    report.run(
+        "held text key crosses AppKit exactly once per repeat",
+        || {
+            const EVENTS: usize = 33;
+            const KEY_CODE_X: u16 = 7;
+            let fixture = Fixture::new(mtm, ctx, "keyboard-repeat");
+            let outcome = (|| {
+                let text = NSString::from_str("x");
+                for index in 0..EVENTS {
+                    send_text_key_event(
+                        mtm,
+                        &fixture,
+                        NSEventType::KeyDown,
+                        index != 0,
+                        KEY_CODE_X,
+                        &text,
+                    )?;
+                }
+                send_text_key_event(mtm, &fixture, NSEventType::KeyUp, false, KEY_CODE_X, &text)?;
+
+                let expected = "x".repeat(EVENTS);
+                let overrun = "x".repeat(EVENTS + 1);
+                let arrived = wait_until(2.0, || {
+                    fixture.pane.buffer_occurrences_for_test(&expected) == 1
+                });
+                // The first 33 echoed bytes could become visible while an erroneous duplicate
+                // is still queued behind them. Let the already-submitted local PTY writes
+                // settle before asserting that byte 34 never arrived.
+                if arrived {
+                    pump(0.2);
+                }
+                let exact = fixture.pane.buffer_occurrences_for_test(&overrun) == 0;
+                if arrived && exact {
+                    Ok(format!(
+                        "{EVENTS} events produced exactly {EVENTS} characters"
+                    ))
+                } else {
+                    Err(format!(
+                        "expected run count {}, overrun count {}",
+                        fixture.pane.buffer_occurrences_for_test(&expected),
+                        fixture.pane.buffer_occurrences_for_test(&overrun),
+                    ))
+                }
+            })();
+            fixture.close();
+            outcome
+        },
+    );
+}
+
 // ---------------------------------------------------------------- scenarios
 
 /// Menu items this suite will not send, and why. Each one is reported as a skip rather
@@ -2041,6 +2121,7 @@ fn main() {
     // Least destructive first: the sweeps rebuild their own fixture per item, and the
     // scenarios that close whole tab groups go last so a cascade cannot reach a window an
     // earlier scenario still expects.
+    keyboard_repeat_scenario(mtm, &ctx, &mut report);
     geometry_scenarios(mtm, &ctx, &mut report);
     split_scenarios(mtm, &ctx, &mut report);
     chord_sweep(mtm, &ctx, &mut report);

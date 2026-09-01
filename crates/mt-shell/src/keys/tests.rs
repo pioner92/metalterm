@@ -1016,16 +1016,23 @@ fn s070f_normalized_press_corpus_is_complete_and_exact() {
 
 struct S070fAllocator;
 
-static S070F_COUNT_ALLOCATIONS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static S070F_COUNT_ALLOCATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 static S070F_ALLOCATION_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static S070F_REQUESTED_BYTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+fn s070f_count_allocations() -> bool {
+    S070F_COUNT_ALLOCATIONS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
 unsafe impl std::alloc::GlobalAlloc for S070fAllocator {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        if S070F_COUNT_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+        if s070f_count_allocations() {
             S070F_ALLOCATION_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             S070F_REQUESTED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -1033,7 +1040,7 @@ unsafe impl std::alloc::GlobalAlloc for S070fAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        if S070F_COUNT_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+        if s070f_count_allocations() {
             S070F_ALLOCATION_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             S070F_REQUESTED_BYTES.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -1041,7 +1048,7 @@ unsafe impl std::alloc::GlobalAlloc for S070fAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        if S070F_COUNT_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed) {
+        if s070f_count_allocations() {
             S070F_ALLOCATION_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             S070F_REQUESTED_BYTES.fetch_add(new_size, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1056,6 +1063,29 @@ unsafe impl std::alloc::GlobalAlloc for S070fAllocator {
 #[global_allocator]
 static S070F_ALLOCATOR: S070fAllocator = S070fAllocator;
 
+pub(crate) fn s070f_measure_allocations(f: impl FnOnce()) -> (usize, usize) {
+    static MEASUREMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _measurement = MEASUREMENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    S070F_ALLOCATION_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    S070F_REQUESTED_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+    S070F_COUNT_ALLOCATIONS.with(|count| count.set(true));
+    struct StopCounting;
+    impl Drop for StopCounting {
+        fn drop(&mut self) {
+            S070F_COUNT_ALLOCATIONS.with(|count| count.set(false));
+        }
+    }
+    let counting = StopCounting;
+    f();
+    drop(counting);
+    (
+        S070F_ALLOCATION_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        S070F_REQUESTED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 fn s070f_measure_route(
     route: &S070fRoute<'_>,
     iterations: usize,
@@ -1069,12 +1099,12 @@ fn s070f_measure_route(
     S070F_ALLOCATION_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
     S070F_REQUESTED_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
     let start = std::time::Instant::now();
-    S070F_COUNT_ALLOCATIONS.store(true, std::sync::atomic::Ordering::Relaxed);
+    S070F_COUNT_ALLOCATIONS.with(|count| count.set(true));
     for _ in 0..iterations {
         std::hint::black_box(grid_cells);
         std::hint::black_box(s070f_encode(route));
     }
-    S070F_COUNT_ALLOCATIONS.store(false, std::sync::atomic::Ordering::Relaxed);
+    S070F_COUNT_ALLOCATIONS.with(|count| count.set(false));
     let elapsed = start.elapsed();
     (
         elapsed.as_nanos() as f64 / iterations as f64,

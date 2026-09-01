@@ -541,6 +541,16 @@ define_class!(
             true
         }
 
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            guard_with("resignFirstResponder", false, || {
+                // Focus loss ends a physical repeat series even if macOS never delivers
+                // the matching keyUp: (for example while switching tabs or applications).
+                self.clear_text_input_repeat();
+                unsafe { msg_send![super(self), resignFirstResponder] }
+            })
+        }
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             guard("keyDown:", || {
@@ -553,6 +563,9 @@ define_class!(
                 // An unhandled chord closed the panel and belongs to the session,
                 // so `on_overlay_key` returning false falls through to the normal path.
                 if self.ivars().renderer.borrow().overlay_has_focus() {
+                    // The overlay is a distinct text surface. A terminal repeat series
+                    // must not survive a mouse-opened panel or be replayed when it closes.
+                    self.clear_text_input_repeat();
                     let handled = self.on_overlay_key(event);
                     // A key can have closed the panel — `esc`, `⏎`, an unhandled chord.
                     self.sync_mouse_moved_events();
@@ -580,6 +593,17 @@ define_class!(
                 // diagnostic timestamp leak into a later programmatic/IME insertion.
                 KEY_EVENT_TIMESTAMP.take();
                 self.on_key(event, option_mode);
+            });
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            guard("keyUp:", || {
+                self.clear_text_input_repeat_key(event.keyCode());
+                // Preserve NSView's existing key-up behaviour. The terminal does not yet
+                // advertise Kitty release events; this callback owns only repeat-cache
+                // lifetime until that separate host-input capability is implemented.
+                let _: () = unsafe { msg_send![super(self), keyUp: event] };
             });
         }
 
@@ -656,6 +680,7 @@ define_class!(
             _replacement: NSRange,
         ) {
             guard("setMarkedText:", || {
+                self.note_text_input_composition();
                 let text = text_of(string);
                 *self.ivars().marked_text.borrow_mut() = text.clone();
                 self.ivars().marked_selection.set(if text.is_empty() {
@@ -673,6 +698,7 @@ define_class!(
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
             guard("unmarkText", || {
+                self.note_text_input_composition();
                 self.ivars().marked_text.borrow_mut().clear();
                 self.ivars()
                     .marked_selection
@@ -687,6 +713,10 @@ define_class!(
         #[unsafe(method(insertText:replacementRange:))]
         fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
             guard("insertText:", || {
+                // Mark the callback before any conversion or renderer borrow can fail.
+                // If guard catches such a failure, the enclosing repeat transaction must
+                // fail closed rather than replaying an older committed character.
+                self.note_text_input_callback();
                 self.ivars().marked_text.borrow_mut().clear();
                 self.ivars()
                     .marked_selection
@@ -696,22 +726,20 @@ define_class!(
                     .borrow_mut()
                     .set_preedit("", current_time());
                 let text = text_of(string);
+                // Record even an empty callback: AppKit did answer this event, so a
+                // previous committed character must not be replayed as a fallback.
                 if text.is_empty() {
+                    self.note_text_input_commit(text);
                     return;
                 }
                 let now = current_time();
-                let mut renderer = self.ivars().renderer.borrow_mut();
                 let event_timestamp = KEY_EVENT_TIMESTAMP.take().unwrap_or(now);
-                let accepted =
-                    renderer.send_input_event(text.as_bytes(), event_timestamp, now, false);
-                let audible = input_loss_is_audible(accepted, renderer.child_exited());
-                drop(renderer);
-                if accepted {
-                    self.schedule_input_echo_poll();
-                }
-                if audible {
-                    objc2_app_kit::NSBeep();
-                }
+                // The renderer/PTY write itself is non-reentrant. Record the exact commit
+                // before scheduling selectors or beeping through AppKit, either of which
+                // may turn the responder lifecycle.
+                let (accepted, audible) = self.write_text_input(&text, event_timestamp);
+                self.note_text_input_commit(text);
+                self.finish_text_input_write(accepted, audible);
             });
         }
 

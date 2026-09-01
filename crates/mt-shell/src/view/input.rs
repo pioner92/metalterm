@@ -9,6 +9,211 @@ thread_local! {
     /// teardown and the completion callback both remove by the stable Objective-C address.
     static PENDING_INITIAL_SESSIONS: RefCell<Vec<PendingInitialSession>> =
         const { RefCell::new(Vec::new()) };
+    /// One synchronous `keyDown:` -> text-input transaction, plus the last plain-text
+    /// commit that is safe to repeat when AppKit's ApplePressAndHold policy consumes an
+    /// OS repeat without calling `insertText:`. Main-thread and owner-tagged so this does
+    /// not enlarge every pane and a focus change can never replay another pane's text.
+    static TEXT_INPUT_STATE: RefCell<TextInputState> = RefCell::new(TextInputState::default());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepeatKey {
+    owner: usize,
+    /// Physical key code in the low half, AppKit's device-independent modifier bits in
+    /// the high half. This is lossless for `DeviceIndependentFlagsMask`, makes equality
+    /// two scalar comparisons, and keeps the key at 16 rather than 24 bytes on macOS.
+    event: u32,
+}
+
+impl RepeatKey {
+    fn new(owner: usize, key_code: u16, modifiers: NSEventModifierFlags) -> Self {
+        let modifiers = (modifiers & NSEventModifierFlags::DeviceIndependentFlagsMask).bits() >> 16;
+        Self {
+            owner,
+            event: u32::from(key_code) | ((modifiers as u32) << 16),
+        }
+    }
+
+    fn key_code(self) -> u16 {
+        self.event as u16
+    }
+}
+
+#[derive(Debug)]
+struct RepeatText {
+    key: RepeatKey,
+    text: String,
+}
+
+#[derive(Debug)]
+struct ActiveTextInput {
+    key: RepeatKey,
+    repeated: bool,
+    started_composing: bool,
+    committed: Option<String>,
+}
+
+#[derive(Default, Debug)]
+struct TextInputState {
+    active: Option<ActiveTextInput>,
+    repeat: Option<RepeatText>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextInputDecision {
+    Consumed,
+    FallThrough,
+    RepeatFallback,
+}
+
+impl TextInputState {
+    fn begin(&mut self, key: RepeatKey, repeated: bool, composing: bool) {
+        // A fresh physical press starts a new repeat series. A repeat with a different
+        // key or modifier state is not a continuation either; fail closed rather than
+        // replay text produced by a different layout/modifier combination.
+        if !repeated || self.repeat.as_ref().is_none_or(|repeat| repeat.key != key) {
+            self.repeat = None;
+        }
+        self.active = Some(ActiveTextInput {
+            key,
+            repeated,
+            started_composing: composing,
+            committed: None,
+        });
+    }
+
+    fn note_callback(&mut self, owner: usize) {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.key.owner == owner)
+        else {
+            // One main-thread TLS can describe only one synchronous transaction. A
+            // callback from another owner means reentrancy; neither cache is safe then.
+            self.clear_all();
+            return;
+        };
+        // `String::new` owns no heap allocation. It is both the callback marker used by
+        // `finish` and a slot the real committed String can replace without copying.
+        active.committed.get_or_insert_with(String::new);
+    }
+
+    fn note_commit(&mut self, owner: usize, text: String) {
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.key.owner == owner)
+        else {
+            // Programmatic/asynchronous insertion cannot be attributed to a held key.
+            self.clear_all();
+            return;
+        };
+        if let Some(committed) = active.committed.as_mut() {
+            if committed.is_empty() {
+                *committed = text;
+            } else {
+                committed.push_str(&text);
+            }
+        } else {
+            // `text_of` already owns this allocation. Move it into the repeat cache
+            // instead of copying every ordinary key commit on the latency-sensitive path.
+            active.committed = Some(text);
+        }
+    }
+
+    fn note_composition(&mut self) {
+        // Composition is never repeatable as cached plain text, regardless of which pane
+        // delivered the callback. Clearing the single TLS transaction also makes the
+        // enclosing keyDown finish as consumed.
+        self.clear_all();
+    }
+
+    fn finish(&mut self, owner: usize, handled: bool, composing_after: bool) -> TextInputDecision {
+        let Some(active) = self
+            .active
+            .take()
+            .filter(|active| active.key.owner == owner)
+        else {
+            self.clear_all();
+            return TextInputDecision::Consumed;
+        };
+        let callback = active.committed.is_some();
+        let composing = active.started_composing || composing_after;
+
+        if composing {
+            self.clear_owner(owner);
+        } else if callback {
+            // `insertText:` is the authority for layout/IME output. Cache the exact
+            // committed UTF-8, including multi-byte and multi-scalar text. An empty
+            // callback invalidates an older value instead of making it replayable.
+            self.repeat = active
+                .committed
+                .filter(|text| !text.is_empty())
+                .map(|text| RepeatText {
+                    key: active.key,
+                    text,
+                });
+        }
+
+        if callback || composing {
+            TextInputDecision::Consumed
+        } else if !handled {
+            TextInputDecision::FallThrough
+        } else if active.repeated
+            && self
+                .repeat
+                .as_ref()
+                .is_some_and(|repeat| repeat.key == active.key)
+        {
+            TextInputDecision::RepeatFallback
+        } else {
+            TextInputDecision::Consumed
+        }
+    }
+
+    fn clear_key(&mut self, owner: usize, key_code: u16) {
+        if self
+            .repeat
+            .as_ref()
+            .is_some_and(|repeat| repeat.key.owner == owner && repeat.key.key_code() == key_code)
+        {
+            self.repeat = None;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.key.owner == owner && active.key.key_code() == key_code)
+        {
+            self.active = None;
+        }
+    }
+
+    fn clear_owner(&mut self, owner: usize) {
+        if self
+            .repeat
+            .as_ref()
+            .is_some_and(|repeat| repeat.key.owner == owner)
+        {
+            self.repeat = None;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.key.owner == owner)
+        {
+            self.active = None;
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.repeat = None;
+        self.active = None;
+    }
+
+    #[cfg(test)]
+    fn repeat_text(&self) -> Option<&str> {
+        self.repeat.as_ref().map(|repeat| repeat.text.as_str())
+    }
 }
 
 struct PendingInitialSession {
@@ -324,6 +529,9 @@ impl TerminalView {
     /// Resolves `automatic` only when a setting or the system input source changes. A
     /// normal key press never touches the settings store or asks AppKit for a layout.
     pub(super) fn sync_option_policy(&self) {
+        // A source/settings transition can change the text produced by the same physical
+        // key. Never carry a repeat commit across that boundary.
+        self.clear_text_input_repeat();
         let us_layout = self
             .inputContext()
             .and_then(|context| context.selectedKeyboardInputSource())
@@ -389,7 +597,104 @@ impl TerminalView {
         let Some(context) = self.inputContext() else {
             return false;
         };
-        context.handleEvent(event)
+        let repeat_key = self.begin_text_input_dispatch(event, composing);
+        let handled = context.handleEvent(event);
+        let composing_after = !self.ivars().marked_text.borrow().is_empty();
+        match self.finish_text_input_dispatch(repeat_key.owner, handled, composing_after) {
+            TextInputDecision::Consumed => true,
+            TextInputDecision::FallThrough => false,
+            TextInputDecision::RepeatFallback => {
+                self.send_repeat_fallback(repeat_key, event.timestamp());
+                true
+            }
+        }
+    }
+
+    fn text_input_owner(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn repeat_key(&self, event: &NSEvent) -> RepeatKey {
+        RepeatKey::new(
+            self.text_input_owner(),
+            event.keyCode(),
+            event.modifierFlags(),
+        )
+    }
+
+    fn begin_text_input_dispatch(&self, event: &NSEvent, composing: bool) -> RepeatKey {
+        let key = self.repeat_key(event);
+        TEXT_INPUT_STATE.with_borrow_mut(|state| state.begin(key, event.isARepeat(), composing));
+        key
+    }
+
+    pub(super) fn note_text_input_commit(&self, text: String) {
+        let owner = self.text_input_owner();
+        TEXT_INPUT_STATE.with_borrow_mut(|state| state.note_commit(owner, text));
+    }
+
+    pub(super) fn note_text_input_callback(&self) {
+        let owner = self.text_input_owner();
+        TEXT_INPUT_STATE.with_borrow_mut(|state| state.note_callback(owner));
+    }
+
+    pub(super) fn note_text_input_composition(&self) {
+        TEXT_INPUT_STATE.with_borrow_mut(TextInputState::note_composition);
+    }
+
+    fn finish_text_input_dispatch(
+        &self,
+        owner: usize,
+        handled: bool,
+        composing_after: bool,
+    ) -> TextInputDecision {
+        TEXT_INPUT_STATE.with_borrow_mut(|state| state.finish(owner, handled, composing_after))
+    }
+
+    fn send_repeat_fallback(&self, key: RepeatKey, event_timestamp: f64) {
+        let result = TEXT_INPUT_STATE.with_borrow(|state| {
+            // `finish` matched this cache synchronously. Recheck the already-packed key
+            // without querying AppKit again, so even an unexpected lifecycle callback
+            // while obtaining the timestamp can only make the fallback fail closed.
+            state
+                .repeat
+                .as_ref()
+                .filter(|repeat| repeat.key == key)
+                .map(|repeat| self.write_text_input(&repeat.text, event_timestamp))
+        });
+        if let Some((accepted, audible)) = result {
+            self.finish_text_input_write(accepted, audible);
+        }
+    }
+
+    pub(super) fn clear_text_input_repeat_key(&self, key_code: u16) {
+        let owner = self.text_input_owner();
+        TEXT_INPUT_STATE.with_borrow_mut(|state| state.clear_key(owner, key_code));
+    }
+
+    pub(super) fn clear_text_input_repeat(&self) {
+        let owner = self.text_input_owner();
+        TEXT_INPUT_STATE.with_borrow_mut(|state| state.clear_owner(owner));
+    }
+
+    /// The non-reentrant half of a text send. In particular, this is safe while the
+    /// repeat cache is borrowed: it touches only Rust renderer/PTY state. AppKit calls
+    /// stay in `finish_text_input_write`, after every `RefCell` borrow has been released.
+    pub(super) fn write_text_input(&self, text: &str, event_timestamp: f64) -> (bool, bool) {
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let accepted = renderer.send_input_event(text.as_bytes(), event_timestamp, now, false);
+        let audible = input_loss_is_audible(accepted, renderer.child_exited());
+        (accepted, audible)
+    }
+
+    pub(super) fn finish_text_input_write(&self, accepted: bool, audible: bool) {
+        if accepted {
+            self.schedule_input_echo_poll();
+        }
+        if audible {
+            objc2_app_kit::NSBeep();
+        }
     }
 
     pub(super) fn on_key(&self, event: &NSEvent, option_mode: EffectiveOptionMode) {
@@ -1385,6 +1690,9 @@ impl TerminalView {
     /// session has just gone, and the frame callback and the model pump are both stopped
     /// above.
     pub(super) fn teardown_window_runtime(&self) {
+        // The TLS outlives every pane. Release its last committed text before this view's
+        // address can be reused by another Objective-C object.
+        self.clear_text_input_repeat();
         let iv = self.ivars();
         self.stop_observing_content_layout();
         take_pending_session(self);
@@ -1398,6 +1706,11 @@ impl TerminalView {
 
     pub(super) fn sync_window_state(&self) {
         let Some(window) = self.window() else { return };
+        if !window.isKeyWindow() {
+            // The key-up for a held key may be delivered to the application that became
+            // active. Treat losing the key window as the end of this repeat series.
+            self.clear_text_input_repeat();
+        }
         let iv = self.ivars();
         self.sync_drawable_residency(&window);
         let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
@@ -1780,5 +2093,372 @@ impl TerminalView {
         if let Some(mtm) = MainThreadMarker::new() {
             objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    const OWNER: usize = 0x51;
+
+    fn key(key_code: u16) -> RepeatKey {
+        RepeatKey::new(OWNER, key_code, NSEventModifierFlags::empty())
+    }
+
+    fn committed(state: &mut TextInputState, key: RepeatKey, text: &str) {
+        state.begin(key, false, false);
+        state.note_callback(OWNER);
+        state.note_commit(OWNER, text.to_owned());
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+        assert_eq!(state.repeat_text(), Some(text));
+    }
+
+    #[test]
+    fn repeat_state_stays_compact_and_moves_the_commit_without_copying() {
+        assert_eq!(std::mem::size_of::<RepeatKey>(), 16);
+        assert_eq!(std::mem::size_of::<RepeatText>(), 40);
+        assert_eq!(std::mem::size_of::<ActiveTextInput>(), 48);
+        assert_eq!(std::mem::size_of::<TextInputState>(), 88);
+
+        let mut state = TextInputState::default();
+        let key = key(7);
+        let text = String::from("x");
+        let allocation = text.as_ptr();
+        state.begin(key, false, false);
+        state.note_callback(OWNER);
+        state.note_commit(OWNER, text);
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+        let cached = state.repeat.as_ref().expect("committed text is cached");
+        assert_eq!(cached.text.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn repeat_key_packs_every_device_independent_modifier_bit_without_aliasing() {
+        for modifiers in 0u32..=u16::MAX.into() {
+            let flags = NSEventModifierFlags::from_bits_retain((modifiers as usize) << 16);
+            let packed = RepeatKey::new(OWNER, 0xa55a, flags);
+            assert_eq!(packed.key_code(), 0xa55a);
+            assert_eq!(packed.event >> 16, modifiers);
+        }
+
+        let device_dependent = NSEventModifierFlags::from_bits_retain(0xffff);
+        assert_eq!(
+            RepeatKey::new(OWNER, 7, device_dependent),
+            RepeatKey::new(OWNER, 7, NSEventModifierFlags::empty())
+        );
+    }
+
+    #[test]
+    fn clearing_an_owner_releases_only_that_panes_repeat_state() {
+        let mut state = TextInputState::default();
+        let first = key(7);
+        committed(&mut state, first, "x");
+
+        state.clear_owner(OWNER + 1);
+        assert_eq!(state.repeat_text(), Some("x"));
+        state.clear_owner(OWNER);
+        assert_eq!(state.repeat_text(), None);
+    }
+
+    #[test]
+    fn a_cross_pane_callback_invalidates_the_single_global_transaction() {
+        let mut state = TextInputState::default();
+        let first = key(7);
+        committed(&mut state, first, "x");
+        state.begin(first, true, false);
+
+        state.note_callback(OWNER + 1);
+        assert!(state.active.is_none());
+        assert_eq!(state.repeat_text(), None);
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+    }
+
+    #[test]
+    fn cached_repeat_transitions_are_allocation_free() {
+        let mut state = TextInputState::default();
+        let key = key(7);
+        committed(&mut state, key, "x");
+        let mut fallbacks = 0usize;
+        let (allocations, requested_bytes) = crate::keys::tests::s070f_measure_allocations(|| {
+            for _ in 0..10_000 {
+                state.begin(key, true, false);
+                fallbacks += usize::from(
+                    state.finish(OWNER, true, false) == TextInputDecision::RepeatFallback,
+                );
+                std::hint::black_box(state.repeat_text());
+            }
+        });
+        assert_eq!(fallbacks, 10_000);
+        assert_eq!(allocations, 0);
+        assert_eq!(requested_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "manual release-profile hot-path sample"]
+    fn cached_repeat_transition_measurement() {
+        let mut state = TextInputState::default();
+        let key = key(7);
+        committed(&mut state, key, "x");
+        let iterations = 5_000_000usize;
+        let mut elapsed = std::time::Duration::ZERO;
+        let (allocations, requested_bytes) = crate::keys::tests::s070f_measure_allocations(|| {
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                state.begin(key, true, false);
+                std::hint::black_box(state.finish(OWNER, true, false));
+            }
+            elapsed = start.elapsed();
+        });
+        println!(
+            "repeat_state iterations={iterations} ns_per_repeat={:.3} allocations={allocations} requested_bytes={requested_bytes} state_bytes={}",
+            elapsed.as_nanos() as f64 / iterations as f64,
+            std::mem::size_of::<TextInputState>(),
+        );
+        assert_eq!(allocations, 0);
+        assert_eq!(requested_bytes, 0);
+    }
+
+    #[test]
+    fn reported_letter_repeats_fall_back_only_after_a_real_commit() {
+        // US virtual key codes for x, v, b, m, f, j, q and p — the reported set.
+        for (key_code, text) in [
+            (7, "x"),
+            (9, "v"),
+            (11, "b"),
+            (46, "m"),
+            (3, "f"),
+            (38, "j"),
+            (12, "q"),
+            (35, "p"),
+        ] {
+            let mut state = TextInputState::default();
+            let key = key(key_code);
+            committed(&mut state, key, text);
+            for _ in 0..30 {
+                state.begin(key, true, false);
+                assert_eq!(
+                    state.finish(OWNER, true, false),
+                    TextInputDecision::RepeatFallback,
+                    "{text} repeat was swallowed"
+                );
+                assert_eq!(state.repeat_text(), Some(text));
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_fallback_is_key_code_agnostic_across_the_full_nsevent_domain() {
+        for key_code in 0..=u16::MAX {
+            let mut state = TextInputState::default();
+            let key = key(key_code);
+            committed(&mut state, key, "λ");
+            state.begin(key, true, false);
+            assert_eq!(
+                state.finish(OWNER, true, false),
+                TextInputDecision::RepeatFallback,
+                "key code {key_code:#06x} did not preserve its committed text"
+            );
+            assert_eq!(state.repeat_text(), Some("λ"));
+        }
+    }
+
+    #[test]
+    fn no_key_code_can_repeat_without_a_real_commit() {
+        for key_code in 0..=u16::MAX {
+            let mut state = TextInputState::default();
+            state.begin(key(key_code), true, false);
+            assert_eq!(
+                state.finish(OWNER, true, false),
+                TextInputDecision::Consumed,
+                "key code {key_code:#06x} invented repeat text"
+            );
+            assert_eq!(state.repeat_text(), None);
+        }
+    }
+
+    #[test]
+    fn text_and_editing_routes_partition_the_full_key_code_domain() {
+        for key_code in 0..=u16::MAX {
+            let editing = keys::is_editing_key(key_code);
+            assert_eq!(
+                text_input_owns_key(
+                    false,
+                    NSEventModifierFlags::empty(),
+                    key_code,
+                    EffectiveOptionMode::Native,
+                ),
+                !editing,
+                "plain key code {key_code:#06x} crossed the text/editing boundary"
+            );
+            for chord in [
+                NSEventModifierFlags::Control,
+                NSEventModifierFlags::Command,
+                NSEventModifierFlags::Control | NSEventModifierFlags::Command,
+            ] {
+                assert!(
+                    !text_input_owns_key(false, chord, key_code, EffectiveOptionMode::Native,),
+                    "terminal chord {key_code:#06x}/{chord:?} entered text input"
+                );
+            }
+            assert!(text_input_owns_key(
+                true,
+                NSEventModifierFlags::Control | NSEventModifierFlags::Command,
+                key_code,
+                EffectiveOptionMode::Esc,
+            ));
+        }
+    }
+
+    #[test]
+    fn every_editing_key_has_a_stable_direct_repeat_encoding() {
+        for key_code in 0..=u16::MAX {
+            if !keys::is_editing_key(key_code) {
+                continue;
+            }
+            // Application-keypad mode gives every keypad key an unambiguous terminal
+            // sequence; the other editing keys have direct sequences in every mode.
+            let first =
+                keys::encode_with_modes(key_code, "", Modifiers::default(), false, true, false);
+            let repeated =
+                keys::encode_with_modes(key_code, "", Modifiers::default(), false, true, false);
+            assert!(
+                first.is_some(),
+                "editing key {key_code:#06x} was not encoded"
+            );
+            assert_eq!(
+                first, repeated,
+                "editing key {key_code:#06x} changed on repeat"
+            );
+        }
+    }
+
+    #[test]
+    fn an_input_method_commit_on_repeat_is_never_duplicated() {
+        let mut state = TextInputState::default();
+        let key = key(7);
+        committed(&mut state, key, "x");
+        state.begin(key, true, false);
+        state.note_commit(OWNER, "x".to_owned());
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+        assert_eq!(state.repeat_text(), Some("x"));
+    }
+
+    #[test]
+    fn an_input_method_callback_that_aborts_before_commit_fails_closed() {
+        let mut state = TextInputState::default();
+        let key = key(7);
+        committed(&mut state, key, "x");
+        state.begin(key, true, false);
+        state.note_callback(OWNER);
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+        assert_eq!(state.repeat_text(), None);
+    }
+
+    #[test]
+    fn composition_and_dead_keys_fail_closed() {
+        let mut state = TextInputState::default();
+        let key = key(14);
+        state.begin(key, false, false);
+        state.note_composition();
+        assert_eq!(state.finish(OWNER, true, true), TextInputDecision::Consumed);
+        assert_eq!(state.repeat_text(), None);
+
+        state.begin(key, true, true);
+        assert_eq!(state.finish(OWNER, true, true), TextInputDecision::Consumed);
+        assert_eq!(state.repeat_text(), None);
+    }
+
+    #[test]
+    fn unhandled_text_still_reaches_the_existing_encoder() {
+        let mut state = TextInputState::default();
+        state.begin(key(7), false, false);
+        assert_eq!(
+            state.finish(OWNER, false, false),
+            TextInputDecision::FallThrough
+        );
+    }
+
+    #[test]
+    fn utf8_is_repeated_exactly_and_key_up_or_modifier_changes_clear_it() {
+        let mut state = TextInputState::default();
+        let plain = key(7);
+        committed(&mut state, plain, "ж");
+        state.begin(plain, true, false);
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::RepeatFallback
+        );
+        assert_eq!(state.repeat_text(), Some("ж"));
+
+        state.clear_key(OWNER, plain.key_code());
+        assert_eq!(state.repeat_text(), None);
+
+        committed(&mut state, plain, "x");
+        let shifted = RepeatKey::new(OWNER, plain.key_code(), NSEventModifierFlags::Shift);
+        state.begin(shifted, true, false);
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+        assert_eq!(state.repeat_text(), None);
+    }
+
+    #[test]
+    fn every_relevant_modifier_change_invalidates_repeat_text() {
+        for modifiers in [
+            NSEventModifierFlags::CapsLock,
+            NSEventModifierFlags::Shift,
+            NSEventModifierFlags::Control,
+            NSEventModifierFlags::Option,
+            NSEventModifierFlags::Command,
+            NSEventModifierFlags::NumericPad,
+            NSEventModifierFlags::Help,
+            NSEventModifierFlags::Function,
+        ] {
+            let mut state = TextInputState::default();
+            let plain = key(7);
+            committed(&mut state, plain, "x");
+            state.begin(
+                RepeatKey::new(OWNER, plain.key_code(), modifiers),
+                true,
+                false,
+            );
+            assert_eq!(
+                state.finish(OWNER, true, false),
+                TextInputDecision::Consumed,
+                "modifier class {modifiers:?} reused stale repeat text"
+            );
+            assert_eq!(state.repeat_text(), None);
+        }
+    }
+
+    #[test]
+    fn an_empty_callback_invalidates_the_previous_repeat_text() {
+        let mut state = TextInputState::default();
+        let key = key(7);
+        committed(&mut state, key, "x");
+        state.begin(key, true, false);
+        state.note_commit(OWNER, String::new());
+        assert_eq!(
+            state.finish(OWNER, true, false),
+            TextInputDecision::Consumed
+        );
+        assert_eq!(state.repeat_text(), None);
     }
 }
