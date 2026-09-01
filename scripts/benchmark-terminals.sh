@@ -1,77 +1,241 @@
 #!/bin/zsh
-# Compare installed terminal applications with the same local workload.
+# Compare fresh terminal processes with the same local workload.
 #
-# The script opens short-lived, separate instances and requires macOS
-# Accessibility permission for the calling terminal.  It never closes an
-# instance it did not launch. Results are written as TSV by default or as a
-# ready-to-paste Markdown comparison table with `--format markdown`.
+# A native helper starts each app through NSWorkspace and polls WindowServer in-process
+# for the first normal on-screen window owned by the exact new PID. No pgrep, osascript,
+# Accessibility round-trip or fixed 50 ms sleep is part of the startup measurement.
+# System dyld, filesystem and font caches stay in their realistic machine state, so this
+# is deliberately named a fresh-process benchmark rather than an OS-cache-cold benchmark.
+#
+# The 10K-line workloads still paste into Ghostty and Rio and therefore need Accessibility
+# permission. Startup measurement itself does not. The clipboard is restored immediately
+# after every paste, and the script never terminates a process it did not launch.
+#
+# RSS is the GUI app process only. The reported delta matches a loaded process to a separate
+# idle process from the same rotated run. PTY write time ends when the shell has finished
+# writing 10K lines; it does not claim that the renderer has presented the last line.
+# Every reported p50/p90 is the nearest-rank percentile of the raw per-run samples.
 
 emulate -LR zsh
 set -euo pipefail
 [[ -n ${BENCH_TRACE:-} ]] && set -x
 
+readonly ROOT=${0:A:h:h}
+readonly OBSERVER_SOURCE="$ROOT/scripts/benchmark-window-observer.swift"
+readonly LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 readonly PAYLOAD_LINES=10000
 readonly PAYLOAD_LINE='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+readonly SETTLE_SECONDS=0.5
 
 format=tsv
-runs=5
-metalterm_app_size_mib=''
+startup_runs=15
+resource_runs=5
+metalterm_app="$ROOT/dist/Metalterm.app"
+build_metalterm=1
+native_metalterm=0
+samples_path=''
+self_test=0
+startup_only=0
+selected_app=${BENCH_ONLY_APP:-all}
 while (( $# )); do
   case "$1" in
     --runs)
-      runs=${2:?"--runs needs a positive integer"}
+      startup_runs=${2:?"--runs needs a positive integer"}
+      resource_runs=$startup_runs
+      shift 2
+      ;;
+    --startup-runs)
+      startup_runs=${2:?"--startup-runs needs a positive integer"}
+      shift 2
+      ;;
+    --resource-runs)
+      resource_runs=${2:?"--resource-runs needs a positive integer"}
       shift 2
       ;;
     --format)
       format=${2:?"--format needs tsv or markdown"}
       shift 2
       ;;
-    --metalterm-app-size-mib)
-      metalterm_app_size_mib=${2:?"--metalterm-app-size-mib needs a value"}
+    --app)
+      selected_app=${2:?"--app needs all, Ghostty, Rio, or Metalterm"}
       shift 2
       ;;
+    --metalterm-app)
+      metalterm_app=${2:A}
+      build_metalterm=0
+      shift 2
+      ;;
+    --reuse-metalterm-bundle)
+      build_metalterm=0
+      shift
+      ;;
+    --native-metalterm)
+      native_metalterm=1
+      shift
+      ;;
+    --samples)
+      samples_path=${2:?"--samples needs a path"}
+      shift 2
+      ;;
+    --startup-only)
+      startup_only=1
+      shift
+      ;;
+    --self-test)
+      self_test=1
+      shift
+      ;;
+    -h|--help)
+      print -u2 "usage: $0 [--runs N | --startup-runs N --resource-runs N]"
+      print -u2 "          [--app all|Ghostty|Rio|Metalterm] [--format tsv|markdown]"
+      print -u2 "          [--samples PATH] [--startup-only] [--native-metalterm]"
+      print -u2 "          [--metalterm-app PATH | --reuse-metalterm-bundle] [--self-test]"
+      exit 0
+      ;;
     *)
-      print -u2 "usage: $0 [--runs N] [--format tsv|markdown] [--metalterm-app-size-mib MiB]"
+      print -u2 "usage: $0 [--runs N | --startup-runs N --resource-runs N]"
+      print -u2 "          [--app all|Ghostty|Rio|Metalterm] [--format tsv|markdown]"
+      print -u2 "          [--samples PATH] [--startup-only] [--native-metalterm]"
+      print -u2 "          [--metalterm-app PATH | --reuse-metalterm-bundle] [--self-test]"
       exit 64
       ;;
   esac
 done
-[[ $runs == <-> && $runs -gt 0 ]] || { print -u2 "runs must be a positive integer"; exit 64; }
+[[ $startup_runs == <-> && $startup_runs -gt 0 ]] \
+  || { print -u2 "startup runs must be a positive integer"; exit 64; }
+[[ $resource_runs == <-> && $resource_runs -gt 0 ]] \
+  || { print -u2 "resource runs must be a positive integer"; exit 64; }
 [[ $format == tsv || $format == markdown ]] || { print -u2 "format must be tsv or markdown"; exit 64; }
-[[ -z $metalterm_app_size_mib || $metalterm_app_size_mib == <->(|.<->) ]] || {
-  print -u2 -- "--metalterm-app-size-mib must be a number"
-  exit 64
-}
+[[ $selected_app == all || $selected_app == Ghostty || $selected_app == Rio \
+  || $selected_app == Metalterm ]] \
+  || { print -u2 "app must be all, Ghostty, Rio, or Metalterm"; exit 64; }
+(( ! native_metalterm || build_metalterm )) \
+  || { print -u2 -- "--native-metalterm cannot be combined with a reused/custom bundle"; exit 64; }
 
 tmp_dir=$(mktemp -d /private/tmp/metalterm-bench.XXXXXX)
-clipboard_file="$tmp_dir/clipboard.txt"
+clipboard_file="$tmp_dir/clipboard.plist"
+owned_pid_file="$tmp_dir/owned-pid"
+observer="$tmp_dir/window-observer"
+config_home="$tmp_dir/config"
+zdot_dir="$tmp_dir/zdot"
+mkdir -p "$config_home" "$zdot_dir"
 clipboard_saved=0
 launched_pids=()
 launched_pid=''
 launch_input=''
+launch_context=''
+launch_midpoint_ms=''
+launch_upper_ms=''
+launch_uncertainty_ms=''
+launch_probes=''
 results=()
 
 cleanup() {
-  local pid
-  for pid in $launched_pids; do
+  local pid alive deadline preserve_tmp=0
+  for pid in "${launched_pids[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
-  if (( clipboard_saved )); then
-    pbcopy < "$clipboard_file"
+  deadline=$((SECONDS + 2))
+  while (( SECONDS < deadline )); do
+    alive=0
+    for pid in "${launched_pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+    (( alive )) || break
+    sleep 0.02
+  done
+  for pid in "${launched_pids[@]}"; do
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 1))
+  alive=0
+  for pid in "${launched_pids[@]}"; do
+    kill -0 "$pid" 2>/dev/null && alive=1
+  done
+  while (( alive && SECONDS < deadline )); do
+    sleep 0.02
+    alive=0
+    for pid in "${launched_pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+  done
+  if (( alive )); then
+    print -u2 "benchmark: an owned process survived cleanup; preserving $tmp_dir"
+    preserve_tmp=1
+  else
+    : > "$owned_pid_file"
   fi
-  rm -rf "$tmp_dir"
+  launched_pids=()
+  if (( clipboard_saved )); then
+    if ! "$observer" --restore-pasteboard "$clipboard_file"; then
+      print -u2 "benchmark: failed to restore the original pasteboard"
+      print -u2 "benchmark: recovery helper and snapshot preserved in $tmp_dir"
+      preserve_tmp=1
+    fi
+  fi
+  if (( ! preserve_tmp )) && ! rm -rf -- "$tmp_dir"; then
+    print -u2 "benchmark: failed to remove temporary directory $tmp_dir"
+  fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-now_ms() {
-  /usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f\n", time * 1000'
+compile_observer() {
+  [[ -f $OBSERVER_SOURCE ]] || {
+    print -u2 "missing observer source: $OBSERVER_SOURCE"
+    return 1
+  }
+  xcrun swiftc -O -warnings-as-errors -module-cache-path "$tmp_dir/swift-module-cache" \
+    -framework AppKit -framework CoreGraphics \
+    "$OBSERVER_SOURCE" -o "$observer"
+  [[ $($observer --self-test) == ok ]] || {
+    print -u2 "window observer self-test failed"
+    return 1
+  }
 }
 
-median() {
+percentile() {
+  local requested=$1
+  shift
   local -a values
   values=("$@")
-  print -r -- "${(on)values[$((( ${#values} + 1 ) / 2))]}"
+  (( ${#values} > 0 )) || {
+    print -u2 "percentile $requested requested without samples"
+    return 1
+  }
+  values=("${(on)values[@]}")
+  local rank=$(( (requested * ${#values} + 99) / 100 ))
+  (( rank < 1 )) && rank=1
+  (( rank > ${#values} )) && rank=${#values}
+  print -r -- "$values[$rank]"
 }
+
+record_sample() {
+  [[ -n $samples_path ]] || return 0
+  print -r -- "$1"$'\t'"$2"$'\t'"$3"$'\t'"$4" >> "$samples_path"
+}
+
+require_sample_count() {
+  local label=$1 expected=$2 actual=$3
+  (( actual == expected )) || {
+    print -u2 "benchmark: $label has $actual samples; expected $expected"
+    return 1
+  }
+}
+
+compile_observer
+if (( self_test )); then
+  [[ $(percentile 50 30 10 20) == 20 ]]
+  [[ $(percentile 90 10 9 8 7 6 5 4 3 2 1) == 9 ]]
+  [[ $(percentile 50 99) == 99 ]]
+  print "benchmark-terminals: self-test ok"
+  exit 0
+fi
+if [[ -n $samples_path ]]; then
+  mkdir -p "${samples_path:h}"
+  print 'app\tmetric\trun\tvalue' > "$samples_path"
+fi
 
 rss_mib() {
   local rss_kib
@@ -84,56 +248,11 @@ process_ids() {
   pgrep -x "$1" 2>/dev/null | paste -sd, - || true
 }
 
-new_process_id() {
-  local process_name=$1 before=$2 deadline=$((SECONDS + 15)) current candidate
-  while (( SECONDS < deadline )); do
-    current=$(process_ids "$process_name")
-    candidate=${current##*,}
-    [[ -n $candidate && ",$before," != *",$candidate,"* ]] && { print -r -- "$candidate"; return; }
-    sleep 0.05
-  done
-  return 1
-}
-
-window_title() {
-  osascript - "$1" <<'APPLESCRIPT' 2>/dev/null
-on run argv
-  set wanted_pid to (item 1 of argv) as integer
-  tell application "System Events"
-    set candidate to first process whose unix id is wanted_pid
-    if (count of windows of candidate) is 0 then return ""
-    return name of window 1 of candidate
-  end tell
-end run
-APPLESCRIPT
-}
-
-wait_for_window() {
-  local pid=$1 deadline=$((SECONDS + 20))
-  while (( SECONDS < deadline )); do
-    [[ -n $(window_title "$pid") ]] && return
-    sleep 0.05
-  done
-  print -u2 "timed out waiting for a window from pid $pid"
-  return 1
-}
-
-wait_for_title() {
-  local pid=$1 needle=$2 deadline=$((SECONDS + 30)) title
-  while (( SECONDS < deadline )); do
-    title=$(window_title "$pid")
-    [[ $title == *"$needle"* ]] && { print -r -- "$title"; return; }
-    sleep 0.02
-  done
-  print -u2 "timed out waiting for terminal title $needle from pid $pid"
-  return 1
-}
-
 wait_for_file() {
   local marker=$1 deadline=$((SECONDS + 30))
   while (( SECONDS < deadline )); do
     [[ -f $marker ]] && return
-    sleep 0.02
+    sleep 0.01
   done
   print -u2 "timed out waiting for benchmark marker $marker"
   return 1
@@ -141,10 +260,9 @@ wait_for_file() {
 
 send_command() {
   local pid=$1 command=$2
-  if (( ! clipboard_saved )); then
-    pbpaste > "$clipboard_file"
-    clipboard_saved=1
-  fi
+  (( ! clipboard_saved )) || { print -u2 "benchmark: nested pasteboard transaction"; return 1; }
+  "$observer" --save-pasteboard "$clipboard_file"
+  clipboard_saved=1
   print -rn -- "$command" | pbcopy
   osascript - "$pid" <<'APPLESCRIPT'
 on run argv
@@ -156,43 +274,82 @@ on run argv
     tell candidate
       key code 9 using {command down}
       key code 36
+      delay 0.05
     end tell
   end tell
 end run
 APPLESCRIPT
+  "$observer" --restore-pasteboard "$clipboard_file"
+  clipboard_saved=0
+  rm -f -- "$clipboard_file"
 }
 
 launch() {
-  local app=$1 binary=$2 process_name=$3 before started pid
-  before=$(process_ids "$process_name")
+  local app=$1 bundle=$2 result pid upper midpoint uncertainty probes
+  local -a app_args launch_env
   case "$app" in
-    Ghostty|Rio) "$binary" -e /bin/sh -i >/dev/null 2>&1 & ;;
-    Metalterm*)
-      if [[ -n $launch_input ]]; then
-        MT_INPUT="$launch_input" "$binary" >/dev/null 2>&1 &
-      else
-        "$binary" >/dev/null 2>&1 &
-      fi
-      ;;
+    Ghostty|Rio) app_args=(-e /bin/zsh -f) ;;
+    Metalterm*) app_args=() ;;
   esac
-  started=$!
-  pid=$(new_process_id "$process_name" "$before") || {
-    kill "$started" 2>/dev/null || true
-    print -u2 "could not identify the new $app process"
+  launch_env=(
+    XDG_CONFIG_HOME="$config_home"
+    ZDOTDIR="$zdot_dir"
+    SHELL=/bin/zsh
+    METALTERM_COMPLETION_DUMP="$tmp_dir/zcompdump"
+  )
+  [[ -n $launch_input ]] && launch_env+=(MT_INPUT="$launch_input")
+
+  if ! result=$(env "${launch_env[@]}" "$observer" --timeout-ms 20000 \
+    "$bundle" "${app_args[@]}"); then
+    print -u2 "benchmark: ${launch_context:-$app launch} failed for $bundle"
+    pid=${result%%$'\t'*}
+    if [[ $pid == <-> ]]; then
+      launched_pids+=("$pid")
+      print -r -- "$pid" > "$owned_pid_file"
+      stop "$pid" || true
+    fi
+    return 1
+  fi
+  IFS=$'\t' read -r pid upper midpoint uncertainty probes <<< "$result"
+  [[ $pid == <-> && $upper == <->.<-> && $midpoint == <->.<-> \
+    && $uncertainty == <->.<-> && $probes == <-> ]] || {
+    print -u2 "could not parse observer result: $result"
+    if [[ $pid == <-> ]]; then
+      launched_pids+=("$pid")
+      print -r -- "$pid" > "$owned_pid_file"
+      stop "$pid" || true
+    fi
     return 1
   }
   launched_pids+=("$pid")
-  wait_for_window "$pid"
+  print -r -- "$pid" > "$owned_pid_file"
   launched_pid=$pid
+  launch_upper_ms=$upper
+  launch_midpoint_ms=$midpoint
+  launch_uncertainty_ms=$uncertainty
+  launch_probes=$probes
 }
 
 stop() {
   local pid=$1 deadline=$((SECONDS + 5))
   kill "$pid" 2>/dev/null || true
-  launched_pids=(${launched_pids:#$pid})
   while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
-    sleep 0.05
+    sleep 0.02
   done
+  if kill -0 "$pid" 2>/dev/null; then
+    print -u2 "benchmark: pid $pid ignored TERM; sending KILL"
+    kill -KILL "$pid" 2>/dev/null || true
+    deadline=$((SECONDS + 2))
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
+      sleep 0.02
+    done
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    print -u2 "benchmark: could not terminate owned pid $pid"
+    return 1
+  fi
+  launched_pids=(${launched_pids:#$pid})
+  : > "$owned_pid_file"
 }
 
 payload_command() {
@@ -211,100 +368,241 @@ payload_command() {
   print -r -- "$command"
 }
 
+startup_sample_file() {
+  print -r -- "$tmp_dir/startup-$1-$2"
+}
+
+measure_startup_once() {
+  local app=$1 bundle=$2 run=$3 pid
+  launch_input=''
+  launch_context="$app startup run $run"
+  launch "$app" "$bundle"
+  pid=$launched_pid
+  print -r -- "$launch_midpoint_ms" >> "$(startup_sample_file "$app" midpoint)"
+  print -r -- "$launch_uncertainty_ms" >> "$(startup_sample_file "$app" uncertainty)"
+  record_sample "$app" launch-to-onscreen-window-midpoint-ms "$run" "$launch_midpoint_ms"
+  record_sample "$app" launch-to-onscreen-window-upper-ms "$run" "$launch_upper_ms"
+  record_sample "$app" window-observer-uncertainty-ms "$run" "$launch_uncertainty_ms"
+  record_sample "$app" window-observer-probes "$run" "$launch_probes"
+  stop "$pid"
+  sleep "$SETTLE_SECONDS"
+}
+
+warmup_app() {
+  local app=$1 bundle=$2 pid
+  launch_input=''
+  launch_context="$app discarded warmup"
+  launch "$app" "$bundle"
+  pid=$launched_pid
+  record_sample "$app" discarded-warmup-window-midpoint-ms 0 "$launch_midpoint_ms"
+  stop "$pid"
+  sleep "$SETTLE_SECONDS"
+}
+
+resource_sample_file() {
+  print -r -- "$tmp_dir/resource-$1-$2"
+}
+
+measure_resources_once() {
+  local app=$1 bundle=$2 run=$3 pid token marker_path token_ns
+  local idle loaded delta pty_value
+
+  launch_input=''
+  launch_context="$app idle RSS run $run"
+  launch "$app" "$bundle"
+  pid=$launched_pid
+  sleep 4
+  idle=$(rss_mib "$pid")
+  print -r -- "$idle" >> "$(resource_sample_file "$app" idle)"
+  record_sample "$app" idle-rss-mib "$run" "$idle"
+  stop "$pid"
+  sleep "$SETTLE_SECONDS"
+
+  token="MTBENCH-MEM-${app}-${run}"
+  marker_path="$tmp_dir/$token"
+  launch_input=''
+  if [[ $app == Metalterm* ]]; then
+    launch_input="$(payload_command "$token" 0 "$marker_path")"$'\n'
+  fi
+  launch_context="$app loaded RSS run $run"
+  launch "$app" "$bundle"
+  pid=$launched_pid
+  launch_input=''
+  [[ $app == Metalterm* ]] || send_command "$pid" "$(payload_command "$token" 0 "$marker_path")"
+  wait_for_file "$marker_path"
+  sleep 3
+  loaded=$(rss_mib "$pid")
+  delta=$(awk -v loaded="$loaded" -v idle="$idle" 'BEGIN { printf "%.1f", loaded-idle }')
+  print -r -- "$loaded" >> "$(resource_sample_file "$app" loaded)"
+  print -r -- "$delta" >> "$(resource_sample_file "$app" delta)"
+  record_sample "$app" rss-after-10k-lines-mib "$run" "$loaded"
+  record_sample "$app" run-matched-rss-delta-mib "$run" "$delta"
+  stop "$pid"
+  sleep "$SETTLE_SECONDS"
+
+  token="MTBENCH-PTY-${app}-${run}"
+  marker_path="$tmp_dir/$token"
+  launch_input=''
+  if [[ $app == Metalterm* ]]; then
+    launch_input="$(payload_command "$token" 1 "$marker_path")"$'\n'
+  fi
+  launch_context="$app PTY write run $run"
+  launch "$app" "$bundle"
+  pid=$launched_pid
+  launch_input=''
+  [[ $app == Metalterm* ]] || send_command "$pid" "$(payload_command "$token" 1 "$marker_path")"
+  wait_for_file "$marker_path"
+  token_ns=$(<"$marker_path")
+  [[ $token_ns == <-> ]] || { print -u2 "could not parse PTY duration from $marker_path"; exit 1; }
+  pty_value=$(awk -v ns="$token_ns" 'BEGIN { printf "%.1f", ns / 1000000 }')
+  print -r -- "$pty_value" >> "$(resource_sample_file "$app" pty)"
+  record_sample "$app" pty-10k-lines-write-ms "$run" "$pty_value"
+  stop "$pid"
+  sleep "$SETTLE_SECONDS"
+}
+
 measure_app() {
-  local app=$1 bundle=$2 binary=$3 process_name=$4
-  local -a cold_ms idle_mib loaded_mib pty_ms
-  local run pid started ended token_ns token marker_path
-  local size_mib version
-  if [[ $bundle == - ]]; then
-    size_mib=${metalterm_app_size_mib:-n/a}
-    version="HEAD-$(git rev-parse --short HEAD)"
-  else
-    size_mib=$(awk -v kib="$(du -sk "$bundle" | awk '{print $1}')" 'BEGIN { printf "%.1f", kib / 1024 }')
-    version=$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")
+  local app=$1 bundle=$2
+  local -a startup_ms startup_uncertainty_ms idle_mib loaded_mib delta_mib pty_ms architecture_list
+  local size_mib architectures version build executable
+  size_mib=$(awk -v kib="$(du -sk "$bundle" | awk '{print $1}')" 'BEGIN { printf "%.1f", kib / 1024 }')
+  executable=$(plutil -extract CFBundleExecutable raw "$bundle/Contents/Info.plist")
+  architectures=$(lipo -archs "$bundle/Contents/MacOS/$executable" 2>/dev/null) || {
+    print -u2 "could not read executable architectures from $bundle"
+    return 1
+  }
+  architecture_list=(${=architectures})
+  architectures=${(j:+:)${(o)architecture_list}}
+  version=$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")
+  if [[ $app == Metalterm ]]; then
+    build=$(plutil -extract MTBuildCommit raw "$bundle/Contents/Info.plist")
+    version+="+$build"
   fi
 
-  for (( run = 1; run <= runs; ++run )); do
-    started=$(now_ms); launch "$app" "$binary" "$process_name"; pid=$launched_pid; ended=$(now_ms)
-    cold_ms+=("$(awk -v end="$ended" -v start="$started" 'BEGIN { printf "%.1f", end - start }')")
-    sleep 4; idle_mib+=("$(rss_mib "$pid")"); stop "$pid"
+  startup_ms=("${(@f)$(<"$(startup_sample_file "$app" midpoint)")}")
+  startup_uncertainty_ms=("${(@f)$(<"$(startup_sample_file "$app" uncertainty)")}")
+  require_sample_count "$app startup" "$startup_runs" "${#startup_ms}"
+  require_sample_count "$app observer uncertainty" "$startup_runs" \
+    "${#startup_uncertainty_ms}"
+  if (( ! startup_only )); then
+    idle_mib=("${(@f)$(<"$(resource_sample_file "$app" idle)")}")
+    loaded_mib=("${(@f)$(<"$(resource_sample_file "$app" loaded)")}")
+    delta_mib=("${(@f)$(<"$(resource_sample_file "$app" delta)")}")
+    pty_ms=("${(@f)$(<"$(resource_sample_file "$app" pty)")}")
+    require_sample_count "$app idle RSS" "$resource_runs" "${#idle_mib}"
+    require_sample_count "$app loaded RSS" "$resource_runs" "${#loaded_mib}"
+    require_sample_count "$app RSS delta" "$resource_runs" "${#delta_mib}"
+    require_sample_count "$app PTY write" "$resource_runs" "${#pty_ms}"
+  fi
 
-    launch "$app" "$binary" "$process_name"; pid=$launched_pid
-    token="MTBENCH-MEM-${app}-${run}"
-    marker_path="$tmp_dir/$token"
-    if [[ $app == Metalterm* ]]; then
-      stop "$pid"
-      launch_input="$(payload_command "$token" 0 "$marker_path")"$'\n'
-      launch "$app" "$binary" "$process_name"; pid=$launched_pid; launch_input=''
-    else
-      send_command "$pid" "$(payload_command "$token" 0 "$marker_path")"
-    fi
-    wait_for_file "$marker_path"
-    sleep 3; loaded_mib+=("$(rss_mib "$pid")"); stop "$pid"
-
-    launch "$app" "$binary" "$process_name"; pid=$launched_pid
-    token="MTBENCH-PTY-${app}-${run}"
-    marker_path="$tmp_dir/$token"
-    if [[ $app == Metalterm* ]]; then
-      stop "$pid"
-      launch_input="$(payload_command "$token" 1 "$marker_path")"$'\n'
-      launch "$app" "$binary" "$process_name"; pid=$launched_pid; launch_input=''
-    else
-      send_command "$pid" "$(payload_command "$token" 1 "$marker_path")"
-    fi
-    wait_for_file "$marker_path"
-    token_ns=$(<"$marker_path")
-    [[ $token_ns == <-> ]] || { print -u2 "could not parse PTY duration from $marker_path"; exit 1; }
-    pty_ms+=("$(awk -v ns="$token_ns" 'BEGIN { printf "%.1f", ns / 1000000 }')")
-    stop "$pid"
-  done
-
-  local cold idle loaded increase pty
-  cold=$(median "${cold_ms[@]}")
-  idle=$(median "${idle_mib[@]}")
-  loaded=$(median "${loaded_mib[@]}")
-  increase=$(awk -v idle="$idle" -v loaded="$loaded" 'BEGIN { printf "%.1f", loaded - idle }')
-  pty=$(median "${pty_ms[@]}")
-  results+=("$app"$'\t'"$version"$'\t'"$size_mib"$'\t'"$cold"$'\t'"$idle"$'\t'"$loaded"$'\t'"$increase"$'\t'"$pty")
+  local startup_p50 startup_p90 uncertainty_p90 idle_p50 loaded_p50 delta_p50 pty_p50 pty_p90 reported_resources
+  startup_p50=$(percentile 50 "${startup_ms[@]}")
+  startup_p90=$(percentile 90 "${startup_ms[@]}")
+  uncertainty_p90=$(percentile 90 "${startup_uncertainty_ms[@]}")
+  if (( startup_only )); then
+    reported_resources=0
+    idle_p50=n/a
+    loaded_p50=n/a
+    delta_p50=n/a
+    pty_p50=n/a
+    pty_p90=n/a
+  else
+    reported_resources=$resource_runs
+    idle_p50=$(percentile 50 "${idle_mib[@]}")
+    loaded_p50=$(percentile 50 "${loaded_mib[@]}")
+    delta_p50=$(percentile 50 "${delta_mib[@]}")
+    pty_p50=$(percentile 50 "${pty_ms[@]}")
+    pty_p90=$(percentile 90 "${pty_ms[@]}")
+  fi
+  results+=("$app"$'\t'"$version"$'\t'"$architectures"$'\t'"$size_mib"$'\t'"$startup_runs"$'\t'"$reported_resources"$'\t'"$startup_p50"$'\t'"$startup_p90"$'\t'"$uncertainty_p90"$'\t'"$idle_p50"$'\t'"$loaded_p50"$'\t'"$delta_p50"$'\t'"$pty_p50"$'\t'"$pty_p90")
 }
 
 render_markdown() {
-  local record app version size cold idle loaded increase pty key
-  typeset -A app_size cold_start idle_memory memory_10k memory_increase pty_write
+  local record app version architectures size startup_samples resource_samples startup_p50 startup_p90 uncertainty idle loaded delta pty_p50 pty_p90 key
+  typeset -A app_version app_architectures app_size startup idle_memory memory_10k memory_delta pty_write observer_error
 
   for record in "${results[@]}"; do
-    IFS=$'\t' read -r app version size cold idle loaded increase pty <<< "$record"
+    IFS=$'\t' read -r app version architectures size startup_samples resource_samples startup_p50 startup_p90 uncertainty \
+      idle loaded delta pty_p50 pty_p90 <<< "$record"
     key=${app%% *}
-    [[ $size == n/a ]] || size+=" MiB"
-    app_size[$key]=$size
-    cold_start[$key]="$cold ms"
+    app_version[$key]=$version
+    app_architectures[$key]=$architectures
+    app_size[$key]="$size MiB"
+    startup[$key]="$startup_p50 / $startup_p90 ms"
+    observer_error[$key]="$uncertainty ms"
     idle_memory[$key]="$idle MiB"
     memory_10k[$key]="$loaded MiB"
-    memory_increase[$key]="$increase MiB"
-    pty_write[$key]="$pty ms"
+    memory_delta[$key]="$delta MiB"
+    pty_write[$key]="$pty_p50 / $pty_p90 ms"
   done
 
   print '| Metric | Ghostty | Rio | Metalterm |'
   print '|---|---:|---:|---:|'
-  print "| App Size | ${app_size[Ghostty]:-—} | ${app_size[Rio]:-—} | ${app_size[Metalterm]:-—} |"
-  print "| Cold Start | ${cold_start[Ghostty]:-—} | ${cold_start[Rio]:-—} | ${cold_start[Metalterm]:-—} |"
-  print "| Idle Memory | ${idle_memory[Ghostty]:-—} | ${idle_memory[Rio]:-—} | ${idle_memory[Metalterm]:-—} |"
-  print "| Memory After 10K Lines | ${memory_10k[Ghostty]:-—} | ${memory_10k[Rio]:-—} | ${memory_10k[Metalterm]:-—} |"
-  print "| Memory Increase | ${memory_increase[Ghostty]:-—} | ${memory_increase[Rio]:-—} | ${memory_increase[Metalterm]:-—} |"
-  print "| PTY Throughput | ${pty_write[Ghostty]:-—} | ${pty_write[Rio]:-—} | ${pty_write[Metalterm]:-—} |"
+  print "| Version | ${app_version[Ghostty]:-—} | ${app_version[Rio]:-—} | ${app_version[Metalterm]:-—} |"
+  print "| Executable Architectures | ${app_architectures[Ghostty]:-—} | ${app_architectures[Rio]:-—} | ${app_architectures[Metalterm]:-—} |"
+  print "| Bundle Disk Footprint | ${app_size[Ghostty]:-—} | ${app_size[Rio]:-—} | ${app_size[Metalterm]:-—} |"
+  print "| Launch Request → On-Screen Window p50 / p90 ($startup_runs runs) | ${startup[Ghostty]:-—} | ${startup[Rio]:-—} | ${startup[Metalterm]:-—} |"
+  print "| Window Observer p90 Uncertainty | ${observer_error[Ghostty]:-—} | ${observer_error[Rio]:-—} | ${observer_error[Metalterm]:-—} |"
+  if (( ! startup_only )); then
+    print "| Idle RSS p50 ($resource_runs runs) | ${idle_memory[Ghostty]:-—} | ${idle_memory[Rio]:-—} | ${idle_memory[Metalterm]:-—} |"
+    print "| RSS After 10K Lines p50 | ${memory_10k[Ghostty]:-—} | ${memory_10k[Rio]:-—} | ${memory_10k[Metalterm]:-—} |"
+    print "| Run-Matched RSS Delta p50 | ${memory_delta[Ghostty]:-—} | ${memory_delta[Rio]:-—} | ${memory_delta[Metalterm]:-—} |"
+    print "| PTY 10K Lines p50 / p90 | ${pty_write[Ghostty]:-—} | ${pty_write[Rio]:-—} | ${pty_write[Metalterm]:-—} |"
+  fi
 }
 
 render_tsv() {
-  print 'app\tversion\tapp_size_mib\tnew_process_to_window_ms\tidle_rss_mib\trss_after_10k_lines_mib\trss_increase_mib\tpty_10k_lines_write_ms'
+  print 'app\tversion\texecutable_architectures\tbundle_disk_footprint_mib\tstartup_runs\tresource_runs\tlaunch_to_onscreen_window_p50_ms\tlaunch_to_onscreen_window_p90_ms\tobserver_uncertainty_p90_ms\tidle_app_rss_p50_mib\tapp_rss_after_10k_lines_p50_mib\trun_matched_rss_delta_p50_mib\tpty_10k_lines_write_p50_ms\tpty_10k_lines_write_p90_ms'
   print -l -- "${results[@]}"
 }
 
-case ${BENCH_ONLY_APP:-all} in
-  all) process_names=(ghostty rio metalterm) ;;
-  Ghostty) process_names=(ghostty) ;;
-  Rio) process_names=(rio) ;;
-  Metalterm) process_names=(metalterm) ;;
-  *) print -u2 "BENCH_ONLY_APP may be Ghostty, Rio, or Metalterm"; exit 64 ;;
+build_current_metalterm() {
+  local -a build_args cargo_driver
+  local toolchain rust_version cargo_path rustc_path build_path
+  build_args=(bundle --release)
+  if (( native_metalterm )); then
+    build_args+=(--native)
+    print -u2 "benchmark: building current native-only Metalterm release bundle"
+  else
+    print -u2 "benchmark: building current universal Metalterm release bundle"
+  fi
+
+  if (( $+commands[rustup] )); then
+    toolchain=$(cd "$ROOT" && "$commands[rustup]" show active-toolchain)
+    toolchain=${toolchain%% *}
+    cargo_path=$("$commands[rustup]" which --toolchain "$toolchain" cargo)
+    rustc_path=$("$commands[rustup]" which --toolchain "$toolchain" rustc)
+    cargo_driver=("$cargo_path")
+    build_path="${cargo_path:h}:$PATH"
+    rust_version=$("$rustc_path" -V)
+  else
+    (( $+commands[cargo] )) || { print -u2 "cargo is required to build Metalterm"; return 1; }
+    cargo_driver=("$commands[cargo]")
+    build_path=$PATH
+    rust_version=$(rustc -V)
+  fi
+  print -u2 "benchmark: build toolchain $rust_version"
+  (cd "$ROOT" && env PATH="$build_path" "${cargo_driver[@]}" xtask "${build_args[@]}") >&2
+}
+
+case $selected_app in
+  all)
+    process_names=(ghostty rio Metalterm)
+    benchmark_apps=(Ghostty Rio Metalterm)
+    ;;
+  Ghostty)
+    process_names=(ghostty)
+    benchmark_apps=(Ghostty)
+    ;;
+  Rio)
+    process_names=(rio)
+    benchmark_apps=(Rio)
+    ;;
+  Metalterm)
+    process_names=(Metalterm)
+    benchmark_apps=(Metalterm)
+    ;;
+  *) print -u2 "app must be all, Ghostty, Rio, or Metalterm"; exit 64 ;;
 esac
 for process_name in $process_names; do
   [[ -z $(process_ids "$process_name") ]] || {
@@ -312,14 +610,66 @@ for process_name in $process_names; do
     exit 1
   }
 done
-if [[ ${BENCH_ONLY_APP:-all} == all || ${BENCH_ONLY_APP:-all} == Ghostty ]]; then
-  measure_app Ghostty /Applications/Ghostty.app /Applications/Ghostty.app/Contents/MacOS/ghostty ghostty
+if [[ $selected_app == all || $selected_app == Metalterm ]]; then
+  if (( build_metalterm )); then
+    build_current_metalterm
+  fi
+  [[ -d $metalterm_app ]] || {
+    print -u2 "missing Metalterm bundle: $metalterm_app"
+    print -u2 "run cargo xtask bundle --release or omit --reuse-metalterm-bundle"
+    exit 1
+  }
 fi
-if [[ ${BENCH_ONLY_APP:-all} == all || ${BENCH_ONLY_APP:-all} == Rio ]]; then
-  measure_app Rio /Applications/Rio.app /Applications/Rio.app/Contents/MacOS/rio rio
+
+bundle_for() {
+  case $1 in
+    Ghostty) print -r -- /Applications/Ghostty.app ;;
+    Rio) print -r -- /Applications/Rio.app ;;
+    Metalterm) print -r -- "$metalterm_app" ;;
+  esac
+}
+
+for app in $benchmark_apps; do
+  bundle=$(bundle_for "$app")
+  [[ -d $bundle ]] || { print -u2 "missing $app bundle: $bundle"; exit 1; }
+  [[ -x $LSREGISTER ]] || { print -u2 "missing LaunchServices registrar: $LSREGISTER"; exit 1; }
+  "$LSREGISTER" -f "$bundle" >/dev/null
+done
+
+print -u2 "benchmark: one discarded warmup per app; recorded samples use fresh processes with realistic warm OS caches"
+print -u2 "benchmark: clean XDG config and zsh startup directories; Ghostty and Rio run /bin/zsh -f"
+for app in $benchmark_apps; do
+  warmup_app "$app" "$(bundle_for "$app")"
+done
+
+# Rotate the first app every run. This balances cache, temperature and background-load
+# drift instead of measuring every Ghostty sample, then every Rio sample, then Metalterm.
+for (( run = 1; run <= startup_runs; ++run )); do
+  for (( offset = 0; offset < ${#benchmark_apps}; ++offset )); do
+    index=$(( (run - 1 + offset) % ${#benchmark_apps} + 1 ))
+    app=$benchmark_apps[$index]
+    measure_startup_once "$app" "$(bundle_for "$app")" "$run"
+  done
+done
+
+if (( ! startup_only )); then
+  for (( run = 1; run <= resource_runs; ++run )); do
+    for (( offset = 0; offset < ${#benchmark_apps}; ++offset )); do
+      index=$(( (run - 1 + offset) % ${#benchmark_apps} + 1 ))
+      app=$benchmark_apps[$index]
+      measure_resources_once "$app" "$(bundle_for "$app")" "$run"
+    done
+  done
 fi
-if [[ ${BENCH_ONLY_APP:-all} == all || ${BENCH_ONLY_APP:-all} == Metalterm ]]; then
-  measure_app Metalterm - target/release/metalterm metalterm
+
+if [[ $selected_app == all || $selected_app == Ghostty ]]; then
+  measure_app Ghostty /Applications/Ghostty.app
+fi
+if [[ $selected_app == all || $selected_app == Rio ]]; then
+  measure_app Rio /Applications/Rio.app
+fi
+if [[ $selected_app == all || $selected_app == Metalterm ]]; then
+  measure_app Metalterm "$metalterm_app"
 fi
 
 if [[ $format == markdown ]]; then
