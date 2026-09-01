@@ -13,7 +13,7 @@
 //! control (Dark / Light / Follow system) above **two** card grids of four. This build
 //! does not add it, for the reason the paragraph above gives — a material here is not a
 //! second axis to switch, it is four more cards in the one grid the user already picks a
-//! palette from. Eight material palettes, fourteen flat ones, one grid, one `Live`
+//! palette from. Eight material palettes, fifteen flat ones, one grid, one `Live`
 //! apply. What §8's mode switch would buy that the grid does not is following the system
 //! appearance automatically, and that is a feature to add on its own terms rather than a
 //! consequence of shipping four surfaces.

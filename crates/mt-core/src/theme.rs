@@ -35,7 +35,7 @@ pub struct Theme {
     /// flat background.
     ///
     /// A material is not a second axis the user has to think about: it is part of the
-    /// theme, picked with it, in the same card grid. Fourteen of the twenty-two palettes
+    /// theme, picked with it, in the same card grid. Fifteen palettes
     /// carry `None` and render exactly as they always have — same clear, same opaque
     /// chrome, not one pixel of pass 0. The eight that carry `Some` turn on the whole of
     /// the material design: the procedural substrate, its chrome tints and its one
@@ -452,10 +452,10 @@ mod light {
 /// scrolling past a wall of cards to find the one that changes what the window is *made
 /// of*. `DEFAULT_THEME_KEY` is unaffected: it is a key, not an index, and it is still
 /// Metalterm.
-pub const THEMES: [Theme; 35] = [
+pub const THEMES: [Theme; 36] = [
     // ---- the seventeen dark material surfaces, as palettes -----------------------
     //
-    // These differ from the fourteen below in exactly one way: they name a material, so
+    // These differ from the fifteen below in exactly one way: they name a material, so
     // the window is drawn on a procedural substrate instead of a flat fill. Everything
     // else is an ordinary theme — eight roles, the same derived chrome ladder, the same
     // card, the same palette entry, the same `Live` apply.
@@ -805,7 +805,7 @@ pub const THEMES: [Theme; 35] = [
         light::OK,
         crate::material::Material::BrushedAluminium
     ),
-    // ---- the fourteen flat palettes -------------------------------------------
+    // ---- the fifteen flat palettes -------------------------------------------
     //
     // `THEMES.md`'s own list, carrying no material: same clear, same opaque chrome, not
     // one pixel of pass 0. They render exactly as they did before materials existed and
@@ -974,8 +974,8 @@ pub const THEMES: [Theme; 35] = [
         0x7fce8f
     ),
     theme!(
-        "palenight",
-        "Palenight",
+        "palenight-dark",
+        "Palenight Dark",
         "muted indigo pastel",
         0x1b1e2e,
         0xd9dcf0,
@@ -985,6 +985,20 @@ pub const THEMES: [Theme; 35] = [
         0xf0c977,
         0xef8391,
         0xb8dd8a
+    ),
+    // Material Palenight's VS Code palette, preserved from the design handoff.
+    theme!(
+        "palenight",
+        "Palenight",
+        "muted indigo, vscode-exact",
+        0x292d3e,
+        0xeeefff,
+        0x676e95,
+        0xc792ea,
+        0x89ddff,
+        0xffcb6b,
+        0xf07178,
+        0xc3e88d
     ),
     theme!(
         "cappuccino",
@@ -1119,7 +1133,8 @@ impl Theme {
             "dune" => [0x8fb0d8, 0xd2a0c0, 0x8fc2a8],
             "grape" => [0x9ab4f0, 0xff9ad0, 0x9ad4f0],
             "repo" => [0x7fb3f2, 0xac93ee, 0x7fc8d8],
-            "palenight" => [0x8fa8f0, 0xc79ceb, 0x8ad4f0],
+            "palenight-dark" => [0x8fa8f0, 0xc79ceb, 0x8ad4f0],
+            "palenight" => [0x82aaff, 0xc792ea, 0x89ddff],
             "cappuccino" => [0x90b8f0, 0xf0aecb, 0x90c8d0],
             // The seventeen dark material palettes carry Metalterm's ink (see `THEMES`), so
             // they carry its hue table too — the design lists one row for all

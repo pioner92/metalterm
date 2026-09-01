@@ -1,6 +1,7 @@
 ## What's new
 
 - Added SGR-pixel mouse reporting for applications that request precise device-pixel coordinates.
+- Added the VS Code-compatible Palenight palette and kept the previous palette as Palenight Dark.
 ## Changed
 
 ## Fixed

@@ -194,7 +194,7 @@ thread_local! {
 /// Caching it looks equivalent and is not: the first read happens during the first draw
 /// of the settings document, which can be before the store has handed back the persisted
 /// theme, and the value it froze then was wrong for the rest of the process. Nothing else
-/// would have noticed — the grid drew fourteen correct cards under a correct heading, on
+/// would have noticed — the grid drew fifteen correct cards under a correct heading, on
 /// the wrong tab.
 pub(crate) fn palette_tab() -> PaletteTab {
     PALETTE_TAB.with(|cell| cell.get().unwrap_or_else(|| PaletteTab::of(&current_theme())))
