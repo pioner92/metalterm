@@ -104,7 +104,7 @@ pub struct Tab {
 /// The only thing that was wrong was the sentence above it.
 pub(crate) const PALETTE_NOTE_MATERIAL: &str = "21 surfaces \u{00b7} grain and sheen are live";
 pub(crate) const PALETTE_NOTE_CLASSIC: &str =
-    "14 flat palettes \u{00b7} ~/.config/metalterm/themes";
+    "15 flat palettes \u{00b7} ~/.config/metalterm/themes";
 
 pub(crate) fn palette_note() -> &'static str {
     match super::palette_tab() {
