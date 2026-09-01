@@ -910,6 +910,32 @@ define_class!(
                     open_target(&target);
                     return;
                 }
+                // Like Ghostty and native text views, Shift-click keeps the original
+                // fixed edge and moves only its active edge. Do this before mouse
+                // reporting: a child that has captured the mouse must not steal the
+                // gesture that edits Metalterm's already-visible selection. Restrict the
+                // extension to a single click so word/line multi-click behavior is left
+                // unchanged.
+                let clicks = event.clickCount();
+                if clicks == 1
+                    && event
+                        .modifierFlags()
+                        .contains(NSEventModifierFlags::Shift)
+                    && let Some(cell) = cell
+                    && iv
+                        .renderer
+                        .borrow_mut()
+                        .extend_selection_to(cell, now)
+                {
+                    iv.selection_origin
+                        .set(selection_origin_at([point.x, point.y], Some(cell)));
+                    // The edge already moved on mouse-down. Marking the local gesture
+                    // active lets a held press continue extending and autoscroll without
+                    // leaking motion or an orphan release to a mouse-reporting child.
+                    iv.selection_dragging.set(true);
+                    iv.autoscroll_from.set(None);
+                    return;
+                }
                 // A program running the mouse owns the pointer: reporting the press and
                 // also starting a selection would have the terminal fighting it.
                 //
@@ -944,7 +970,6 @@ define_class!(
                 // sets the granularity every later drag extends by. `clickCount` keeps
                 // counting past three, so the modulo makes a fourth click start over —
                 // which is what every other terminal does and what the hand expects.
-                let clicks = event.clickCount();
                 let mut renderer = iv.renderer.borrow_mut();
                 match (cell, clicks % 3) {
                     (Some(cell), 2) => {
@@ -1008,7 +1033,9 @@ define_class!(
                 // motion, so `report_mouse` declines and the drag is the terminal's own
                 // again. Gating on `mouse_tracking_active()` made that case report
                 // nothing and select nothing.
-                if let Some(cell) = cell {
+                if !iv.selection_dragging.get()
+                    && let Some(cell) = cell
+                {
                     let button = button_of(event);
                     let reported = iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Drag,
@@ -1300,7 +1327,11 @@ define_class!(
                 // no cell under it; the press's own cell stands in rather than the report
                 // being dropped and the button left down forever.
                 let tracking_active = iv.renderer.borrow().mouse_tracking_active();
-                if tracking_active || owed.is_some() {
+                if child_owns_mouse_release(
+                    tracking_active,
+                    iv.selection_dragging.get(),
+                    owed.is_some(),
+                ) {
                     let location = self.event_grid_location(event);
                     if let Some(cell) = release_report_cell(location.cell, owed) {
                         iv.renderer.borrow_mut().report_mouse(

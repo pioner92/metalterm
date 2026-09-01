@@ -116,6 +116,7 @@ fn the_settings_reset_chord_is_only_claimed_while_that_screen_is_up() {
 }
 
 use super::STARTUP_GRACE_SECONDS;
+use super::child_owns_mouse_release;
 use super::claims_pane_chord;
 use super::divider_position;
 use super::input::{mouse_device_coordinates, next_presentation_target, rounded_grid_mouse_pixel};
@@ -481,6 +482,29 @@ fn a_release_inside_the_grid_reports_where_the_pointer_actually_is() {
         Some((1, 1))
     );
     assert_eq!(release_report_cell(None, None), None);
+}
+
+/// Once Shift-click has taken an existing selection, later mouse tracking cannot turn
+/// its local mouse-up into an orphan child release. A child that really saw the press
+/// still wins regardless, including button-only tracking handed to local drag selection.
+#[test]
+fn a_local_selection_does_not_manufacture_a_child_release() {
+    for (tracking, local, reported, expected) in [
+        (false, false, false, false),
+        (false, false, true, true),
+        (false, true, false, false),
+        (false, true, true, true),
+        (true, false, false, true),
+        (true, false, true, true),
+        (true, true, false, false),
+        (true, true, true, true),
+    ] {
+        assert_eq!(
+            child_owns_mouse_release(tracking, local, reported),
+            expected,
+            "tracking={tracking} local={local} reported={reported}"
+        );
+    }
 }
 
 /// Taking the debt clears it, so the forced path cannot report a second release for

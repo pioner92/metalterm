@@ -1040,6 +1040,29 @@ impl Renderer {
         self.pacer.note_activity(now);
     }
 
+    /// Shift-click: moves the active end of an existing grid selection to `cell`.
+    ///
+    /// The original fixed edge remains in place, so a click beyond the head grows the
+    /// band and a click between the two ends shrinks it. This deliberately reuses
+    /// [`Self::extend`]: word and line selections keep the granularity chosen by their
+    /// opening click (and therefore fix the opposite edge of the opening word or line),
+    /// while absolute anchors continue to work when the viewport is in scrollback.
+    ///
+    /// Returns `false` when there is no complete selection on the screen currently being
+    /// displayed. The caller can then treat the press as an ordinary click. The accepted
+    /// path is O(1), allocation-free, and rebuilds only the selection overlay already
+    /// required for any head movement.
+    pub fn extend_selection_to(&mut self, cell: (u16, u16), now: f64) -> bool {
+        if self.selection_anchor.is_none()
+            || self.selection_head.is_none()
+            || self.selection_alternate != self.on_alternate_screen()
+        {
+            return false;
+        }
+        self.update_selection(cell, now);
+        true
+    }
+
     /// Double click: the word under the pointer, and every later drag extends by word.
     ///
     /// Returns whether anything was selected, so the caller can tell a click on empty

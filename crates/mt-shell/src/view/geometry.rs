@@ -398,6 +398,20 @@ pub(super) fn release_report_cell(
     current.or(owed)
 }
 
+/// Whether mouse-up belongs to the child rather than a local selection gesture.
+///
+/// A reported press always gets its matching release. Otherwise current tracking is
+/// enough only while the terminal has not already taken the gesture for selection;
+/// tracking enabled mid-drag must not manufacture a release for a press the child never
+/// received.
+pub(super) const fn child_owns_mouse_release(
+    tracking_active: bool,
+    local_selection_active: bool,
+    reported_press: bool,
+) -> bool {
+    reported_press || (tracking_active && !local_selection_active)
+}
+
 /// Slot for a button in `ReleaseOwed`. A match rather than `as usize`, so a new variant
 /// is a compile error here instead of an out-of-range index at runtime.
 pub(super) const fn button_index(button: Button) -> usize {

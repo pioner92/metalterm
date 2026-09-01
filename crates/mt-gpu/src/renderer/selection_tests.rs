@@ -358,6 +358,71 @@ fn a_selection_survives_a_scroll_and_still_copies_its_own_text() {
     );
 }
 
+/// Shift-click edits only the moving end of a cell selection. This covers both halves
+/// of the text-editor contract: a click inside shrinks the band, and a later click past
+/// the old head grows it again without replacing the original anchor.
+#[test]
+fn shift_click_shrinks_and_extends_from_the_original_anchor() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    const ROW: u16 = 1;
+    let line = row_text(&renderer, ROW);
+    assert!(line.len() > 8, "fixture line is too short: {line:?}");
+
+    renderer.begin_selection((1, ROW), 0.0);
+    renderer.update_selection((7, ROW), 0.1);
+    let anchor = renderer.selection_anchor.expect("no opening anchor");
+
+    assert!(renderer.extend_selection_to((4, ROW), 0.2));
+    assert_eq!(
+        renderer.selection_anchor,
+        Some(anchor),
+        "anchor moved inward"
+    );
+    assert_eq!(
+        renderer.selected_text().as_deref(),
+        Some(&line[1..=4]),
+        "Shift-click inside did not shrink the active edge"
+    );
+
+    assert!(renderer.extend_selection_to((8, ROW), 0.3));
+    assert_eq!(
+        renderer.selection_anchor,
+        Some(anchor),
+        "anchor moved outward"
+    );
+    assert_eq!(
+        renderer.selected_text().as_deref(),
+        Some(&line[1..=8]),
+        "Shift-click beyond the old head did not extend the selection"
+    );
+}
+
+/// The fixed edge is the press that opened the selection, even when the user originally
+/// dragged backwards. Shrinking must therefore move the visually older/left edge here,
+/// rather than assuming the ordered start is always the anchor.
+#[test]
+fn shift_click_preserves_a_backwards_selections_fixed_edge() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    const ROW: u16 = 1;
+    let line = row_text(&renderer, ROW);
+    assert!(line.len() > 8, "fixture line is too short: {line:?}");
+
+    renderer.begin_selection((8, ROW), 0.0);
+    renderer.update_selection((2, ROW), 0.1);
+    let anchor = renderer.selection_anchor.expect("no opening anchor");
+
+    assert!(renderer.extend_selection_to((5, ROW), 0.2));
+    assert_eq!(renderer.selection_anchor, Some(anchor));
+    assert_eq!(renderer.selection_head.map(|head| head.col), Some(5));
+    assert_eq!(renderer.selected_text().as_deref(), Some(&line[5..=8]));
+}
+
 /// A vertical resize changes rows and not columns, so nothing rewraps and the
 /// selection keeps its text. This used to clear.
 #[test]
