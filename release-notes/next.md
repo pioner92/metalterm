@@ -4,6 +4,7 @@
 - Added the VS Code-compatible Palenight palette and kept the previous palette as Palenight Dark.
 ## Changed
 
+- Combined the status bar motion controls into one switch with Odometer counter animation.
 - Made cold starts show the terminal window and its stable input dock substantially faster.
 - Made new tabs appear immediately while their shell and integration are prepared off the UI thread.
 - Reduced typing latency by sending ready terminal input immediately and keeping fewer frames queued ahead of it.

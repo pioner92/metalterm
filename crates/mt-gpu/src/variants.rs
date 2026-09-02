@@ -105,7 +105,6 @@ impl StatusPath {
 variant!(StatusCounters, Odometer, {
     "off" => Off,
     "odometer" => Odometer,
-    "drop" => Drop,
 });
 
 impl StatusCounters {
@@ -114,7 +113,6 @@ impl StatusCounters {
         match self {
             Self::Off => 0.0,
             Self::Odometer => 0.380,
-            Self::Drop => 0.360,
         }
     }
 }

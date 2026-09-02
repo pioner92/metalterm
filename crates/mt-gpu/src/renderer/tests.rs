@@ -480,7 +480,7 @@ fn renderer_uploads_the_active_themes_resolved_gutter_states() {
 }
 
 #[test]
-fn a_status_path_change_reaches_the_shared_chrome_draw_as_animation() {
+fn the_status_bar_animation_switch_controls_the_whole_shared_chrome_transition() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
@@ -492,7 +492,28 @@ fn a_status_path_change_reaches_the_shared_chrome_draw_as_animation() {
     renderer.resize(1200.0, 700.0, 2.0);
     renderer.start_clock(10.0);
     renderer.motion_enabled = true;
-    renderer.motion.status_path = variants::StatusPath::Slide;
+    renderer.apply_setting(
+        mt_core::Field::StatusBarAnimation,
+        &mt_core::Value::Text(String::from("off")),
+    );
+    assert_eq!(renderer.motion.status_path, variants::StatusPath::Off);
+    assert_eq!(
+        renderer.motion.status_counters,
+        variants::StatusCounters::Off
+    );
+    assert!(!renderer.motion.status_reflow);
+
+    renderer.apply_setting(
+        mt_core::Field::StatusBarAnimation,
+        &mt_core::Value::Text(String::from("on")),
+    );
+    assert_eq!(renderer.motion.status_path, variants::StatusPath::Slide);
+    assert_eq!(
+        renderer.motion.status_counters,
+        variants::StatusCounters::Odometer,
+        "the unified on state selected a counter mode other than Odometer"
+    );
+    assert!(renderer.motion.status_reflow);
     renderer.motion.scale = 1.0;
     renderer.status_bar_cwd = "/Users/alex/WebstormProjects/sample-mobile".to_owned();
     renderer.chrome_dirty = true;

@@ -60,7 +60,6 @@ constant uint STATUS_EXIT  = 2u;
 constant uint STATUS_REFLOW   = 0u;
 constant uint STATUS_SLIDE    = 1u;
 constant uint STATUS_ODOMETER = 2u;
-constant uint STATUS_DROP     = 3u;
 
 struct UiTextOut {
     float4 position [[position]];
@@ -173,9 +172,7 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
         } else {
             const int deltaFixed = int(g.anim) >> 8;
             const float deltaX = float(deltaFixed) / 16.0;
-            const float baseMs = mode == STATUS_SLIDE    ? 320.0
-                               : mode == STATUS_DROP     ? 360.0
-                               :                           380.0;
+            const float baseMs = mode == STATUS_SLIDE ? 320.0 : 380.0;
             const float ageMs = float(U.timeMs - g.birthMs);
             const float progress = ageMs / (baseMs * U.durationScale);
             if (progress >= 1.0) {
@@ -207,15 +204,6 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
                         p.y -= leaving * U.statusRowH;
                     } else if (phase == STATUS_ENTER) {
                         p.y += (1.0 - arriving) * U.statusRowH;
-                    }
-                } else if (mode == STATUS_DROP) {
-                    clipY = U.statusBand;
-                    if (phase == STATUS_EXIT) {
-                        p.y += leaving * leaving * U.statusRowH * 1.08;
-                        alpha = 1.0 - leaving * leaving;
-                    } else if (phase == STATUS_ENTER) {
-                        p.y -= (1.0 - arriving) * U.statusRowH * 0.92;
-                        alpha = clamp((all - 0.18) / 0.42, 0.0, 1.0);
                     }
                 }
             }

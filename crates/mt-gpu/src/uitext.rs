@@ -62,7 +62,6 @@ pub mod ui_anim {
         Reflow = 0,
         Slide = 1,
         Odometer = 2,
-        Drop = 3,
     }
 
     /// Status motion shares the existing `anim` word. The low byte names the UI

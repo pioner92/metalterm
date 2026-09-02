@@ -673,20 +673,19 @@ impl Renderer {
                 }
             }
             Field::Keypress => self.motion.keypress = variants::Keypress::parse(chip(value)),
-            Field::StatusPath => {
-                self.motion.status_path = variants::StatusPath::parse(chip(value));
-                self.status_bar_cache.cancel_motion();
-                self.chrome_dirty = true;
-                self.pacer.note_activity(self.clock.now());
-            }
-            Field::StatusCounters => {
-                self.motion.status_counters = variants::StatusCounters::parse(chip(value));
-                self.status_bar_cache.cancel_motion();
-                self.chrome_dirty = true;
-                self.pacer.note_activity(self.clock.now());
-            }
-            Field::StatusReflow => {
-                self.motion.status_reflow = chip(value) != "off";
+            Field::StatusBarAnimation => {
+                let enabled = chip(value) != "off";
+                self.motion.status_path = if enabled {
+                    variants::StatusPath::Slide
+                } else {
+                    variants::StatusPath::Off
+                };
+                self.motion.status_counters = if enabled {
+                    variants::StatusCounters::Odometer
+                } else {
+                    variants::StatusCounters::Off
+                };
+                self.motion.status_reflow = enabled;
                 self.status_bar_cache.cancel_motion();
                 self.chrome_dirty = true;
                 self.pacer.note_activity(self.clock.now());

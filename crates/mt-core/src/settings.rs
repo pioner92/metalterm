@@ -104,9 +104,7 @@ pub enum Field {
     NewLine,
     Commit,
     Keypress,
-    StatusPath,
-    StatusCounters,
-    StatusReflow,
+    StatusBarAnimation,
     CursorMotion,
     DecayMode,
     Duration,
@@ -202,7 +200,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 40] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -214,15 +212,13 @@ impl Field {
         Self::CommandDuration,
         Self::CommandGutter,
         Self::BlockDepth,
-        // §3.1: within a section, most likely to be changed first. The six variant rows
-        // are what the Motion screen is for; the pass toggles below them are tuning.
+        // §3.1: within a section, most likely to be changed first. The variant rows are
+        // what the Motion screen is for; the pass toggles below them are tuning.
         Self::BlockFold,
         Self::NewLine,
         Self::Commit,
         Self::Keypress,
-        Self::StatusPath,
-        Self::StatusCounters,
-        Self::StatusReflow,
+        Self::StatusBarAnimation,
         Self::CursorMotion,
         Self::DecayMode,
         Self::Duration,
@@ -271,9 +267,7 @@ impl Field {
             Self::NewLine => ("motion", "new_line"),
             Self::Commit => ("motion", "commit"),
             Self::Keypress => ("motion", "keypress"),
-            Self::StatusPath => ("motion", "status_path"),
-            Self::StatusCounters => ("motion", "status_counters"),
-            Self::StatusReflow => ("motion", "status_reflow"),
+            Self::StatusBarAnimation => ("motion", "status_bar_animation"),
             Self::CursorMotion => ("motion", "cursor_motion"),
             Self::DecayMode => ("motion", "delete_mode"),
             Self::Duration => ("motion", "duration"),
@@ -339,9 +333,7 @@ impl Field {
             | Self::NewLine
             | Self::Commit
             | Self::Keypress
-            | Self::StatusPath
-            | Self::StatusCounters
-            | Self::StatusReflow
+            | Self::StatusBarAnimation
             | Self::CursorMotion
             | Self::DecayMode
             | Self::Duration
@@ -446,9 +438,7 @@ impl Field {
             Self::NewLine => Value::Text(String::from("slide")),
             Self::Commit => Value::Text(String::from("carry")),
             Self::Keypress => Value::Text(String::from("rise")),
-            Self::StatusPath => Value::Text(String::from("slide")),
-            Self::StatusCounters => Value::Text(String::from("odometer")),
-            Self::StatusReflow => Value::Text(String::from("on")),
+            Self::StatusBarAnimation => Value::Text(String::from("on")),
             Self::CursorMotion => Value::Text(String::from("ease")),
             Self::DecayMode => Value::Text(String::from("shatter")),
             // §9's ceiling is ~320 ms, above which it reads slow at 120 Hz; ships at 240,
@@ -574,9 +564,7 @@ impl Field {
             Self::NewLine => "New line",
             Self::Commit => "Commit",
             Self::Keypress => "Keypress",
-            Self::StatusPath => "Status path",
-            Self::StatusCounters => "Status counters",
-            Self::StatusReflow => "Status reflow",
+            Self::StatusBarAnimation => "Status bar",
             Self::CursorMotion => "Cursor motion",
             Self::DecayMode => "Erase",
             Self::Duration => "Speed",
@@ -628,9 +616,7 @@ impl Field {
             Self::NewLine => "how output arrives",
             Self::Commit => "input \u{2192} committed row",
             Self::Keypress => "per-glyph arrival while you type",
-            Self::StatusPath => "working directory changes",
-            Self::StatusCounters => "git counts in the footer",
-            Self::StatusReflow => "width changes in the footer",
+            Self::StatusBarAnimation => "path, counters, and width changes",
             Self::CursorMotion => "caret between cells",
             // Not "clearing a line" any more: the row lists the character-scale modes,
             // and a line leaving the buffer is the application's removal, not the user's.
@@ -908,6 +894,36 @@ impl Settings {
             }
             self.document.remove("motion", "decay");
         }
+        // The status bar used to expose three separate rows. Collapse their effective
+        // state into one switch without letting a mixed legacy config unexpectedly turn
+        // an animation back on: all three old parts must have been enabled for the new
+        // aggregate to be on. The old `drop` spelling still counts as enabled, but the
+        // unified row resolves every enabled state to Odometer. A new spelling wins when
+        // both generations are present.
+        let legacy_status_keys = ["status_path", "status_counters", "status_reflow"];
+        if self
+            .document
+            .get("motion", "status_bar_animation")
+            .is_none()
+            && legacy_status_keys
+                .iter()
+                .any(|key| self.document.get("motion", key).is_some())
+        {
+            let all_enabled = legacy_status_keys.iter().all(|key| {
+                self.document
+                    .get("motion", key)
+                    .and_then(|raw| parse_value(raw, &Value::Text(String::new())))
+                    .is_none_or(|value| value.as_text() != Some("off"))
+            });
+            self.document.set(
+                "motion",
+                "status_bar_animation",
+                if all_enabled { "\"on\"" } else { "\"off\"" },
+            );
+        }
+        for key in legacy_status_keys {
+            self.document.remove("motion", key);
+        }
         // Material names were written only by the pre-release visual laboratory. Carry
         // them into the numeric WindowServer radius without leaving every tester's row
         // invalid. Off remains the allocation-free default; the former strength presets
@@ -1139,9 +1155,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::NewLine
         | Field::Commit
         | Field::Keypress
-        | Field::StatusPath
-        | Field::StatusCounters
-        | Field::StatusReflow
+        | Field::StatusBarAnimation
         | Field::CursorMotion
         | Field::DecayMode
         | Field::ReduceMotion
@@ -1222,9 +1236,7 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("ink"),
             text("squeeze"),
         ],
-        Field::StatusPath => vec![text("off"), text("slide")],
-        Field::StatusCounters => vec![text("off"), text("odometer"), text("drop")],
-        Field::StatusReflow => vec![text("off"), text("on")],
+        Field::StatusBarAnimation => vec![text("off"), text("on")],
         // §5: this row does not start with `off` — a caret that does not move is `snap`,
         // and that is the honest name for it.
         Field::CursorMotion => vec![

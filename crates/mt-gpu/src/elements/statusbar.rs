@@ -341,7 +341,6 @@ fn transition_mode(group: GlyphGroup, motion: StatusMotion) -> Option<ui_anim::S
         return match motion.counters {
             variants::StatusCounters::Off => None,
             variants::StatusCounters::Odometer => Some(ui_anim::StatusMode::Odometer),
-            variants::StatusCounters::Drop => Some(ui_anim::StatusMode::Drop),
         };
     }
     match motion.path {
@@ -950,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_is_an_alternative_counter_mode_and_off_emits_no_transition_instances() {
+    fn off_emits_no_counter_transition_instances() {
         let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
         let mut faces = UiFaces::default();
         let mut cache = StatusBarCache::default();
@@ -959,40 +958,29 @@ mod tests {
             ..model()
         };
         let after = SessionStatus { added: 2, ..before };
-        let drop = StatusMotion {
-            enabled: true,
-            counters: variants::StatusCounters::Drop,
-            now_ms: 100,
-            ..StatusMotion::default()
-        };
-        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &before, drop);
-        let list = draw_cached(
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &before,
+            StatusMotion {
+                enabled: true,
+                counters: variants::StatusCounters::Off,
+                reflow: false,
+                now_ms: 100,
+                ..StatusMotion::default()
+            },
+        );
+        let off = draw_cached(
             &mut atlas,
             &mut faces,
             &mut cache,
             &after,
             StatusMotion {
-                now_ms: 200,
-                ..drop
-            },
-        );
-        assert!(has_status_anim(
-            &list,
-            ui_anim::StatusPhase::Enter as u32,
-            ui_anim::StatusMode::Drop as u32
-        ));
-
-        cache.cancel_motion();
-        let off = draw_cached(
-            &mut atlas,
-            &mut faces,
-            &mut cache,
-            &SessionStatus { added: 3, ..after },
-            StatusMotion {
                 enabled: true,
                 counters: variants::StatusCounters::Off,
                 reflow: false,
-                now_ms: 300,
+                now_ms: 200,
                 ..StatusMotion::default()
             },
         );

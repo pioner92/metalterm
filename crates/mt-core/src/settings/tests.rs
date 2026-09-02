@@ -99,6 +99,91 @@ fn the_old_decay_toggle_becomes_the_erase_rows_off_chip() {
     );
 }
 
+/// The three legacy status rows collapse conservatively into one switch. A mixed config
+/// means somebody explicitly disabled part of the motion, so the migration must not turn
+/// that part back on. The removed `drop` spelling still counts as enabled, even though the
+/// unified row resolves every enabled counter animation to Odometer in the renderer.
+#[test]
+fn the_old_status_rows_become_one_status_bar_animation_switch() {
+    let migrated = |text: &str| {
+        let mut settings = Settings {
+            document: Document::parse(text),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.migrate();
+        settings.revalidate();
+        settings
+    };
+
+    let all_on = migrated(
+        "[motion]\nstatus_path = \"slide\"\nstatus_counters = \"drop\"\nstatus_reflow = \"on\"\n",
+    );
+    assert_eq!(
+        all_on.get(Field::StatusBarAnimation),
+        Value::Text(String::from("on"))
+    );
+
+    let mixed = migrated(
+        "[motion]\nstatus_path = \"slide\"\nstatus_counters = \"off\"\nstatus_reflow = \"on\"\n",
+    );
+    assert_eq!(
+        mixed.get(Field::StatusBarAnimation),
+        Value::Text(String::from("off")),
+        "a deliberately disabled legacy part was switched back on"
+    );
+    let migrated_text = mixed.document.to_string();
+    assert!(migrated_text.contains("status_bar_animation = \"off\""));
+    for key in ["status_path", "status_counters", "status_reflow"] {
+        assert!(
+            !migrated_text.contains(key),
+            "legacy `{key}` survived the migration: {migrated_text}"
+        );
+    }
+
+    let new_wins = migrated(
+        "[motion]\nstatus_bar_animation = \"on\"\nstatus_path = \"off\"\nstatus_counters = \"off\"\nstatus_reflow = \"off\"\n",
+    );
+    assert_eq!(
+        new_wins.get(Field::StatusBarAnimation),
+        Value::Text(String::from("on")),
+        "legacy keys overruled the unified setting"
+    );
+
+    let mut twice = mixed;
+    let once = twice.document.to_string();
+    twice.migrate();
+    assert_eq!(
+        twice.document.to_string(),
+        once,
+        "migration is not idempotent"
+    );
+}
+
+#[test]
+fn status_bar_animation_is_one_live_off_on_row() {
+    assert_eq!(Field::StatusBarAnimation.section(), Section::Motion);
+    assert_eq!(Field::StatusBarAnimation.apply(), Apply::Live);
+    assert_eq!(Field::StatusBarAnimation.label(), "Status bar");
+    assert_eq!(
+        Field::StatusBarAnimation.sublabel(),
+        "path, counters, and width changes"
+    );
+    assert_eq!(
+        Field::StatusBarAnimation.default_value(),
+        Value::Text(String::from("on"))
+    );
+    assert_eq!(control_of(Field::StatusBarAnimation), Control::Chips);
+    assert_eq!(
+        choices(Field::StatusBarAnimation),
+        vec![
+            ("off", Value::Text(String::from("off"))),
+            ("on", Value::Text(String::from("on"))),
+        ]
+    );
+}
+
 #[test]
 fn legacy_ui_zoom_is_read_and_migrated_to_appearance() {
     let mut settings = Settings {
