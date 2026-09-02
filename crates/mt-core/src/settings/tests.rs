@@ -99,6 +99,90 @@ fn the_old_decay_toggle_becomes_the_erase_rows_off_chip() {
     );
 }
 
+#[test]
+fn removed_commit_and_snap_keys_preserve_the_supported_spring_lift() {
+    let mut settings = Settings {
+        document: Document::parse("[motion]\nnew_line = \"snap\"\ncommit = \"ripple\"\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    settings.migrate();
+    settings.revalidate();
+
+    assert_eq!(
+        settings.get(Field::FeedLift),
+        Value::Text(String::from("spring"))
+    );
+    let migrated = settings.document.to_string();
+    assert!(!migrated.contains("new_line"));
+    assert!(!migrated.contains("commit ="));
+}
+
+#[test]
+fn other_removed_new_line_modes_keep_the_smooth_lift_default() {
+    for legacy in ["off", "slide", "stagger", "glow", "focus", "recede"] {
+        let mut settings = Settings {
+            document: Document::parse(&format!("[motion]\nnew_line = \"{legacy}\"\n")),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.migrate();
+        settings.revalidate();
+
+        assert_eq!(
+            settings.get(Field::FeedLift),
+            Value::Text(String::from("smooth")),
+            "legacy {legacy} changed the feed curve"
+        );
+        assert!(!settings.document.to_string().contains("new_line"));
+    }
+}
+
+#[test]
+fn an_explicit_buffer_lift_wins_over_the_removed_new_line_key() {
+    let mut settings = Settings {
+        document: Document::parse(
+            "[motion]\nfeed_lift = \"off\"\nnew_line = \"snap\"\ncommit = \"carry\"\n",
+        ),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    settings.migrate();
+    settings.revalidate();
+
+    assert_eq!(
+        settings.get(Field::FeedLift),
+        Value::Text(String::from("off"))
+    );
+    let migrated = settings.document.to_string();
+    assert!(!migrated.contains("new_line"));
+    assert!(!migrated.contains("commit ="));
+}
+
+#[test]
+fn buffer_lift_is_one_live_off_smooth_spring_row() {
+    assert_eq!(Field::FeedLift.path(), ("motion", "feed_lift"));
+    assert_eq!(Field::FeedLift.section(), Section::Motion);
+    assert_eq!(Field::FeedLift.apply(), Apply::Live);
+    assert_eq!(Field::FeedLift.label(), "Buffer lift");
+    assert_eq!(
+        Field::FeedLift.default_value(),
+        Value::Text(String::from("smooth"))
+    );
+    assert_eq!(control_of(Field::FeedLift), Control::Chips);
+    assert_eq!(
+        choices(Field::FeedLift),
+        vec![
+            ("off", Value::Text(String::from("off"))),
+            ("smooth", Value::Text(String::from("smooth"))),
+            ("spring", Value::Text(String::from("spring"))),
+        ]
+    );
+}
+
 /// The three legacy status rows collapse conservatively into one switch. A mixed config
 /// means somebody explicitly disabled part of the motion, so the migration must not turn
 /// that part back on. The removed `drop` spelling still counts as enabled, even though the

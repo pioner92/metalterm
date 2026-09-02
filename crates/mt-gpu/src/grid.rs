@@ -17,7 +17,7 @@ pub struct CellInstance {
     pub fg: u32,
     /// RGBA8, sRGB. Alpha 0 means "no background quad".
     pub bg: u32,
-    /// Milliseconds since the renderer epoch. Drives event-based line and input motion.
+    /// Milliseconds since the renderer epoch. Drives event-based input motion.
     pub birth_ms: u32,
     pub flags: u16,
     /// Pre-reflow column; `NO_PREV_COL` when the cell did not move.
@@ -293,61 +293,23 @@ pub struct Uniforms {
     pub semantic_event_ms: u32,
     pub semantic_block: u32,
     pub semantic_phase: u32,
-    pub reveal_scale: f32,
 
-    /// The Motion rows the cell shader switches on, and the design's
-    /// `s = duration / 260`, which every variant multiplies its own numbers by.
-    pub new_line_variant: u32,
+    /// The remaining cell-local Motion row and the design's duration scale.
     pub keypress_variant: u32,
     pub duration_scale: f32,
-    /// Birth of the most recent write, for §2 `Recede`. Left stale while the view is
-    /// scrolled back — that is how §2's "suppress when scrolled back" is expressed.
-    pub newest_birth_ms: u32,
 
     /// Text-decoration rules, device pixels below the row top. Taken from the primary
     /// face's own metrics so they line up with its glyphs.
     pub underline_y: f32,
     pub strike_y: f32,
     pub rule_thickness: f32,
-    /// Vertical origin for New line `Slide`: `1` enters from below for the dock layout,
-    /// `-1` enters from above for a plain top-to-bottom terminal. This occupies the word
-    /// that used to be explicit padding before `commit_from`, so the uniform upload and
-    /// every later ABI offset stay unchanged.
-    pub new_line_slide_direction: f32,
-
-    /// The commit variant. Appended rather than inserted so every offset above
-    /// stays where the shader's struct already puts it.
-    ///
-    /// `commit_from` is the **measured** displacement from the pinned input card to the
-    /// committed row's settled position — §3 says `dx, dy` are "measured, never assumed",
-    /// and the card's reservation is what makes it non-zero.
-    pub commit_from: [f32; 2],
-    pub commit_variant: u32,
     /// Instances the glyph pass would draw without an echo — the divider that splits a
     /// doubled draw into ghosts and real glyphs (`Keypress → Echo`).
     pub cell_count: u32,
-    /// When the command was committed. The cells' own `birth_ms` is when they were
-    /// *typed*, which is a different and much older clock.
-    pub commit_ms: u32,
-    /// The first visible row of the run that **arrived** in the batch stamped
-    /// `new_rows_ms`, or `u32::MAX` when nothing arrived.
-    ///
-    /// The New line variant is an event — the output gained a line — and
-    /// this is the only place that event is expressed. Per-cell rewrite state cannot
-    /// distinguish an arrival from a reused position after scrolling. Rows below this
-    /// one had their content replaced, and a repaint is not an arrival.
-    pub new_rows_from: u32,
-    /// The batch that brought them, matched against the cells' own `birth_ms` so a row
-    /// that arrived earlier and has since scrolled up cannot re-enter.
-    pub new_rows_ms: u32,
-    /// The block whose input actually crossed OSC 133 C. Separate from
-    /// `semantic_block`, which may already name the next prompt after a fast command.
-    pub commit_block: u32,
     /// The settle, eased: 0 is the pre-rewrap layout, 1 the settled one.
     ///
     /// Held at 1 whenever nothing is settling, so the shader's lerp is a no-op rather
-    /// than a branch. Appended, like `commit_from`, so every offset above keeps the
-    /// place the shader's struct already gives it.
+    /// than a branch.
     pub reflow_p: f32,
 
     /// The Keypress variant, for the input a **program** draws.
@@ -378,8 +340,7 @@ pub struct Uniforms {
     /// makes the frame we woke for the frame that shows the new phase. It also lets
     /// Reduce Motion hold the ink at 1 without the shader knowing anything about it.
     ///
-    /// Free: `typed_ms` ends at 212 and the struct is padded to 216 for its `float2`
-    /// alignment either way, so this costs 0 bytes of the ≤ 256 B upload budget.
+    /// Kept inside the ≤ 256 B per-frame upload budget.
     pub blink_alpha: f32,
 
     /// Device pixels between the last column's right edge and the surface's, which the
@@ -500,9 +461,8 @@ pub const CARD_ROW_H_POINTS: f64 = 20.0;
 
 /// The band the card occupies, in points, for a given cell height in points.
 ///
-/// Taken off the grid rather than floated over it: the commit variant has the
-/// committed command *leave* the card and become the block's first row, and that only
-/// reads as motion if the card sits somewhere the row does not.
+/// Taken off the grid rather than floated over it so the pinned input remains a stable,
+/// non-overlapping surface while terminal rows advance above it.
 #[must_use]
 pub fn card_band_points(cell_h_points: f64) -> f64 {
     cell_h_points + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS
@@ -932,9 +892,8 @@ impl GridLayout {
 
     /// The pinned input card's band, device pixels, as `(top, height)`.
     ///
-    /// It is the reservation `new` took off the bottom, so it is below every grid row by
-    /// construction — which is what makes the commit variant's flight from the card
-    /// to the block's first row a real, measurable displacement rather than a no-op.
+    /// It is the reservation `new` took off the bottom, so it remains below every grid
+    /// row by construction and cannot cover terminal content.
     #[must_use]
     pub fn card_band(&self) -> (f64, f64) {
         let status = STATUS_BAR_POINTS * self.ui_scale * self.scale;
@@ -977,13 +936,10 @@ impl GridLayout {
             flags_mask: fx::ALL,
             gutter_x: (GUTTER_X_POINTS * self.scale) as f32,
             gutter_width: (GUTTER_WIDTH_POINTS * self.scale) as f32,
-            reveal_scale: 1.0,
-            // The Motion rows' shipped chips, so a caller that never touches settings
-            // still gets the design's defaults rather than silent `off`.
-            new_line_variant: crate::variants::NewLine::default().code(),
+            // The remaining cell-local Motion row's shipped chip, so a caller that never
+            // touches settings still gets the design's default rather than silent `off`.
             keypress_variant: crate::variants::Keypress::default().code(),
             duration_scale: 1.0,
-            new_line_slide_direction: 1.0,
             underline_y: self.underline_y as f32,
             strike_y: self.strike_y as f32,
             rule_thickness: self.rule_thickness as f32,

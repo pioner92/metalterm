@@ -406,8 +406,6 @@ pub struct TermState {
     semantic: SemanticTracker,
     /// Absolute logical line represented by visible row zero on the primary screen.
     viewport_line: u64,
-    /// High-water mark of [`Term::high_line`].
-    high_line: u64,
     pub bell: bool,
     now_ms: u32,
 }

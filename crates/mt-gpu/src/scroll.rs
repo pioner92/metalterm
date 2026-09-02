@@ -235,14 +235,12 @@ impl PreciseScrollResampler {
     }
 }
 
-/// The New line variant: a line is appended and the feed translates up by the new
-/// line's height, `translateY(h) → 0` over 250 ms, in **every** variant including `Off` —
-/// without it output teleports and the eye loses its place.
+/// Lift Smooth: a line is appended and the feed translates up by the new line's height,
+/// `translateY(h) → 0` over 250 ms. This is byte-for-byte the original feed timing.
 const FEED_DURATION: f64 = 0.250;
 
-/// §2 `Snap`: the line is instant, but the feed overshoots over 400 ms. This is the one
-/// thing in the row that reads as bounce, which is why §9 replaces it under reduce motion.
-const FEED_SNAP_DURATION: f64 = 0.400;
+/// Lift Spring: the exact duration previously shipped for the feed's Snap motion.
+const FEED_SPRING_DURATION: f64 = 0.400;
 
 /// The longest a lift may run. §9: "Above ~320 ms the terminal feels slow at 120 Hz" —
 /// this is that, with room for the fact that a lift covering many rows has further to go
@@ -261,7 +259,7 @@ const FEED_MAX_SPAN: f64 = 0.600;
 /// which leaves this as a guard rather than as behaviour.
 const FEED_MAX_LINES: f64 = 4096.0;
 
-/// Largest backlog which still uses the front-loaded New line ease. Individual larger
+/// Largest backlog which still uses the front-loaded Lift ease. Individual larger
 /// displacements are degraded by the renderer; accumulated small batches cross this
 /// boundary while a lift is already active and switch to constant-speed catch-up.
 pub(crate) const FEED_SMOOTH_LINES: f64 = 30.0;
@@ -282,7 +280,7 @@ pub struct ScrollAnimator {
     feed_from: f64,
     feed_elapsed: f64,
     feed_span: f64,
-    /// Whether this feed uses §2 `Snap`'s overshooting curve.
+    /// Whether this feed uses Lift `Spring`'s overshooting curve.
     feed_overshoot: bool,
     /// Large backlogs catch up at constant speed instead of consuming several rows in
     /// the front-loaded ease's first frame.
@@ -308,7 +306,7 @@ pub struct ScrollPlacement {
 impl ScrollAnimator {
     /// Splits one fractional viewport position into model rows and a pixel remainder.
     ///
-    /// Kept independent of the New line feed: [`Self::placement`] composes the legacy
+    /// Kept independent of Lift: [`Self::placement`] composes the legacy
     /// picture-only translation for callers that do not own a model, while the renderer
     /// uses [`Self::viewport_placement`] and backs a positive feed with real history rows.
     fn placement_at(position: f64, cell_h: f64) -> ScrollPlacement {
@@ -581,7 +579,7 @@ impl ScrollAnimator {
 
     /// §2: output has pushed `lines` new rows in, so the feed slides up by their height.
     ///
-    /// `scale` is §0.1's duration multiplier; `overshoot` selects `Snap`'s curve. §0.4:
+    /// `scale` is §0.1's duration multiplier; `spring` selects Spring's curve. §0.4:
     /// a feed arriving mid-flight retargets from the current offset rather than
     /// restarting, which is what keeps a fast `tail -f` smooth instead of stuttery.
     /// `lines` is **signed**: positive slides the feed up into place from below, negative
@@ -592,7 +590,7 @@ impl ScrollAnimator {
     /// the span is stretched with the distance below. The caller has to hold frames for
     /// exactly this, or the lift loses its wakeups part-way and freezes until something
     /// else happens to draw — which is the stutter it exists to remove.
-    pub fn note_feed(&mut self, lines: f64, scale: f64, overshoot: bool) -> f64 {
+    pub fn note_feed(&mut self, lines: f64, scale: f64, spring: bool) -> f64 {
         if lines == 0.0 || scale <= 0.0 {
             self.feed_span = 0.0;
             self.feed_from = 0.0;
@@ -615,15 +613,15 @@ impl ScrollAnimator {
             return 0.0;
         }
         self.feed_elapsed = 0.0;
-        self.feed_overshoot = overshoot;
-        // Both named curves are intentionally front-loaded, and Snap is steeper than
+        self.feed_overshoot = spring;
+        // Both named curves are intentionally front-loaded, and Spring is steeper than
         // Ease. That weight reads correctly over a short lift but removes several rows
         // in the first frame once rapid parser batches have accumulated. Cross the same
         // measured threshold for every variant and stay linear through later retargets;
         // switching back to a curve while catching up would reintroduce the step.
         self.feed_linear = keep_linear || self.feed_from.abs() > FEED_SMOOTH_LINES;
-        let base = if overshoot {
-            FEED_SNAP_DURATION
+        let base = if spring {
+            FEED_SPRING_DURATION
         } else {
             FEED_DURATION
         };
@@ -657,12 +655,12 @@ impl ScrollAnimator {
         let progress = if self.feed_linear {
             t
         } else if self.feed_overshoot {
-            crate::variants::bezier(crate::variants::SNAP_FEED, t)
+            crate::variants::bezier(crate::variants::SPRING_FEED, t)
         } else {
             crate::variants::bezier(crate::variants::EASE, t)
         };
         // `bezier` returns progress toward zero, so the remaining offset is what is left
-        // of the original. On a short `Snap`, its curve exceeds 1: the feed passes its
+        // of the original. On a short Spring, its curve exceeds 1: the feed passes its
         // destination and comes back. Large backlogs deliberately take the linear branch.
         self.feed_from * (1.0 - progress)
     }
@@ -736,7 +734,7 @@ impl ScrollAnimator {
         placement
     }
 
-    /// The user's viewport placement without the New line feed translation.
+    /// The user's viewport placement without the Lift translation.
     ///
     /// A positive feed is not just a transform when history exists: translating only
     /// the new viewport down opens an empty band at the top because the rows displaced
@@ -1284,7 +1282,7 @@ mod tests {
         );
     }
 
-    /// The New line variant: the feed slides up by the new line's height and lands on zero.
+    /// Lift slides up by the new line's height and lands on zero.
     /// The design makes "lands on zero" exact — a feed that stops a fraction of a pixel out
     /// leaves every row off the lattice for the rest of the session.
     #[test]
@@ -1320,10 +1318,20 @@ mod tests {
         assert!(s.placement(20.0).shift > 0.0);
     }
 
-    /// §2 `Snap`: the line is instant but the scroll has weight — its feed is the one
-    /// curve in the row that passes its destination and comes back.
+    /// The renamed modes retain the exact one-row timing users already had: Smooth is
+    /// the ordinary feed lift, while Spring is the feed half of the former Snap mode.
     #[test]
-    fn only_snap_overshoots_its_feed() {
+    fn smooth_and_spring_keep_their_shipped_one_row_durations() {
+        let mut smooth = ScrollAnimator::new();
+        assert_eq!(smooth.note_feed(1.0, 1.0, false), 0.250);
+
+        let mut spring = ScrollAnimator::new();
+        assert_eq!(spring.note_feed(1.0, 1.0, true), 0.400);
+    }
+
+    /// Spring is the one Lift curve that passes its destination and comes back.
+    #[test]
+    fn only_spring_overshoots_its_feed() {
         let peak_of = |overshoot| {
             let mut s = ScrollAnimator::new();
             s.note_feed(1.0, 1.0, overshoot);
@@ -1334,8 +1342,8 @@ mod tests {
             }
             below_zero
         };
-        assert!(peak_of(true) < -1e-6, "Snap's feed never overshot");
-        assert_eq!(peak_of(false), 0.0, "a non-Snap feed overshot");
+        assert!(peak_of(true) < -1e-6, "Spring never overshot");
+        assert_eq!(peak_of(false), 0.0, "Smooth overshot");
     }
 
     /// §9: Duration 0 is every row `off`, and §2's degradation caps a burst — a `cat` of
@@ -1390,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_snap_backlog_degrades_to_linear_catch_up() {
+    fn a_large_spring_backlog_degrades_to_linear_catch_up() {
         let mut s = ScrollAnimator::new();
         s.note_feed(35.0, 1.0, true);
         assert!(

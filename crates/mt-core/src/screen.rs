@@ -1111,11 +1111,6 @@ pub struct Screen {
     /// settled and cannot re-animate — which is what the renderer already relies on
     /// `birth_ms` for. History is settled by definition.
     ///
-    /// Not, strictly, "no batch can ever match it": `new_rows_ms` is `Clock::time_ms`,
-    /// which is itself `0` until the first millisecond after `start_clock` is out. Nothing
-    /// comes of it — idle parks `new_rows_from` at `u32::MAX`, and a blank leaves the glyph
-    /// pass before the arrival test — but that is a timing accident, not a rule.
-    ///
     /// Indexed like `cells` means it travels with them: `side_copy_within` carries it,
     /// `normalize` permutes it, a resize rebuilds it. The same list B6 had to be taught.
     birth: Vec<u32>,

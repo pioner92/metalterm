@@ -239,11 +239,10 @@ pub static TABS: &[Tab] = &[
         groups: &[
             Group {
                 title: "TERMINAL MOTION",
-                note: "every variant is a shader path \u{2014} none of them cost a frame",
+                note: "each effect has one clear owner \u{2014} speed applies across the section",
                 rows: &[
                     Row::Wired(Field::BlockFold),
-                    Row::Wired(Field::NewLine),
-                    Row::Wired(Field::Commit),
+                    Row::Wired(Field::FeedLift),
                     Row::Wired(Field::Keypress),
                     Row::Wired(Field::StatusBarAnimation),
                     Row::Wired(Field::DecayMode),

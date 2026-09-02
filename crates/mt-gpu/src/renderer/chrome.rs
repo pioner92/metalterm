@@ -836,7 +836,6 @@ impl Renderer {
                 now_ms: self.dock_keypress_birth_ms,
                 echo: self.dock_echo,
                 typed: &self.dock_typed,
-                committing: self.commit_active,
                 selection,
             },
         );
@@ -845,56 +844,6 @@ impl Renderer {
         if !pending {
             self.spawn_input_decay(atlas, &geometry, now_ms, now);
         }
-    }
-
-    /// Works out which rows the batch just brought, for §2's New line.
-    ///
-    /// Everything on screen below `new_rows_from` whose cells carry this batch's clock
-    /// took a place the output had never occupied. Everything above it, and everything
-    /// written into a row that was already there, is a repaint — `top`'s clock, a list
-    /// redrawing under an arrow key, `less` turning a page — and a repaint is not an
-    /// arrival, so it takes no entrance at all.
-    ///
-    /// An idle poll deliberately leaves the current event alone. Polling is independent
-    /// of presentation and commonly runs before the first animation frame; clearing here
-    /// made sparse output lose its entrance while a continuous screen-filling stream kept
-    /// refreshing the event and appeared to work.
-    pub(super) fn note_arrived_rows(&mut self, high_before: Option<u64>) -> u64 {
-        let (Some(before), Some(session)) = (high_before, self.session.as_ref()) else {
-            return 0;
-        };
-        // Preserve the alternate screen's old event lifecycle exactly: it owns its
-        // canvas, so no arrival is armed, but a primary event already in flight is not
-        // cleared here. The screen transition has its own complete rebuild.
-        if session.is_alternate_screen() {
-            return 0;
-        }
-        if !feed_motion_enabled(session.screen_mode(), self.inline_agent_dock) {
-            self.new_rows = (u32::MAX, 0);
-            return 0;
-        }
-        if session.high_line() <= before {
-            return 0;
-        }
-        let arrived = session.high_line() - before;
-
-        // An entrance describes one line arriving, not a parser batch racing through
-        // several of them. Slide and Stagger both begin with transparent glyphs. If a
-        // flood re-arms the event for every multi-line pump, every visible row gets a
-        // fresh zero-age birth before the previous entrance can draw; a fast producer can
-        // therefore look frozen until EOF and then appear all at once. Settle a burst
-        // immediately instead. The feed animator still accounts for the scrolling
-        // displacement, and sparse one-line output retains the selected entrance unchanged.
-        if arrived > 1 {
-            self.new_rows = (u32::MAX, 0);
-            return arrived;
-        }
-        // The first line past the old high-water mark, wherever it now sits on screen.
-        // It may have scrolled off the top already in a batch that printed more than a
-        // screenful, and then every visible row is new.
-        let first = session.viewport_row(before + 1).unwrap_or(0);
-        self.new_rows = (u32::from(first), self.clock.time_ms());
-        arrived
     }
 
     /// Hands the dock's band, or the window's padding, to the program — or takes them
@@ -1210,8 +1159,6 @@ impl Renderer {
         }
     }
 
-    /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
-    /// measure the flight against exactly the geometry `draw_input_dock` laid out.
     /// Where §4's chrome bands sit, in points, for pass 0 to composite.
     ///
     /// These are drawn by the substrate rather than as blended quads because the blend

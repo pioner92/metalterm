@@ -5,8 +5,8 @@ use super::*;
 /// Drives output through the whole renderer — pump, animators, row buffer — and
 /// watches how far the content moves between consecutive frames.
 ///
-/// The New line variant's feed translate exists so the eye keeps its place when a
-/// line arrives: the buffer's displacement is cancelled and the cancellation eased to
+/// Lift exists so the eye keeps its place when output advances: the buffer's displacement
+/// is cancelled and the cancellation eased to
 /// zero. Everything below is one question asked in different circumstances — *did any
 /// frame move the content more than the eased curve's own first step?* A larger jump
 /// is content teleporting, whatever produced it.
@@ -450,44 +450,6 @@ impl FeedProbe {
             self.worst_detail
         );
     }
-}
-
-/// A multi-line parser batch must never restart a transparent New line entrance for
-/// every visible row. Under sustained output that starves the animation indefinitely:
-/// the terminal looks frozen until EOF, then reveals the final screen in one frame.
-#[test]
-fn a_multiline_output_burst_is_visible_without_waiting_for_its_entrance() {
-    let Some(mut probe) = FeedProbe::new(1200.0, 700.0) else {
-        return;
-    };
-
-    let feed = |probe: &mut FeedProbe, bytes: &[u8]| {
-        let before = probe.renderer.session.as_ref().unwrap().high_line();
-        probe.renderer.session.as_mut().unwrap().feed_bytes(bytes);
-        probe.now += FeedProbe::DT;
-        probe.renderer.poll_session(probe.now);
-        let after = probe.renderer.session.as_ref().unwrap().high_line();
-        after - before
-    };
-
-    let one = feed(&mut probe, b"one\r\n");
-    assert_eq!(one, 1, "the control did not advance by exactly one line");
-    assert_ne!(
-        probe.renderer.new_rows.0,
-        u32::MAX,
-        "sparse output lost its configured New line entrance"
-    );
-
-    let many = feed(&mut probe, b"two\r\nthree\r\nfour\r\n");
-    assert!(
-        many > 1,
-        "the burst did not reach multiple lines in one pump"
-    );
-    assert_eq!(
-        probe.renderer.new_rows,
-        (u32::MAX, 0),
-        "a multi-line burst can keep transparent entrances alive until EOF"
-    );
 }
 
 /// The report through a **real shell**: `git`, then `1`, `2`, `3`, `4`, `1`, `2`.

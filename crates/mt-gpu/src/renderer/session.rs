@@ -560,7 +560,7 @@ impl Renderer {
             // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
             // shift this may have changed.
             self.sync_scroll_to_view();
-            // The rewrap is the settle to animate, not the New line lift — and unlike
+            // The rewrap is the settle to animate, not Lift — and unlike
             // the chrome's, this one happens outside the pump entirely.
             self.rewrapped = true;
             self.arm_settle(live, width_reflow);

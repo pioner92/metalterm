@@ -119,6 +119,6 @@ fn ris_profiles_do_not_grow_frozen_layouts() {
     assert_eq!(std::mem::size_of::<crate::screen::Cell>(), 12);
     assert_eq!(std::mem::size_of::<crate::source::SourceCell>(), 40);
     assert_eq!(std::mem::size_of::<crate::screen::Screen>(), 576);
-    assert_eq!(std::mem::size_of::<TermState>(), 2808);
-    assert_eq!(std::mem::size_of::<Term>(), 4240);
+    assert_eq!(std::mem::size_of::<TermState>(), 2800);
+    assert_eq!(std::mem::size_of::<Term>(), 4232);
 }

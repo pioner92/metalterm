@@ -40,11 +40,6 @@ impl Renderer {
         // may already have produced the next prompt by the time `pump` returns.
         let dock_input_block = (self.semantic_event_phase == SemanticPhase::Input)
             .then_some(self.semantic_event_block);
-        // A plain grid grows down until the terminal itself scrolls. Remember its live
-        // top around the pump: unlike history length this remains correct when the ring
-        // is full, and unlike row count it distinguishes filling the last free row from
-        // pushing the viewport upward.
-        let live_top_before = self.session.as_ref().map(|session| session.line_at_row(0));
         let alternate_before = self.on_alternate_screen();
         // Row y positions cache sparse-feed anchoring. Content can grow below a cursor
         // ZLE later restores, so cell damage alone is insufficient: remember the O(1)
@@ -75,10 +70,6 @@ impl Renderer {
         // The flip, not the revision: keying this to `edit_line_revision` would rebuild
         // every row on every keystroke.
         let dock_owned_before = self.dock_is_input();
-        // How far the output had reached before this batch. What comes after it is a
-        // line *arriving*, which is the event the New line variant is
-        // about — see `Term::high_line`.
-        let high_before = self.session.as_ref().map(|s| s.high_line());
         // Completion is an event, not the final semantic phase: one parser batch can
         // contain D/A/B for several fast commands. Remember the boundary so every new D
         // gets its prompt row rebuilt below.
@@ -94,7 +85,6 @@ impl Renderer {
         let mut semantic_changed = false;
         let mut semantic_event = None;
         let mut committed_blocks = Vec::new();
-        let mut batch_rewrites = 0usize;
         let mut content_changed = false;
         if let Some(session) = &mut self.session {
             let update = session.pump(self.clock.time_ms());
@@ -187,7 +177,6 @@ impl Renderer {
             }
             session.take_deletions_into(&mut deletions);
             self.last_batch_rewrites = session.max_batch_rewrites;
-            batch_rewrites = session.last_batch_rewrites;
             self.repaints = session.repaints;
             self.batches = session.batches;
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
@@ -273,13 +262,6 @@ impl Renderer {
         }
         if dock_changed {
             self.diff_dock_text();
-        }
-        let arrived_lines = self.note_arrived_rows(high_before);
-        if arrived_lines > 0 && self.motion_enabled && self.motion.scale > 0.0 {
-            let duration = self.motion.new_line.longest_seconds() * f64::from(self.motion.scale);
-            if duration > 0.0 {
-                self.pacer.note_animation(now, duration);
-            }
         }
         // A program taking or giving back the alternate screen replaces every row on
         // display, and absolute lines do not say so on their own: while the alternate
@@ -395,8 +377,7 @@ impl Renderer {
             // fill there would move the page being read.
             //
             // The reverse transition matters just as much: Return turns the hidden
-            // prompt into committed feed content. Applying the smaller fill brings that
-            // row back before `begin_commit` measures its destination.
+            // prompt into ordinary feed content, so the smaller fill must be applied now.
             self.apply_scroll(now);
         }
         let live_rows_changed = self
@@ -450,26 +431,9 @@ impl Renderer {
             self.apply_scroll(now);
         }
 
-        let top_grid_still = self.session.as_ref().is_some_and(|session| {
-            !session.feed_bottom_anchor()
-                && session.screen_mode() == mt_core::ScreenMode::Primary
-                && live_top_before == Some(session.line_at_row(0))
-        });
-        // `true` is the shipped/default path and deliberately selects the exact legacy
-        // candidate rule below. It is a spawn-time invariant, unlike the dock's transient
-        // render ownership, so a report split across parser pumps cannot make the default
-        // session fall into the new top-grid behaviour.
-        let legacy_bottom_anchor = self
-            .session
-            .as_ref()
-            .is_none_or(Session::feed_bottom_anchor);
-        let committed = commit_handoff(
-            legacy_bottom_anchor,
-            dock_input_block,
-            top_grid_still,
-            &committed_blocks,
-        );
-        if committed.is_some_and(|(_, source)| source == CommitSource::Dock) {
+        let dock_command_committed =
+            dock_input_block.is_some_and(|block| committed_blocks.contains(&block));
+        if dock_command_committed {
             // Clearing the editor buffer on Enter is a handoff, not a deletion. A fast
             // command can already be at its next Input phase in this same pump, so the
             // final semantic state alone cannot distinguish it from Backspace.
@@ -487,55 +451,13 @@ impl Renderer {
             self.chrome_dirty = true;
         }
         if semantic_changed
-            || committed.is_some()
+            || !committed_blocks.is_empty()
             || feed_anchor_changed
             || live_rows_changed
             || dock_ownership_changed
         {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
-
-            // By design OSC 133 C is the authoritative commit. It is carried
-            // as an event rather than inferred from the final phase because C/D/A/B can
-            // all land in one pump. Measure after the rebuild, when the old input block
-            // is no longer pinned into the card.
-            if let Some((block, source)) = committed
-                && self.motion_enabled
-                && self.motion.commit != variants::Commit::Off
-            {
-                self.begin_commit(now, block, source);
-            }
-        }
-
-        if !changed_rows.is_empty() {
-            let row_density = changed_rows.len() as f32 / f32::from(self.layout.rows.max(1));
-            let cell_density =
-                batch_rewrites as f32 / (self.layout.cell_count().max(1) as f32 * 0.35);
-            let pressure = row_density.max(cell_density).clamp(0.0, 1.0);
-            // Latched for the batch, not eased back toward 1 every frame. Every entrance
-            // that scales by this divides by it — `alpha = (age − col·step·reveal)/(d·reveal)`
-            // — so a reveal that *grows* while `age` grows can push a cell's delay back
-            // under it and run its alpha backwards. The old recovery moved at up to 3.42
-            // per second against age's 1: plainly enough to reverse it, and visible as a
-            // flicker rather than as the compression it was meant to be.
-            //
-            // Nothing is lost by holding it: this line already recomputes the value from
-            // scratch on every batch that changes a row, so the ease was only ever
-            // reshaping animations that were already in flight, never preparing the next
-            // one. And an in-flight batch is insulated from its successor by `new_rows_ms`,
-            // which stops naming it the moment a newer batch lands.
-            self.reveal_scale = if self.semantic_event_phase == SemanticPhase::Input {
-                1.0
-            } else {
-                (1.0 - pressure * 0.76).clamp(0.24, 1.0)
-            };
-            // `Recede` dips every row *except* the newest, so the
-            // shader needs to know which that is. Withheld while the view is scrolled
-            // back: the design requires the dip suppressed there, or text the user is reading
-            // flickers as output streams past it.
-            if self.scroll.is_at_bottom() {
-                self.newest_birth_ms = self.clock.time_ms();
-            }
         }
 
         self.note_typed_cells(now, &changed_rows);
@@ -975,63 +897,6 @@ impl Renderer {
         }
 
         self.pin_input_card(rows);
-    }
-
-    /// Starts §3's flight from the surface that owned the command before OSC 133 C.
-    ///
-    /// For the custom dock, its y is the position the row was pinned to one frame ago and
-    /// the row's own y is where it settles now that the block owns it. For a plain grid,
-    /// the preceding row is the source: immediate output emerges below the prompt and
-    /// grows downward until a real terminal scroll takes over.
-    pub(super) fn begin_commit(&mut self, now: f64, block: u32, source: CommitSource) {
-        let settled = self
-            .rows
-            .iter()
-            .find(|row| {
-                row.block == block && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
-            })
-            .map(|row| row.y);
-        let Some(settled_y) = settled else {
-            return;
-        };
-        self.commit_active = true;
-        self.commit_ms = self.clock.time_ms();
-        self.commit_block = block;
-        if source == CommitSource::TopGrid {
-            // Device-space y grows downward. Starting one row above means the result
-            // emerges from beneath its prompt and settles downward. The source is a
-            // neighbouring grid row, so there is deliberately no horizontal travel.
-            self.commit_from = [0.0, -(self.layout.cell_h as f32)];
-            let scale = f64::from(self.motion.scale);
-            self.pacer
-                .note_animation(now, (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * scale);
-            return;
-        }
-
-        let card_y = self.layout.card_row_y() as f32;
-        // §6: "absolute translate computed from the two rects". The two rects are the
-        // dock's content box and the row's, and they no longer share an origin on either
-        // axis — the dock is inset 28 pt where the grid is inset 12, and its one line
-        // sits 14 pt down its band. Measuring from the band's corner instead, which is
-        // what this did, started the flight up and to the left of the text it is
-        // supposed to be carrying.
-        //
-        // The dock's *prompt* is the left edge of what flies, not its text: the row this
-        // lands on begins with the shell's own prompt, so the two runs line up at their
-        // starts. That also keeps this arithmetic on `layout` alone — the text x would
-        // need the atlas to measure a glyph, and there is none here.
-        let (band_top, band_height) = self.layout.card_band();
-        let band = crate::elements::kit::Rect {
-            x: 0.0,
-            y: band_top,
-            w: self.layout.viewport[0],
-            h: band_height,
-        };
-        let dock_x = crate::elements::dock::prompt_x(band, self.layout.scale);
-        self.commit_from = [(dock_x - self.layout.pad_x) as f32, card_y - settled_y];
-        let scale = f64::from(self.motion.scale);
-        self.pacer
-            .note_animation(now, (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * scale);
     }
 
     /// Hides the live prompt/input row's grid glyphs — `draw_input_dock` draws the chrome

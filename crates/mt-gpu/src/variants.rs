@@ -3,8 +3,8 @@
 //! Each row is a small enum rather than a bit in [`crate::grid::fx`]: the passes are
 //! independent and compose, but a row's chips are mutually exclusive, and a bitmask
 //! cannot say "exactly one of seven". The discriminants are the wire format — the
-//! shader switches on them — so they must match `cell.metal`'s `NL_*`, `KP_*` and
-//! `BF_*` constants.
+//! shader switches on them — so they must match `cell.metal`'s `KP_*` and `BF_*`
+//! constants.
 
 /// Parses a chip id, falling back to the row's default when the file holds something
 /// this build does not know. §7: an unknown value never becomes a different setting.
@@ -30,8 +30,8 @@ macro_rules! variant {
                 }
             }
 
-            /// The discriminant the shader switches on. Declaration order is the wire
-            /// format, so a chip may be appended but never reordered.
+            /// The stable discriminant. Shader-backed rows switch on this value; keeping
+            /// declaration order stable also makes logs and persisted diagnostics readable.
             #[must_use]
             pub fn code(self) -> u32 {
                 self as u32
@@ -50,24 +50,10 @@ variant!(BlockFold, Height, {
     "drain" => Drain,
 });
 
-variant!(NewLine, Stagger, {
+variant!(FeedLift, Smooth, {
     "off" => Off,
-    "slide" => Slide,
-    "stagger" => Stagger,
-    "snap" => Snap,
-    "glow" => Glow,
-    "focus" => Focus,
-    "recede" => Recede,
-});
-
-variant!(Commit, Carry, {
-    "off" => Off,
-    "carry" => Carry,
-    "arc" => Arc,
-    "lean" => Lean,
-    "ripple" => Ripple,
-    "streak" => Streak,
-    "quantize" => Quantize,
+    "smooth" => Smooth,
+    "spring" => Spring,
 });
 
 variant!(Keypress, Extrude, {
@@ -416,27 +402,6 @@ impl BlockFold {
     }
 }
 
-impl NewLine {
-    /// The longest this variant runs at `s = 1`, in seconds.
-    ///
-    /// §0.5 requires the animation to *stop*: the pacer stays awake for exactly this long
-    /// and no longer, so an idle terminal puts the GPU back to sleep. These must match
-    /// `cell.metal`'s `NL_*_DURATION` constants — `Stagger` adds §2's clamped total.
-    #[must_use]
-    pub fn longest_seconds(self) -> f64 {
-        match self {
-            Self::Off => 0.0,
-            Self::Slide => 0.230,
-            Self::Stagger => 0.130 + 0.400,
-            Self::Snap => 0.150,
-            Self::Glow => 0.540,
-            Self::Focus => 0.290,
-            // The dip on every other row outlives the new row's own fade.
-            Self::Recede => 0.460,
-        }
-    }
-}
-
 impl Keypress {
     /// The longest this variant runs at `s = 1`, in seconds. Matches `cell.metal`'s
     /// `KP_*_DURATION`.
@@ -460,12 +425,12 @@ impl Keypress {
 ///
 /// Spelled out rather than approximated by a polynomial: `OUT` and `EASE` are close
 /// enough to each other that a stand-in curve blurs the distinction the design draws
-/// between an entrance and an exit, and `SNAP_FEED` overshoots, which no monotone
+/// between an entrance and an exit, and `SPRING_FEED` overshoots, which no monotone
 /// approximation reproduces at all.
 pub const EASE: [f64; 4] = [0.22, 0.9, 0.24, 1.0];
 pub const OUT: [f64; 4] = [0.4, 0.0, 0.2, 1.0];
-/// §2 `Snap`: the line is instant, the scroll has weight.
-pub const SNAP_FEED: [f64; 4] = [0.18, 1.5, 0.36, 1.0];
+/// Lift `Spring`: the exact curve previously shipped as the feed's `Snap` motion.
+pub const SPRING_FEED: [f64; 4] = [0.18, 1.5, 0.36, 1.0];
 
 /// Evaluates a CSS `cubic-bezier(x1, y1, x2, y2)` at `t`.
 ///
@@ -536,8 +501,10 @@ mod tests {
 
     #[test]
     fn an_unknown_chip_falls_back_to_the_rows_default() {
-        assert_eq!(NewLine::parse("stagger"), NewLine::Stagger);
-        assert_eq!(NewLine::parse("nonsense"), NewLine::Stagger);
+        assert_eq!(FeedLift::parse("smooth"), FeedLift::Smooth);
+        assert_eq!(FeedLift::parse("off"), FeedLift::Off);
+        assert_eq!(FeedLift::parse("spring"), FeedLift::Spring);
+        assert_eq!(FeedLift::parse("nonsense"), FeedLift::Smooth);
         assert_eq!(Keypress::parse("pop"), Keypress::Pop);
         assert_eq!(Keypress::parse(""), Keypress::Extrude);
         // §5: this row has no `off`, so an unknown value must not invent one.
@@ -605,11 +572,11 @@ mod tests {
     }
 
     /// §0.1's easings are real cubic-beziers, so they must pin their endpoints exactly
-    /// (§0.3 "it ends on the lattice") and `SNAP_FEED` must actually overshoot — that
-    /// overshoot is the only thing distinguishing `Snap` from every other New line chip.
+    /// (§0.3 "it ends on the lattice") and `SPRING_FEED` must actually overshoot — that
+    /// overshoot is the only thing distinguishing `Spring` from `Smooth`.
     #[test]
     fn the_shared_easings_behave_like_their_control_points() {
-        for curve in [EASE, OUT, SNAP_FEED] {
+        for curve in [EASE, OUT, SPRING_FEED] {
             assert_eq!(bezier(curve, 0.0), 0.0);
             assert_eq!(bezier(curve, 1.0), 1.0);
             // Clamped, not extrapolated: a late frame must not fling anything.
@@ -622,11 +589,11 @@ mod tests {
         // `OUT` is gentler at the start than `EASE`, which is what makes it read as an
         // exit rather than an entrance.
         assert!(bezier(OUT, 0.2) < bezier(EASE, 0.2));
-        // And `SNAP_FEED` passes 1.0 before settling back onto it.
+        // And `SPRING_FEED` passes 1.0 before settling back onto it.
         let peak = (1..100)
-            .map(|i| bezier(SNAP_FEED, f64::from(i) / 100.0))
+            .map(|i| bezier(SPRING_FEED, f64::from(i) / 100.0))
             .fold(0.0_f64, f64::max);
-        assert!(peak > 1.0, "SNAP_FEED never overshot; peak was {peak}");
+        assert!(peak > 1.0, "SPRING_FEED never overshot; peak was {peak}");
     }
 
     /// §9: at 0 the scale is exactly 0, which is what makes it equal to all-`off`.

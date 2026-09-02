@@ -1220,11 +1220,6 @@ impl Session {
         self.term.objects()
     }
 
-    /// The furthest absolute line the output has ever reached on the primary screen.
-    pub fn high_line(&self) -> u64 {
-        self.term.high_line()
-    }
-
     /// The absolute line the cursor is on.
     pub fn cursor_line(&self) -> u64 {
         self.term.cursor_line()

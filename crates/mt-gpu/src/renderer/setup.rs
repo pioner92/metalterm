@@ -78,13 +78,7 @@ impl Renderer {
             semantic_event_ms: 0,
             semantic_event_block: 0,
             semantic_event_phase: SemanticPhase::Unknown,
-            reveal_scale: 1.0,
-            newest_birth_ms: 0,
             fold_seam: None,
-            commit_active: false,
-            commit_ms: 0,
-            commit_block: 0,
-            commit_from: [0.0, 0.0],
             motion: MotionVariants::default(),
             selection_anchor: None,
             selection_head: None,
@@ -197,7 +191,6 @@ impl Renderer {
             native_suggestion: "",
             dock_geometry: None,
             dock_caret_birth_ms: 0,
-            new_rows: (u32::MAX, 0),
             dock_text: String::new(),
             dock_removed: Vec::new(),
             dock_echo: None,
@@ -665,11 +658,20 @@ impl Renderer {
             Field::BlockFold => {
                 self.motion.block_fold = variants::BlockFold::parse(chip(value));
             }
-            Field::NewLine => self.motion.new_line = variants::NewLine::parse(chip(value)),
-            Field::Commit => {
-                self.motion.commit = variants::Commit::parse(chip(value));
-                if self.motion.commit == variants::Commit::Off {
-                    self.commit_active = false;
+            Field::FeedLift => {
+                self.motion.feed_lift = variants::FeedLift::parse(chip(value));
+                // `off` is a live promise: do not let a lift that was armed by the
+                // previous chip finish after the user disabled it. A positive lift may
+                // also have selected transient history rows, so land both the animator
+                // and its row buffer in this same settings transaction.
+                if self.motion.feed_lift == variants::FeedLift::Off {
+                    self.rewrapped = false;
+                    if self.scroll.feed_is_animating() {
+                        self.scroll.cancel_feed();
+                        self.apply_scroll(self.clock.now());
+                        self.refresh_row_infos();
+                        self.slot_dirty.mark_row_info();
+                    }
                 }
             }
             Field::Keypress => self.motion.keypress = variants::Keypress::parse(chip(value)),
@@ -710,8 +712,6 @@ impl Renderer {
             Field::Duration => {
                 self.motion.scale = variants::duration_scale(value.as_int().unwrap_or(260));
                 if self.motion.scale <= 0.0 {
-                    self.commit_active = false;
-                    self.new_rows = (u32::MAX, 0);
                     self.scroll.finish_bottom_settle();
                     self.scroll.cancel_feed();
                     // A live lift may have selected transient history rows. Land the
@@ -735,8 +735,6 @@ impl Renderer {
                     self.input_decay.clear();
                     self.input_typed.clear();
                     self.typed_run = None;
-                    self.commit_active = false;
-                    self.new_rows = (u32::MAX, 0);
                     self.scroll.finish_bottom_settle();
                     self.scroll.cancel_feed();
                     self.apply_scroll(self.clock.now());

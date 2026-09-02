@@ -327,47 +327,6 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
 /// The shell's own `clear` erases the screen and leaves history alone, so the prompt
 /// and everything after it re-use lines the terminal has already reached — the
 /// high-water line does not move for a whole screenful. The bottom anchor still gives
-/// up a row for each row that arrives, so the feed genuinely lifts, and §2's animation
-/// has to cover that or the rows already on screen step up with nothing in between.
-/// ⌘K hid this by dropping the history, which put the high-water line back in play.
-/// §7.1's burst governor is latched for the batch it measured, not eased back toward
-/// 1.0 underneath the animation it is governing.
-///
-/// Every entrance that scales by it divides by it —
-/// `alpha = (age − col·step·reveal) / (d·reveal)` — so a reveal that grows while `age`
-/// grows drags the cell's own delay along with it. The recovery this replaced moved at
-/// up to 3.42 per second against age's 1: enough to run a cell's alpha backwards,
-/// which reads as a flicker rather than as compression.
-///
-/// The golden test that checks the sweep holds the reveal fixed across its sweep, so
-/// it cannot see this; the value has to be watched across frames instead.
-#[test]
-fn the_burst_governor_holds_its_value_between_batches() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    renderer.resize(1200.0, 700.0, 2.0);
-    renderer.start_clock(0.0);
-
-    // What a screen-filling batch leaves behind: the clamp's floor.
-    renderer.reveal_scale = 0.24;
-    let mut now = 0.0;
-    for _ in 0..60 {
-        now += 1.0 / 60.0;
-        renderer.prepare_frame_unpaced(now, 1.0 / 60.0);
-    }
-    assert!(
-        (renderer.reveal_scale - 0.24).abs() < 1e-6,
-        "the governor drifted to {} over a second of frames with no new batch",
-        renderer.reveal_scale
-    );
-}
-
 /// The other side of the ledger: Backspace at a plain prompt still comes apart, and
 /// it comes apart **in the card**.
 ///
@@ -512,12 +471,6 @@ fn output_after_a_shell_clear_still_animates_the_feed_lift() {
             .as_ref()
             .map_or(0, |session| session.content_rows())
     };
-    let high_line = |renderer: &Renderer| {
-        renderer
-            .session
-            .as_ref()
-            .map_or(0, |session| session.high_line())
-    };
 
     if !settle(&mut renderer, &mut now, &|renderer| {
         content_rows(renderer) > 0
@@ -549,8 +502,6 @@ fn output_after_a_shell_clear_still_animates_the_feed_lift() {
         "the feed did not settle"
     );
     let gap_before = renderer.feed_anchor_shift();
-    let high_before = high_line(&renderer);
-
     renderer.send_input(b"echo one\r", now, false);
     if !settle(&mut renderer, &mut now, &|renderer| {
         content_rows(renderer) > 1
@@ -558,12 +509,6 @@ fn output_after_a_shell_clear_still_animates_the_feed_lift() {
         eprintln!("the shell printed nothing in time; skipping");
         return;
     }
-    assert_eq!(
-        high_line(&renderer),
-        high_before,
-        "the setup no longer re-uses lines below the high-water mark, so this test \
-         is not exercising what it is about"
-    );
     // Deliberately not asserted on the anchor giving rows up. It used to be the only
     // thing that moved the feed here, and the assertion stood in for the lift — but
     // the anchor is now bounded by the history behind it, so after a `clear` over a

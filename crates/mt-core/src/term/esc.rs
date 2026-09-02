@@ -153,7 +153,6 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.screen.reset_for_ris(bg, !preserve_history);
             if !preserve_history {
                 t.viewport_line = 0;
-                t.high_line = 0;
             }
         }
         _ => {}

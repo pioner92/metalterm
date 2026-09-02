@@ -84,7 +84,6 @@ impl TermState {
             title_revision: 0,
             semantic: SemanticTracker::default(),
             viewport_line: 0,
-            high_line: 0,
             bell: false,
             now_ms: 0,
         }
@@ -266,33 +265,13 @@ impl TermState {
         self.row = saved.row.min(self.rows().saturating_sub(1));
     }
 
-    /// Moves every absolute-line watermark to where the rewrap put it.
-    ///
-    /// One list, called from both branches of `resize`, because absolute lines are the
-    /// terminal's only stable identity and a rewrap renumbers all of them. Forgetting
-    /// one does not fail loudly — it leaves a signal quietly describing the wrong rows.
-    /// `high_line` is the whole of the New line variant: left behind by a widening it
-    /// suppresses every arrival until the output climbs past it again, and left behind
-    /// by a narrowing the next batch claims every row in between as newly arrived.
-    ///
-    /// `high_line` is carried by its distance from the cursor rather than through the
-    /// map. It is a high-water mark *of* `cursor_line`, so it commonly sits on the blank
-    /// row past the last line of content — a row the rewrap never saw and the map has no
-    /// entry for, which would leave it exactly where it was. Its offset from the cursor
-    /// is invariant across a rewrap and needs no lookup.
-    fn remap_absolute_lines(
-        &mut self,
-        map: &crate::ReflowMap,
-        old_cursor_line: u64,
-        new_cursor_line: u64,
-    ) {
+    /// Moves every absolute-line owner to where the rewrap put it.
+    fn remap_absolute_lines(&mut self, map: &crate::ReflowMap) {
         self.objects.remap(map);
         self.semantic.remap(map);
         for mark in &mut self.cwd_marks {
             mark.line = map.point(mark.line, 0).0;
         }
-        let ahead = self.high_line.saturating_sub(old_cursor_line);
-        self.high_line = new_cursor_line.saturating_add(ahead);
         self.objects_trimmed_to = map.point(self.objects_trimmed_to, 0).0;
     }
 
@@ -477,16 +456,13 @@ impl TermState {
                 .viewport_line
                 .saturating_sub(saved.scrollback_len() as u64);
             let cursor = self.alternate_cursor.unwrap_or((0, 0));
-            // While the alternate screen is up neither `viewport_line` nor `high_line`
-            // advances, so both still describe the parked primary — whose cursor is the
-            // one saved on the way in, not the one on screen.
-            let old_cursor_line = self.viewport_line + u64::from(cursor.1);
+            // While the alternate screen is up `viewport_line` still describes the parked
+            // primary, whose cursor is the one saved on the way in, not the one on screen.
             let old_viewport_line = self.viewport_line;
             let out = saved.reflow(cols, rows, cursor, window, first_line, anchor);
             self.saved_primary = Some(saved);
             self.viewport_line = out.viewport_line;
             self.alternate_cursor = Some(out.cursor);
-            let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
             Self::remap_saved_cursor(
                 &mut self.inactive_saved_cursor,
                 &out.map,
@@ -494,7 +470,7 @@ impl TermState {
                 (cursor, out.cursor),
                 (old_cols, cols, rows),
             );
-            self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
+            self.remap_absolute_lines(&out.map);
             // This map describes a screen nobody can see. Leaving the previous one in
             // place would hand a caller a map of a *different* rewrap to move its
             // anchors by, which is silently wrong output — worse than no map at all,
@@ -524,7 +500,6 @@ impl TermState {
             let first_line = self
                 .viewport_line
                 .saturating_sub(self.screen.scrollback_len() as u64);
-            let old_cursor_line = self.viewport_line + u64::from(self.row);
             let old_viewport_line = self.viewport_line;
             // For a detached cursor below non-empty content, preserve the gap from the
             // last emitted row independently of the virtual rows already consumed by a
@@ -556,7 +531,6 @@ impl TermState {
                 .screen
                 .reflow(cols, rows, reflow_cursor, window, first_line, anchor);
             self.viewport_line = out.viewport_line;
-            let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
             Self::remap_saved_cursor(
                 &mut self.saved_cursor,
                 &out.map,
@@ -564,7 +538,7 @@ impl TermState {
                 ((self.col, self.row), out.cursor),
                 (old_cols, cols, rows),
             );
-            self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
+            self.remap_absolute_lines(&out.map);
             (self.col, self.row) = out.cursor;
             // Only the screen on display is worth animating. The parked
             // primary's own rewrap above is not: by the time it is visible again the

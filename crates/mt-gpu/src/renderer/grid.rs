@@ -751,13 +751,6 @@ impl Renderer {
             SemanticPhase::Output => 3,
             SemanticPhase::Complete => 4,
         };
-        u.reveal_scale = self.reveal_scale;
-        u.new_line_variant = self.motion.new_line.code();
-        // Only the row's entrance changes direction. The signed feed displacement below
-        // remains geometry-driven, so a full dockless terminal still scrolls upward.
-        u.new_line_slide_direction = self.session.as_ref().map_or(1.0, |session| {
-            new_line_slide_direction(session.feed_bottom_anchor())
-        });
         // §4's Keypress reaches this pass only for cells a keystroke echoed into a screen
         // the program draws itself — never for ordinary program output.
         // `note_typed_cells` is the whole classification; the shader matches the pair.
@@ -785,9 +778,6 @@ impl Renderer {
         // The gate on the rule shader's fourth buffer: zero unless a cell on screen carries
         // an `SGR 58` colour, and zero is what every frame of an ordinary session sets.
         u.ul_colours = u32::from(!self.cell_ul.is_empty());
-        let (from, at) = self.new_rows;
-        u.new_rows_from = from;
-        u.new_rows_ms = at;
         // §9: reduce motion collapses translate/scale to the opacity component, which the
         // shader reads off `durationScale > 0` plus its own per-variant branch. The scale
         // itself still has to reach zero when the slider does, so `off` is really off.
@@ -796,7 +786,6 @@ impl Renderer {
         } else {
             0.0
         };
-        u.newest_birth_ms = self.newest_birth_ms;
         // SGR 5. Held solid under Reduce Motion — the design says so, and blinking body text is
         // the hazard that preference exists for. **Deliberately not the caret's rule**:
         // the caret's blink is gated on the Typography setting and stays independent of
@@ -812,16 +801,6 @@ impl Renderer {
         } else {
             1.0
         };
-        // Activity is explicit rather than encoded as `commit_ms != 0`: zero is a valid
-        // wrapping-clock timestamp at startup (and every 49 days).
-        u.commit_variant = if !self.commit_active {
-            0
-        } else {
-            self.motion.commit.code()
-        };
-        u.commit_from = self.commit_from;
-        u.commit_ms = self.commit_ms;
-        u.commit_block = self.commit_block;
         u.reflow_p = settle_progress(self.settle_start, self.clock.now());
         u
     }
@@ -925,10 +904,6 @@ impl Renderer {
         // property something has to keep being true.
         self.substrate.advance();
 
-        // §3's flight is over. Cleared rather than left to the shader's age test, because
-        // `commit_ms` is a wrapping `u32` of milliseconds: left set, it comes back around
-        // after ~49 days and flies the newest prompt row in unprompted. The same trap
-        // `birth_ms` is documented against in `motion.rs`.
         // §9's settle is over. The tables go with it: they are `cols * rows` entries and
         // there is no reason to carry them through a session that has stopped resizing.
         if let Some(start) = self.settle_start
@@ -942,27 +917,6 @@ impl Renderer {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
             self.mark_dirty();
-        }
-        if self.commit_active {
-            let elapsed = f64::from(self.clock.time_ms().wrapping_sub(self.commit_ms)) * 0.001;
-            let span = (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * f64::from(self.motion.scale);
-            if elapsed >= span {
-                self.commit_active = false;
-                self.commit_ms = 0;
-                self.commit_block = 0;
-                self.commit_from = [0.0, 0.0];
-            }
-        }
-        if self.new_rows.0 != u32::MAX {
-            let elapsed = f64::from(self.clock.time_ms().wrapping_sub(self.new_rows.1)) * 0.001;
-            let span = if self.motion_enabled {
-                self.motion.new_line.longest_seconds() * f64::from(self.motion.scale)
-            } else {
-                0.0
-            };
-            if elapsed >= span {
-                self.new_rows = (u32::MAX, 0);
-            }
         }
         if self.dock_echo.is_some() || !self.dock_typed.is_empty() {
             let now_ms = self.clock.time_ms();

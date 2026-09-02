@@ -42,29 +42,6 @@ impl Term {
         self.state.flush_print_run();
         // Once per batch, not once per scrolled line — see `trim_objects`.
         self.trim_objects();
-        // Once per batch as well, and for the same reason. The cursor ends a batch at or
-        // past every line the batch reached, so one comparison here records the whole
-        // run — see `high_line`.
-        if self.state.screen.mode() == ScreenMode::Primary {
-            self.state.high_line = self.state.high_line.max(self.cursor_line());
-        }
-    }
-
-    /// The furthest absolute line the output has ever reached on the primary screen.
-    ///
-    /// **The signal for the New line variant**, and the only honest one.
-    /// A line is new when it takes a place the output has never occupied; a program
-    /// repainting a list, a clock ticking in `top`, or `less` redrawing its page all
-    /// write over lines that are already there, and none of them is a line arriving.
-    ///
-    /// Per-cell rewrite state cannot answer this: on any screen that has scrolled once,
-    /// every reused position looks old, including the first line of a command's output.
-    ///
-    /// The alternate screen is excluded because it has no history: a full-screen program
-    /// owns its canvas and repaints it, and nothing there ever "arrives".
-    #[must_use]
-    pub fn high_line(&self) -> u64 {
-        self.state.high_line
     }
 
     /// Reshapes the terminal, rewrapping the whole buffer.

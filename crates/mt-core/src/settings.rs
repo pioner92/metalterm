@@ -101,8 +101,7 @@ pub enum Field {
     CommandGutter,
     BlockDepth,
     BlockFold,
-    NewLine,
-    Commit,
+    FeedLift,
     Keypress,
     StatusBarAnimation,
     CursorMotion,
@@ -200,7 +199,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 39] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -215,8 +214,7 @@ impl Field {
         // §3.1: within a section, most likely to be changed first. The variant rows are
         // what the Motion screen is for; the pass toggles below them are tuning.
         Self::BlockFold,
-        Self::NewLine,
-        Self::Commit,
+        Self::FeedLift,
         Self::Keypress,
         Self::StatusBarAnimation,
         Self::CursorMotion,
@@ -264,8 +262,7 @@ impl Field {
             Self::CommandGutter => ("appearance", "command_gutter"),
             Self::BlockDepth => ("appearance", "block_depth"),
             Self::BlockFold => ("motion", "block_fold"),
-            Self::NewLine => ("motion", "new_line"),
-            Self::Commit => ("motion", "commit"),
+            Self::FeedLift => ("motion", "feed_lift"),
             Self::Keypress => ("motion", "keypress"),
             Self::StatusBarAnimation => ("motion", "status_bar_animation"),
             Self::CursorMotion => ("motion", "cursor_motion"),
@@ -330,8 +327,7 @@ impl Field {
             | Self::CommandGutter
             | Self::BlockDepth => Section::Appearance,
             Self::BlockFold
-            | Self::NewLine
-            | Self::Commit
+            | Self::FeedLift
             | Self::Keypress
             | Self::StatusBarAnimation
             | Self::CursorMotion
@@ -432,11 +428,10 @@ impl Field {
             // The design: "never a Metalterm-only opinion" — the shipped value follows the
             // system, and the screen offers on/off as an override.
             Self::ReduceMotion => Value::Text(String::from("system")),
-            // The Motion rows each name one default; new line, keypress and erase ship a
-            // different one here.
+            // The Motion rows each name one default; keypress and erase ship a different
+            // one here.
             Self::BlockFold => Value::Text(String::from("height")),
-            Self::NewLine => Value::Text(String::from("slide")),
-            Self::Commit => Value::Text(String::from("carry")),
+            Self::FeedLift => Value::Text(String::from("smooth")),
             Self::Keypress => Value::Text(String::from("rise")),
             Self::StatusBarAnimation => Value::Text(String::from("on")),
             Self::CursorMotion => Value::Text(String::from("ease")),
@@ -561,8 +556,7 @@ impl Field {
             Self::CommandGutter => "Command gutter",
             Self::BlockDepth => "Block depth",
             Self::BlockFold => "Block fold",
-            Self::NewLine => "New line",
-            Self::Commit => "Commit",
+            Self::FeedLift => "Buffer lift",
             Self::Keypress => "Keypress",
             Self::StatusBarAnimation => "Status bar",
             Self::CursorMotion => "Cursor motion",
@@ -613,8 +607,7 @@ impl Field {
             Self::CommandGutter => "left marks per command",
             Self::BlockDepth => "separation between command blocks",
             Self::BlockFold => "collapsing a command's output",
-            Self::NewLine => "how output arrives",
-            Self::Commit => "input \u{2192} committed row",
+            Self::FeedLift => "vertical movement when output advances",
             Self::Keypress => "per-glyph arrival while you type",
             Self::StatusBarAnimation => "path, counters, and width changes",
             Self::CursorMotion => "caret between cells",
@@ -894,6 +887,22 @@ impl Settings {
             }
             self.document.remove("motion", "decay");
         }
+        // These two visual layers were removed completely. `Snap` also selected the one
+        // non-default feed curve, so preserve that still-supported part as Spring. Every
+        // other New line mode used the ordinary Smooth lift, including `off`; leaving the
+        // new key absent therefore preserves their effective feed behaviour and the new
+        // default. A value explicitly written for the replacement setting always wins.
+        if self.document.get("motion", "feed_lift").is_none()
+            && self
+                .document
+                .get("motion", "new_line")
+                .and_then(|raw| parse_value(raw, &Value::Text(String::new())))
+                .is_some_and(|value| value.as_text() == Some("snap"))
+        {
+            self.document.set("motion", "feed_lift", "\"spring\"");
+        }
+        self.document.remove("motion", "new_line");
+        self.document.remove("motion", "commit");
         // The status bar used to expose three separate rows. Collapse their effective
         // state into one switch without letting a mixed legacy config unexpectedly turn
         // an animation back on: all three old parts must have been enabled for the new
@@ -1152,8 +1161,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::EnergySaving
         | Field::SubstituteSpinner => Control::Toggle,
         Field::BlockFold
-        | Field::NewLine
-        | Field::Commit
+        | Field::FeedLift
         | Field::Keypress
         | Field::StatusBarAnimation
         | Field::CursorMotion
@@ -1183,8 +1191,8 @@ pub fn control_of(field: Field) -> Control {
     }
 }
 
-/// The named modes of a chip row. §4: never more than seven, and a mode row's first chip
-/// is always a real, tested `off`.
+/// The named modes of a chip row. §4: never more than seven. Effect rows start with `off`;
+/// rows without a true off state, such as Cursor motion, name their quiet default first.
 #[must_use]
 pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
@@ -1204,24 +1212,7 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("seam"),
             text("drain"),
         ],
-        Field::NewLine => vec![
-            text("off"),
-            text("slide"),
-            text("stagger"),
-            text("snap"),
-            text("glow"),
-            text("focus"),
-            text("recede"),
-        ],
-        Field::Commit => vec![
-            text("off"),
-            text("carry"),
-            text("arc"),
-            text("lean"),
-            text("ripple"),
-            text("streak"),
-            text("quantize"),
-        ],
+        Field::FeedLift => vec![text("off"), text("smooth"), text("spring")],
         Field::Keypress => vec![
             text("off"),
             text("fade"),

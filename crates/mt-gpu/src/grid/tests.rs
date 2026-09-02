@@ -753,9 +753,9 @@ fn uniform_offsets_match_metal_alignment_rules() {
     use std::mem::offset_of;
     // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
     // and a shorter Rust struct would leave the shader reading past the binding.
-    // The resolved gutter states, pulse state and entrance origin bring the upload to 208 bytes,
-    // still below the fixed budget without moving any pre-existing field.
-    assert_eq!(size_of::<Uniforms>(), 208);
+    // Removing the two row-local animation systems shrinks the upload while preserving
+    // the fixed budget.
+    assert_eq!(size_of::<Uniforms>(), 168);
     assert!(
         size_of::<Uniforms>() <= 256,
         "the per-frame upload outgrew its budget"
@@ -763,57 +763,34 @@ fn uniform_offsets_match_metal_alignment_rules() {
     assert_eq!(align_of::<Uniforms>(), 8);
     assert_eq!(size_of::<Uniforms>() % 8, 0);
 
-    // Every float2 must sit on a multiple of 8.
-    for (name, off) in [
-        ("viewport", offset_of!(Uniforms, viewport)),
-        ("commit_from", offset_of!(Uniforms, commit_from)),
-    ] {
-        assert_eq!(off % 8, 0, "{name} at offset {off} is not float2-aligned");
-    }
+    assert_eq!(offset_of!(Uniforms, viewport) % 8, 0);
 
     // And the scalars must be exactly where the shader's struct puts them.
     assert_eq!(offset_of!(Uniforms, pad_x), 8);
     assert_eq!(offset_of!(Uniforms, cols), 28);
     assert_eq!(offset_of!(Uniforms, time_ms), 32);
     assert_eq!(offset_of!(Uniforms, flags_mask), 40);
-    // The Motion rows sit between the semantic block and the decoration rules, in the
-    // same order as `cell.metal`'s struct.
-    assert_eq!(offset_of!(Uniforms, new_line_variant), 88);
-    assert_eq!(offset_of!(Uniforms, keypress_variant), 92);
-    assert_eq!(offset_of!(Uniforms, duration_scale), 96);
-    assert_eq!(offset_of!(Uniforms, newest_birth_ms), 100);
-    // The decoration rules were appended, so they sit past everything above.
-    assert_eq!(offset_of!(Uniforms, underline_y), 104);
-    assert_eq!(offset_of!(Uniforms, strike_y), 108);
-    assert_eq!(offset_of!(Uniforms, rule_thickness), 112);
-    assert_eq!(offset_of!(Uniforms, new_line_slide_direction), 116);
-    // §3's commit fields were appended, so nothing above them moved.
-    assert_eq!(offset_of!(Uniforms, commit_from), 120);
-    assert_eq!(offset_of!(Uniforms, commit_variant), 128);
-    assert_eq!(offset_of!(Uniforms, cell_count), 132);
-    assert_eq!(offset_of!(Uniforms, commit_ms), 136);
-    assert_eq!(offset_of!(Uniforms, new_rows_from), 140);
-    assert_eq!(offset_of!(Uniforms, new_rows_ms), 144);
-    assert_eq!(offset_of!(Uniforms, commit_block), 148);
-    // §4's Keypress pair, appended after the reflow settle for the same reason.
-    assert_eq!(offset_of!(Uniforms, reflow_p), 152);
-    assert_eq!(offset_of!(Uniforms, typed_row), 156);
-    assert_eq!(offset_of!(Uniforms, typed_col_from), 160);
-    assert_eq!(offset_of!(Uniforms, typed_col_to), 164);
-    assert_eq!(offset_of!(Uniforms, typed_ms), 168);
-    // SGR 5's ink, appended into the tail padding.
-    assert_eq!(offset_of!(Uniforms, blink_alpha), 172);
-    // SGR 58's gate, appended after the bleed for the same reason everything above it
-    // was appended: nothing the shader already reads moves.
-    assert_eq!(offset_of!(Uniforms, ul_colours), 180);
-    assert_eq!(offset_of!(Uniforms, gutter_running), 184);
-    assert_eq!(offset_of!(Uniforms, gutter_success), 188);
-    assert_eq!(offset_of!(Uniforms, gutter_error), 192);
-    assert_eq!(offset_of!(Uniforms, command_status_pulse), 196);
-    assert_eq!(offset_of!(Uniforms, command_status_pulse_started_ms), 200);
+    assert_eq!(offset_of!(Uniforms, keypress_variant), 84);
+    assert_eq!(offset_of!(Uniforms, duration_scale), 88);
+    assert_eq!(offset_of!(Uniforms, underline_y), 92);
+    assert_eq!(offset_of!(Uniforms, strike_y), 96);
+    assert_eq!(offset_of!(Uniforms, rule_thickness), 100);
+    assert_eq!(offset_of!(Uniforms, cell_count), 104);
+    assert_eq!(offset_of!(Uniforms, reflow_p), 108);
+    assert_eq!(offset_of!(Uniforms, typed_row), 112);
+    assert_eq!(offset_of!(Uniforms, typed_col_from), 116);
+    assert_eq!(offset_of!(Uniforms, typed_col_to), 120);
+    assert_eq!(offset_of!(Uniforms, typed_ms), 124);
+    assert_eq!(offset_of!(Uniforms, blink_alpha), 128);
+    assert_eq!(offset_of!(Uniforms, ul_colours), 136);
+    assert_eq!(offset_of!(Uniforms, gutter_running), 140);
+    assert_eq!(offset_of!(Uniforms, gutter_success), 144);
+    assert_eq!(offset_of!(Uniforms, gutter_error), 148);
+    assert_eq!(offset_of!(Uniforms, command_status_pulse), 152);
+    assert_eq!(offset_of!(Uniforms, command_status_pulse_started_ms), 156);
     assert_eq!(
         offset_of!(Uniforms, command_status_entrance_started_ms),
-        204
+        160
     );
     assert_eq!(
         COMMAND_STATUS_TEXT_PREV_COL + 1,

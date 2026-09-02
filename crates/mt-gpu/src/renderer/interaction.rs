@@ -306,7 +306,7 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        // `apply_scroll` may have selected whole history rows solely to cover a New line
+        // `apply_scroll` may have selected whole history rows solely to cover a Lift
         // lift. They belong to the transient picture, not to the user's viewport. If a
         // reflow or a content update asks us to adopt the model while that lift is live,
         // treating them as scroll state strands the terminal above its live bottom after

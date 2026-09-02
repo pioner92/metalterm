@@ -387,7 +387,7 @@ use mt_atlas::{Atlas, FontSet};
 use mt_core::{GridSource, StaticGrid, Term};
 use mt_gpu::grid::{FlagRows, GridLayout, build_instances, rgba8};
 use mt_gpu::text::{CursorQuad, TextResources};
-use mt_gpu::variants::{Commit, Decay, Keypress, NewLine};
+use mt_gpu::variants::{Decay, Keypress};
 
 /// Well past every animation in the design, so a frame drawn here is the settled state.
 const SETTLED_MS: u32 = 10_000;
@@ -415,23 +415,11 @@ struct TextHarness {
     cleared: bool,
     /// Bumped per draw so the shape ring's generation guard never skips an upload.
     shape_generation: u64,
-    /// The Motion row under test. Defaults to the shipped chip so every other test keeps
-    /// drawing what the product draws.
-    new_line: NewLine,
-    /// `Uniforms::new_rows_from` — 0 while a harness draws first appearances.
-    new_rows_from: u32,
-    /// `Uniforms::new_line_slide_direction`: dock-style below/up by default.
-    new_line_slide_direction: f32,
     keypress: Keypress,
     /// `Uniforms::typed_row` / `typed_col` / `typed_ms` — §4's Keypress on the one cell a
     /// program echoed a keystroke into. `None` while a harness draws ordinary output.
     typed: Option<(u32, u32, u32)>,
-    commit: Commit,
     duration_scale: f32,
-    /// `Uniforms::reveal_scale` — the burst governor. `None` draws at rest, which is what
-    /// every other test wants; `Some` also marks the rows as output, because the shader
-    /// only applies the governor to rows a program produced.
-    reveal: Option<f32>,
 }
 
 fn text_harness() -> Option<TextHarness> {
@@ -508,14 +496,9 @@ fn text_harness_from(gpu: Gpu, target: Offscreen, atlas: Atlas) -> Option<TextHa
         layout,
         cleared: false,
         shape_generation: 0,
-        new_line: NewLine::default(),
-        new_rows_from: 0,
-        new_line_slide_direction: 1.0,
         keypress: Keypress::default(),
         typed: None,
-        commit: Commit::default(),
         duration_scale: 1.0,
-        reveal: None,
     })
 }
 
@@ -534,61 +517,12 @@ impl TextHarness {
         self.draw_source(&source, time_ms)
     }
 
-    /// Draws prebuilt cells and rows with §3's commit clock running, flying from a card
-    /// one full band below the row's settled position.
-    fn draw_commit_cells(
+    /// Draws prebuilt cells and rows through the ordinary grid pipelines.
+    fn draw_cells(
         &mut self,
         cells: &[mt_gpu::CellInstance],
         rows: &[mt_gpu::RowInfo],
-        commit_age_ms: u32,
-    ) -> Vec<u8> {
-        let commit_ms = 100_000u32.wrapping_sub(commit_age_ms);
-        self.draw_commit_cells_with_from(
-            cells,
-            rows,
-            commit_ms,
-            100_000,
-            [0.0, self.layout.cell_h as f32 * 3.0],
-        )
-    }
-
-    /// A commit from an explicit neighbouring surface, used by the plain-grid direction
-    /// check rather than the dock-origin checks above.
-    fn draw_commit_cells_from(
-        &mut self,
-        cells: &[mt_gpu::CellInstance],
-        rows: &[mt_gpu::RowInfo],
-        commit_age_ms: u32,
-        from: [f32; 2],
-    ) -> Vec<u8> {
-        let commit_ms = 100_000u32.wrapping_sub(commit_age_ms);
-        self.draw_commit_cells_with_from(cells, rows, commit_ms, 100_000, from)
-    }
-
-    /// As above, but with `commit_ms` set literally — including wrapping timestamp zero.
-    fn draw_commit_cells_at(
-        &mut self,
-        cells: &[mt_gpu::CellInstance],
-        rows: &[mt_gpu::RowInfo],
-        commit_ms: u32,
         time_ms: u32,
-    ) -> Vec<u8> {
-        self.draw_commit_cells_with_from(
-            cells,
-            rows,
-            commit_ms,
-            time_ms,
-            [0.0, self.layout.cell_h as f32 * 3.0],
-        )
-    }
-
-    fn draw_commit_cells_with_from(
-        &mut self,
-        cells: &[mt_gpu::CellInstance],
-        rows: &[mt_gpu::RowInfo],
-        commit_ms: u32,
-        time_ms: u32,
-        from: [f32; 2],
     ) -> Vec<u8> {
         self.flush_atlas();
         self.text.begin_frame();
@@ -597,20 +531,13 @@ impl TextHarness {
         self.text.write_instances(&self.gpu, 0, cells).unwrap();
 
         let mut u = self.layout.uniforms();
-        // Cells were born at 0 and the clock is far past every entrance, so only the
-        // commit is still moving.
         u.time_ms = time_ms;
-        u.commit_ms = commit_ms;
-        u.commit_variant = self.commit.code();
-        u.commit_from = from;
         u.semantic_block = 1;
-        u.commit_block = 1;
         let theme = mt_core::theme::by_key("metalterm").expect("missing test palette");
         u.gutter_running = theme.gutter_running();
         u.gutter_success = theme.gutter_success();
         u.gutter_error = theme.gutter_error();
         u.duration_scale = 1.0;
-        u.new_line_variant = self.new_line.code();
         let count = cells.len();
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_below_text(enc, 0, count, &u);
@@ -620,38 +547,6 @@ impl TextHarness {
         self.target.read_bgra8()
     }
 
-    /// The same draw with one of the New line chips selected.
-    fn draw_new_line(&mut self, lines: &[&str], fg: u32, time_ms: u32, v: NewLine) -> Vec<u8> {
-        self.draw_motion(lines, fg, time_ms, v, 1.0)
-    }
-
-    /// Draws the same cells as a **repaint** — a program rewriting rows that are already
-    /// there, which is what `top`'s clock and a list redrawing under an arrow key are.
-    fn draw_repaint(&mut self, lines: &[&str], fg: u32, time_ms: u32, v: NewLine) -> Vec<u8> {
-        self.new_line = v;
-        self.new_rows_from = u32::MAX;
-        let out = self.draw_at(lines, fg, time_ms);
-        self.new_rows_from = 0;
-        self.new_line = NewLine::default();
-        out
-    }
-
-    fn draw_motion(
-        &mut self,
-        lines: &[&str],
-        fg: u32,
-        time_ms: u32,
-        v: NewLine,
-        duration_scale: f32,
-    ) -> Vec<u8> {
-        self.new_line = v;
-        self.duration_scale = duration_scale;
-        let out = self.draw_at(lines, fg, time_ms);
-        self.new_line = NewLine::default();
-        self.duration_scale = 1.0;
-        out
-    }
-
     /// Draws whatever a `GridSource` reports, so a real `Term` can be put through the
     /// same instance builder the renderer uses.
     fn draw_source(&mut self, source: &dyn GridSource, time_ms: u32) -> Vec<u8> {
@@ -659,12 +554,6 @@ impl TextHarness {
         build_instances(&mut self.atlas, &self.layout, source, &mut cells);
         let mut rows = Vec::with_capacity(self.layout.render_rows() as usize);
         self.layout.write_row_infos_from(source, &mut rows);
-        if self.reveal.is_some() {
-            for row in &mut rows {
-                row.packed |= u32::from(mt_core::source::row_flags::OUTPUT);
-            }
-        }
-
         // The atlas blit needs its own encoder, ahead of the render pass.
         self.flush_atlas();
 
@@ -675,8 +564,6 @@ impl TextHarness {
 
         let mut uniforms = self.layout.uniforms();
         uniforms.time_ms = time_ms;
-        uniforms.new_line_variant = self.new_line.code();
-        uniforms.new_line_slide_direction = self.new_line_slide_direction;
         uniforms.keypress_variant = self.keypress.code();
         if let Some((row, col, ms)) = self.typed {
             uniforms.typed_row = row;
@@ -686,10 +573,6 @@ impl TextHarness {
         }
         uniforms.duration_scale = self.duration_scale;
         uniforms.cell_count = cells.len() as u32;
-        uniforms.new_rows_from = self.new_rows_from;
-        if let Some(reveal) = self.reveal {
-            uniforms.reveal_scale = reveal;
-        }
         let count = cells.len();
         // The renderer's own span, not "the whole grid": the decoration pass is dispatched
         // with a `baseInstance`, and only a real span exercises that. Every golden test
@@ -777,22 +660,6 @@ impl TextHarness {
                 u64::from(p.0) + u64::from(p.1) + u64::from(p.2)
             })
             .sum()
-    }
-
-    /// Luminance-weighted vertical centre of the frame's ink, in device pixels.
-    fn ink_y_centroid(&self, pixels: &[u8]) -> f64 {
-        let mut weighted = 0.0;
-        let mut ink = 0.0;
-        for y in 0..self.height {
-            for x in 0..TEXT_W {
-                let p = self.target.pixel(pixels, x, y);
-                let luminance = f64::from(p.0) + f64::from(p.1) + f64::from(p.2);
-                weighted += y as f64 * luminance;
-                ink += luminance;
-            }
-        }
-        assert!(ink > 0.0, "the frame contains no ink");
-        weighted / ink
     }
 
     /// Total luminance inside the cell at (col, row).
@@ -1211,7 +1078,6 @@ fn completed_commands_colour_only_their_prompt_glyph() {
     h.text.write_instances(&h.gpu, 0, &cells).unwrap();
     let mut u = h.layout.uniforms();
     u.time_ms = SETTLED_MS;
-    u.new_line_variant = NewLine::Off.code();
     u.theme_success = rgba8(0, 255, 0, 255);
     u.theme_error = rgba8(255, 0, 0, 255);
     u.theme_accent = rgba8(0, 0, 255, 255);
@@ -1265,8 +1131,7 @@ fn command_gutter_has_the_same_width_on_prompt_and_output_rows() {
     rows[0].packed |= u32::from(mt_core::row_flags::PROMPT | mt_core::row_flags::COMPLETE);
     rows[1].block = 1;
     rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT | mt_core::row_flags::COMPLETE);
-    h.commit = Commit::Off;
-    let pixels = h.draw_commit_cells(&cells, &rows, SETTLED_MS);
+    let pixels = h.draw_cells(&cells, &rows, SETTLED_MS);
 
     let lit_x = |row: u16| {
         let y = (h.layout.row_y(row) + h.layout.cell_h * 0.5) as usize;
@@ -1297,7 +1162,6 @@ fn command_gutter_draws_the_resolved_running_success_and_error_colours() {
     let cells = vec![mt_gpu::CellInstance::blank(); h.layout.cell_count()];
     let mut rows = h.layout.row_infos();
     rows[1].block = 1;
-    h.commit = Commit::Off;
     let u = h.layout.uniforms();
     let x = (u.gutter_x + u.gutter_width * 0.5).floor() as usize;
     let y = (h.layout.row_y(1) + h.layout.cell_h * 0.5) as usize;
@@ -1318,7 +1182,7 @@ fn command_gutter_draws_the_resolved_running_success_and_error_colours() {
     };
 
     rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT | mt_core::row_flags::COMPLETE);
-    let success = h.draw_commit_cells(&cells, &rows, SETTLED_MS);
+    let success = h.draw_cells(&cells, &rows, SETTLED_MS);
     assert_colour(
         "success",
         h.target.pixel(&success, x, y),
@@ -1326,14 +1190,14 @@ fn command_gutter_draws_the_resolved_running_success_and_error_colours() {
     );
 
     rows[1].packed |= u32::from(mt_core::row_flags::FAILED);
-    let error = h.draw_commit_cells(&cells, &rows, SETTLED_MS);
+    let error = h.draw_cells(&cells, &rows, SETTLED_MS);
     assert_colour("error", h.target.pixel(&error, x, y), theme.gutter_error());
 
     rows[1].packed &= !u32::from(mt_core::row_flags::COMPLETE | mt_core::row_flags::FAILED);
     rows[1].packed |= u32::from(mt_core::row_flags::RUNNING);
     // `sin(time * .0065)` is at its crest here, so the running breath exposes the
     // authored state colour at full opacity.
-    let running = h.draw_commit_cells_at(&cells, &rows, 0, 242);
+    let running = h.draw_cells(&cells, &rows, 242);
     assert_colour(
         "running",
         h.target.pixel(&running, x, y),
@@ -2255,9 +2119,6 @@ fn a_keystroke_a_program_echoed_animates_in_the_grid() {
     };
     let fg = rgba8(0xff, 0xff, 0xff, 0xff);
 
-    // §2's New line off, so the only entrance in play is §4's: the harness births every
-    // cell in one batch, which is an arrival as far as the New line row is concerned.
-    h.new_line = NewLine::Off;
     // The settled render, with no keystroke claimed.
     h.keypress = Keypress::Extrude;
     let px = h.draw(&["> hello"], fg);
@@ -2329,422 +2190,6 @@ fn a_keystroke_a_program_echoed_animates_in_the_grid() {
     h.keypress = Keypress::Off;
     let px = h.draw_at(&["> hello"], fg, 4);
     assert_eq!(h.total_ink(&px), settled, "`off` animated a typed cell");
-}
-
-/// §2's New line is an event — the output gained a line — and a program repainting rows
-/// that are already there is not that event.
-///
-/// A reused cell position cannot identify a newly arrived line after scrolling, so the
-/// renderer consumes the explicit row event instead of inferring it from cell state.
-///
-/// Now a repaint takes no entrance at all: `top`'s clock, `less` turning a page, a list
-/// redrawing under an arrow key. Nothing arrived, so nothing enters.
-#[test]
-fn a_repaint_takes_no_entrance_however_much_it_changes() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-
-    // Compared against the same cells repainted with the variant *off*, at the same
-    // instant, so the only thing that can differ is the entrance.
-    let px = h.draw_repaint(&["MMMM"], fg, 40, NewLine::Off);
-    let baseline = h.total_ink(&px);
-
-    for variant in [
-        NewLine::Slide,
-        NewLine::Stagger,
-        NewLine::Snap,
-        NewLine::Focus,
-        NewLine::Glow,
-    ] {
-        // The same variant on a line that really arrived is still entering at 40 ms —
-        // otherwise this test would pass against a variant that does nothing at all.
-        let px = h.draw_new_line(&["MMMM"], fg, 40, variant);
-        let arriving = h.total_ink(&px);
-
-        let px = h.draw_repaint(&["MMMM"], fg, 40, variant);
-        let repainted = h.total_ink(&px);
-
-        assert_ne!(
-            arriving, baseline,
-            "{variant:?} does not animate an arrival at 40 ms"
-        );
-        assert_eq!(
-            repainted, baseline,
-            "{variant:?}: a repaint animated — nothing arrived, so nothing may enter"
-        );
-    }
-}
-
-/// The New line variant. A row that has just appeared ramps up over its variant's own
-/// duration and then stops. Every variant runs entirely from the `time` uniform, which
-/// is the design's zero-per-frame-upload requirement.
-///
-/// §10 also requires the final frame to be identical to the static render of the same
-/// cells, and `off` to be indistinguishable from a terminal that never had motion —
-/// both are checked here, for every chip in the row.
-#[test]
-fn every_new_line_variant_ramps_up_and_then_settles() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-
-    // birth is 0 in these instances, so time_ms *is* the age in milliseconds.
-    let ink_at = |h: &mut TextHarness, variant: NewLine, ms: u32| {
-        let px = h.draw_new_line(&["MMMM"], fg, ms, variant);
-        h.total_ink(&px)
-    };
-
-    // §0.6: `off` is a real path — full ink on the very first frame, and the very same
-    // pixels afterwards. This frame is also the static render every other variant has to
-    // land on, so it is kept whole rather than summed.
-    let off_pixels = h.draw_new_line(&["MMMM"], fg, 4_000, NewLine::Off);
-    let off_settled = h.total_ink(&off_pixels);
-    let off_at_birth = ink_at(&mut h, NewLine::Off, 0);
-    assert!(off_at_birth > 0, "`off` drew nothing at birth");
-    assert_eq!(off_at_birth, off_settled, "`off` animated");
-
-    for variant in [
-        NewLine::Slide,
-        NewLine::Stagger,
-        NewLine::Snap,
-        NewLine::Glow,
-        NewLine::Focus,
-        NewLine::Recede,
-    ] {
-        let at_birth = ink_at(&mut h, variant, 0);
-        let midway = ink_at(&mut h, variant, 90);
-        let settled = ink_at(&mut h, variant, 900);
-
-        if variant == NewLine::Glow {
-            // §2: `Glow` is a row *background* wash, so mid-flight it is brighter than the
-            // settled render rather than dimmer — it adds light instead of withholding it.
-            // That is the whole point of the variant, and it is why the ramp below cannot
-            // be stated as "ink only ever increases".
-            assert!(midway > off_settled, "the wash never lit the row: {midway}");
-        } else {
-            assert!(
-                midway > at_birth,
-                "{variant:?} did not brighten: {at_birth} → {midway}"
-            );
-            assert!(
-                settled > midway,
-                "{variant:?} did not reach full: {midway} → {settled}"
-            );
-        }
-
-        // §10: the final frame is *byte-identical* to the static render of the same
-        // cells — not merely close. Summed ink would let a variant settle half a pixel
-        // off, or leave a row's `dx` at 0.4 px, and still pass.
-        let later = h.draw_new_line(&["MMMM"], fg, 4_000, variant);
-        assert_eq!(
-            h.total_ink(&later),
-            settled,
-            "{variant:?} was still moving after it should have settled"
-        );
-        assert!(
-            later == off_pixels,
-            "{variant:?} settled on a different frame from the static render"
-        );
-    }
-}
-
-/// `Slide` follows the input surface rather than imposing the dock's direction on a
-/// plain terminal. Device-space y grows down: the dock enters from positive y and rises,
-/// while a top prompt enters from negative y and drops into the result row. Both must
-/// converge on the exact same settled pixels.
-#[test]
-fn new_line_slide_enters_from_opposite_sides_for_dock_and_plain_prompts() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-    let settled = h.draw_new_line(&["MMMM"], fg, 900, NewLine::Slide);
-    let settled_y = h.ink_y_centroid(&settled);
-
-    h.new_line_slide_direction = 1.0;
-    let dock = h.draw_new_line(&["MMMM"], fg, 90, NewLine::Slide);
-    let dock_y = h.ink_y_centroid(&dock);
-
-    h.new_line_slide_direction = -1.0;
-    let plain = h.draw_new_line(&["MMMM"], fg, 90, NewLine::Slide);
-    let plain_y = h.ink_y_centroid(&plain);
-    h.new_line_slide_direction = 1.0;
-
-    assert!(
-        dock_y > settled_y + 1.0,
-        "dock Slide did not begin below its row: {dock_y:.2} <= {settled_y:.2}"
-    );
-    assert!(
-        plain_y < settled_y - 1.0,
-        "plain Slide did not begin above its row: {plain_y:.2} >= {settled_y:.2}"
-    );
-
-    let dock_settled = h.draw_new_line(&["MMMM"], fg, 900, NewLine::Slide);
-    h.new_line_slide_direction = -1.0;
-    let plain_settled = h.draw_new_line(&["MMMM"], fg, 900, NewLine::Slide);
-    h.new_line_slide_direction = 1.0;
-    assert_eq!(
-        dock_settled, plain_settled,
-        "the two directions settled on different pixels"
-    );
-}
-
-/// §2's `Stagger` is a claim about **one row**, and the burst governor has to shorten the
-/// sweep, not only the per-character fade.
-///
-/// Under a whole-screen repaint every row makes the same claim at once and the cascade
-/// stops reading as an entrance: it becomes a wipe travelling across the window. Measured
-/// on a recording of `claude` starting up — 200-odd columns, the reveal pinned at its 0.24
-/// floor — the rightmost eighth of the screen got its ink 383 ms after the leftmost.
-///
-/// Two things are asserted, because fixing the first alone can buy it with the second:
-///
-/// * a burst's last column lands far earlier than a quiet row's, and
-/// * a cell's ink never goes **down** while time goes up. Every reveal-scaled entrance
-///   computes `alpha = (age − col·step·reveal) / (d·reveal)`, so a reveal that moves under
-///   a running animation moves the cell's own delay with it. The recovery this replaced
-///   ramped at up to 3.42 per second against age's 1 — comfortably enough to run a cell
-///   backwards, which is a flicker, not a compression.
-#[test]
-fn a_burst_compresses_staggers_sweep_and_never_runs_a_cell_backwards() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-    let last = h.layout.cols - 1;
-    let row: String = std::iter::repeat_n('M', usize::from(h.layout.cols)).collect();
-
-    // The first millisecond at which the row's *last* column carries real ink — the end of
-    // the sweep, which is the thing that reads as a wipe.
-    let sweep_end = |h: &mut TextHarness, reveal: f32| -> u32 {
-        h.reveal = Some(reveal);
-        let settled = {
-            let px = h.draw_new_line(&[row.as_str()], fg, 4_000, NewLine::Stagger);
-            h.cell_ink(&px, last, 0)
-        };
-        assert!(settled > 0, "the last column never drew at all");
-        let mut previous = 0u64;
-        let mut found = None;
-        for ms in (0..1_200).step_by(5) {
-            let px = h.draw_new_line(&[row.as_str()], fg, ms, NewLine::Stagger);
-            let ink = h.cell_ink(&px, last, 0);
-            assert!(
-                ink + settled / 50 >= previous,
-                "at reveal {reveal} the last column dimmed from {previous} to {ink} at \
-                 {ms} ms: the entrance ran backwards"
-            );
-            previous = ink;
-            if found.is_none() && ink > settled / 10 {
-                found = Some(ms);
-            }
-        }
-        h.reveal = None;
-        found.expect("the last column never lit")
-    };
-
-    let quiet = sweep_end(&mut h, 1.0);
-    let burst = sweep_end(&mut h, 0.24);
-    assert!(
-        quiet > 0,
-        "the sweep was instant even at rest; `Stagger` has stopped staggering"
-    );
-    assert!(
-        f64::from(burst) < f64::from(quiet) * 0.45,
-        "a burst's sweep ended at {burst} ms against a quiet row's {quiet} ms — the \
-         governor is still only scaling the fade, not the sweep"
-    );
-}
-
-/// The commit variant, every chip. The committed row flies from the pinned card to its
-/// place at the head of the block, and lands byte-identical to the static render.
-///
-/// The design calls this "the single most-seen animation in the product. It must be exact", so
-/// every variant is checked rather than a representative one.
-#[test]
-fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-
-    let mut cells = Vec::new();
-    let owned = vec!["cargo test".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    // The command was typed long ago: its own entrance has finished, so anything that
-    // moves during the flight is the commit and nothing else.
-    for cell in &mut cells {
-        cell.flags = 0;
-        cell.birth_ms = 0;
-    }
-
-    // The row the semantic model marks as the block's prompt, which is what the shader
-    // keys the flight to — no per-cell flag involved.
-    let mut rows = h.layout.row_infos();
-    rows[0].block = 1;
-    rows[0].packed |= u32::from(mt_core::row_flags::PROMPT);
-
-    // `off` is the static render every variant has to converge on.
-    h.commit = Commit::Off;
-    let settled_pixels = h.draw_commit_cells(&cells, &rows, 4_000);
-    assert!(h.total_ink(&settled_pixels) > 0, "nothing was drawn at all");
-
-    for variant in [
-        Commit::Carry,
-        Commit::Arc,
-        Commit::Lean,
-        Commit::Ripple,
-        Commit::Streak,
-        Commit::Quantize,
-    ] {
-        h.commit = variant;
-        // Mid-flight the row is somewhere else: the card is a full band below its
-        // settled position, so the pixels cannot match.
-        let flying = h.draw_commit_cells(&cells, &rows, 80);
-        assert!(
-            flying != settled_pixels,
-            "{variant:?} never left the card — the flight was a no-op"
-        );
-
-        // §0.3 / §10: the last frame is the static render, exactly.
-        let landed = h.draw_commit_cells(&cells, &rows, 4_000);
-        assert!(
-            landed == settled_pixels,
-            "{variant:?} did not land on the static render"
-        );
-    }
-    // Zero is a valid wrapping-clock timestamp. Activity is carried by commitVariant,
-    // which the renderer sets to Off when there is no flight; treating the timestamp as
-    // a sentinel loses a command committed in the first millisecond after startup.
-    h.new_line = NewLine::Off;
-    h.commit = Commit::Off;
-    let idle_baseline = h.draw_commit_cells_at(&cells, &rows, 0, 100);
-    h.commit = Commit::Carry;
-    let active_at_zero = h.draw_commit_cells_at(&cells, &rows, 0, 100);
-    assert_ne!(
-        active_at_zero, idle_baseline,
-        "timestamp zero lost an active commit"
-    );
-    h.new_line = NewLine::default();
-    h.commit = Commit::default();
-}
-
-/// A dockless command has no card below the viewport to fly from. Its immediate result
-/// begins in the preceding grid row and settles downward, while the final pixels remain
-/// identical to the static render.
-#[test]
-fn a_top_grid_commit_moves_down_from_beneath_the_prompt() {
-    let Some(mut h) = text_harness_at(6.0) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    assert!(h.layout.rows >= 2, "the harness needs a result row");
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-    let owned = vec![String::new(), "RESULT".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    let mut cells = Vec::new();
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    for cell in &mut cells {
-        cell.flags = 0;
-        cell.birth_ms = 0;
-    }
-    let mut rows = h.layout.row_infos();
-    rows[1].block = 1;
-    rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT);
-    h.commit = Commit::Streak;
-    let from = [0.0, -(h.layout.cell_h as f32)];
-
-    let flying = h.draw_commit_cells_from(&cells, &rows, 80, from);
-    let settled = h.draw_commit_cells_from(&cells, &rows, 4_000, from);
-    assert!(
-        h.ink_y_centroid(&flying) < h.ink_y_centroid(&settled) - 1.0,
-        "the dockless result did not begin above its settled row"
-    );
-
-    h.commit = Commit::Off;
-    let static_pixels = h.draw_commit_cells_from(&cells, &rows, 4_000, from);
-    assert_eq!(
-        settled, static_pixels,
-        "the downward flight did not settle exactly"
-    );
-}
-
-/// Immediate output belongs to the same spatial handoff as its command. If only the
-/// prompt carries §3, a fast `git status` paints its result at rest and the command then
-/// crosses through it. The result row must instead follow below the prompt.
-#[test]
-fn immediate_output_travels_with_the_committed_command_block() {
-    let Some(mut h) = text_harness_at(6.0) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    assert!(h.layout.rows >= 2, "the harness needs a result row");
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-    let owned = vec![String::new(), "STATUS RESULT".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    let mut cells = Vec::new();
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    for cell in &mut cells {
-        cell.flags = 0;
-        cell.birth_ms = 0;
-    }
-    // An ANSI background is deliberately present: moving only glyphs would pass a
-    // text-only test while leaving a coloured status row behind at its final position.
-    let cols = usize::from(h.layout.cols);
-    for cell in &mut cells[cols..cols * 2] {
-        cell.bg = rgba8(0x28, 0x28, 0x28, 0xff);
-    }
-
-    let mut rows = h.layout.row_infos();
-    rows[0].block = 1;
-    rows[0].packed |= u32::from(mt_core::row_flags::PROMPT);
-    rows[1].block = 1;
-    rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT);
-    h.commit = Commit::Carry;
-
-    let flying = h.draw_commit_cells(&cells, &rows, 160);
-    let settled = h.draw_commit_cells(&cells, &rows, 4_000);
-    let centroid_y = |pixels: &[u8]| {
-        let mut ink = 0u64;
-        let mut weighted = 0u64;
-        for y in 0..TEXT_H {
-            for x in 0..TEXT_W {
-                let p = h.target.pixel(pixels, x, y);
-                let luminance = u64::from(p.0) + u64::from(p.1) + u64::from(p.2);
-                ink += luminance;
-                weighted += luminance * y as u64;
-            }
-        }
-        assert!(ink > 0, "the result row was not drawn");
-        weighted as f64 / ink as f64
-    };
-
-    let flying_y = centroid_y(&flying);
-    let settled_y = centroid_y(&settled);
-    assert!(
-        flying_y > settled_y + 2.0,
-        "the result was already settled at {flying_y:.1}; expected it below {settled_y:.1}"
-    );
-}
-
-#[test]
-fn duration_zero_is_indistinguishable_from_off() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-    let off = h.draw_new_line(&["MMMM"], fg, 0, NewLine::Off);
-    let zero = h.draw_motion(&["MMMM"], fg, 0, NewLine::Stagger, 0.0);
-    assert_eq!(off, zero, "Duration 0 did not match the `off` chip");
 }
 
 /// Block depth must create a visible text hierarchy without painting block backgrounds.

@@ -37,15 +37,10 @@ struct Uniforms {
     uint   semanticEventMs;
     uint   semanticBlock;
     uint   semanticPhase;
-    float  revealScale;
 
-    // Motion rows (New line, Keypress) and the design's s = duration / 260.
-    uint   newLineVariant;
+    // The remaining cell-local Motion row and the design's duration scale.
     uint   keypressVariant;
     float  durationScale;
-    // Birth of the most recent write, for §2 `Recede`. Withheld (left stale) while the
-    // view is scrolled back, which is how §2's suppression rule is expressed.
-    uint   newestBirthMs;
 
     // Text decoration rules, device pixels below the row top. Both come from the
     // primary face's own metrics, so they line up with its glyphs rather than with a
@@ -53,18 +48,7 @@ struct Uniforms {
     float  underlineY;
     float  strikeY;
     float  ruleThickness;
-    // 1 enters from below for the pinned dock; -1 enters from above for a plain prompt.
-    // Reuses the old alignment word before `commitFrom`, so no later ABI offset moves.
-    float  newLineSlideDirection;
-
-    // The commit variant. Appended, so every offset above keeps its place.
-    float2 commitFrom;      // measured card → committed row displacement, device px
-    uint   commitVariant;
     uint   cellCount;       // splits a doubled draw into ghosts and real glyphs
-    uint   commitMs;        // when the command was committed, not when it was typed
-    uint   newRowsFrom;     // first visible row of the run that arrived; ~0u for none
-    uint   newRowsMs;       // the batch that brought them
-    uint   commitBlock;     // C event's block; semanticBlock may already be the next prompt
     float  reflowP;         // the settle, eased; 1.0 when nothing is settling
     // §4's Keypress, for input a *program* draws — a TUI's own prompt is bytes from the
     // PTY, so its characters live in grid cells and nowhere else. The renderer decides
@@ -147,78 +131,6 @@ constant uint RF_DIMMED   = 1u << 7;
 constant uint ROW_META_SHIFT = 16u;
 
 
-// New line. Order is the wire format — matches `variants::NewLine`.
-constant uint NL_OFF     = 0u;
-constant uint NL_SLIDE   = 1u;
-constant uint NL_STAGGER = 2u;
-constant uint NL_SNAP    = 3u;
-constant uint NL_GLOW    = 4u;
-constant uint NL_FOCUS   = 5u;
-constant uint NL_RECEDE  = 6u;
-
-// §2's per-variant numbers, at s = 1.
-constant float NL_SLIDE_DURATION   = 0.230;
-constant float NL_SLIDE_RISE       = 14.0;   // device px, before the cell-height clamp
-constant float NL_STAGGER_DURATION = 0.130;
-constant float NL_STAGGER_STEP     = 0.014;  // per column
-constant float NL_STAGGER_CAP      = 0.400;  // §2: clamp the total, compress to fit
-constant float NL_SNAP_DURATION    = 0.150;
-constant float NL_GLOW_DURATION    = 0.540;
-constant float NL_FOCUS_DURATION   = 0.290;
-constant float NL_RECEDE_DURATION  = 0.220;
-constant float NL_RECEDE_DIP       = 0.32;   // §2: other rows dip 1 → .32 → 1
-constant float NL_RECEDE_WINDOW    = 0.460;
-
-// Commit. Matches `variants::Commit`.
-constant uint CM_OFF      = 0u;
-constant uint CM_CARRY    = 1u;
-constant uint CM_ARC      = 2u;
-constant uint CM_LEAN     = 3u;
-constant uint CM_RIPPLE   = 4u;
-constant uint CM_STREAK   = 5u;
-constant uint CM_QUANTIZE = 6u;
-
-// §3: base duration 320 ms. This is the single most-seen animation in the product.
-constant float CM_DURATION      = 0.320;
-constant float CM_RIPPLE_STEP   = 0.018;  // per character
-constant float CM_RIPPLE_CAP    = 0.180;  // §3: cap the total delay
-constant float CM_RIPPLE_LIFT   = 3.0;    // device px of overshoot at 78 %
-constant float CM_LEAN_SKEW     = -13.0;  // degrees at 45 %
-constant float CM_LEAN_RECOVER  = 2.0;    // degrees at 82 %
-constant float CM_STREAK_SQUASH = 0.55;   // scaleY at 45 %
-constant float CM_QUANTIZE_STEPS = 5.0;
-
-/// Evaluates a CSS `cubic-bezier` at `t`, the same law as `variants::bezier`.
-///
-/// Newton on the parametric `x`, four steps. §3 says the commit "must be exact", and a
-/// polynomial stand-in for `cubic-bezier(.32,.78,.2,1)` is not exact. The cost is a few
-/// dozen flops on one row's vertices for 320 ms, which is nothing against being wrong.
-static inline float bezier(float4 c, float t) {
-    t = saturate(t);
-    if (t <= 0.0 || t >= 1.0) {
-        return t;
-    }
-    float u = t;
-    for (uint i = 0u; i < 4u; ++i) {
-        float v = 1.0 - u;
-        float x = 3.0 * v * v * u * c.x + 3.0 * v * u * u * c.z + u * u * u;
-        float dx = 3.0 * v * v * c.x + 6.0 * v * u * (c.z - c.x) + 3.0 * u * u * (1.0 - c.z);
-        if (abs(dx) < 1e-6) {
-            break;
-        }
-        u -= (x - t) / dx;
-        u = saturate(u);
-    }
-    float v = 1.0 - u;
-    return 3.0 * v * v * u * c.y + 3.0 * v * u * u * c.w + u * u * u;
-}
-
-// §0.1's `EASE`, and §3's own two curves.
-constant float4 CURVE_EASE      = float4(0.22, 0.9, 0.24, 1.0);
-constant float4 CURVE_ARC       = float4(0.32, 0.78, 0.2, 1.0);
-constant float4 CURVE_RIPPLE    = float4(0.3, 0.9, 0.25, 1.0);
-constant float4 CURVE_STREAK    = float4(0.4, 0.9, 0.2, 1.0);
-
 // 20 bytes. See spec §4.2.
 struct CellInstance {
     uint   glyph;      // bits 0..24 glyph-table index, bits 24..32 atlas slice
@@ -275,11 +187,6 @@ struct RuleOut {
 struct CellOut {
     float4 position [[position]];
     float2 uv;
-    float  glow;
-    /// New line `Focus`: a fragment-side widening of the coverage tap. The design
-    /// requires this to stay a mip-style bias on the existing sample rather than a
-    /// second render target, so it rides the same pass as the bloom halo.
-    float  soften;
     /// R9k: 1.0 when `uv` addresses the colour page rather than the coverage atlas.
     ///
     /// A varying rather than a re-read of the instance, because the fragment does not
@@ -298,14 +205,6 @@ static inline float3 srgbToLinear(float3 c) {
     return select(pow((c + 0.055) / 1.055, 2.4),
                   c / 12.92,
                   c <= 0.04045);
-}
-
-// The raw sRGB components, without the transfer function applied.
-static inline float4 unpackRaw(uint packed) {
-    return float4(float((packed >> 24) & 0xFFu),
-                  float((packed >> 16) & 0xFFu),
-                  float((packed >>  8) & 0xFFu),
-                  float( packed        & 0xFFu)) / 255.0;
 }
 
 static inline float4 unpackSrgb(uint packed) {
@@ -355,10 +254,6 @@ static inline float ageSeconds(constant Uniforms& U, uint birthMs) {
     return float(U.timeMs - birthMs) * 0.001;
 }
 
-static inline float intensityClamped(constant Uniforms& U) {
-    return min(1.4, U.intensity);
-}
-
 // Quintic smoothstep: zero velocity and acceleration at both ends. This avoids the
 // mechanical start/stop of a linear interpolation while staying cheaper than a spring.
 static inline float smoother(float t) {
@@ -366,12 +261,10 @@ static inline float smoother(float t) {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-// ------------------------------------------------------------------ entrances
+// ------------------------------------------------------------------ entrance
 //
-// New line and Keypress. One function per row, both returning
-// the same small record, because §0.1 requires every variant to be a pure function of
-// `time`, the cell's `birth` and static per-cell attributes — nothing here may need the
-// CPU to touch the instance buffer.
+// Keypress is the remaining cell-local entrance. It stays a pure function of time, the
+// cell's birth and static per-cell attributes, so animation never rewrites the grid.
 
 struct Entrance {
     float  alpha;
@@ -381,9 +274,7 @@ struct Entrance {
     // what `Pop` grows from; `Squeeze` pivots on the left edge, so the glyph unfurls from
     // the caret rather than swelling symmetrically.
     float2 anchor;
-    float  soften;   // §2 `Focus`
     float  warm;     // §4 `Heat`
-    float  glow;     // §2 `Glow`, the glyph's share of the row wash
 };
 
 static inline Entrance entranceIdentity() {
@@ -392,211 +283,8 @@ static inline Entrance entranceIdentity() {
     e.offset = 0.0;
     e.scale = 1.0;
     e.anchor = 0.5;
-    e.soften = 0.0;
     e.warm = 0.0;
-    e.glow = 0.0;
     return e;
-}
-
-/// §2: the feed translate is the scroll animator's and runs in every variant including
-/// `Off` — without it output teleports and the eye loses its place. These are the new
-/// row's own entrance only.
-static inline Entrance newLineEntrance(constant Uniforms& U, float age, uint col,
-                                       float s, float reveal) {
-    Entrance e = entranceIdentity();
-    switch (U.newLineVariant) {
-        case NL_SLIDE: {
-            float p = smoother(saturate(age / (NL_SLIDE_DURATION * s * reveal)));
-            e.alpha = p;
-            // Clamped to the cell height so a large font does not slide a whole row.
-            e.offset.y = U.newLineSlideDirection
-                       * (1.0 - p) * min(NL_SLIDE_RISE, U.cellH);
-            break;
-        }
-        case NL_STAGGER: {
-            // §2 and §10: clamp the total and compress the per-character delay to fit, or
-            // the last character of a 200-column line lands 2.8 s after the first.
-            float step = NL_STAGGER_STEP;
-            float span = float(max(U.cols, 1u)) * step;
-            if (span > NL_STAGGER_CAP) {
-                step = NL_STAGGER_CAP / float(max(U.cols, 1u));
-            }
-            // The sweep scales with the burst too, not just the per-character fade.
-            //
-            // §2's cascade is a claim about *one row*: the phase offset shows which way
-            // the row arrived. Under a whole-screen repaint — a TUI starting up, `claude`
-            // drawing its first frame — every row claims it at once, and 400 ms of
-            // left-to-right is not an entrance any more, it is a wipe across the window.
-            // Measured on a recording of exactly that: the rightmost eighth of the screen
-            // got its ink 383 ms after the leftmost, against this constant's 400.
-            //
-            // `reveal` is the governor that already shortens every other variant under
-            // pressure, and it was scaling `d` here while leaving `step` alone — so the
-            // one term that reads as a wipe was the one term it did not touch. At one line
-            // a second this is 1.0 and the cascade is exactly what §2 specifies; on a
-            // screenful it is 0.24, and 400 ms becomes 96.
-            float d = max(NL_STAGGER_DURATION * s * reveal, 1e-4);
-            e.alpha = saturate((age - float(col) * step * s * reveal) / d);
-            break;
-        }
-        case NL_SNAP: {
-            // The line is instant; the weight is in the feed, which overshoots. That
-            // overshoot lives in the scroll animator, not here.
-            e.alpha = saturate(age / (NL_SNAP_DURATION * s));
-            break;
-        }
-        case NL_GLOW: {
-            // The wash itself is one quad per row in `cell_bg_vertex`; the glyph only
-            // lifts with it, so this variant does no per-glyph geometry at all.
-            float p = saturate(age / (NL_GLOW_DURATION * s));
-            e.alpha = saturate(p * 6.0);
-            e.glow = (1.0 - p) * 0.22;
-            break;
-        }
-        case NL_FOCUS: {
-            float p = smoother(saturate(age / (NL_FOCUS_DURATION * s * reveal)));
-            e.alpha = p;
-            e.soften = 1.0 - p;
-            break;
-        }
-        case NL_RECEDE: {
-            // The new row just fades; the variant's real work is the dip it puts on every
-            // *other* row, which needs the newest birth and so happens in `cell_vertex`.
-            e.alpha = saturate(age / (NL_RECEDE_DURATION * s));
-            break;
-        }
-        default: break;   // NL_OFF: the row appears.
-    }
-    return e;
-}
-
-/// §3: the typed command leaves the pinned input card and becomes the block's first row.
-///
-/// The flight is expressed as an *offset from where the row already is*: the cells are
-/// already at their settled position, so the variant pushes them back toward the card by
-/// `commitFrom` and lets them travel in. That way the last frame is the static render
-/// with no special case (§0.3), and nothing needs a second copy of the text.
-///
-/// `shear` comes back separately because it is the one variant that is not a translation.
-static inline Entrance commitEntrance(constant Uniforms& U, float age, uint col, float s,
-                                      thread float& shear) {
-    Entrance e = entranceIdentity();
-    shear = 0.0;
-    float2 from = U.commitFrom;
-    float d = CM_DURATION * s;
-
-    switch (U.commitVariant) {
-        case CM_CARRY: {
-            // Straight interpolation. The committed row is literally the same cells, so
-            // it should *move* rather than disappear and reappear.
-            float p = bezier(CURVE_EASE, saturate(age / d));
-            e.offset = from * (1.0 - p);
-            break;
-        }
-        case CM_ARC: {
-            // Mid at translate(dx * .35 - 10, dy * .62) at 55 %: the text bows outward
-            // before landing.
-            float p = bezier(CURVE_ARC, saturate(age / d));
-            float2 mid = float2(from.x * 0.35 - 10.0, from.y * 0.62);
-            // Quadratic through start → mid → 0, so the bow is a real third keyframe
-            // rather than a straight line with a wobble on top.
-            float v = 1.0 - p;
-            e.offset = v * v * from + 2.0 * v * p * mid;
-            break;
-        }
-        case CM_LEAN: {
-            float t = saturate(age / d);
-            float p = bezier(CURVE_EASE, t);
-            e.offset = from * (1.0 - p);
-            // skewX(-13deg) at 45 %, +2deg at 82 %, resolving to 0. Reads as inertia.
-            float degrees = t < 0.45
-                ? mix(0.0, CM_LEAN_SKEW, t / 0.45)
-                : (t < 0.82 ? mix(CM_LEAN_SKEW, CM_LEAN_RECOVER, (t - 0.45) / 0.37)
-                            : mix(CM_LEAN_RECOVER, 0.0, (t - 0.82) / 0.18));
-            shear = tan(degrees * M_PI_F / 180.0);
-            break;
-        }
-        case CM_RIPPLE: {
-            // Per-character travel, each overshooting past its landing before settling.
-            // §3 caps the total delay, or the tail is still in flight when the first
-            // output line arrives.
-            float step = min(CM_RIPPLE_STEP, CM_RIPPLE_CAP / float(max(U.cols, 1u)));
-            float t = saturate((age - float(col) * step * s) / d);
-            float p = bezier(CURVE_RIPPLE, t);
-            e.offset = from * (1.0 - p);
-            // Overshoot to dy - 3 px at 78 %, then settle.
-            e.offset.y -= CM_RIPPLE_LIFT * sin(saturate(t / 0.78) * M_PI_F) * (1.0 - t);
-            break;
-        }
-        case CM_STREAK: {
-            // Motion blur along the path only. §3 and §10: reuse the existing smear, do
-            // not add a blur target — `soften` is the same fragment tap `Focus` uses.
-            float t = saturate(age / d);
-            float p = bezier(CURVE_STREAK, t);
-            e.offset = from * (1.0 - p);
-            float smear = sin(saturate(t / 0.45) * M_PI_F) * (1.0 - t);
-            e.scale = float2(1.0, mix(1.0, CM_STREAK_SQUASH, smear));
-            e.soften = smear;
-            break;
-        }
-        case CM_QUANTIZE: {
-            // Five discrete, cell-aligned hops: every intermediate frame is a perfectly
-            // grid-aligned raster, with no subpixel positions anywhere. This is the
-            // variant for anyone who reports the terminal feeling "soft".
-            float t = saturate(age / d);
-            float p = floor(t * CM_QUANTIZE_STEPS) / CM_QUANTIZE_STEPS;
-            float2 raw = from * (1.0 - p);
-            // Snapped to the lattice itself, not merely stepped in time.
-            e.offset = float2(round(raw.x / U.cellW) * U.cellW,
-                              round(raw.y / U.cellH) * U.cellH);
-            break;
-        }
-        default: break;   // CM_OFF: the row appears at the top of the block.
-    }
-    return e;
-}
-
-/// Whether §3 owns this row right now. The committed command and the output that has
-/// already arrived are one spatial block: at the start the prompt sits in the dock and
-/// each result row is one cell below it, then the whole train lands on its final layout.
-static inline bool commitOwnsRow(constant Uniforms& U, RowInfo row, float age, float s) {
-    uint flags = row.packed & 0xFFu;
-    return U.commitVariant != CM_OFF
-        && s > 0.0
-        && row.block == U.commitBlock
-        && (flags & (RF_PROMPT | RF_OUTPUT))
-        && age < CM_DURATION * s + CM_RIPPLE_CAP * s;
-}
-
-/// Applies an entrance to cell-shaped geometry. Glyphs use their own ink-box pivot;
-/// backgrounds, rules and the gutter use this so coloured output cannot remain behind
-/// while its text travels with the committed block.
-static inline float2 entrancePoint(float2 p, float2 pivot, float baseline,
-                                   Entrance e, float shear) {
-    p = pivot + (p - pivot) * e.scale;
-    p += e.offset;
-    if (shear != 0.0) {
-        p.x += (p.y - baseline) * shear;
-    }
-    return p;
-}
-
-/// §2 `Recede`: every row that is not the newest dips `1 → .32 → 1`.
-///
-/// Returns a multiplier, so a variant that is not `Recede` costs one compare. The
-/// renderer withholds `newestBirthMs` while the view is scrolled back — §2 requires the
-/// dip to be suppressed there, or text the user is reading flickers as output streams.
-static inline float recedeDip(constant Uniforms& U, float age, float s) {
-    if (U.newLineVariant != NL_RECEDE || s <= 0.0) {
-        return 1.0;
-    }
-    float sinceNewest = ageSeconds(U, U.newestBirthMs);
-    float window = NL_RECEDE_WINDOW * s;
-    if (sinceNewest >= window || age <= sinceNewest + 0.001) {
-        return 1.0;   // this *is* the newest row, or the dip has finished.
-    }
-    // A half-sine is the ease-in-out the spec asks for and returns to exactly 1.
-    return mix(1.0, NL_RECEDE_DIP, sin(saturate(sinceNewest / window) * M_PI_F));
 }
 
 static inline float4 toClip(constant Uniforms& U, float2 p) {
@@ -684,22 +372,12 @@ vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id
             alpha = max(alpha, 0.72 + 0.28 * completion);
         }
     }
-    float s = max(U.durationScale, 0.0);
-    float commitAge = ageSeconds(U, U.commitMs);
-    bool committing = commitOwnsRow(U, row, commitAge, s);
-    float shear = 0.0;
-    Entrance entrance = entranceIdentity();
-    if (committing) {
-        entrance = commitEntrance(U, commitAge, 0u, s, shear);
-    }
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 p = float2(U.gutterX, row.y) + corner * float2(width, U.cellH + 0.5);
-    float2 pivot = float2(U.gutterX + width * 0.5, row.y + U.cellH * 0.5);
-    p = entrancePoint(p, pivot, row.y + U.baseline, entrance, shear);
     out.position = toClip(U, p);
     out.uv = 0.0;
     float4 color = unpackSrgb(packed);
-    out.color = float4(color.rgb, color.a * alpha * foldAlpha * entrance.alpha);
+    out.color = float4(color.rgb, color.a * alpha * foldAlpha);
     return out;
 }
 
@@ -721,33 +399,8 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     uint col = iid % U.cols;
     uint row = iid / U.cols;
     RowInfo ri = rows[row];
-    float s = max(U.durationScale, 0.0);
-    float commitAge = ageSeconds(U, U.commitMs);
-    bool committing = commitOwnsRow(U, ri, commitAge, s);
-    float shear = 0.0;
-    Entrance entrance = entranceIdentity();
-    if (committing) {
-        entrance = commitEntrance(U, commitAge, col, s, shear);
-    }
-
-    float age = ageSeconds(U, ci.birthMs);
-    bool arrived = row >= U.newRowsFrom && ci.birthMs == U.newRowsMs;
-
-    // New line `Glow`: `accent @ .28 → accent @ .13 (30 %) → transparent` over
-    // 540 ms. One quad per row and no glyph work at all, which is why it is the variant
-    // that survives being seen out of the corner of the eye.
-    float wash = 0.0;
-    if (!committing && arrived && U.newLineVariant == NL_GLOW && s > 0.0) {
-        float p = saturate(age / (NL_GLOW_DURATION * s));
-        if (p < 1.0) {
-            // Two segments, so the 30 % hold in the middle is where the design puts it.
-            wash = (p < 0.3 ? mix(0.28, 0.13, p / 0.3) : mix(0.13, 0.0, (p - 0.3) / 0.7))
-                 * intensityClamped(U);
-        }
-    }
-
-    // A transparent background with no wash emits nothing: the grid clear painted it.
-    if ((ci.bg & 0xFFu) == 0u && wash <= 0.0) {
+    // A transparent background emits nothing: the grid clear painted it.
+    if ((ci.bg & 0xFFu) == 0u) {
         out.position = offscreen();
         out.uv = 0.0;
         out.color = 0.0;
@@ -776,20 +429,12 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     // multiply-add on a pass that is already running.
     float cellW = U.cellW + U.bleedRight * float(col + 1u == U.cols);
     float2 p = float2(x0, y0) + corner * float2(cellW, U.cellH);
-    float2 pivot = float2(x0 + U.cellW * 0.5, y0 + U.cellH * 0.5);
-    p = entrancePoint(p, pivot, y0 + U.baseline, entrance, shear);
 
     out.position = toClip(U, p);
     out.uv = 0.0;
 
     float4 bg = unpackSrgb(ci.bg);
-    if (wash > 0.0) {
-        // Composited in sRGB to preserve the prototype's subtle alpha curve.
-        float4 base = (ci.bg & 0xFFu) != 0u ? unpackRaw(ci.bg) : unpackRaw(U.themeBg);
-        float4 accent = unpackRaw(U.themeAccent);
-        bg = float4(srgbToLinear(mix(base.rgb, accent.rgb, wash)), 1.0);
-    }
-    out.color = float4(bg.rgb, bg.a * foldAlpha * entrance.alpha);
+    out.color = float4(bg.rgb, bg.a * foldAlpha);
     return out;
 }
 
@@ -843,15 +488,6 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
         out.position = offscreen();
         return out;
     }
-    float s = max(U.durationScale, 0.0);
-    float commitAge = ageSeconds(U, U.commitMs);
-    bool committing = commitOwnsRow(U, ri, commitAge, s);
-    float shear = 0.0;
-    Entrance entrance = entranceIdentity();
-    if (committing) {
-        entrance = commitEntrance(U, commitAge, col, s, shear);
-    }
-
     const ushort style = which == 0u ? ((ci.flags & CF_ULSTYLE) >> 11) : 0;
     // Only an underline can be styled, and only two of the styles need extra height.
     const bool tall = which == 0u && (style == UL_DOUBLE || style == UL_CURLY);
@@ -878,8 +514,6 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 p = float2(x0, y0) + corner * float2(U.cellW, height);
-    float2 pivot = float2(x0 + U.cellW * 0.5, y0 + height * 0.5);
-    p = entrancePoint(p, pivot, rowY + U.baseline, entrance, shear);
     out.position = toClip(U, p);
     // The fragment needs where it is within the quad, and where the quad is on the line:
     // dots and dashes have to keep their phase across cell boundaries, or a dotted rule
@@ -913,7 +547,7 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     if (ci.flags & CF_BLINK) {
         fg.a *= U.blinkAlpha;
     }
-    out.color = float4(fg.rgb, fg.a * foldAlpha * entrance.alpha);
+    out.color = float4(fg.rgb, fg.a * foldAlpha);
     return out;
 }
 
@@ -989,8 +623,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (g.size.x <= 0.0) {
         out.position = offscreen();
         out.uv = 0.0;
-        out.glow = 0.0;
-        out.soften = 0.0;
         out.colour = 0.0;
         out.color = 0.0;
         return out;
@@ -1005,33 +637,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float2 quadOffset = g.offset;
     float2 quadSize   = g.size;
     float  alpha = 1.0;
-    float  dy = 0.0;
-
-    float revealScale = (ri.packed & RF_OUTPUT) ? clamp(U.revealScale, 0.24, 1.0) : 1.0;
-
-    // Which Motion row owns this cell's arrival. Two can: §2's New line for a row the
-    // output gained, and §4's Keypress for a character the user typed into a screen a
-    // *program* is drawing — a TUI's own prompt is PTY bytes, so its input has no cells
-    // but these. Which is which is decided on the CPU and arrives as a matched pair.
-    //
-    // `arrived` is an event, not a diff. A reused cell position cannot tell whether a
-    // line is new after scrolling, so the CPU supplies the exact row event instead.
-    //
-    // A line arrives when it takes a place the output has never occupied. The renderer
-    // works that out from the terminal's high-water line and hands over the run of rows
-    // and the batch that brought them; a repaint of a row that is already there — `top`'s
-    // clock, a list redrawing under an arrow key, `less` turning a page — matches
-    // neither and gets no entrance at all, because nothing arrived.
-    // Exact batch identity lets the renderer retain the event for its whole animation
-    // window. A later repaint gets a later birth and cannot borrow this entrance.
-    bool arrived = row >= U.newRowsFrom && ci.birthMs == U.newRowsMs;
     float s = max(U.durationScale, 0.0);
-
-    // §3: the block that just left the input card. Prompt and result rows keep their
-    // settled spacing and share one displacement, so immediate output follows the
-    // command upward instead of appearing first and being crossed by it.
-    float commitAge = ageSeconds(U, U.commitMs);
-    bool committing = commitOwnsRow(U, ri, commitAge, s);
 
     // §4: this cell holds a character the user just typed into a screen the program is
     // drawing itself. The renderer matches the physical key to the batch it echoed and
@@ -1048,18 +654,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         && col >= U.typedColFrom && col <= U.typedColTo
         && (U.timeMs - ci.birthMs) <= (U.timeMs - U.typedMs);
 
-    float shear = 0.0;
     Entrance e = entranceIdentity();
 
-    if (committing) {
-        // Commit owns every row already present in this block for the length of the
-        // flight, so New line cannot compose a second transform onto the result.
-        e = commitEntrance(U, commitAge, col, s, shear);
-    } else if (typed && s > 0.0) {
-        // §8: Keypress and New line never compose — a character that both arrives with
-        // its row and lands under the caret tells two stories about where it came from.
-        // Typed wins, because it is the one the user caused.
-        //
+    if (typed && s > 0.0) {
         // `Echo` is the one chip that does nothing here: its ghost is a *second instance*
         // of the glyph (§2.2), the dock draws it as one extra `UiGlyphInstance`, and this
         // pass has no per-cell extra-instance path — the doubled draw that used to
@@ -1071,18 +668,11 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         e.scale = k.scale;
         e.anchor = k.anchor;
         e.warm = k.warm;
-    } else if (arrived && s > 0.0) {
-        e = newLineEntrance(U, age, col, s, revealScale);
     }
     alpha = e.alpha;
-    // §2 `Recede`: the newest line is defined by every other row stepping back.
-    if (!committing) {
-        alpha *= recedeDip(U, age, s);
-    }
 
     // The sole live badge carries reserved instance markers, while its actual paint edge
-    // lives in the pane's uniform. Keeping that clock separate from `birthMs` prevents
-    // this entrance from changing the row-wide Recede/new-line semantics.
+    // lives in the pane's uniform, separate from `birthMs`.
     const bool commandStatus = ci.prevCol == COMMAND_STATUS_PULSE
         || ci.prevCol == COMMAND_STATUS_TEXT;
     if (commandStatus && s > 0.0) {
@@ -1097,8 +687,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (alpha <= 0.0 || wipedAway(ri, col, U.cols)) {
         out.position = offscreen();
         out.uv = 0.0;
-        out.glow = 0.0;
-        out.soften = 0.0;
         out.colour = 0.0;
         out.color = 0.0;
         return out;
@@ -1113,18 +701,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float2 scaled = pivot + (quadOffset - pivot) * e.scale;
     float2 p = pen + scaled + corner * quadSize * e.scale;
     p += e.offset;
-    p.y += dy;
-    // §3 `Lean`: shear about the row's baseline, so the glyph leans rather than slides.
-    // Applied last, on the final position, because a skew composed before the translate
-    // would scale with the flight distance instead of staying a constant angle.
-    if (shear != 0.0) {
-        p.x += (p.y - (settled.y + U.baseline)) * shear;
-    }
 
     out.position = toClip(U, p);
     out.uv = g.uv + corner * g.uvSize;
-    out.glow = e.glow;
-    out.soften = e.soften;
 
     // OSC 133 gives the prompt's exact cell and the command block's eventual exit
     // status. Colour only that cell: the command and its ANSI colours remain untouched.
@@ -1185,9 +764,8 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
     // pass**, not a second sample: sampling both pages unconditionally would charge every
     // Latin letter a fetch from a page it never reads.
     //
-    // No `soften` or `glow` tap on this path: both widen a coverage sample, while a
-    // colour glyph carries premultiplied pixels on a different atlas page. The vertex
-    // alpha still applies, so entrance, fold, dim and blink move it like a letter.
+    // The vertex alpha still applies, so entrance, fold, dim and blink move it like a
+    // letter.
     if (in.colour > 0.5) {
         // Already premultiplied, and `_srgb` decoded it to linear on the way in, so the
         // one multiply keeps it premultiplied and in the drawable's space.
@@ -1196,32 +774,7 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
 
     float raw = atlas.sample(s, in.uv).r;
 
-    if (in.soften > 0.001) {
-        // New line `Focus`: a bias on the existing glyph sample, not a
-        // separate blur target. Four taps widening with the curve — the same shape as the
-        // bloom halo below, so this pass gains no new sampling pattern.
-        float2 texel = 1.0 / float2(atlas.get_width(), atlas.get_height());
-        float2 r = texel * (1.0 + in.soften * 5.0);
-        float wide = raw;
-        wide += atlas.sample(s, in.uv + float2( r.x, 0.0)).r;
-        wide += atlas.sample(s, in.uv + float2(-r.x, 0.0)).r;
-        wide += atlas.sample(s, in.uv + float2(0.0,  r.y)).r;
-        wide += atlas.sample(s, in.uv + float2(0.0, -r.y)).r;
-        raw = mix(raw, wide * 0.2, in.soften);
-    }
-
     float cov = pow(raw, U.gammaBoost);
-
-    if (in.glow > 0.0) {
-        float2 texel = 1.0 / float2(atlas.get_width(), atlas.get_height());
-        float halo = 0.0;
-        halo = max(halo, atlas.sample(s, in.uv + float2( texel.x, 0.0)).r);
-        halo = max(halo, atlas.sample(s, in.uv + float2(-texel.x, 0.0)).r);
-        halo = max(halo, atlas.sample(s, in.uv + float2(0.0,  texel.y)).r);
-        halo = max(halo, atlas.sample(s, in.uv + float2(0.0, -texel.y)).r);
-        halo = max(0.0, pow(halo, U.gammaBoost) - cov);
-        cov = min(1.0, cov + halo * in.glow);
-    }
 
     // Coverage from CoreText carries its own gamma assumptions. Raw linear blending
     // makes light-on-dark text look thin and grey; this is the standard correction

@@ -1045,50 +1045,33 @@ fn session_answers_model_queries_without_the_term() {
     assert!(session.edit_line().is_none());
     let revision = session.edit_line_revision();
 
-    // Drive line_at_row, cursor_line and high_line apart: three same-typed (u64)
-    // getters that would still compile if two of their bodies were swapped.
+    // Drive line_at_row and cursor_line apart: same-typed getters that would still
+    // compile if their bodies were swapped.
     session.feed_bytes(b"\x1b[2J\x1b[H");
     session.pump(1100);
-    let high_before = session.high_line();
     assert_eq!(session.cursor_line(), 0);
     assert_eq!(session.line_at_row(0), 0);
 
     session.feed_bytes(b"a\r\nb\r\nc\r\nd\r\ne\r\n");
     session.pump(1200);
-    // `high_line` is a per-batch high-water mark of `cursor_line` (`Term::advance`),
-    // so one feed ending in a trailing newline puts the cursor and the mark on the
-    // same line — moving the cursor back up in its own batch below is what proves
-    // they are not the same getter.
     assert_eq!(session.cursor_line(), 5);
-    assert_eq!(session.high_line(), high_before.max(5));
     assert_eq!(
         session.line_at_row(0),
         0,
         "five lines in a 24-row screen never scrolls"
     );
 
-    // Fed as a separate batch so `cursor_line` moves without `high_line` following:
-    // three distinct values now stand at once, so a swap between any two of
-    // line_at_row/cursor_line/high_line — all `u64`, all `0` at the top of this
-    // test — cannot pass unnoticed.
+    // Move the cursor without scrolling so the two getters remain distinct.
     session.feed_bytes(b"\x1b[3A");
     session.pump(1250);
     assert_eq!(session.cursor_line(), 2);
-    assert_eq!(
-        session.high_line(),
-        high_before.max(5),
-        "the high-water mark must not chase the cursor back up"
-    );
     assert_eq!(session.line_at_row(0), 0);
 
     session.feed_bytes(b"\x1b[?1049h");
     session.pump(1300);
     assert!(session.is_alternate_screen());
-    // The alternate screen has no history, so the high-water mark stands still.
-    let high = session.high_line();
     session.feed_bytes(b"more\r\n");
     session.pump(1400);
-    assert_eq!(session.high_line(), high);
     assert_eq!(session.edit_line_revision(), revision);
 }
 

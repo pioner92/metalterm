@@ -105,17 +105,9 @@ fn a_shifted_cell_keeps_its_birth() {
     assert_eq!(s.cell(0, 0).expect("shifted back").birth_ms, 1000);
 
     // The tail a delete vacates, which is the one place D3 missed. `copy_within` does
-    // not clear its source, so the last column keeps the birth of the cell that slid
-    // off it.
-    //
-    // **Not the row's entrance animation**, which was the first reading of this and is
-    // wrong: `cell_vertex` returns at its zero-size-glyph branch — which is every
-    // space — before it ever reaches `arrived`, so the equality on `newRowsMs` there is
-    // unreachable for a blank. The pass that does read a stale stamp is the background
-    // one: `cell_bg_vertex` takes `ageSeconds(U, ci.birthMs)` with no arrival gate and
-    // no equality at all, so under the `Glow` new-line variant the blank a `DCH` opens
-    // washes as though it had just been written. A wider window than an exact batch
-    // match, reached through one shipped setting rather than the default.
+    // not clear its source, so without an explicit blank the last column keeps the birth
+    // of the cell that slid off it. A cleared cell must not retain event time from content
+    // that no longer exists, even though zero-size glyphs currently leave the shader early.
     let last = s.cols - 1;
     s.put(last, 0, 'z', FG, 0, 0, 1000);
     s.delete_cells(0, 0, 1, Blank::NONE);

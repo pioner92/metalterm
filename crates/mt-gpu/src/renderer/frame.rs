@@ -120,10 +120,9 @@ impl Renderer {
             );
         }
 
-        // The commit flight deliberately starts at the input dock, outside the feed's
-        // settled bounds. Clip every terminal-owned pass to the feed so fast command
-        // output cannot show through the next prompt's transparent dock while it flies
-        // upward. Chrome and input effects are encoded after restoring the full target.
+        // Clip every terminal-owned pass to the feed so output cannot show through the
+        // transparent dock. Chrome and input effects are encoded after restoring the full
+        // target.
         enc.setScissorRect(feed_scissor(&self.layout));
         // Order is the only z-order this renderer has — there is no depth attachment.
         // Selection and search wash go *between* the backgrounds and the glyphs, so a
@@ -546,8 +545,8 @@ impl Renderer {
         }
     }
 
-    /// The New line variant: the feed translates by what the content just moved, so the
-    /// eye keeps its place. **How far it moved is measured, not inferred** — see
+    /// Lift translates by what the content just moved, so the eye keeps its place.
+    /// **How far it moved is measured, not inferred** — see
     /// `content_origin`.
     ///
     /// Measured once per frame rather than around the parser pump, because output is not
@@ -570,12 +569,6 @@ impl Renderer {
             screen_mode.is_none_or(|mode| feed_motion_enabled(mode, self.inline_agent_dock));
         let previous = self.last_content_origin.replace(origin);
         if screen_mode == Some(mt_core::ScreenMode::Primary) && !feed_motion {
-            // The raw-input observation is updated after `note_arrived_rows` in the
-            // parser pump. Clear an entrance again at this final pre-upload boundary so
-            // the transition to `Active` cannot present one stale shell-owned frame.
-            if self.new_rows.0 != u32::MAX {
-                self.new_rows = (u32::MAX, 0);
-            }
             let feed_active = self.scroll.feed_is_animating();
             let shifted = feed_active && self.scroll.feed_offset() != 0.0;
             if feed_active {
@@ -586,6 +579,22 @@ impl Renderer {
                 // `apply_scroll` already ran this frame with the old feed offset. Land
                 // the rows now, rather than carrying that stale shift into one last
                 // presented frame and removing it as a visible step on the next tick.
+                self.apply_scroll(now);
+            }
+            return;
+        }
+        // Buffer lift has its own true Off mode now. Keep the settled origin current so
+        // enabling it later cannot animate displacement accumulated while it was off,
+        // and defensively land an in-flight lift in the same frame if a settings update
+        // reached this boundary without rebuilding the row buffer first.
+        if self.motion.feed_lift == variants::FeedLift::Off {
+            let feed_active = self.scroll.feed_is_animating();
+            let shifted = feed_active && self.scroll.feed_offset() != 0.0;
+            if feed_active {
+                self.scroll.cancel_feed();
+            }
+            self.rewrapped = false;
+            if shifted {
                 self.apply_scroll(now);
             }
             return;
@@ -619,7 +628,7 @@ impl Renderer {
         let span = self.scroll.note_feed(
             -displacement,
             f64::from(self.motion.scale),
-            self.motion.new_line == variants::NewLine::Snap,
+            self.motion.feed_lift == variants::FeedLift::Spring,
         );
         if span > 0.0 {
             self.pacer.note_animation(now, span);

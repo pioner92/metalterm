@@ -658,64 +658,6 @@ fn a_bounded_alternate_resize_leaves_old_parked_history_for_mouse_up() {
     );
 }
 
-/// A screen parked behind a full-screen program is still the shell's own buffer, and
-/// `high_line` is the high-water mark of `cursor_line`, and the whole of
-/// the New line variant is "a line past this mark is a line arriving". A rewrap
-/// renumbers absolute lines, so a mark left behind describes a place that no longer
-/// means what it meant — and the variant then reads the wrong rows, or none.
-///
-/// Measured before the fix: printing six wrapped lines and halving the width left
-/// `high_line` at 10 with the cursor at 20.
-#[test]
-fn the_high_water_mark_follows_the_rewrap() {
-    let long = "=".repeat(70);
-    let build = || {
-        let mut t = Term::new(80, 8);
-        for i in 0..6 {
-            t.advance(format!("{i}{long}\r\n").as_bytes(), 1000);
-        }
-        t
-    };
-
-    // Narrowing stretches the numbering: the mark has to stretch with it, or the
-    // next batch claims every row between the two as newly arrived.
-    let mut narrow = build();
-    let cursor_before = narrow.cursor_line();
-    assert_eq!(narrow.high_line(), cursor_before);
-    narrow.resize(40, 8);
-    assert_eq!(
-        narrow.high_line(),
-        narrow.cursor_line(),
-        "the mark did not follow the content down"
-    );
-
-    // Widening shrinks it. A mark left in the future suppresses every arrival until
-    // the output climbs back past it — measured at seven silent lines.
-    let mut wide = build();
-    wide.resize(40, 8);
-    for i in 0..4 {
-        wide.advance(format!("mid {i}\r\n").as_bytes(), 1500);
-    }
-    wide.resize(80, 8);
-    assert!(
-        wide.high_line() <= wide.cursor_line(),
-        "the mark was left ahead of the cursor: {} > {}",
-        wide.high_line(),
-        wide.cursor_line()
-    );
-
-    // And the next line printed is still detected as an arrival.
-    let before = wide.high_line();
-    wide.advance(b"after\r\n", 2000);
-    assert!(
-        wide.high_line() > before,
-        "the very next line was not an arrival"
-    );
-}
-
-/// its absolute lines are what `objects` and `semantic` are keyed on. Rewrapping it
-/// from a made-up origin leaves every one of them off by however much the rewrap
-/// changed the row count — invisible in the cells, wrong in every anchor.
 #[test]
 fn a_resize_behind_a_full_screen_program_keeps_the_line_numbers_straight() {
     let build = || {

@@ -66,10 +66,6 @@ pub struct Dock<'a> {
     /// exactly that overlap. Separate from `echo` because `Echo` is one variant of ten
     /// and the other eight animate the glyph itself.
     pub typed: &'a [(usize, u32)],
-    /// Whether §3's commit flight is still in the air. The dock clears the instant it
-    /// starts, so without this the hint flashes in under the command that is still
-    /// flying out of the dock.
-    pub committing: bool,
     /// Half-open character span selected in `command`. It is resolved against the
     /// visible window here, where the exact same Unicode cell arithmetic as the glyphs
     /// is available.
@@ -138,11 +134,7 @@ fn byte_of(run: &str, nth: usize) -> usize {
         .map_or(run.len(), |(byte, _)| byte)
 }
 
-/// Where the command text starts, relative to `rect` — the pen the caret and the
-/// commit flight both measure from.
-///
-/// Exists so `Renderer::begin_commit` never re-derives this offset and drifts from what
-/// was drawn; `draw` and that measurement read the one definition.
+/// Where the command text starts, relative to `rect` — the pen shared by text and caret.
 #[must_use]
 pub fn text_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
     let m = kit.metrics();
@@ -159,8 +151,7 @@ pub fn prompt_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
 
 /// The x the dock's prompt glyph starts at, given the band and the backing scale.
 ///
-/// Arithmetic on `rect` alone, because `Renderer::begin_commit` needs it to measure the
-/// commit flight and has no atlas to ask for a glyph width with.
+/// Arithmetic on `rect` alone so layout callers need no atlas just to place the prompt.
 #[must_use]
 pub fn prompt_x(rect: Rect, scale: f64) -> f64 {
     rect.x + PAD_X_PT * scale
@@ -417,7 +408,6 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     if !model.suggestion.is_empty()
         && !flat.is_empty()
         && model.cursor == model.command.chars().count()
-        && !model.committing
     {
         let remaining = (budget - caret).max(0.0);
         let (visible_suggestion, _) = window(model.suggestion, 0, remaining);
@@ -433,7 +423,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // One cell along, so the caret stands in front of the hint rather than on its first
     // letter — the caret keeps the column the first typed character will take, and the
     // hint starts after it.
-    if flat.is_empty() && !model.committing {
+    if flat.is_empty() {
         let (hint, _) = window(PLACEHOLDER, 0, (budget - HINT_INDENT_CELLS).max(0.0));
         let x = text_x + HINT_INDENT_CELLS * cell;
         // §4: `mix(d 30 %, bg)`, not a text tier. `--d3` is the caret's parked colour
@@ -621,10 +611,8 @@ mod tests {
         assert_eq!(prompt_x(rect, SCALE), 40.0 + 16.0 * SCALE);
     }
 
-    /// The band reserves 14 pt above the line, and `grid::card_row_y` hands that same
-    /// offset to the commit flight as the row's top. The text has to actually sit there.
-    /// When it did not, the prompt rode at the top of the band with all 32 pt of padding
-    /// stacked underneath it, and the flight started 14 pt above the glyphs it carries.
+    /// The band reserves 14 pt above the line. The text has to actually sit there rather
+    /// than riding at the top with all 32 pt of padding stacked underneath it.
     #[test]
     fn the_line_sits_where_the_band_reserved_room_for_it() {
         let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
@@ -806,41 +794,6 @@ mod tests {
         let caret = geometry.text_x + geometry.caret_cells * geometry.cell;
         assert!((f64::from(first) - caret).abs() < 1.0);
         assert_eq!(geometry.caret_cells, 6.0, "ghost text moved the real caret");
-    }
-
-    /// §3 clears the dock the instant the flight starts, so the hint would otherwise flash
-    /// in under the command still flying out of it.
-    #[test]
-    fn the_hint_stays_away_while_a_command_is_in_flight() {
-        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
-        let mut faces = UiFaces::default();
-        let mut list = DrawList::default();
-        let theme = default_theme();
-        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
-        {
-            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-            draw(
-                &mut kit,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 1200.0,
-                    h: 56.0 * SCALE,
-                },
-                &Dock {
-                    command: "",
-                    committing: true,
-                    ..Dock::default()
-                },
-            );
-        }
-        assert!(
-            !list
-                .glyphs
-                .iter()
-                .any(|g| g.color == Role::Dim.color(&theme)),
-            "the hint appeared during the commit flight"
-        );
     }
 
     /// The caret sits where the shell says it is, not at the end of the text — pressing

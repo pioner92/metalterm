@@ -172,7 +172,7 @@ fn s082_mouse_layout_baseline_is_visible() {
     let release_owed = std::mem::size_of::<ReleaseOwed>();
     let ivars = std::mem::size_of::<Ivars>();
     assert_eq!(
-        renderer, 10_176,
+        renderer, 10_136,
         "Renderer layout changed from integrated parity baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");

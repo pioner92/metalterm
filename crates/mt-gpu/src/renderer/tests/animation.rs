@@ -809,9 +809,9 @@ fn a_primary_screen_agent_owns_its_anchor_and_repaint_motion() {
 }
 
 /// Observation changes `Held → Active` after the parser pump has already classified
-/// arrived rows. The frame boundary is the last authority before uniforms are uploaded:
-/// it must settle both kinds of renderer-owned motion there, then leave the ordinary
-/// shell path able to animate again after the agent exits.
+/// feed displacement. The frame boundary is the last authority before uniforms are
+/// uploaded: it must settle the renderer-owned lift there, then leave the ordinary shell
+/// path able to animate again after the agent exits.
 #[test]
 fn a_primary_agent_atomically_settles_inflight_renderer_motion() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -834,7 +834,6 @@ fn a_primary_agent_atomically_settles_inflight_renderer_motion() {
     // the settled state later in this same frame and could not expose a stale offset.
     renderer.grid_dirty = false;
     renderer.inline_agent_dock = InlineAgentDock::Active;
-    renderer.new_rows = (0, 1);
     renderer.rewrapped = true;
     renderer.scroll.note_feed(1.0, 1.0, false);
     renderer.apply_scroll(1.0);
@@ -846,7 +845,6 @@ fn a_primary_agent_atomically_settles_inflight_renderer_motion() {
 
     renderer.note_feed_displacement(1.0);
 
-    assert_eq!(renderer.new_rows, (u32::MAX, 0));
     assert!(!renderer.scroll.feed_is_animating());
     assert!(!renderer.rewrapped);
     assert!(
@@ -856,12 +854,10 @@ fn a_primary_agent_atomically_settles_inflight_renderer_motion() {
 
     // Returning to Held restores the old path; suppression is a state, not a latch.
     renderer.inline_agent_dock = InlineAgentDock::Held;
-    renderer.new_rows = (5, 2);
     renderer.scroll.note_feed(1.0, 1.0, false);
     renderer.apply_scroll(2.0);
     renderer.last_content_origin = Some(renderer.content_origin());
     renderer.note_feed_displacement(2.0);
-    assert_eq!(renderer.new_rows, (5, 2));
     assert!(renderer.scroll.feed_is_animating());
 
     // The structural path settles at the same point. Here `apply_scroll` deliberately
@@ -869,11 +865,9 @@ fn a_primary_agent_atomically_settles_inflight_renderer_motion() {
     // `prepare_frame_unpaced` must rebuild it from the already-cancelled state before
     // anything is uploaded.
     renderer.inline_agent_dock = InlineAgentDock::Active;
-    renderer.new_rows = (6, 3);
     renderer.rewrapped = true;
     renderer.grid_dirty = true;
     assert!(renderer.prepare_frame_unpaced(3.0, 0.016).is_some());
-    assert_eq!(renderer.new_rows, (u32::MAX, 0));
     assert!(!renderer.scroll.feed_is_animating());
     assert!(
         (renderer.feed_origin() - renderer.content_origin()).abs() < f64::EPSILON,
@@ -908,147 +902,22 @@ fn non_agent_surfaces_keep_their_existing_feed_motion_lifecycle() {
     session.term_mut().advance(b"\x1b[?1049h", 0);
     renderer.session = Some(session);
     renderer.inline_agent_dock = InlineAgentDock::Active;
-    renderer.new_rows = (7, 4);
     renderer.rewrapped = true;
     renderer.scroll.note_feed(1.0, 1.0, false);
     renderer.last_content_origin = Some(renderer.content_origin());
 
     renderer.note_feed_displacement(4.0);
 
-    assert_eq!(renderer.new_rows, (7, 4));
     assert!(!renderer.scroll.feed_is_animating());
     assert!(!renderer.rewrapped);
 
     // Dropping the session makes `screen_mode` None. That path originally returned on
     // its first observation without cancelling anything, and still must.
     renderer.session.take();
-    renderer.new_rows = (8, 5);
     renderer.scroll.note_feed(1.0, 1.0, false);
     renderer.last_content_origin = None;
     renderer.note_feed_displacement(5.0);
-    assert_eq!(renderer.new_rows, (8, 5));
     assert!(renderer.scroll.feed_is_animating());
-}
-
-#[test]
-fn new_line_slide_enters_toward_the_layouts_content_flow() {
-    assert_eq!(new_line_slide_direction(true), 1.0);
-    assert_eq!(new_line_slide_direction(false), -1.0);
-}
-
-#[test]
-fn dockless_commits_use_the_first_c_event_and_enter_from_the_top_grid() {
-    // There is no previous dock-owned Input block on the first command. The C event is
-    // nevertheless authoritative for a plain grid, which fixes the missing first flight.
-    assert_eq!(
-        commit_handoff(false, None, true, &[7]),
-        Some((7, CommitSource::TopGrid))
-    );
-    // Later commands take the newest event rather than a stale semantic snapshot.
-    assert_eq!(
-        commit_handoff(false, Some(7), true, &[7, 8]),
-        Some((8, CommitSource::TopGrid))
-    );
-}
-
-#[test]
-fn a_top_grid_commit_starts_one_row_above_and_moves_down() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
-        return;
-    };
-    renderer.rows = vec![crate::grid::RowInfo {
-        y: 200.0,
-        prev_y: 200.0,
-        block: 7,
-        packed: u32::from(mt_core::row_flags::PROMPT),
-        ..Default::default()
-    }];
-
-    renderer.begin_commit(0.0, 7, CommitSource::TopGrid);
-
-    assert!(
-        renderer.commit_active,
-        "the first grid commit did not animate"
-    );
-    assert_eq!(renderer.commit_block, 7);
-    assert_eq!(renderer.commit_from[0], 0.0);
-    assert_eq!(
-        renderer.commit_from[1],
-        -(renderer.layout.cell_h as f32),
-        "device-space y must start above the settled row so it travels downward"
-    );
-}
-
-#[test]
-fn a_default_dock_commit_keeps_the_legacy_measured_origin() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
-        return;
-    };
-    let settled_y = 200.0;
-    renderer.rows = vec![crate::grid::RowInfo {
-        y: settled_y,
-        prev_y: settled_y,
-        block: 7,
-        packed: u32::from(mt_core::row_flags::PROMPT),
-        ..Default::default()
-    }];
-    let (band_top, band_height) = renderer.layout.card_band();
-    let band = crate::elements::kit::Rect {
-        x: 0.0,
-        y: band_top,
-        w: renderer.layout.viewport[0],
-        h: band_height,
-    };
-    let expected = [
-        (crate::elements::dock::prompt_x(band, renderer.layout.scale) - renderer.layout.pad_x)
-            as f32,
-        renderer.layout.card_row_y() as f32 - settled_y,
-    ];
-
-    renderer.begin_commit(0.0, 7, CommitSource::Dock);
-
-    assert!(
-        renderer.commit_active,
-        "the legacy dock commit did not animate"
-    );
-    assert_eq!(renderer.commit_block, 7);
-    assert_eq!(
-        renderer.commit_from, expected,
-        "the default dock no longer uses its measured card-to-row displacement"
-    );
-}
-
-#[test]
-fn default_commit_handoff_preserves_the_legacy_candidate_rule() {
-    assert_eq!(
-        commit_handoff(true, Some(7), false, &[7, 8]),
-        Some((7, CommitSource::Dock)),
-        "the next prompt stole the dock's committed block"
-    );
-    assert_eq!(
-        commit_handoff(true, Some(6), false, &[7]),
-        None,
-        "a dock flight started for a block the dock never owned"
-    );
-}
-
-#[test]
-fn dockless_commit_handoff_defers_real_scroll_to_the_feed() {
-    assert_eq!(
-        commit_handoff(false, None, false, &[7]),
-        None,
-        "a top-grid flight fought the terminal's real upward scroll"
-    );
 }
 
 /// A menu taller than the window scrolls lines into history, and ZLE then erases it

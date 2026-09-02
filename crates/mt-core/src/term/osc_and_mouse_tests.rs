@@ -561,44 +561,6 @@ fn the_line_mapping_follows_the_scrollback_view() {
     assert_eq!(t.line_at_row(0), bottom_top);
 }
 
-/// The signal the New line variant needs, and the thing the per-cell
-/// flags cannot express: a line is new when it takes a place the output has never
-/// occupied. Repainting one is not a line arriving, however many cells change.
-#[test]
-fn the_high_water_line_only_moves_when_output_reaches_further() {
-    let mut t = term(20, 4);
-    assert_eq!(t.high_line(), 0);
-
-    feed(&mut t, "one\r\ntwo\r\nthree");
-    assert_eq!(t.high_line(), 2, "three lines printed, the last is line 2");
-
-    // Repainting a line that is already there — `top`'s clock, a list redrawing under
-    // an arrow key — reaches no further.
-    feed(&mut t, "\r\x1b[2Kthree again");
-    assert_eq!(t.high_line(), 2, "a repaint is not a line arriving");
-
-    // Moving the cursor back up and rewriting is not either.
-    feed(&mut t, "\x1b[1;1Hone again");
-    assert_eq!(t.high_line(), 2);
-
-    // Output that scrolls the screen does reach further.
-    feed(&mut t, "\x1b[4;1H\r\nfour\r\nfive");
-    assert!(
-        t.high_line() > 2,
-        "output past the last line must advance it"
-    );
-
-    // A full-screen program owns its canvas and repaints it; nothing there arrives.
-    let high = t.high_line();
-    feed(&mut t, "\x1b[?1049h");
-    feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
-    assert_eq!(
-        t.high_line(),
-        high,
-        "the alternate screen has no history to extend"
-    );
-}
-
 #[test]
 fn osc_7784_records_the_line_editor_buffer() {
     let mut t = term(80, 24);

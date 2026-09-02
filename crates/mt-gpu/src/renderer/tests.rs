@@ -990,44 +990,6 @@ fn the_dock_caret_cannot_cross_the_status_bar() {
 }
 
 #[test]
-fn an_idle_poll_does_not_erase_a_sparse_new_line_event() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
-        return;
-    };
-    renderer.new_rows = (3, 120);
-
-    // This is the poll immediately after a sparse line arrived: no session/new
-    // high-water mark is available, but the GPU still owes the event visible frames.
-    renderer.note_arrived_rows(None);
-
-    assert_eq!(renderer.new_rows, (3, 120));
-}
-
-#[test]
-fn a_commit_at_wrapping_timestamp_zero_is_still_active() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
-        return;
-    };
-    renderer.commit_active = true;
-    renderer.commit_ms = 0;
-    renderer.commit_block = 7;
-    let uniforms = renderer.uniforms();
-    assert_eq!(uniforms.commit_variant, renderer.motion.commit.code());
-    assert_eq!(uniforms.commit_ms, 0);
-    assert_eq!(uniforms.commit_block, 7);
-}
-
-#[test]
 fn application_cursor_colour_overrides_only_the_active_grid_caret() {
     let theme = default_theme();
     let requested = 0x12_34_56_ff;

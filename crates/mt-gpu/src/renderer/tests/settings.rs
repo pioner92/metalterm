@@ -323,14 +323,68 @@ fn a_reshape_pushes_the_cell_metrics_and_reports_in_band_when_asked() {
     assert_eq!(renderer.reported_in_band_size, Some(reported));
 }
 
-/// `clipboard.osc52` reaches the thing it controls, which is the pasteboard route and
-/// not the settings file.
-///
-/// The measurement is `take_clipboard_request` — the only way an OSC 52 write ever
-/// leaves this crate — with a request the parser really produced, under each policy.
-/// A round trip through `Settings` would prove nothing: the failure mode this row
-/// exists to avoid is a setting that persists and changes nothing.
-///
+/// Buffer lift's `off` chip owns both sides of the live transition: it prevents new
+/// displacement from arming motion and atomically lands a lift already on screen.
+#[test]
+fn buffer_lift_off_lands_inflight_motion_and_does_not_rearm_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.motion_enabled = true;
+
+    let mode = |renderer: &mut Renderer, chip: &str| {
+        renderer.apply_setting(
+            mt_core::Field::FeedLift,
+            &mt_core::Value::Text(String::from(chip)),
+        );
+    };
+
+    mode(&mut renderer, "smooth");
+    renderer.scroll.note_feed(1.0, 1.0, false);
+    renderer.apply_scroll(1.0);
+    assert!(renderer.scroll.feed_is_animating());
+    assert!(
+        (renderer.feed_origin() - renderer.content_origin()).abs() > 1.0,
+        "the setup did not put a live lift on screen"
+    );
+
+    mode(&mut renderer, "off");
+    assert_eq!(renderer.motion.feed_lift, variants::FeedLift::Off);
+    assert!(!renderer.scroll.feed_is_animating());
+    assert_eq!(renderer.scroll.feed_offset(), 0.0);
+    assert!(
+        (renderer.feed_origin() - renderer.content_origin()).abs() < f64::EPSILON,
+        "switching off left the row buffer at its transient lifted position"
+    );
+
+    // A disabled frame still updates the settled-origin baseline. Re-enabling must not
+    // animate the displacement that happened while the control was off.
+    renderer.last_content_origin = Some(renderer.content_origin() - renderer.layout.cell_h);
+    renderer.note_feed_displacement(2.0);
+    assert!(!renderer.scroll.feed_is_animating());
+    mode(&mut renderer, "smooth");
+    renderer.note_feed_displacement(3.0);
+    assert!(
+        !renderer.scroll.feed_is_animating(),
+        "re-enabling replayed displacement accumulated while Buffer lift was off"
+    );
+
+    // A later displacement uses the selected mode normally; this is the positive control
+    // that distinguishes a working Off gate from a renderer that can no longer lift.
+    renderer.last_content_origin = Some(renderer.content_origin() - renderer.layout.cell_h);
+    renderer.note_feed_displacement(4.0);
+    assert!(renderer.scroll.feed_is_animating());
+
+    mode(&mut renderer, "spring");
+    assert_eq!(renderer.motion.feed_lift, variants::FeedLift::Spring);
+}
+
 /// The Erase row is the switch as well as the mode: its `off` chip is what used to be
 /// the `Decay` toggle.
 ///
@@ -395,6 +449,13 @@ fn the_erase_rows_off_chip_is_what_switches_decay_off() {
 
 /// The `write` half is its own control: without it, a gate stuck at `None` would pass
 /// the `off` half and look exactly like a working setting.
+/// `clipboard.osc52` reaches the thing it controls, which is the pasteboard route and
+/// not the settings file.
+///
+/// The measurement is `take_clipboard_request` — the only way an OSC 52 write ever
+/// leaves this crate — with a request the parser really produced, under each policy.
+/// A round trip through `Settings` would prove nothing: the failure mode this row
+/// exists to avoid is a setting that persists and changes nothing.
 #[test]
 fn the_osc_52_policy_decides_whether_a_clipboard_write_leaves_the_renderer() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {

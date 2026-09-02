@@ -715,7 +715,7 @@ fn feed_anchor_enabled_for_dock(
     feed_anchor_enabled(screen_mode, feed_bottom_anchor) && !inline_agent_dock.releases_dock()
 }
 
-/// Whether Metalterm may add New line entrances and a smoothed feed translation.
+/// Whether Metalterm may add the renderer-owned Lift translation.
 ///
 /// A primary-screen raw-input program keeps real scrollback, unlike an alternate-screen
 /// TUI, but it owns feed placement and line-arrival timing. OMP redraws while streaming;
@@ -727,56 +727,6 @@ fn feed_motion_enabled(
     inline_agent_dock: InlineAgentDock,
 ) -> bool {
     screen_mode == mt_core::ScreenMode::Primary && !inline_agent_dock.releases_dock()
-}
-
-/// Which side of its settled row New line `Slide` enters from.
-///
-/// Device-space y grows downward. The pinned dock therefore keeps the original positive
-/// offset (below → up), while a plain top-to-bottom prompt uses a negative offset
-/// (under the prompt → down). This is intentionally independent of the feed animator:
-/// once a terminal fills its viewport, real output still scrolls upward in both modes.
-fn new_line_slide_direction(feed_bottom_anchor: bool) -> f32 {
-    if feed_bottom_anchor { 1.0 } else { -1.0 }
-}
-
-/// Where a committed command block begins its handoff.
-///
-/// The custom input dock owns a real off-grid source rectangle, while a plain terminal
-/// has no card to fly from: its command and immediate output enter from the preceding
-/// grid row instead. Keeping the distinction explicit prevents a dockless prompt from
-/// inheriting the dock's bottom-to-top flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommitSource {
-    Dock,
-    TopGrid,
-}
-
-/// Selects the block and source for a commit animation.
-///
-/// The legacy/default bottom-anchored path keeps the old candidate rule exactly: it must
-/// match the semantic Input block recorded before the parser pump; a fast command may
-/// already have emitted the following prompt by the time the pump returns. This decision
-/// is keyed by the session's immutable anchor policy rather than transient render
-/// ownership, so enabling the new setting cannot perturb the default path.
-/// A plain top-to-bottom grid has no hidden dock copy to identify, so OSC 133 C's newest
-/// committed block is authoritative on the first command as well as later ones. When the
-/// live screen actually scrolled, `top_grid_still` is false and the feed animator owns
-/// that upward motion instead.
-fn commit_handoff(
-    legacy_bottom_anchor: bool,
-    dock_input_block: Option<u32>,
-    top_grid_still: bool,
-    committed_blocks: &[u32],
-) -> Option<(u32, CommitSource)> {
-    if legacy_bottom_anchor {
-        return dock_input_block
-            .filter(|block| committed_blocks.contains(block))
-            .map(|block| (block, CommitSource::Dock));
-    }
-    top_grid_still
-        .then(|| committed_blocks.last().copied())
-        .flatten()
-        .map(|block| (block, CommitSource::TopGrid))
 }
 
 /// The geometry key for bottom-anchoring a sparse dock session.
@@ -866,11 +816,6 @@ struct TypedRun {
 /// This was 180 ms before the Motion rows landed; the spec's figure wins, because the
 /// design makes 260 ms the base every other number is stated against.
 const FOLD_DURATION: f64 = 0.260;
-
-/// The commit's base duration, and `Ripple`'s capped tail. Both are design figures.
-/// Both mirror `cell.metal`'s `CM_DURATION` / `CM_RIPPLE_CAP`.
-const COMMIT_DURATION: f64 = 0.320;
-const COMMIT_RIPPLE_CAP: f64 = 0.180;
 
 struct FoldTransition {
     started: f64,
@@ -1165,8 +1110,7 @@ fn selection_after_reflow(
             // end" — names a row the rewrap never saw, and the map answers with the line
             // it was given. A narrowing grows the content past a head left there and the
             // copy comes back cut short. So it is carried by its distance from the
-            // content instead, which is what that position means; the same treatment
-            // `TermState::remap_absolute_lines` gives `high_line`, for the same reason.
+            // content instead, which is what that position means.
             if point.line > before.content_end {
                 return SelectionPoint {
                     line: after.content_end + (point.line - before.content_end),
@@ -1281,8 +1225,7 @@ fn push_match_runs(
 #[derive(Debug, Clone, Copy)]
 struct MotionVariants {
     block_fold: variants::BlockFold,
-    new_line: variants::NewLine,
-    commit: variants::Commit,
+    feed_lift: variants::FeedLift,
     keypress: variants::Keypress,
     status_path: variants::StatusPath,
     status_counters: variants::StatusCounters,
@@ -1297,8 +1240,7 @@ impl Default for MotionVariants {
     fn default() -> Self {
         Self {
             block_fold: variants::BlockFold::default(),
-            new_line: variants::NewLine::default(),
-            commit: variants::Commit::default(),
+            feed_lift: variants::FeedLift::default(),
             keypress: variants::Keypress::default(),
             status_path: variants::StatusPath::default(),
             status_counters: variants::StatusCounters::default(),
@@ -1581,21 +1523,11 @@ pub struct Renderer {
     semantic_event_ms: u32,
     semantic_event_block: u32,
     semantic_event_phase: SemanticPhase,
-    reveal_scale: f32,
-    /// Birth of the most recent write, for the `Recede` variant.
-    newest_birth_ms: u32,
     /// The `Seam` variant's rule as `(y, height, alpha)`, recomputed each frame of a fold and
     /// consumed by `rebuild_overlays`. `None` in every other variant.
     fold_seam: Option<(f32, f32, f32)>,
-    /// §3: when the command was committed, and the **measured** card → row displacement
-    /// it flies from. Activity is separate from the wrapping timestamp: zero is a valid
-    /// event time at startup and every 49 days.
-    commit_active: bool,
-    commit_ms: u32,
-    commit_block: u32,
-    commit_from: [f32; 2],
-    /// The design's six Motion variant rows and its
-    /// duration multiplier. Live settings: read every frame, never uploaded per frame.
+    /// The Motion variants and their duration multiplier. Live settings: read every
+    /// frame, never uploaded per frame.
     motion: MotionVariants,
     selection_anchor: Option<SelectionPoint>,
     selection_head: Option<SelectionPoint>,
@@ -1808,7 +1740,7 @@ pub struct Renderer {
     precise_scroll: PreciseScrollResampler,
     scroll_shift: f64,
     applied_scroll_lines: usize,
-    /// Whole history rows selected only to cover a positive New line lift. They are part
+    /// Whole history rows selected only to cover a positive Lift displacement. They are part
     /// of the picture, but never user scroll state and must be removed before a reflow or
     /// an alternate-screen round trip adopts the model's `view_offset`.
     applied_feed_lines: usize,
@@ -1921,13 +1853,6 @@ pub struct Renderer {
     dock_geometry: Option<crate::elements::dock::DockGeometry>,
     /// The clock the dock's caret measures its slide and its blink from.
     dock_caret_birth_ms: u32,
-    /// The New line variant's event: the first visible row of the run
-    /// that arrived, and the batch that brought it. `u32::MAX` means no live event.
-    ///
-    /// Kept across idle parser polls for the variant's full duration. The cell shader
-    /// matches the batch clock exactly, so retaining this event cannot animate a later
-    /// repaint that happens to touch the same row.
-    new_rows: (u32, u32),
     /// The buffer as the dock last drew it, and what the diff against the new one turned
     /// up. The decay is driven from *this*, not from the screen: the shell's echo
     /// of the line is hidden, so there are no visible cells to come apart, and the

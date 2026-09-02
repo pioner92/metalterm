@@ -35,8 +35,8 @@ fn charset_state_is_compact_and_has_pinned_defaults() {
     assert_eq!(size_of::<crate::screen::Cell>(), 12);
     assert_eq!(size_of::<crate::SourceCell>(), 40);
     assert_eq!(size_of::<Screen>(), 576);
-    assert_eq!(size_of::<TermState>(), 2808);
-    assert_eq!(size_of::<Term>(), 4240);
+    assert_eq!(size_of::<TermState>(), 2800);
+    assert_eq!(size_of::<Term>(), 4232);
 
     let state = CharsetState::default();
     for slot in [
