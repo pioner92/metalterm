@@ -8,6 +8,54 @@ fn line(t: &Term, row: u16) -> String {
         .to_string()
 }
 
+/// A full-screen program launched after a window grows must be able to address every
+/// newly added row. Keeping the old default scrolling bottom makes line feeds scroll at
+/// the former edge even though both the grid and the kernel PTY already have the new size.
+#[test]
+fn growing_the_grid_resets_the_scrolling_region_to_the_new_page() {
+    let mut t = Term::new(8, 3);
+
+    t.resize(8, 5);
+
+    assert_eq!(t.state.scroll_top, 0);
+    assert_eq!(t.state.scroll_bottom, 4);
+
+    // Model the sequential frame output used by the task_manager E2E fixture. With the
+    // stale 3-row region, D and FOOT keep scrolling inside rows 0..=2 and row 4 is blank.
+    t.advance(b"\x1b[?1049hA\r\nB\r\nC\r\nD\r\nFOOT", 1000);
+    assert_eq!(line(&t, 4), "FOOT");
+}
+
+#[test]
+fn a_real_resize_discards_an_explicit_vertical_scrolling_region() {
+    let mut t = Term::new(8, 5);
+    t.advance(b"\x1b[2;4r", 1000);
+    assert_eq!((t.state.scroll_top, t.state.scroll_bottom), (1, 3));
+
+    t.resize(8, 7);
+
+    assert_eq!((t.state.scroll_top, t.state.scroll_bottom), (0, 6));
+}
+
+#[test]
+fn a_same_grid_host_report_preserves_the_scrolling_region() {
+    for alternate_screen in [false, true] {
+        let mut t = Term::new(8, 5);
+        if alternate_screen {
+            t.advance(b"\x1b[?1049h", 1000);
+        }
+        t.advance(b"\x1b[2;4r", 1000);
+
+        t.resize(8, 5);
+
+        assert_eq!(
+            (t.state.scroll_top, t.state.scroll_bottom),
+            (1, 3),
+            "same-grid report reset margins with alternate_screen={alternate_screen}"
+        );
+    }
+}
+
 /// Immutable S020F layout probe. Kept crate-local so it can measure the private cell,
 /// history and saved-register records without widening the production API.
 #[test]

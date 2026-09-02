@@ -792,12 +792,8 @@ impl Renderer {
                 let next = DockStartupState::configured(session.expects_edit_line());
                 let dock_state_changed = self.dock_startup != next;
                 self.dock_startup = next;
-                if (!session.expects_edit_line()
-                    || startup_bytes_must_reach_pty(self.startup_error.typeahead()))
-                    && !flush_startup_typeahead(&mut self.startup_error, &session)
-                {
-                    eprintln!("mt-gpu: startup typeahead exceeded the session input capacity");
-                }
+                let flush_typeahead_on_adoption = !session.expects_edit_line()
+                    || startup_bytes_must_reach_pty(self.startup_error.typeahead());
                 let cell_px = (self.layout.cell_w as u16, self.layout.cell_h as u16);
                 session.set_cell_size(cell_px.0, cell_px.1);
                 self.cursor_source_ready = false;
@@ -806,15 +802,6 @@ impl Renderer {
                 // counters start at zero and can otherwise collide on the first report.
                 self.dock_revision = 0;
                 self.native_suggestion = "";
-                // `MT_INPUT` types a command immediately at startup. Bring-up only: it
-                // verifies input → shell → grid → pixels without GUI driving, and close
-                // confirmation E2E relies on the foreground process existing as soon as
-                // the session is adopted. `\n` in the value becomes a newline.
-                if let Ok(script) = std::env::var("MT_INPUT")
-                    && !session.write(script.replace("\\n", "\r").as_bytes())
-                {
-                    eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
-                }
                 self.startup_prompt_input_sent = false;
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());
@@ -834,6 +821,32 @@ impl Renderer {
                     }
                 }
                 self.flush_pty_resize();
+                // A completed line accepted while the worker was running can launch a
+                // program immediately. Publish the current TIOCSWINSZ first: writing the
+                // line before the synchronous ioctl left a scheduler race in which a fast
+                // command could observe the geometry captured at spawn instead.
+                if flush_typeahead_on_adoption
+                    && !flush_startup_typeahead(
+                        &mut self.startup_error,
+                        self.session.as_ref().expect("session was just installed"),
+                    )
+                {
+                    eprintln!("mt-gpu: startup typeahead exceeded the session input capacity");
+                }
+                // `MT_INPUT` types a command immediately at startup. Bring-up only: it
+                // verifies input → shell → grid → pixels without GUI driving, and close
+                // confirmation E2E relies on the foreground process existing as soon as
+                // the session is adopted. `\n` in the value becomes a newline. Like real
+                // typeahead, it must run only after adoption has reconciled PTY geometry.
+                if let Ok(script) = std::env::var("MT_INPUT")
+                    && !self
+                        .session
+                        .as_ref()
+                        .expect("session was just installed")
+                        .write(script.replace("\\n", "\r").as_bytes())
+                {
+                    eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
+                }
                 // Started with the session it watches, not in `new`: a terminal whose pty
                 // never came up has no `cwd` to report, and a `close_session` that ended
                 // the watcher would have nothing to restart it from.

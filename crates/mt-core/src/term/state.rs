@@ -186,8 +186,8 @@ impl TermState {
     ///
     /// Held at or below [`Self::row_limit`] so the `clamp` its callers do cannot panic
     /// on an inverted pair. `DECSTBM` already refuses a region that is not `top <
-    /// bottom < rows`, and `resize` puts the margins back to the whole screen, so this
-    /// is belt and braces rather than a case anything reaches today.
+    /// bottom < rows`, and a real grid resize puts the margins back to the whole screen,
+    /// so this is belt and braces rather than a case anything reaches today.
     pub(super) fn row_origin(&self) -> u16 {
         if self.origin_mode {
             self.scroll_top.min(self.row_limit())
@@ -229,17 +229,16 @@ impl TermState {
         }
     }
 
-    /// Resizing does not reset Ghostty's vertical region or DECOM. Keep the surviving
-    /// endpoints in their original coordinate space, collapsing an overrun one-row region
-    /// to the edge instead of inventing full-screen margins.
+    /// A real grid resize resets the scrolling region to the whole screen. DECOM remains
+    /// enabled, but its coordinate cage consequently becomes the resized page.
+    ///
+    /// Besides matching Ghostty, resetting is required when the page grows: preserving
+    /// the old bottom margin would make line feeds stop at the former last row and leave
+    /// every newly added row unreachable to sequentially rendered full-screen programs.
     #[inline(always)]
-    fn recover_vertical_margins(&mut self, rows: u16) {
-        let last = rows.saturating_sub(1);
-        self.scroll_top = self.scroll_top.min(last);
-        self.scroll_bottom = self.scroll_bottom.min(last);
-        if self.scroll_top > self.scroll_bottom {
-            self.scroll_top = self.scroll_bottom;
-        }
+    fn reset_vertical_margins(&mut self, rows: u16) {
+        self.scroll_top = 0;
+        self.scroll_bottom = rows.saturating_sub(1);
     }
 
     /// DECSC's save slot. Shared by `ESC 7`, SCOSC (`CSI s`) and `?1048`, the way
@@ -398,6 +397,7 @@ impl TermState {
         window: Option<usize>,
         anchor: crate::screen::ViewAnchor,
     ) {
+        let dimensions_changed = (cols, rows) != (self.cols(), self.rows());
         let open_at_cursor = self.open_grapheme_at == Some(self.current_grapheme_location());
         let old_cols = self.cols();
 
@@ -576,7 +576,9 @@ impl TermState {
             }
         }
 
-        self.recover_vertical_margins(rows);
+        if dimensions_changed {
+            self.reset_vertical_margins(rows);
+        }
         // Real reflow carries a live deferred wrap with its logical line. A one-column
         // canvas is the exception: widening exposes the next insertion cell and disarms
         // the stale wrap. The same-size fast path above repairs it independently.

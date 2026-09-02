@@ -8,6 +8,18 @@ week. Codex, captured the same way, produced 91 bytes and an auth prompt — whi
 exactly the flake this directory exists to avoid. Live programs are for the handful of
 scenarios that genuinely need interactivity.
 
+`bin/task_manager-aarch64-apple-darwin` is one of those live programs: the exact FTXUI
+application from the resize regression report. It is intentionally checked in instead of
+rebuilt by this workspace, so the E2E covers the reported consumer and cannot drift with a
+new FTXUI checkout. Its SHA-256 is
+`fe067d54dc517cb139384b86ef22c3a59f6f4f51c6d49ff728f8eb88f1210a7c`; it is an arm64
+Mach-O linked only against macOS `libc++` and `libSystem`.
+
+`nvim-e2e.vim` gives the live Neovim resize scenario a config-independent status line
+that prints Neovim's current `columns` and `lines` on the terminal's last row. The E2E
+requires a real `nvim` executable on `PATH` and fails clearly when that prerequisite is
+missing; it never reads the user's Neovim configuration or swap/history files.
+
 **The corpus is read by `crates/mt-core/tests/pty_corpus.rs`**, which replays every stream
 and asserts against it. That file, not this one, is where each fixture's paired defect is
 recorded — the defect that was injected into `mt-core` and *observed* to redden it. A

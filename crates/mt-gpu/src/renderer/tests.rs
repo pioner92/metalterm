@@ -1865,6 +1865,78 @@ fn pre_session_input_survives_prediction_changes_and_control_bytes_flush_on_adop
     );
 }
 
+/// A window is already interactive while its initial shell is being spawned on the
+/// background queue. A resize in that interval must replace the geometry captured by
+/// the worker, and a completed line typed into the placeholder must reach the child only
+/// after that reconciliation. This is the async path ordinary `Fixture`s do not take.
+#[test]
+fn resize_and_completed_typeahead_between_spawn_and_adoption_use_the_new_pty_size() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+
+    renderer.resize(1200.0, 700.0, 2.0);
+    let spawned_at = renderer.win_size();
+    let pending = renderer.spawn_initial_session_async();
+
+    // Deliberately withhold adoption even if the worker has already finished. That makes
+    // this race deterministic: the renderer changes grid and accepts input while it has
+    // no Session, exactly as a freshly shown production window can.
+    renderer.resize(840.0, 520.0, 2.0);
+    let expected = renderer.win_size();
+    assert_ne!(spawned_at, expected, "the probe did not change the grid");
+    assert!(renderer.send_input(b"printf '\\101SYNC-ADOPT:'; stty size\r", 0.0, false,));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !pending.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(pending.is_finished(), "background spawn did not finish");
+    renderer.finish_initial_session(pending);
+    assert!(
+        renderer.startup_error.is_none(),
+        "shell failed to start: {:?}",
+        renderer.startup_error.as_deref()
+    );
+    assert_eq!(
+        renderer.resize_state().session_grid,
+        Some((expected.cols, expected.rows)),
+        "adoption left the child at the geometry captured by the worker"
+    );
+    assert!(
+        !renderer.pty_resize_pending,
+        "the adoption resize was not fully flushed"
+    );
+
+    let marker = format!("ASYNC-ADOPT:{} {}", expected.rows, expected.cols);
+    let mut printed = false;
+    while std::time::Instant::now() < deadline && !printed {
+        renderer.poll_session(0.0);
+        printed = renderer.session.as_ref().is_some_and(|session| {
+            (0..session.rows()).any(|row| {
+                (0..session.cols())
+                    .map(|col| session.cell(col, row).map_or(' ', |cell| cell.ch))
+                    .collect::<String>()
+                    .contains(&marker)
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        printed,
+        "early completed input did not observe the reconciled PTY size {marker:?}"
+    );
+    assert!(
+        renderer.startup_error.typeahead().is_empty(),
+        "accepted startup input remained queued after adoption"
+    );
+}
+
 #[test]
 fn input_typed_before_the_first_zle_report_is_flushed_once_without_a_regrid() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {

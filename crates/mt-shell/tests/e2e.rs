@@ -32,6 +32,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2_app_kit::{
@@ -1131,6 +1132,25 @@ fn resize_window(fixture: &Fixture, size: NSSize) -> Result<Vec<ResizeSnapshot>,
         .collect()
 }
 
+/// Runs the same begin/change/end transaction AppKit sends for an interactive window drag.
+/// `viewDidEndLiveResize` is paired even when an intermediate geometry assertion fails.
+fn live_resize_window(fixture: &Fixture, sizes: &[NSSize]) -> Result<Vec<ResizeSnapshot>, String> {
+    let pane: &objc2_app_kit::NSView = &fixture.pane;
+    unsafe {
+        let _: () = objc2::msg_send![pane, viewWillStartLiveResize];
+    }
+    let outcome = sizes
+        .iter()
+        .try_fold(Vec::with_capacity(sizes.len()), |mut states, size| {
+            states.push(resize_window(fixture, *size)?[0]);
+            Ok(states)
+        });
+    unsafe {
+        let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
+    }
+    outcome
+}
+
 /// Sends committed text directly to this process's NSTextInputClient. Nothing is posted
 /// to the window server, and no other application can receive it.
 fn insert_text(pane: &TerminalView, text: &str) {
@@ -1234,6 +1254,127 @@ fn stop_resize_tui(pane: &TerminalView, report: &Path) -> Result<ResizeSnapshot,
         Err(format!(
             "resize TUI did not leave the alternate screen: {}",
             describe_resize(snapshot)
+        ))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn start_task_manager(pane: &TerminalView) -> Result<PathBuf, String> {
+    let scratch = std::env::temp_dir().join(format!(
+        "metal-terminal-task-manager-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch)
+        .map_err(|error| format!("could not create task_manager scratch directory: {error}"))?;
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/bin/task_manager-aarch64-apple-darwin");
+    insert_text(
+        pane,
+        &format!(
+            "cd {} && stty size > pre-exec-size && command {}\r",
+            shell_quote(&scratch),
+            shell_quote(&binary)
+        ),
+    );
+
+    let entered = wait_until(5.0, || {
+        let snapshot = pane.resize_snapshot();
+        snapshot.alternate && pane.buffer_occurrences_for_test("[a] Add") == 1
+    });
+    if entered {
+        Ok(scratch)
+    } else {
+        let detail = format!(
+            "task_manager did not enter its alternate-screen UI: {}",
+            describe_resize(pane.resize_snapshot())
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        Err(detail)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn stop_task_manager(pane: &TerminalView, scratch: &Path) -> Result<(), String> {
+    insert_text(pane, "q");
+    let left = wait_until(5.0, || !pane.resize_snapshot().alternate);
+    let _ = std::fs::remove_dir_all(scratch);
+    if left {
+        Ok(())
+    } else {
+        Err(format!(
+            "task_manager did not leave the alternate screen: {}",
+            describe_resize(pane.resize_snapshot())
+        ))
+    }
+}
+
+fn executable_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn nvim_marker(grid: (u16, u16)) -> String {
+    format!("NVIM-E2E {}x{}", grid.0, grid.1)
+}
+
+fn last_row_contains(pane: &TerminalView, grid: (u16, u16), marker: &str) -> bool {
+    pane.select_line_for_test(grid.1.saturating_sub(1))
+        .is_some_and(|line| line.contains(marker))
+}
+
+fn start_nvim(pane: &TerminalView) -> Result<PathBuf, String> {
+    let binary = executable_on_path("nvim").ok_or_else(|| {
+        "Neovim is required for the live resize E2E but was not on PATH".to_owned()
+    })?;
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nvim-e2e.vim");
+    let scratch =
+        std::env::temp_dir().join(format!("metal-terminal-nvim-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch)
+        .map_err(|error| format!("could not create Neovim scratch directory: {error}"))?;
+    insert_text(
+        pane,
+        &format!(
+            "cd {} && stty size > pre-exec-size && command {} -u {} -i NONE -n --noplugin\r",
+            shell_quote(&scratch),
+            shell_quote(&binary),
+            shell_quote(&config)
+        ),
+    );
+
+    let entered = wait_until(5.0, || {
+        let snapshot = pane.resize_snapshot();
+        snapshot.alternate
+            && snapshot.session_grid == Some(snapshot.grid)
+            && last_row_contains(pane, snapshot.grid, &nvim_marker(snapshot.grid))
+    });
+    if entered {
+        Ok(scratch)
+    } else {
+        let snapshot = pane.resize_snapshot();
+        let detail = format!(
+            "Neovim did not render its {:?} status line on the last row: {}",
+            nvim_marker(snapshot.grid),
+            describe_resize(snapshot)
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        Err(detail)
+    }
+}
+
+fn stop_nvim(pane: &TerminalView, scratch: &Path) -> Result<(), String> {
+    insert_text(pane, ":qa!\r");
+    let left = wait_until(5.0, || !pane.resize_snapshot().alternate);
+    let _ = std::fs::remove_dir_all(scratch);
+    if left {
+        Ok(())
+    } else {
+        Err(format!(
+            "Neovim did not leave the alternate screen: {}",
+            describe_resize(pane.resize_snapshot())
         ))
     }
 }
@@ -1413,6 +1554,179 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
 
 /// New Window, twice, then closed. Separate from tabs because the grouping rules differ.
 fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
+    report.run(
+        "new window reconciles resize and input before async session adoption",
+        || {
+            let app = NSApplication::sharedApplication(mtm);
+            let Some(new_window) = menu_action(&app, "newWindow:") else {
+                return Err("the built menu has no newWindow: item".to_owned());
+            };
+            let fixture = Fixture::new(mtm, ctx, "async-window-source");
+            let existing: Vec<_> = app
+                .windows()
+                .iter()
+                .filter(|window| window.isVisible())
+                .map(|window| window.windowNumber())
+                .collect();
+            let _: bool = unsafe {
+                app.sendAction_to_from(
+                    new_window.action,
+                    new_window.target.as_deref(),
+                    Some(&*fixture.pane),
+                )
+            };
+            let created = app
+                .windows()
+                .iter()
+                .find(|window| window.isVisible() && !existing.contains(&window.windowNumber()))
+                .map(|window| window.retain());
+            let Some(window) = created else {
+                fixture.close();
+                return Err("New Window did not synchronously install its AppKit window".to_owned());
+            };
+            let Some(pane) = common::panes(&window).into_iter().next() else {
+                window.close();
+                fixture.close();
+                return Err("the new window had no terminal pane".to_owned());
+            };
+            let created = Fixture { window, pane };
+            let outcome = (|| {
+                let initial = created.pane.resize_snapshot();
+                if initial.session_grid.is_some() {
+                    return Err(format!(
+                        "the session was already adopted before the action returned: {initial:?}"
+                    ));
+                }
+
+                // Do not turn the run loop between creation, resize and input. The worker
+                // may finish, but its completion cannot be adopted until this callback
+                // gives AppKit control back.
+                created.window.setContentSize(NSSize::new(760.0, 740.0));
+                let resized = created.pane.resize_snapshot();
+                if resized.grid == initial.grid {
+                    return Err(format!(
+                        "the pre-adoption window resize did not reach the renderer: {:?}",
+                        resized.grid
+                    ));
+                }
+                insert_text(&created.pane, "printf '\\101SYNC-WINDOW:'; stty size\r");
+                let expected = format!("ASYNC-WINDOW:{} {}", resized.grid.1, resized.grid.0);
+                if !wait_until(5.0, || {
+                    let state = created.pane.resize_snapshot();
+                    state.session_grid == Some(resized.grid)
+                        && created.pane.buffer_occurrences_for_test(&expected) == 1
+                }) {
+                    return Err(format!(
+                        "pre-adoption input/resize did not converge to {expected:?}: {}",
+                        describe_resize(created.pane.resize_snapshot())
+                    ));
+                }
+
+                let grown = live_resize_window(&created, &[NSSize::new(1040.0, 860.0)])?[0];
+                insert_text(&created.pane, "printf '\\101SYNC-LIVE:'; stty size\r");
+                let live_expected = format!("ASYNC-LIVE:{} {}", grown.grid.1, grown.grid.0);
+                if grown.session_grid != Some(grown.grid)
+                    || !wait_until(5.0, || {
+                        created.pane.buffer_occurrences_for_test(&live_expected) == 1
+                    })
+                {
+                    return Err(format!(
+                        "the adopted child did not follow the live resize to {live_expected:?}: {}",
+                        describe_resize(created.pane.resize_snapshot())
+                    ));
+                }
+                Ok(format!(
+                    "pending {:?} → {:?}, adopted at {:?}, live {:?}",
+                    initial.grid, resized.grid, resized.grid, grown.grid
+                ))
+            })();
+            created.close();
+            fixture.close();
+            outcome
+        },
+    );
+
+    report.run("new window can close before async session adoption", || {
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(new_window) = menu_action(&app, "newWindow:") else {
+            return Err("the built menu has no newWindow: item".to_owned());
+        };
+        let process_baseline = live_shells();
+        let fixture = Fixture::new(mtm, ctx, "async-close-source");
+        let with_fixture = live_shells();
+        let visible_baseline = visible_windows(&app);
+        let mut pending_closes = 0usize;
+        let outcome = (|| {
+            for iteration in 0..6 {
+                let existing: Vec<_> = app
+                    .windows()
+                    .iter()
+                    .filter(|window| window.isVisible())
+                    .map(|window| window.windowNumber())
+                    .collect();
+                let _: bool = unsafe {
+                    app.sendAction_to_from(
+                        new_window.action,
+                        new_window.target.as_deref(),
+                        Some(&*fixture.pane),
+                    )
+                };
+                let Some(window) = app
+                    .windows()
+                    .iter()
+                    .find(|window| window.isVisible() && !existing.contains(&window.windowNumber()))
+                    .map(|window| window.retain())
+                else {
+                    return Err(format!("iteration {iteration} created no visible window"));
+                };
+                let panes = common::panes(&window);
+                if panes.len() != 1 {
+                    window.close();
+                    return Err(format!(
+                        "iteration {iteration} installed {} panes instead of one",
+                        panes.len()
+                    ));
+                }
+                if panes[0].resize_snapshot().session_grid.is_none() {
+                    pending_closes += 1;
+                }
+                // Still in the newWindow: call stack: the main run loop has had no chance
+                // to deliver the worker completion callback.
+                window.close();
+                pump(0.03);
+            }
+            if pending_closes != 6 {
+                return Err(format!(
+                    "only {pending_closes}/6 windows were closed before adoption"
+                ));
+            }
+            if !wait_until(5.0, || live_shells() <= with_fixture) {
+                return Err(format!(
+                    "a child outlived a pre-adoption close: {with_fixture} baseline → {}",
+                    live_shells()
+                ));
+            }
+            let visible = visible_windows(&app);
+            if visible != visible_baseline {
+                return Err(format!(
+                    "pre-adoption closes leaked windows: {visible_baseline} → {visible}"
+                ));
+            }
+            Ok(format!(
+                "closed {pending_closes}/6 pending windows; shells returned to {with_fixture}"
+            ))
+        })();
+        fixture.close();
+        let returned = wait_until(3.0, || live_shells() <= process_baseline);
+        if outcome.is_ok() && !returned {
+            return Err(format!(
+                "source fixture shell outlived teardown: {process_baseline} → {}",
+                live_shells()
+            ));
+        }
+        outcome
+    });
+
     report.run("new window × 2, then close each", || {
         let app = NSApplication::sharedApplication(mtm);
         let Some(new_window) = menu_action(&app, "newWindow:") else {
@@ -1451,6 +1765,205 @@ fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Re
 /// Geometry: a programmatic resize, a live-resize pair, and a backing-property change.
 /// This is the exact path `7be6630` aborted on, from all three of its callbacks.
 fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
+    #[cfg(target_arch = "aarch64")]
+    report.run(
+        "task_manager launched after resize and follows later live resizes",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "geometry-task-manager");
+            let mut scratch = None;
+            let outcome = (|| {
+                let before = settled_resize(&fixture.pane)?;
+                let after = live_resize_window(&fixture, &[NSSize::new(900.0, 840.0)])?[0];
+                if after.grid.1 <= before.grid.1 {
+                    return Err(format!(
+                        "live resize did not grow the grid: {:?} → {:?}",
+                        before.grid, after.grid
+                    ));
+                }
+
+                let path = start_task_manager(&fixture.pane)?;
+                scratch = Some(path.clone());
+                let pre_exec_size = std::fs::read_to_string(path.join("pre-exec-size"))
+                    .map_err(|error| format!("could not read task_manager pre-exec size: {error}"))?;
+                let expected_pre_exec = format!("{} {}", after.grid.1, after.grid.0);
+                if pre_exec_size.trim() != expected_pre_exec {
+                    return Err(format!(
+                        "task_manager launched with PTY size {:?}, expected {expected_pre_exec:?}",
+                        pre_exec_size.trim()
+                    ));
+                }
+                let running = settled_resize(&fixture.pane)?;
+                let last_row = running.grid.1.saturating_sub(1);
+                let filled = wait_until(3.0, || {
+                    fixture
+                        .pane
+                        .select_line_for_test(last_row)
+                        .is_some_and(|line| line.contains("[a] Add"))
+                });
+                if !filled {
+                    let footer = fixture
+                        .pane
+                        .select_line_for_test(last_row)
+                        .unwrap_or_default();
+                    let actual_footer_row = (0..running.grid.1).find(|row| {
+                        fixture
+                            .pane
+                            .select_line_for_test(*row)
+                            .is_some_and(|line| line.contains("[a] Add"))
+                    });
+                    let pre_exec_size = std::fs::read_to_string(path.join("pre-exec-size"))
+                        .unwrap_or_else(|error| format!("unavailable: {error}"));
+                    return Err(format!(
+                        "task_manager kept its old PTY height after {:?} → {:?}; pre-exec stty was {pre_exec_size:?}, footer stayed on row {actual_footer_row:?}, row {last_row} was {footer:?}",
+                        before.grid, running.grid
+                    ));
+                }
+
+                let shrunk =
+                    live_resize_window(&fixture, &[NSSize::new(720.0, 480.0)])?[0];
+                if !shrunk.alternate
+                    || shrunk.session_grid != Some(shrunk.grid)
+                    || !wait_until(3.0, || {
+                        last_row_contains(&fixture.pane, shrunk.grid, "[a] Add")
+                    })
+                {
+                    return Err(format!(
+                        "task_manager did not fill the shrunken live grid: {}",
+                        describe_resize(shrunk)
+                    ));
+                }
+                let grown =
+                    live_resize_window(&fixture, &[NSSize::new(1060.0, 900.0)])?[0];
+                if !grown.alternate
+                    || grown.session_grid != Some(grown.grid)
+                    || !wait_until(3.0, || {
+                        last_row_contains(&fixture.pane, grown.grid, "[a] Add")
+                    })
+                {
+                    return Err(format!(
+                        "task_manager did not fill the grown live grid: {}",
+                        describe_resize(grown)
+                    ));
+                }
+                if !(shrunk.grid.0 < running.grid.0
+                    && shrunk.grid.1 < running.grid.1
+                    && grown.grid.0 > shrunk.grid.0
+                    && grown.grid.1 > shrunk.grid.1)
+                {
+                    return Err(format!(
+                        "task_manager resize matrix did not shrink then grow: {:?} → {:?} → {:?}",
+                        running.grid, shrunk.grid, grown.grid
+                    ));
+                }
+                stop_task_manager(&fixture.pane, &path)?;
+                scratch = None;
+                Ok(format!(
+                    "pre-launch resize {:?} → {:?}, then task_manager filled live grids {:?} → {:?}",
+                    before.grid, running.grid, shrunk.grid, grown.grid
+                ))
+            })();
+            if let Some(path) = scratch {
+                let _ = stop_task_manager(&fixture.pane, &path);
+            }
+            fixture.close();
+            outcome
+        },
+    );
+
+    report.run(
+        "Neovim launched after resize and follows later live resizes",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "geometry-nvim");
+            let mut scratch = None;
+            let outcome = (|| {
+                let before = settled_resize(&fixture.pane)?;
+                let pre_launch =
+                    live_resize_window(&fixture, &[NSSize::new(900.0, 840.0)])?[0];
+                if pre_launch.grid.1 <= before.grid.1 {
+                    return Err(format!(
+                        "pre-Neovim resize did not grow the grid: {:?} → {:?}",
+                        before.grid, pre_launch.grid
+                    ));
+                }
+
+                let path = start_nvim(&fixture.pane)?;
+                scratch = Some(path.clone());
+                let pre_exec_size = std::fs::read_to_string(path.join("pre-exec-size"))
+                    .map_err(|error| format!("could not read Neovim pre-exec size: {error}"))?;
+                let expected_pre_exec = format!("{} {}", pre_launch.grid.1, pre_launch.grid.0);
+                if pre_exec_size.trim() != expected_pre_exec {
+                    return Err(format!(
+                        "Neovim launched with PTY size {:?}, expected {expected_pre_exec:?}",
+                        pre_exec_size.trim()
+                    ));
+                }
+
+                let running = settled_resize(&fixture.pane)?;
+                let initial_marker = nvim_marker(running.grid);
+                if !running.alternate
+                    || !last_row_contains(&fixture.pane, running.grid, &initial_marker)
+                {
+                    return Err(format!(
+                        "Neovim did not fill its post-launch grid with {initial_marker:?}: {}",
+                        describe_resize(running)
+                    ));
+                }
+
+                let shrunk =
+                    live_resize_window(&fixture, &[NSSize::new(720.0, 480.0)])?[0];
+                let shrunk_marker = nvim_marker(shrunk.grid);
+                if !shrunk.alternate
+                    || shrunk.session_grid != Some(shrunk.grid)
+                    || !wait_until(3.0, || {
+                        last_row_contains(&fixture.pane, shrunk.grid, &shrunk_marker)
+                    })
+                {
+                    return Err(format!(
+                        "Neovim did not redraw {shrunk_marker:?} on the shrunken last row: {}",
+                        describe_resize(shrunk)
+                    ));
+                }
+
+                let grown =
+                    live_resize_window(&fixture, &[NSSize::new(1060.0, 900.0)])?[0];
+                let grown_marker = nvim_marker(grown.grid);
+                if !grown.alternate
+                    || grown.session_grid != Some(grown.grid)
+                    || !wait_until(3.0, || {
+                        last_row_contains(&fixture.pane, grown.grid, &grown_marker)
+                    })
+                {
+                    return Err(format!(
+                        "Neovim did not redraw {grown_marker:?} on the grown last row: {}",
+                        describe_resize(grown)
+                    ));
+                }
+                if !(shrunk.grid.0 < running.grid.0
+                    && shrunk.grid.1 < running.grid.1
+                    && grown.grid.0 > shrunk.grid.0
+                    && grown.grid.1 > shrunk.grid.1)
+                {
+                    return Err(format!(
+                        "Neovim resize matrix did not shrink then grow: {:?} → {:?} → {:?}",
+                        running.grid, shrunk.grid, grown.grid
+                    ));
+                }
+
+                stop_nvim(&fixture.pane, &path)?;
+                scratch = None;
+                Ok(format!(
+                    "pre-launch resize {:?} → {:?}, then Neovim reported {:?} → {:?} on the last row",
+                    before.grid, running.grid, shrunk.grid, grown.grid
+                ))
+            })();
+            if let Some(path) = scratch {
+                let _ = stop_nvim(&fixture.pane, &path);
+            }
+            fixture.close();
+            outcome
+        },
+    );
+
     report.run(
         "resize shell buffer vertically: shrink, grow, restore",
         || {
