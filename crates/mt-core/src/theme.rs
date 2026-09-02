@@ -1147,9 +1147,9 @@ impl Theme {
             // are wrong in a way nobody attributes to the material picker.
             "anodised-obsidian" | "dark-ceramic" | "carbon-surface" | "smoked-glass"
             | "obsidian-paper" | "soft-oled" | "volcanic-stone" | "graphite-fabric"
-            | "liquid-graphite" | "soft-touch-polymer" | "meteorite-steel"
-            | "urushi-nightfall" | "charred-oak" | "nocturne-velvet" | "deep-field"
-            | "slate-vellum" | "forged-carbon" => [0x8fb5e8, 0xcf9ad4, 0x7fc4bd],
+            | "liquid-graphite" | "soft-touch-polymer" | "meteorite-steel" | "urushi-nightfall"
+            | "charred-oak" | "nocturne-velvet" | "deep-field" | "slate-vellum"
+            | "forged-carbon" => [0x8fb5e8, 0xcf9ad4, 0x7fc4bd],
             // The four light materials, likewise sharing one row — but not Metalterm's.
             // Its blue, magenta and cyan are authored to sit on `#0b0b0f` and measure
             // 1.68–1.92 : 1 on paper, so `ls`, `git status` and every TUI that colours by

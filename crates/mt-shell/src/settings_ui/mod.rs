@@ -197,7 +197,10 @@ thread_local! {
 /// would have noticed — the grid drew fifteen correct cards under a correct heading, on
 /// the wrong tab.
 pub(crate) fn palette_tab() -> PaletteTab {
-    PALETTE_TAB.with(|cell| cell.get().unwrap_or_else(|| PaletteTab::of(&current_theme())))
+    PALETTE_TAB.with(|cell| {
+        cell.get()
+            .unwrap_or_else(|| PaletteTab::of(&current_theme()))
+    })
 }
 
 pub(crate) fn set_palette_tab(tab: PaletteTab) {

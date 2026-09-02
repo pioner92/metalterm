@@ -131,6 +131,8 @@ jobs:
           workspaces: |
             .
             crates/mt-oracle
+      - name: check Rust formatting
+        run: cargo fmt --all -- --check
       - name: gate — seam, model, app, oracle, cmd-latency
         # R1-19: the gate now exits 2 for PARTIAL, distinct from 0 (clean) and 1
         # (FAILED/INCOMPLETE) — before, a PARTIAL run exited 0, the same $? as green. This

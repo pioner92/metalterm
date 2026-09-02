@@ -2,7 +2,7 @@
 //!
 //! `MATERIALS.md` §12's acceptance is stated as a contrast number, and the number that
 //! binds is the one at the brightest point of the substrate, not the mean.
-use mt_core::material::{preview, Material};
+use mt_core::material::{Material, preview};
 
 fn main() {
     let (w, h) = (310usize, 193usize);

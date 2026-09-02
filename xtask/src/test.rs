@@ -75,8 +75,7 @@ pub fn test() -> Result<(), String> {
     let mut running = Vec::new();
     for job in &JOBS {
         let log = logs.join(format!("{}.log", job.name));
-        let file =
-            std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        let file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let child = Command::new("/bin/sh")
             .arg("-c")
             // One pipe, so cargo's stderr and libtest's stdout keep their order in the log.
@@ -133,7 +132,10 @@ pub fn test() -> Result<(), String> {
         return Ok(());
     }
     for (name, log) in &failed {
-        println!("\n\x1b[1m── {name}: last 40 lines of {} ──\x1b[0m", log.display());
+        println!(
+            "\n\x1b[1m── {name}: last 40 lines of {} ──\x1b[0m",
+            log.display()
+        );
         if let Ok(text) = std::fs::read_to_string(log) {
             let lines: Vec<&str> = text.lines().collect();
             for line in &lines[lines.len().saturating_sub(40)..] {
@@ -146,7 +148,11 @@ pub fn test() -> Result<(), String> {
         "{} of {} jobs failed: {}",
         failed.len(),
         JOBS.len(),
-        failed.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+        failed
+            .iter()
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>()
+            .join(", ")
     ))
 }
 
@@ -180,7 +186,9 @@ fn summarise(log: &PathBuf) -> String {
         out.push(format!("{passed} passed, {failed} failed"));
     }
     if scenarios_ok + scenarios_failed > 0 {
-        out.push(format!("{scenarios_ok} scenarios ok, {scenarios_failed} failed"));
+        out.push(format!(
+            "{scenarios_ok} scenarios ok, {scenarios_failed} failed"
+        ));
     }
     out.join("; ")
 }

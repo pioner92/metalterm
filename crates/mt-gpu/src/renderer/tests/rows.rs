@@ -286,7 +286,10 @@ fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
         renderer.poll_session(now);
         renderer.prepare_frame_unpaced(now, 0.01);
         let stale = rows_drawn_from_a_stale_view(&renderer);
-        assert!(stale.is_empty(), "rows {stale:?} were drawn from a stale view");
+        assert!(
+            stale.is_empty(),
+            "rows {stale:?} were drawn from a stale view"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let stray: Vec<f64> = renderer
@@ -619,13 +622,18 @@ fn output_under_the_dock_fill_is_drawn_in_the_next_frame() {
     let mut now = 0.0;
     renderer.poll_session(now);
     renderer.prepare_frame_unpaced(now, 0.0);
-    assert_eq!(renderer.anchor_gap().1, 1, "the hidden prompt row should be filled");
+    assert_eq!(
+        renderer.anchor_gap().1,
+        1,
+        "the hidden prompt row should be filled"
+    );
     assert_eq!(renderer.session.as_ref().unwrap().view_offset(), 1);
 
     // The command's echo and its output, then the next prompt: two lines into history
     // while the model believes the view is one line up.
     renderer.session.as_mut().unwrap().term_mut().advance(
-        "pwd\r\n/Users/alex\r\n\x1b]133;A\x07\u{276f} \x1b]133;B\x07\x1b]7784;buf;0;\x07".as_bytes(),
+        "pwd\r\n/Users/alex\r\n\x1b]133;A\x07\u{276f} \x1b]133;B\x07\x1b]7784;buf;0;\x07"
+            .as_bytes(),
         100,
     );
     now += 0.016;
@@ -688,7 +696,10 @@ fn a_command_after_a_screenful_is_drawn_without_a_keystroke() {
             renderer.poll_session(*now);
             renderer.prepare_frame_unpaced(*now, 0.01);
             let stale = rows_drawn_from_a_stale_view(renderer);
-            assert!(stale.is_empty(), "rows {stale:?} were drawn from a stale view");
+            assert!(
+                stale.is_empty(),
+                "rows {stale:?} were drawn from a stale view"
+            );
             if until(renderer) {
                 return true;
             }
@@ -746,7 +757,10 @@ fn a_command_after_a_screenful_is_drawn_without_a_keystroke() {
             renderer.poll_session(now);
             renderer.prepare_frame_unpaced(now, 0.01);
             let stale = rows_drawn_from_a_stale_view(&renderer);
-            assert!(stale.is_empty(), "rows {stale:?} were drawn from a stale view");
+            assert!(
+                stale.is_empty(),
+                "rows {stale:?} were drawn from a stale view"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

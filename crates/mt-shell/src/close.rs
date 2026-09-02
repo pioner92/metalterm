@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{msg_send, sel, Message};
+use objc2::{Message, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationTerminateReply,
     NSWindow,
@@ -448,7 +448,7 @@ pub(crate) fn request_quit(app: &NSApplication) -> NSApplicationTerminateReply {
 
 #[cfg(test)]
 mod tests {
-    use super::{detail, Kind, Trigger};
+    use super::{Kind, Trigger, detail};
 
     #[test]
     fn quit_copy_says_quit_not_close_windows() {

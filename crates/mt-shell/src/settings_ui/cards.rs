@@ -235,10 +235,7 @@ impl CardsView {
         NSRect::new(
             NSPoint::new(
                 sc(GRID_INSET) + column as f64 * (cell + sc(CARD_GAP)),
-                sc(GRID_INSET)
-                    + sc(TAB_H)
-                    + sc(TAB_GAP)
-                    + row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
+                sc(GRID_INSET) + sc(TAB_H) + sc(TAB_GAP) + row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
             ),
             NSSize::new(cell, sc(CARD_H)),
         )
@@ -449,10 +446,9 @@ impl CardsView {
                 // what picking it does rather than a decoration.
                 let (w, h, gap) = (sc(CHIP_W), sc(CHIP_H), sc(CHIP_GAP));
                 let y = rect.origin.y + pad_y + (sc(fonts::LABEL_PT) - h) / 2.0;
-                for (i, packed) in
-                    [theme.bg_up(), theme.fg, theme.accent, theme.ok, theme.err]
-                        .into_iter()
-                        .enumerate()
+                for (i, packed) in [theme.bg_up(), theme.fg, theme.accent, theme.ok, theme.err]
+                    .into_iter()
+                    .enumerate()
                 {
                     super::palette::swatch_colour(packed).setFill();
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(

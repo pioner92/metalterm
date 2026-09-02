@@ -82,8 +82,7 @@ impl StatusMotion {
 /// Treat that small backwards step as "not elapsed" instead of a 49-day jump.
 fn elapsed_ms(now: u32, started: u32) -> Option<u32> {
     const DISPLAY_LEAD_TOLERANCE_MS: u32 = 1_000;
-    (started.wrapping_sub(now) > DISPLAY_LEAD_TOLERANCE_MS)
-        .then(|| now.wrapping_sub(started))
+    (started.wrapping_sub(now) > DISPLAY_LEAD_TOLERANCE_MS).then(|| now.wrapping_sub(started))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

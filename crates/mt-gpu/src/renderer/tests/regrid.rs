@@ -982,10 +982,16 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
     renderer.refresh_row_infos();
 
     let fill = renderer.anchor_gap().1;
-    assert_eq!(fill, 1, "the hidden prompt row should be filled by one history line");
+    assert_eq!(
+        fill, 1,
+        "the hidden prompt row should be filled by one history line"
+    );
     let session = renderer.session.as_ref().unwrap();
     assert_eq!(session.view_offset(), fill, "the fill is the whole offset");
-    assert!(renderer.scroll.is_at_bottom(), "the animator is at the live bottom");
+    assert!(
+        renderer.scroll.is_at_bottom(),
+        "the animator is at the live bottom"
+    );
     let rows_before = renderer.layout.rows;
     let top_before = session.line_at_row(0);
     let cell_h = renderer.layout.cell_h;
@@ -996,14 +1002,21 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
     let drawn_matches = |renderer: &mut Renderer, what: &str| {
         renderer.prepare_frame_unpaced(1.0, 0.016);
         let stale = rows_drawn_from_a_stale_view(renderer);
-        assert!(stale.is_empty(), "{what}: rows {stale:?} were drawn from a stale view");
+        assert!(
+            stale.is_empty(),
+            "{what}: rows {stale:?} were drawn from a stale view"
+        );
     };
 
     // One row fewer: the top pane of a horizontal split shrinking by a cell.
     renderer.resize(1200.0, 700.0 - cell_h, 2.0);
     drawn_matches(&mut renderer, "after the shrink");
     let session = renderer.session.as_ref().unwrap();
-    assert_eq!(renderer.layout.rows, rows_before - 1, "the test did not lose a row");
+    assert_eq!(
+        renderer.layout.rows,
+        rows_before - 1,
+        "the test did not lose a row"
+    );
     assert_eq!(
         session.view_offset(),
         fill,
@@ -1014,15 +1027,29 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
         top_before + 1,
         "the view did not follow the live bottom down by the row it lost"
     );
-    assert!(renderer.scroll.is_at_bottom(), "the shrink scrolled the animator back");
-    assert!(view_holds_only_the_fill(&renderer), "the prompt left the live bottom");
+    assert!(
+        renderer.scroll.is_at_bottom(),
+        "the shrink scrolled the animator back"
+    );
+    assert!(
+        view_holds_only_the_fill(&renderer),
+        "the prompt left the live bottom"
+    );
 
     // And back: the view returns to where it was, with nothing left over.
     renderer.resize(1200.0, 700.0, 2.0);
     drawn_matches(&mut renderer, "after the regrowth");
     let session = renderer.session.as_ref().unwrap();
-    assert_eq!(session.view_offset(), fill, "the regrowth left a stray offset");
-    assert_eq!(session.line_at_row(0), top_before, "the regrowth did not restore the view");
+    assert_eq!(
+        session.view_offset(),
+        fill,
+        "the regrowth left a stray offset"
+    );
+    assert_eq!(
+        session.line_at_row(0),
+        top_before,
+        "the regrowth did not restore the view"
+    );
 
     // Width is the same bug: a narrowing wraps lines into more rows, and a pinned top
     // line leaves the prompt further below the view with every column lost.
@@ -1034,8 +1061,14 @@ fn a_dock_fill_does_not_pin_the_view_top_across_a_resize() {
         renderer.anchor_gap().1,
         "the width reflow pinned the view's top line instead of the live bottom"
     );
-    assert!(renderer.scroll.is_at_bottom(), "the width reflow scrolled the animator back");
-    assert!(view_holds_only_the_fill(&renderer), "the width reflow left the prompt behind");
+    assert!(
+        renderer.scroll.is_at_bottom(),
+        "the width reflow scrolled the animator back"
+    );
+    assert!(
+        view_holds_only_the_fill(&renderer),
+        "the width reflow left the prompt behind"
+    );
 }
 
 /// The view is at the live bottom when the model's offset is §5's fill and nothing
@@ -1101,11 +1134,21 @@ fn a_resize_behind_a_full_screen_program_keeps_the_parked_primary_at_its_bottom(
         .advance(setup.as_bytes(), 0);
     renderer.apply_scroll(0.0);
     renderer.refresh_row_infos();
-    assert!(renderer.anchor_gap().1 > 6, "the setup's fill does not reach past the band");
-    assert!(view_holds_only_the_fill(&renderer), "the setup is not at the bottom");
+    assert!(
+        renderer.anchor_gap().1 > 6,
+        "the setup's fill does not reach past the band"
+    );
+    assert!(
+        view_holds_only_the_fill(&renderer),
+        "the setup is not at the bottom"
+    );
     let cell_h = renderer.layout.cell_h;
 
-    renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .feed_bytes(b"\x1b[?1049h");
     renderer.poll_session(1.0);
     assert!(renderer.alt_screen(), "the program did not take the screen");
     // A divider dragged well past the band the alternate screen gave back — a shrink
@@ -1113,9 +1156,16 @@ fn a_resize_behind_a_full_screen_program_keeps_the_parked_primary_at_its_bottom(
     renderer.resize(1200.0, 1400.0 - 6.0 * cell_h, 2.0);
     renderer.resize(1000.0, 1400.0 - 8.0 * cell_h, 2.0);
 
-    renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?1049l");
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .feed_bytes(b"\x1b[?1049l");
     renderer.poll_session(2.0);
-    assert!(!renderer.alt_screen(), "the program did not give the screen back");
+    assert!(
+        !renderer.alt_screen(),
+        "the program did not give the screen back"
+    );
     assert!(
         renderer.scroll.is_at_bottom(),
         "leaving the program left the animator scrolled back"
