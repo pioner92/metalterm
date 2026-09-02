@@ -499,6 +499,15 @@ pub enum SelectionGrain {
     Line,
 }
 
+/// One keyboard step of the active end of a terminal-buffer selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMove {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// What a character counts as when a double click picks out a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WordClass {
@@ -928,6 +937,161 @@ impl SelectionPoint {
     const fn key(self) -> (u64, u16) {
         (self.line, self.col)
     }
+}
+
+/// Moves one grid cell, wrapping only horizontal movement between retained display rows.
+/// Wide-character continuation cells are skipped by the renderer after this geometry-only
+/// step, where the terminal model is available.
+fn adjacent_selection_point(
+    point: SelectionPoint,
+    movement: SelectionMove,
+    cols: u16,
+    lines: std::ops::Range<u64>,
+) -> SelectionPoint {
+    let Some(last_col) = cols.checked_sub(1) else {
+        return point;
+    };
+    let Some(last_line) = lines.end.checked_sub(1).filter(|last| *last >= lines.start) else {
+        return point;
+    };
+    let point = SelectionPoint {
+        line: point.line.clamp(lines.start, last_line),
+        col: point.col.min(last_col),
+    };
+    match movement {
+        SelectionMove::Left if point.col > 0 => SelectionPoint {
+            col: point.col - 1,
+            ..point
+        },
+        SelectionMove::Left if point.line > lines.start => SelectionPoint {
+            line: point.line - 1,
+            col: last_col,
+        },
+        SelectionMove::Right if point.col < last_col => SelectionPoint {
+            col: point.col + 1,
+            ..point
+        },
+        SelectionMove::Right if point.line < last_line => SelectionPoint {
+            line: point.line + 1,
+            col: 0,
+        },
+        SelectionMove::Up if point.line > lines.start => SelectionPoint {
+            line: point.line - 1,
+            ..point
+        },
+        SelectionMove::Down if point.line < last_line => SelectionPoint {
+            line: point.line + 1,
+            ..point
+        },
+        _ => point,
+    }
+}
+
+/// Moves horizontally through text rather than through the unused cells of the grid.
+///
+/// A terminal row has fixed width even when it contains only a short command. Ghostty's
+/// selection adjustment skips those blank margins and empty rows; doing the same here also
+/// prevents a left wrap from landing at the window's far-right edge. Interior spaces stay
+/// addressable because they are inside the row's textual bounds. Ordinary character steps
+/// are O(1); only a blank candidate triggers a bounded row scan or a walk across empty
+/// rows. The walk borrows one row at a time and allocates nothing.
+fn horizontal_text_selection_point(
+    session: &Session,
+    point: SelectionPoint,
+    movement: SelectionMove,
+    cols: u16,
+    lines: std::ops::Range<u64>,
+) -> SelectionPoint {
+    let Some(last_col) = cols.checked_sub(1) else {
+        return point;
+    };
+    let Some(last_line) = lines.end.checked_sub(1).filter(|last| *last >= lines.start) else {
+        return point;
+    };
+    let point = SelectionPoint {
+        line: point.line.clamp(lines.start, last_line),
+        col: point.col.min(last_col),
+    };
+    let bounds = |line| {
+        let (first, last) = session.absolute_line(line)?.text_bounds()?;
+        (first <= last_col).then_some((first, last.min(last_col)))
+    };
+
+    match movement {
+        SelectionMove::Left => {
+            if point.col > 0
+                && let Some(row) = session.absolute_line(point.line)
+            {
+                let mut col = point.col - 1;
+                if row.is_wide_trail(col) {
+                    col = col.saturating_sub(1);
+                }
+                if row.has_text(col) {
+                    return SelectionPoint { col, ..point };
+                }
+            }
+            if let Some((first, last)) = bounds(point.line) {
+                if point.col > last {
+                    return SelectionPoint { col: last, ..point };
+                }
+                if point.col > first {
+                    let mut col = point.col - 1;
+                    if session
+                        .absolute_line(point.line)
+                        .is_some_and(|line| line.is_wide_trail(col))
+                    {
+                        col = col.saturating_sub(1);
+                    }
+                    return SelectionPoint { col, ..point };
+                }
+            }
+            for line in (lines.start..point.line).rev() {
+                if let Some((_, col)) = bounds(line) {
+                    return SelectionPoint { line, col };
+                }
+            }
+        }
+        SelectionMove::Right => {
+            if point.col < last_col
+                && let Some(row) = session.absolute_line(point.line)
+            {
+                let mut col = point.col + 1;
+                if row.is_wide_trail(col) {
+                    col = col.saturating_add(1);
+                }
+                if row.has_text(col) {
+                    return SelectionPoint { col, ..point };
+                }
+            }
+            if let Some((first, last)) = bounds(point.line) {
+                if point.col < first {
+                    return SelectionPoint {
+                        col: first,
+                        ..point
+                    };
+                }
+                if point.col < last {
+                    let mut col = point.col + 1;
+                    if session
+                        .absolute_line(point.line)
+                        .is_some_and(|line| line.is_wide_trail(col))
+                    {
+                        col = col.saturating_add(1);
+                    }
+                    if col <= last {
+                        return SelectionPoint { col, ..point };
+                    }
+                }
+            }
+            for line in point.line.saturating_add(1)..lines.end {
+                if let Some((col, _)) = bounds(line) {
+                    return SelectionPoint { line, col };
+                }
+            }
+        }
+        SelectionMove::Up | SelectionMove::Down => unreachable!("horizontal movement only"),
+    }
+    point
 }
 
 /// Where the grid stood when a rewrap started, and where it stands now.

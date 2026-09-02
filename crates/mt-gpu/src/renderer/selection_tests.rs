@@ -423,6 +423,201 @@ fn shift_click_preserves_a_backwards_selections_fixed_edge() {
     assert_eq!(renderer.selected_text().as_deref(), Some(&line[5..=8]));
 }
 
+#[test]
+fn shift_arrows_move_only_the_active_edge_and_become_cell_grained() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    const ROW: u16 = 2;
+    renderer.begin_selection((8, ROW), 0.0);
+    renderer.update_selection((3, ROW), 0.1);
+    let anchor = renderer.selection_anchor.expect("no opening anchor");
+    renderer.selection_grain = SelectionGrain::Word;
+    renderer.selection_anchor_span = (7, 8);
+
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.2));
+    assert_eq!(renderer.selection_anchor, Some(anchor));
+    assert_eq!(renderer.selection_head.map(|head| head.col), Some(4));
+    assert_eq!(renderer.selection_grain, SelectionGrain::Cell);
+    assert_eq!(renderer.selection_anchor_span, (anchor.col, anchor.col));
+
+    assert!(renderer.move_selection_head(SelectionMove::Down, 0.3));
+    assert_eq!(renderer.selection_anchor, Some(anchor));
+    assert_eq!(
+        renderer.selection_head,
+        Some(SelectionPoint {
+            line: anchor.line + 1,
+            col: 4,
+        })
+    );
+}
+
+#[test]
+fn shift_arrows_cross_the_fixed_edge_without_reanchoring() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    const ROW: u16 = 2;
+    renderer.begin_selection((8, ROW), 0.0);
+    renderer.update_selection((3, ROW), 0.1);
+    let anchor = renderer.selection_anchor.expect("no opening anchor");
+
+    for step in 0..5 {
+        assert!(renderer.move_selection_head(SelectionMove::Right, 0.2 + f64::from(step)));
+    }
+    assert_eq!(renderer.selection_anchor, Some(anchor));
+    assert_eq!(renderer.selection_head, Some(anchor));
+
+    assert!(renderer.move_selection_head(SelectionMove::Right, 6.0));
+    assert_eq!(renderer.selection_anchor, Some(anchor));
+    assert_eq!(renderer.selection_head, Some(point(anchor.line + 1, 0)));
+    assert!(renderer.move_selection_head(SelectionMove::Left, 7.0));
+    assert_eq!(renderer.selection_head, Some(anchor));
+}
+
+#[test]
+fn horizontal_shift_arrows_follow_text_across_blank_margins_and_rows() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    let last = {
+        let session = renderer.session.as_mut().expect("no session");
+        session.term_mut().advance(
+            "\r\x1b[2Ka界b\r\nshort\r\ntrail  \r\n  indent\r\n\r\nnext".as_bytes(),
+            1,
+        );
+        session.cursor_line()
+    };
+    let wide = last.saturating_sub(5);
+    let short = last.saturating_sub(4);
+    let trailing_spaces = last.saturating_sub(3);
+    let leading_spaces = last.saturating_sub(2);
+    renderer.selection_alternate = false;
+    renderer.selection_grain = SelectionGrain::Cell;
+    renderer.selection_anchor_span = (1, 1);
+    renderer.selection_anchor = Some(point(wide, 1));
+    renderer.selection_head = Some(point(wide, 1));
+
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.1));
+    assert_eq!(renderer.selection_head, Some(point(wide, 3)));
+    assert!(renderer.move_selection_head(SelectionMove::Left, 0.2));
+    assert_eq!(renderer.selection_head, Some(point(wide, 1)));
+
+    renderer.selection_head = Some(point(short, 0));
+    assert!(renderer.move_selection_head(SelectionMove::Left, 0.3));
+    assert_eq!(renderer.selection_head, Some(point(wide, 3)));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.3));
+    assert_eq!(renderer.selection_head, Some(point(short, 0)));
+
+    renderer.selection_head = Some(point(short, 2));
+    assert!(renderer.move_selection_head(SelectionMove::Up, 0.35));
+    assert_eq!(
+        renderer.selection_head,
+        Some(point(wide, 1)),
+        "vertical movement stopped on a wide-glyph continuation"
+    );
+
+    renderer.selection_head = Some(point(short, 4));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.4));
+    assert_eq!(renderer.selection_head, Some(point(trailing_spaces, 0)));
+    assert!(renderer.move_selection_head(SelectionMove::Left, 0.4));
+    assert_eq!(renderer.selection_head, Some(point(short, 4)));
+
+    renderer.selection_head = Some(point(trailing_spaces, 4));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(trailing_spaces, 5)));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(trailing_spaces, 6)));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(leading_spaces, 0)));
+    assert!(renderer.move_selection_head(SelectionMove::Left, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(trailing_spaces, 6)));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(leading_spaces, 0)));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(leading_spaces, 1)));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.5));
+    assert_eq!(renderer.selection_head, Some(point(leading_spaces, 2)));
+
+    renderer.selection_head = Some(point(leading_spaces, 7));
+    assert!(renderer.move_selection_head(SelectionMove::Right, 0.6));
+    assert_eq!(renderer.selection_head, Some(point(last, 0)));
+    assert!(renderer.move_selection_head(SelectionMove::Left, 0.6));
+    assert_eq!(renderer.selection_head, Some(point(leading_spaces, 7)));
+}
+
+#[test]
+fn a_shift_arrow_at_the_retained_buffer_edge_is_consumed_without_changing_selection() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    let first = renderer
+        .session
+        .as_ref()
+        .expect("no session")
+        .line_range()
+        .start;
+    renderer.selection_anchor = Some(point(first, 0));
+    renderer.selection_head = Some(point(first, 0));
+    let endpoints = (renderer.selection_anchor, renderer.selection_head);
+
+    assert!(renderer.move_selection_head(SelectionMove::Left, 0.1));
+    assert_eq!(
+        (renderer.selection_anchor, renderer.selection_head),
+        endpoints
+    );
+}
+
+#[test]
+fn vertical_shift_arrow_reveals_scrollback_and_preserves_the_column() {
+    let Some(mut renderer) = renderer_with_history(300) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    let top = renderer.viewport_top_line();
+    let oldest = renderer
+        .session
+        .as_ref()
+        .expect("no session")
+        .line_range()
+        .start;
+    assert!(top > oldest, "fixture has no scrollback above the viewport");
+
+    renderer.begin_selection((7, 0), 0.0);
+    assert!(renderer.move_selection_head(SelectionMove::Up, 0.1));
+    assert_eq!(renderer.selection_head, Some(point(top - 1, 7)));
+    assert!(
+        renderer.selection_in_view().is_some(),
+        "moving beyond row zero did not reveal the new active edge"
+    );
+}
+
+#[test]
+fn shift_arrows_decline_incomplete_or_other_screen_selections() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    renderer.begin_selection((2, 2), 0.0);
+    let head = renderer.selection_head;
+
+    renderer.selection_head = None;
+    assert!(!renderer.move_selection_head(SelectionMove::Right, 0.1));
+    renderer.selection_head = head;
+
+    renderer.selection_alternate = !renderer.on_alternate_screen();
+    let endpoints = (renderer.selection_anchor, renderer.selection_head);
+    assert!(!renderer.move_selection_head(SelectionMove::Right, 0.2));
+    assert_eq!(
+        (renderer.selection_anchor, renderer.selection_head),
+        endpoints
+    );
+}
+
 /// A vertical resize changes rows and not columns, so nothing rewraps and the
 /// selection keeps its text. This used to clear.
 #[test]

@@ -703,8 +703,8 @@ mod tests {
 
     #[test]
     fn rewrap_to_one_column_does_not_panic_on_a_wide_cell() {
-        let wide_cell = Cell::new('\u{4e2d}', 0xff, 0, flags::WIDE, 0, false); // 中
-        let trail = Cell::new(' ', 0xff, 0, flags::WIDE_TRAIL, 0, false);
+        let wide_cell = Cell::new('\u{4e2d}', 0xff, 0, flags::WIDE, 0, false, true); // 中
+        let trail = Cell::new(' ', 0xff, 0, flags::WIDE_TRAIL, 0, false, false);
         let row = SourceRow {
             cells: &[wide_cell, trail],
             marks: None,

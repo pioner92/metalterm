@@ -892,6 +892,20 @@ impl TerminalView {
             return;
         }
 
+        // Once the terminal grid has a selection, plain Shift+Arrow belongs to that
+        // selection exactly as it does in native text views. Ask the renderer rather
+        // than querying selected text (which would allocate): `false` leaves the existing
+        // dock/PTY route untouched when there is no grid selection.
+        if let Some(movement) = grid_selection_arrow(key_code, mods)
+            && self
+                .ivars()
+                .renderer
+                .borrow_mut()
+                .move_selection_head(movement, current_time())
+        {
+            return;
+        }
+
         // Shift adds a local selection to the dock's ordinary cursor movement. The
         // renderer arms a stable anchor, then the encoder below sends the *unshifted*
         // equivalent to the child. Its next edit-line report moves both the real caret

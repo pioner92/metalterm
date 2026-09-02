@@ -30,7 +30,7 @@ use objc2_quartz_core::{
 };
 
 use mt_gpu::grid::TITLEBAR_POINTS;
-use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
+use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer, SelectionMove};
 
 use crate::keys::{self, Modifiers};
 use crate::pasteboard::{self, PromptPaste};
@@ -913,12 +913,13 @@ define_class!(
                 // Like Ghostty and native text views, Shift-click keeps the original
                 // fixed edge and moves only its active edge. Do this before mouse
                 // reporting: a child that has captured the mouse must not steal the
-                // gesture that edits Metalterm's already-visible selection. Restrict the
-                // extension to a single click so word/line multi-click behavior is left
-                // unchanged.
+                // gesture that edits Metalterm's already-visible selection. Once Shift
+                // owns the gesture, AppKit continuing a nearby clickCount sequence must
+                // not unexpectedly replace that selection with a fresh word or line;
+                // without an existing selection the ordinary multi-click path below is
+                // still unchanged.
                 let clicks = event.clickCount();
-                if clicks == 1
-                    && event
+                if event
                         .modifierFlags()
                         .contains(NSEventModifierFlags::Shift)
                     && let Some(cell) = cell

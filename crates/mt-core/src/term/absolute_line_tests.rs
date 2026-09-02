@@ -29,6 +29,57 @@ fn an_absolute_line_reads_what_its_row_shows() {
     }
 }
 
+#[test]
+fn an_absolute_line_exposes_wide_continuation_columns_without_copying_it() {
+    let mut t = Term::new(20, 4);
+    t.advance("a界b".as_bytes(), 1000);
+    let line = t.absolute_line(t.cursor_line()).expect("no cursor line");
+    assert_eq!(line.text_bounds(), Some((0, 3)));
+    assert!(!line.is_wide_trail(1), "wide lead was read as its trail");
+    assert!(line.is_wide_trail(2), "wide trail was not exposed");
+    assert!(!line.is_wide_trail(3), "following character was a trail");
+    assert!(!line.is_wide_trail(19), "blank tail was a trail");
+}
+
+#[test]
+fn text_bounds_exclude_blank_margins_but_keep_spaces_inside_text() {
+    let mut t = Term::new(20, 4);
+    t.advance(b"\x1b[6Galpha beta", 1000);
+    let line = t.absolute_line(t.cursor_line()).expect("no cursor line");
+    assert_eq!(line.text_bounds(), Some((5, 14)));
+    assert_eq!(
+        t.absolute_line(t.cursor_line() + 1)
+            .expect("no blank line")
+            .text_bounds(),
+        None
+    );
+}
+
+#[test]
+fn text_bounds_keep_explicit_edge_spaces_but_not_erased_cells() {
+    let mut t = Term::new(20, 4);
+    t.advance(b"  prompt  ", 1000);
+    let line = t.absolute_line(t.cursor_line()).expect("no cursor line");
+    assert_eq!(line.text_bounds(), Some((0, 9)));
+    assert!(
+        line.has_text(0),
+        "leading explicit space was treated as margin"
+    );
+    assert!(
+        line.has_text(9),
+        "trailing explicit space was treated as margin"
+    );
+    assert!(!line.has_text(10), "untouched tail was treated as text");
+
+    t.advance(b"\r\x1b[2K", 1001);
+    let erased = t.absolute_line(t.cursor_line()).expect("no erased line");
+    assert_eq!(
+        erased.text_bounds(),
+        None,
+        "erase retained repaint history as selectable text"
+    );
+}
+
 /// The reason this exists: the renderer walks the view, so a selection taller than
 /// the window was silently truncated when it was copied, and a search could only see
 /// the screenful in front of it. Everything the buffer still holds has a number.

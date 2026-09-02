@@ -919,6 +919,24 @@ pub(super) fn native_suggestion_accept_chord(key_code: u16, mods: Modifiers) -> 
     key_code == keys::vk::RIGHT && mods == Modifiers::default()
 }
 
+/// Plain Shift plus an arrow moves the active edge of an existing grid selection.
+///
+/// Modified variants keep their established terminal meanings. In particular,
+/// Option+Shift and Command+Shift still reach the shell/dock instead of silently gaining
+/// a second, incomplete word/line-selection vocabulary here.
+pub(super) fn grid_selection_arrow(key_code: u16, mods: Modifiers) -> Option<SelectionMove> {
+    if !mods.shift || mods.control || mods.option || mods.command {
+        return None;
+    }
+    match key_code {
+        keys::vk::LEFT => Some(SelectionMove::Left),
+        keys::vk::RIGHT => Some(SelectionMove::Right),
+        keys::vk::UP => Some(SelectionMove::Up),
+        keys::vk::DOWN => Some(SelectionMove::Down),
+        _ => None,
+    }
+}
+
 /// Shift-arrow gestures owned by the custom command input.
 ///
 /// Control remains a terminal modifier, and Command+Option is reserved for pane

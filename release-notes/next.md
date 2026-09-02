@@ -11,7 +11,7 @@
 
 ## Fixed
 
-- Made Shift-click extend or shrink an existing terminal selection from its original anchor.
+- Made Shift-click and plain Shift-arrow keys extend or shrink terminal selections from their fixed edge.
 - Restored continuous text input when holding letter keys on macOS without duplicating IME or composed text.
 - Preserved the real initial terminal size and custom zsh key bindings without leaving stray prompt symbols during accelerated cold starts.
 - Reset terminal modes and live metadata completely while preserving MetalTerm scrollback and terminal color overrides.

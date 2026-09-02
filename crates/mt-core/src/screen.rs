@@ -358,7 +358,7 @@ impl Blank {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cell {
-    // scalar:21, ext:3, written:1, background-present:1, spare:6.
+    // scalar:21, ext:3, written:1, background-present:1, text-present:1, spare:5.
     scalar_meta: u32,
     // RGB:24, low flags byte:8.
     fg_flags: u32,
@@ -371,6 +371,7 @@ impl Cell {
     const EXT_SHIFT: u32 = 21;
     const WRITTEN: u32 = 1 << 24;
     const BG_PRESENT: u32 = 1 << 25;
+    const TEXT_PRESENT: u32 = 1 << 26;
     const RGB_MASK: u32 = 0x00ff_ffff;
 
     #[inline]
@@ -381,6 +382,7 @@ impl Cell {
         flags: u16,
         ext: u8,
         written: bool,
+        text_present: bool,
     ) -> Self {
         debug_assert!(fg & 0xff == 0xff);
         debug_assert!(bg == 0 || bg & 0xff == 0xff);
@@ -389,7 +391,8 @@ impl Cell {
             scalar_meta: ch as u32
                 | (ext as u32) << Self::EXT_SHIFT
                 | if written { Self::WRITTEN } else { 0 }
-                | if bg != 0 { Self::BG_PRESENT } else { 0 },
+                | if bg != 0 { Self::BG_PRESENT } else { 0 }
+                | if text_present { Self::TEXT_PRESENT } else { 0 },
             fg_flags: (fg >> 8) | ((flags as u8 as u32) << 24),
             bg_flags: (bg >> 8) | (((flags >> 8) as u8 as u32) << 24),
         }
@@ -397,7 +400,7 @@ impl Cell {
 
     /// A never-used cell.
     pub(crate) const fn blank(fg: u32) -> Self {
-        Self::new(' ', fg, 0, 0, 0, false)
+        Self::new(' ', fg, 0, 0, 0, false, false)
     }
 
     /// A cell blanked by an erase or a scroll.
@@ -409,7 +412,7 @@ impl Cell {
     /// exempt from the gate. Measured: the largest
     /// update classified 1 cell out of 3406 as a rewrite.
     const fn erased(fg: u32, blank: Blank) -> Self {
-        Self::new(' ', fg, blank.bg, blank.flags, blank.ext, true)
+        Self::new(' ', fg, blank.bg, blank.flags, blank.ext, true, false)
     }
 
     #[inline]
@@ -447,6 +450,15 @@ impl Cell {
         self.scalar_meta & Self::WRITTEN != 0
     }
 
+    /// Whether the cell currently owns textual content, including an explicit space.
+    ///
+    /// This differs from [`Self::written`]: erase keeps `written` for repaint-density
+    /// accounting, while selection movement must still treat the erased cell as blank.
+    #[inline]
+    pub(crate) const fn text_present(self) -> bool {
+        self.scalar_meta & Self::TEXT_PRESENT != 0
+    }
+
     /// Compare the fields a VT write controls.
     ///
     /// Keeping this as three masked word comparisons lets the hot printable loop use the
@@ -461,11 +473,16 @@ impl Cell {
         ext: u8,
     ) -> bool {
         let attrs = attrs & ATTR_MASK;
-        let scalar_mask =
-            Self::SCALAR_MASK | (0b111 << Self::EXT_SHIFT) | Self::WRITTEN | Self::BG_PRESENT;
+        let text_present = attrs & flags::WIDE_TRAIL == 0 && ext & ext_flags::WIDE_SPACER == 0;
+        let scalar_mask = Self::SCALAR_MASK
+            | (0b111 << Self::EXT_SHIFT)
+            | Self::WRITTEN
+            | Self::BG_PRESENT
+            | Self::TEXT_PRESENT;
         let scalar = ch as u32
             | (ext as u32) << Self::EXT_SHIFT
             | Self::WRITTEN
+            | if text_present { Self::TEXT_PRESENT } else { 0 }
             | if bg != 0 { Self::BG_PRESENT } else { 0 };
         let fg_mask = Self::RGB_MASK | (((ATTR_MASK & 0xff) as u32) << 24);
         let bg_mask = Self::RGB_MASK | (((ATTR_MASK >> 8) as u32) << 24);
@@ -680,6 +697,48 @@ impl LineRef<'_> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
+    }
+
+    /// Whether `col` is the continuation cell of a double-width character.
+    ///
+    /// Selection-keyboard movement uses this to step over one displayed character rather
+    /// than stopping on the placeholder column. The lookup is O(1), allocation-free, and
+    /// answers `false` for the implicit blank tail of a trimmed history line.
+    #[must_use]
+    pub fn is_wide_trail(&self, col: u16) -> bool {
+        self.cells
+            .get(usize::from(col))
+            .is_some_and(|cell| cell.flags() & flags::WIDE_TRAIL != 0)
+    }
+
+    /// Whether this column owns text rather than an unused, erased, or wide-continuation
+    /// cell. Explicit spaces count: indentation and the space after a prompt are text too.
+    #[must_use]
+    pub fn has_text(&self, col: u16) -> bool {
+        self.cells
+            .get(usize::from(col))
+            .is_some_and(|cell| cell.text_present() && cell.flags() & flags::WIDE_TRAIL == 0)
+    }
+
+    /// Inclusive columns between the first and last textual cells on this line.
+    ///
+    /// Spaces inside those bounds remain part of the text, while the implicit blank
+    /// margins of a live grid row do not. History rows have already dropped their blank
+    /// tail, but use the same predicate so both halves of the buffer agree. One bounded
+    /// pass over the borrowed cells, with no allocation or copying.
+    #[must_use]
+    pub fn text_bounds(&self) -> Option<(u16, u16)> {
+        let mut text = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.text_present() && cell.flags() & flags::WIDE_TRAIL == 0);
+        let first = text.next()?.0;
+        let last = text.next_back().map_or(first, |(col, _)| col);
+        Some((
+            first.min(usize::from(u16::MAX)) as u16,
+            last.min(usize::from(u16::MAX)) as u16,
+        ))
     }
 
     /// Whether the logical line continues on the next one — a wrap rather than a line

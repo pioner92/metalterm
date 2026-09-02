@@ -1055,11 +1055,69 @@ impl Renderer {
     pub fn extend_selection_to(&mut self, cell: (u16, u16), now: f64) -> bool {
         if self.selection_anchor.is_none()
             || self.selection_head.is_none()
+            || self.session.is_none()
             || self.selection_alternate != self.on_alternate_screen()
         {
             return false;
         }
         self.update_selection(cell, now);
+        true
+    }
+
+    /// Moves the active edge of an existing grid selection by one keyboard step.
+    ///
+    /// Horizontal movement follows text rather than the grid's blank margins, wraps between
+    /// retained display rows, and skips the continuation cell of a wide glyph. Vertical
+    /// movement preserves the column and reveals the destination line when it leaves the
+    /// viewport. The first successful step changes a word/line selection to cell grain,
+    /// matching text editors: subsequent Shift-arrows refine it character by character.
+    ///
+    /// Returns `false` only when there is no complete selection on the displayed screen;
+    /// at a buffer boundary it returns `true` without rebuilding anything, keeping the
+    /// owned key from leaking to the child. The steady-state path performs no allocation.
+    pub fn move_selection_head(&mut self, movement: SelectionMove, now: f64) -> bool {
+        let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) else {
+            return false;
+        };
+        if self.selection_alternate != self.on_alternate_screen() {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let lines = session.line_range();
+        let mut next = match movement {
+            SelectionMove::Left | SelectionMove::Right => {
+                horizontal_text_selection_point(session, head, movement, self.layout.cols, lines)
+            }
+            SelectionMove::Up | SelectionMove::Down => {
+                adjacent_selection_point(head, movement, self.layout.cols, lines)
+            }
+        };
+        match movement {
+            SelectionMove::Left | SelectionMove::Right => {}
+            SelectionMove::Up | SelectionMove::Down
+                if session
+                    .absolute_line(next.line)
+                    .is_some_and(|line| line.is_wide_trail(next.col)) =>
+            {
+                next.col = next.col.saturating_sub(1);
+            }
+            SelectionMove::Up | SelectionMove::Down => {}
+        }
+        if next == head {
+            return true;
+        }
+
+        self.selection_grain = SelectionGrain::Cell;
+        self.selection_anchor_span = (anchor.col, anchor.col);
+        self.selection_head = Some(next);
+        let top = self.viewport_top_line();
+        if next.line < top || next.line >= top.saturating_add(u64::from(self.layout.rows)) {
+            self.reveal_line(next.line, now);
+        }
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
         true
     }
 

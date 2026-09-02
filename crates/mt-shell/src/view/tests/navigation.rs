@@ -129,6 +129,39 @@ fn shift_arrows_arm_dock_selection() {
 }
 
 #[test]
+fn plain_shift_arrows_are_the_grid_selection_vocabulary() {
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    for (key, movement) in [
+        (vk::LEFT, SelectionMove::Left),
+        (vk::RIGHT, SelectionMove::Right),
+        (vk::UP, SelectionMove::Up),
+        (vk::DOWN, SelectionMove::Down),
+    ] {
+        assert_eq!(grid_selection_arrow(key, shift), Some(movement));
+    }
+    for mods in [
+        Modifiers {
+            option: true,
+            ..shift
+        },
+        Modifiers {
+            command: true,
+            ..shift
+        },
+        Modifiers {
+            control: true,
+            ..shift
+        },
+    ] {
+        assert_eq!(grid_selection_arrow(vk::LEFT, mods), None);
+    }
+    assert_eq!(grid_selection_arrow(vk::LEFT, Modifiers::default()), None);
+}
+
+#[test]
 fn only_plain_right_can_accept_a_native_suggestion() {
     assert!(native_suggestion_accept_chord(
         vk::RIGHT,

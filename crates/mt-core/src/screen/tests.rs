@@ -148,14 +148,38 @@ fn the_cell_stays_twelve_bytes() {
 
 #[test]
 fn the_packed_cell_round_trips_every_logical_field() {
-    let cell = Cell::new('\u{10ffff}', 0x1234_56ff, 0xabcd_efff, u16::MAX, 7, true);
+    let cell = Cell::new(
+        '\u{10ffff}',
+        0x1234_56ff,
+        0xabcd_efff,
+        u16::MAX,
+        7,
+        true,
+        true,
+    );
     assert_eq!(cell.ch(), '\u{10ffff}');
     assert_eq!(cell.fg(), 0x1234_56ff);
     assert_eq!(cell.bg(), 0xabcd_efff);
     assert_eq!(cell.flags(), u16::MAX);
     assert_eq!(cell.ext(), 7);
     assert!(cell.written());
-    assert!(cell.matches_write('\u{10ffff}', 0x1234_56ff, 0xabcd_efff, ATTR_MASK, 7));
+    assert!(cell.text_present());
+
+    // `ext = 7` includes the non-textual wide-spacer provenance, an intentionally
+    // impossible combination with `text_present`. Keep the all-bits round trip above,
+    // and exercise write matching with a valid printable combination.
+    let ext = ext_flags::BLINK | ext_flags::HIDDEN;
+    let attrs = ATTR_MASK & !flags::WIDE_TRAIL;
+    let printable = Cell::new(
+        '\u{10ffff}',
+        0x1234_56ff,
+        0xabcd_efff,
+        attrs,
+        ext,
+        true,
+        true,
+    );
+    assert!(printable.matches_write('\u{10ffff}', 0x1234_56ff, 0xabcd_efff, attrs, ext));
 }
 
 /// The second number the scrollback multiplies, and the one nothing pinned until now.

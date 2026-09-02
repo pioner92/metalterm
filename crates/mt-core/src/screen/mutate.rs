@@ -337,6 +337,7 @@ impl Screen {
                     lead_flags,
                     lead.ext(),
                     lead.written(),
+                    lead.text_present(),
                 ),
             );
             self.clear_side(trail_index);
@@ -351,6 +352,7 @@ impl Screen {
                     (trail_attrs & ATTR_MASK) | flags::WIDE_TRAIL,
                     trail_ext,
                     true,
+                    false,
                 ),
             );
             self.birth[trail_index] = trail_birth;
@@ -372,6 +374,7 @@ impl Screen {
                     lead_flags,
                     lead.ext(),
                     lead.written(),
+                    lead.text_present(),
                 ),
             );
             self.clear_side(trail_index);
@@ -434,6 +437,7 @@ impl Screen {
                 (lead.flags() & !(flags::WIDE | flags::WIDE_TRAIL)) | flags::WIDE,
                 lead.ext(),
                 lead.written(),
+                lead.text_present(),
             ),
         );
         self.replace_cell(
@@ -447,6 +451,7 @@ impl Screen {
                 (attrs & ATTR_MASK) | flags::WIDE_TRAIL,
                 ext,
                 true,
+                false,
             ),
         );
         self.birth[to] = owner_birth;
@@ -492,6 +497,7 @@ impl Screen {
                 attrs & ATTR_MASK,
                 ext | ext_flags::WIDE_SPACER,
                 true,
+                false,
             ),
         );
         self.birth[from] = birth;
@@ -961,13 +967,20 @@ impl Screen {
         let mut changed_any = false;
 
         for col in 0..self.cols {
-            let ch = chars.next().unwrap_or(' ');
+            let next = chars.next();
+            let ch = next.unwrap_or(' ');
+            let text_present = next.is_some();
             let Some(i) = self.index(col, row) else {
                 continue;
             };
             let old = self.cells[i];
 
-            if old.written() && old.ch() == ch && old.fg() == fg && old.bg() == bg {
+            if old.written()
+                && old.text_present() == text_present
+                && old.ch() == ch
+                && old.fg() == fg
+                && old.bg() == bg
+            {
                 // Unchanged: keep its birth so it does not re-animate.
                 continue;
             }
@@ -978,7 +991,7 @@ impl Screen {
                 self.note_deletion(col, row, false);
             }
 
-            self.replace_cell(i, row, col, Cell::new(ch, fg, bg, 0, 0, true));
+            self.replace_cell(i, row, col, Cell::new(ch, fg, bg, 0, 0, true, text_present));
             self.birth[i] = now_ms;
             self.note_rewrite(i, rewrite);
         }
@@ -1043,7 +1056,13 @@ impl Screen {
         if ch == ' ' && attrs & flags::WIDE_TRAIL == 0 {
             self.note_deletion(col, row, false);
         }
-        self.replace_cell(i, row, col, Cell::new(ch, fg, bg, attrs, ext, true));
+        let text_present = attrs & flags::WIDE_TRAIL == 0 && ext & ext_flags::WIDE_SPACER == 0;
+        self.replace_cell(
+            i,
+            row,
+            col,
+            Cell::new(ch, fg, bg, attrs, ext, true, text_present),
+        );
         self.birth[i] = now_ms;
         self.clear_side(i);
         self.note_rewrite(i, rewrite);
@@ -1210,7 +1229,7 @@ impl Screen {
                     force: false,
                 });
             }
-            let cell = Cell::new(ch, fg, bg, attrs, ext, true);
+            let cell = Cell::new(ch, fg, bg, attrs, ext, true, true);
             content_delta += i32::from(cell.occupies_row()) - i32::from(old.occupies_row());
             unsafe { *self.cells.get_unchecked_mut(i) = cell };
             writes += 1;
@@ -1271,7 +1290,7 @@ impl Screen {
             if old.matches_write(ch, fg, bg, attrs, ext) {
                 continue;
             }
-            let cell = Cell::new(ch, fg, bg, attrs, ext, true);
+            let cell = Cell::new(ch, fg, bg, attrs, ext, true, true);
             content_delta += i32::from(cell.occupies_row()) - i32::from(old.occupies_row());
             unsafe {
                 *self.cells.get_unchecked_mut(i) = cell;
