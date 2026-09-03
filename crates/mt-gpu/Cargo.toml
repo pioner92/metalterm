@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+agent-bridge = []
+
 [dependencies]
 block2 = { workspace = true }
 dispatch2 = { workspace = true }

@@ -5,18 +5,30 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+agent-bridge = [
+    "dep:objc2-core-foundation",
+    "dep:serde",
+    "dep:serde_json",
+    "mt-gpu/agent-bridge",
+]
+
 [dependencies]
 mt-core = { workspace = true }
 mt-atlas = { workspace = true }
 mt-gpu = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
+objc2-core-foundation = { workspace = true, optional = true }
 objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }
 objc2-quartz-core = { workspace = true }
 objc2-user-notifications = { workspace = true }
 block2 = { workspace = true }
 objc2-core-graphics = "0.3"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 # AppKit is main-thread only and libtest runs each `#[test]` on a spawned thread, where
 # `MainThreadMarker::new()` is `None`. `harness = false` puts the test in `main`.

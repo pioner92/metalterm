@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+agent-bridge = ["mt-shell/agent-bridge"]
+
 [[bin]]
 name = "metalterm"
 path = "src/main.rs"

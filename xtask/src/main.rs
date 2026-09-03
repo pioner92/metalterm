@@ -21,6 +21,35 @@ enum BundleKind {
     Universal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleFlavor {
+    Production,
+    Agent,
+}
+
+impl BundleFlavor {
+    fn app_name(self) -> &'static str {
+        match self {
+            Self::Production => APP_NAME,
+            Self::Agent => "Metalterm Agent",
+        }
+    }
+
+    fn bundle_id(self) -> &'static str {
+        match self {
+            Self::Production => BUNDLE_ID,
+            Self::Agent => "dev.metalterm.Metalterm.Agent",
+        }
+    }
+
+    fn cargo_feature_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Production => &["--no-default-features"],
+            Self::Agent => &["--no-default-features", "--features", "agent-bridge"],
+        }
+    }
+}
+
 /// The oldest macOS this app claims to run on. Goes into `LSMinimumSystemVersion`, and
 /// `check_metallib_floor` holds the shipped shader library to it.
 ///
@@ -75,8 +104,20 @@ fn main() -> ExitCode {
         // architectures. `run` stays native even with release optimizations: making a
         // developer compile the other architecture before every local launch buys no
         // coverage, because the process still runs on this machine's GPU and OS.
-        "bundle" => bundle(release, bundle_kind(release, native)).map(|_| ()),
-        "run" => bundle(release, BundleKind::Native).and_then(|app| launch(&app)),
+        "bundle" => bundle(
+            release,
+            bundle_kind(release, native),
+            BundleFlavor::Production,
+        )
+        .map(|_| ()),
+        "run" => bundle(release, BundleKind::Native, BundleFlavor::Production)
+            .and_then(|app| launch(&app)),
+        // Automation artifacts are always local/native and never enter `dist/` or the
+        // release pipeline. `--release` selects optimization only, not distribution.
+        "agent-bundle" => bundle(release, BundleKind::Native, BundleFlavor::Agent).map(|_| ()),
+        "agent-run" => bundle(release, BundleKind::Native, BundleFlavor::Agent)
+            .and_then(|app| launch_agent(&app, &args[1..])),
+        "appctl" => appctl(&args[1..]),
         "stress" => stress(),
         "test" => test::test(),
         "release" => cut_release(),
@@ -84,6 +125,9 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("usage: cargo xtask bundle [--release] [--native]");
             eprintln!("       cargo xtask run [--release]");
+            eprintln!("       cargo xtask agent-bundle [--release]");
+            eprintln!("       cargo xtask agent-run [--release] [--socket PATH]");
+            eprintln!("       cargo xtask appctl --socket PATH COMMAND [ARGS]");
             eprintln!("       cargo xtask stress --combined [--mb N] [--seconds N]");
             eprintln!("       cargo xtask gate --list");
             eprintln!("       cargo xtask test          # the whole suite, binaries in parallel");
@@ -118,9 +162,10 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
+fn bundle(release: bool, kind: BundleKind, flavor: BundleFlavor) -> Result<PathBuf, String> {
     let root = workspace_root();
     let profile = if release { "release" } else { "debug" };
+    let app_name = flavor.app_name();
     // Test builds need to exercise Sparkle's "newer than" path without publishing a new
     // release. Resolve these before replacing the existing bundle, so a mistyped override
     // cannot delete a working local app.
@@ -128,7 +173,7 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     let number = build_number(&root)?;
 
     let executables = match kind {
-        BundleKind::Native => vec![cargo_build(&root, release, None)?],
+        BundleKind::Native => vec![cargo_build(&root, release, None, flavor)?],
         BundleKind::Universal => {
             if !release {
                 return Err("a universal bundle must be a release build".into());
@@ -136,12 +181,17 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
             require_universal_rust_targets()?;
             UNIVERSAL_TARGETS
                 .iter()
-                .map(|target| cargo_build(&root, true, Some(target)))
+                .map(|target| cargo_build(&root, true, Some(target), flavor))
                 .collect::<Result<Vec<_>, _>>()?
         }
     };
 
-    let app = root.join("dist").join(format!("{APP_NAME}.app"));
+    let app = match flavor {
+        BundleFlavor::Production => root.join("dist").join(format!("{app_name}.app")),
+        BundleFlavor::Agent => root
+            .join("target/agent-bundle")
+            .join(format!("{app_name}.app")),
+    };
     let macos = app.join("Contents/MacOS");
     let resources = app.join("Contents/Resources");
 
@@ -151,7 +201,7 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     fs::create_dir_all(&macos).map_err(|e| format!("creating {}: {e}", macos.display()))?;
     fs::create_dir_all(&resources).map_err(|e| format!("creating {}: {e}", resources.display()))?;
 
-    let bundled_exe = macos.join(APP_NAME);
+    let bundled_exe = macos.join(app_name);
     match kind {
         BundleKind::Native => {
             fs::copy(&executables[0], &bundled_exe)
@@ -162,16 +212,22 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     let build = build_stamp(&root);
     fs::write(
         app.join("Contents/Info.plist"),
-        info_plist(&build, &version, &number),
+        info_plist(&build, &version, &number, flavor),
     )
     .map_err(|e| format!("writing Info.plist: {e}"))?;
 
     // A metallib contains GPU code, not CPU instructions. Both target builds invoke the
     // same host `xcrun metal`, so one target's copy is the resource for the whole bundle.
     // Select the path explicitly instead of searching both target trees newest-first.
-    let build_root = match kind {
-        BundleKind::Native => root.join("target"),
-        BundleKind::Universal => root.join("target").join(UNIVERSAL_TARGETS[0]),
+    let build_root = match (kind, flavor) {
+        (BundleKind::Native, BundleFlavor::Production) => root.join("target"),
+        (BundleKind::Native, BundleFlavor::Agent) => root.join("target/agent-build"),
+        (BundleKind::Universal, BundleFlavor::Production) => {
+            root.join("target").join(UNIVERSAL_TARGETS[0])
+        }
+        (BundleKind::Universal, BundleFlavor::Agent) => {
+            root.join("target/agent-build").join(UNIVERSAL_TARGETS[0])
+        }
     };
     let metallib = find_metallib(&build_root, profile)?;
     fs::copy(&metallib, resources.join("default.metallib"))
@@ -185,7 +241,7 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     embed_sparkle(&root, &app)?;
 
     if kind == BundleKind::Universal {
-        verify_universal_bundle(&app)?;
+        verify_universal_bundle(&app, app_name)?;
     }
 
     sign(&app, &root)?;
@@ -234,10 +290,24 @@ fn require_universal_rust_targets() -> Result<(), String> {
     Ok(())
 }
 
-fn cargo_build(root: &Path, release: bool, target: Option<&str>) -> Result<PathBuf, String> {
+fn cargo_build(
+    root: &Path,
+    release: bool,
+    target: Option<&str>,
+    flavor: BundleFlavor,
+) -> Result<PathBuf, String> {
     let profile = if release { "release" } else { "debug" };
     let mut cargo = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cargo.current_dir(root).args(["build", "-p", "mt-app"]);
+    cargo.args(flavor.cargo_feature_args());
+    let target_root = match flavor {
+        BundleFlavor::Production => root.join("target"),
+        BundleFlavor::Agent => {
+            let target_root = root.join("target/agent-build");
+            cargo.arg("--target-dir").arg(&target_root);
+            target_root
+        }
+    };
     if release {
         cargo.arg("--release");
     }
@@ -253,7 +323,7 @@ fn cargo_build(root: &Path, release: bool, target: Option<&str>) -> Result<PathB
         return Err(format!("cargo build{target_hint} failed with {status}"));
     }
 
-    let mut exe = root.join("target");
+    let mut exe = target_root;
     if let Some(target) = target {
         exe.push(target);
     }
@@ -308,10 +378,10 @@ fn verify_universal_binary(binary: &Path) -> Result<(), String> {
 /// Every executable nested in the distributed app must be able to follow the root process
 /// onto either architecture. Checking the root alone would still permit an Intel launch to
 /// fail the first time Sparkle loads an arm64-only framework or updater.
-fn verify_universal_bundle(app: &Path) -> Result<(), String> {
+fn verify_universal_bundle(app: &Path, app_name: &str) -> Result<(), String> {
     let version = app.join("Contents/Frameworks/Sparkle.framework/Versions/B");
     let binaries = [
-        app.join("Contents/MacOS").join(APP_NAME),
+        app.join("Contents/MacOS").join(app_name),
         version.join("Sparkle"),
         version.join("Autoupdate"),
         version.join("Updater.app/Contents/MacOS/Updater"),
@@ -552,7 +622,7 @@ fn cut_release() -> Result<(), String> {
 
     // Always release: notarizing a debug build wastes a round trip to Apple on a binary
     // nobody will ship.
-    let app = bundle(true, BundleKind::Universal)?;
+    let app = bundle(true, BundleKind::Universal, BundleFlavor::Production)?;
     reject_debug_entitlement(&app)?;
 
     let archive = app.with_extension("zip");
@@ -1255,6 +1325,452 @@ fn launch(app: &Path) -> Result<(), String> {
     }
 }
 
+fn launch_agent(app: &Path, args: &[String]) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("reading system clock: {error}"))?
+        .as_nanos();
+    let instance = format!("{}-{nonce:x}", std::process::id());
+    let runtime = env::temp_dir().join(format!("metalterm-agent-{instance}"));
+    fs::create_dir(&runtime).map_err(|error| format!("creating agent runtime: {error}"))?;
+    if let Err(error) = fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)) {
+        let _ = fs::remove_dir_all(&runtime);
+        return Err(format!("protecting agent runtime: {error}"));
+    }
+    let state = runtime.join("config");
+    if let Err(error) = fs::create_dir(&state) {
+        let _ = fs::remove_dir_all(&runtime);
+        return Err(format!("creating agent state: {error}"));
+    }
+    let socket = option_value(args, "--socket")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime.join("bridge.sock"));
+    let socket_metadata = match fs::symlink_metadata(&socket) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&runtime);
+            return Err(format!("inspecting socket {}: {error}", socket.display()));
+        }
+    };
+    if let Some(metadata) = socket_metadata {
+        if !metadata.file_type().is_socket() {
+            let _ = fs::remove_dir_all(&runtime);
+            return Err(format!(
+                "agent-run refuses to replace non-socket {}",
+                socket.display()
+            ));
+        }
+        if UnixStream::connect(&socket).is_ok() {
+            let _ = fs::remove_dir_all(&runtime);
+            return Err(format!(
+                "agent-run socket is already owned by a live process: {}",
+                socket.display()
+            ));
+        }
+        if let Err(error) = fs::remove_file(&socket) {
+            let _ = fs::remove_dir_all(&runtime);
+            return Err(format!(
+                "removing stale socket {}: {error}",
+                socket.display()
+            ));
+        }
+    }
+    let stdout_path = runtime.join("stdout.log");
+    let stderr_path = runtime.join("stderr.log");
+    match Command::new("open")
+        .arg("-n")
+        .arg("--stdout")
+        .arg(&stdout_path)
+        .arg("--stderr")
+        .arg(&stderr_path)
+        .arg("--env")
+        .arg(format!("XDG_CONFIG_HOME={}", state.display()))
+        .arg("--env")
+        .arg("MT_FORCE_ACTIVE=1")
+        .arg("--env")
+        .arg(format!("MT_AGENT_INSTANCE={instance}"))
+        .arg("--env")
+        .arg(format!("MT_AGENT_RUNTIME_DIR={}", runtime.display()))
+        .arg(app)
+        .arg("--args")
+        .arg(format!("--agent-bridge={}", socket.display()))
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            let _ = fs::remove_dir_all(&runtime);
+            return Err(format!("opening agent bundle failed with {status}"));
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&runtime);
+            return Err(format!("opening agent bundle: {error}"));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut agent_pid = None;
+    let launch_result = loop {
+        if socket.exists() {
+            let hello = serde_json::json!({ "method": "hello" });
+            if let Ok(response) =
+                appctl_request_with_timeout(&socket, &hello, Duration::from_millis(500))
+            {
+                let instance_matches = response.get("instance").and_then(serde_json::Value::as_str)
+                    == Some(instance.as_str());
+                if response.get("protocol").and_then(serde_json::Value::as_u64) != Some(1)
+                    || !instance_matches
+                {
+                    break Err(format!(
+                        "socket {} answered from a different agent instance",
+                        socket.display()
+                    ));
+                }
+                agent_pid = response.get("pid").and_then(serde_json::Value::as_u64);
+                break Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            break Err(format!(
+                "agent bundle launched but did not complete its handshake at {}",
+                socket.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if let Err(error) = launch_result {
+        return Err(format!(
+            "{error}; inspect launch logs in {}",
+            runtime.display()
+        ));
+    }
+    println!(
+        "xtask: agent socket {} (pid {}, state {}, logs {})",
+        socket.display(),
+        agent_pid.unwrap_or_default(),
+        state.display(),
+        runtime.display()
+    );
+    Ok(())
+}
+
+fn appctl(args: &[String]) -> Result<(), String> {
+    let mut index = 0;
+    let mut socket_arg = None;
+    while args.get(index).is_some_and(|arg| arg == "--socket") {
+        socket_arg = Some(
+            args.get(index + 1)
+                .ok_or_else(|| "--socket requires a path".to_owned())?
+                .as_str(),
+        );
+        index += 2;
+    }
+    let command = args
+        .get(index)
+        .map(String::as_str)
+        .ok_or_else(|| "appctl requires a command".to_owned())?;
+    let positional = args[index + 1..]
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let socket = socket_arg
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("MT_AGENT_SOCKET").map(PathBuf::from))
+        .ok_or_else(|| "appctl requires --socket PATH or MT_AGENT_SOCKET".to_owned())?;
+    let request = match command {
+        "hello" => serde_json::json!({ "method": "hello" }),
+        "list" => serde_json::json!({ "method": "list" }),
+        "snapshot" => serde_json::json!({
+            "method": "snapshot",
+            "pane_id": pane_option(&positional)?,
+            "full_buffer": flag_present(&positional, "--full"),
+        }),
+        "type" => {
+            let values = command_values(&positional, &[], &["--pane"])?;
+            serde_json::json!({
+                "method": "type_text",
+                "pane_id": pane_option(&positional)?,
+                "text": joined_value(&values, "type [--pane ID] [--] TEXT")?,
+            })
+        }
+        "key" => {
+            let key_flags = [
+                "--shift",
+                "--option",
+                "--control",
+                "--command",
+                "--caps-lock",
+                "--function",
+                "--repeat",
+                "--up",
+            ];
+            let values = command_values(&positional, &key_flags, &["--pane"])?;
+            if values.is_empty() || values.len() > 3 {
+                return Err(
+                    "key requires KEY_CODE [CHARACTERS [IGNORING_MODIFIERS]] and optional modifier flags".into(),
+                );
+            }
+            let modifiers = [
+                ("--shift", "shift"),
+                ("--option", "option"),
+                ("--control", "control"),
+                ("--command", "command"),
+                ("--caps-lock", "caps_lock"),
+                ("--function", "function"),
+            ]
+            .into_iter()
+            .filter_map(|(flag, name)| flag_present(&positional, flag).then_some(name))
+            .collect::<Vec<_>>();
+            serde_json::json!({
+                "method": "key",
+                "pane_id": pane_option(&positional)?,
+                "key_code": values[0]
+                    .parse::<u16>()
+                    .map_err(|_| "key code must be an integer from 0 through 65535")?,
+                "characters": values.get(1).copied().unwrap_or_default(),
+                "characters_ignoring_modifiers": values.get(2).copied(),
+                "modifiers": modifiers,
+                "repeat": flag_present(&positional, "--repeat"),
+                "event": if flag_present(&positional, "--up") { "up" } else { "down" },
+            })
+        }
+        "scroll" => {
+            let values = command_values(&positional, &[], &["--pane"])?;
+            serde_json::json!({
+                "method": "scroll",
+                "pane_id": pane_option(&positional)?,
+                "lines": one_value(&values, "scroll [--pane ID] LINES")?
+                    .parse::<f64>()
+                    .map_err(|_| "scroll lines must be a number")?,
+            })
+        }
+        "resize" => {
+            let values = command_values(&positional, &[], &["--pane"])?;
+            if values.len() != 2 {
+                return Err("resize requires WIDTH_POINTS HEIGHT_POINTS".into());
+            }
+            serde_json::json!({
+                "method": "resize",
+                "pane_id": pane_option(&positional)?,
+                "width_points": values[0]
+                    .parse::<f64>()
+                    .map_err(|_| "resize width must be a number")?,
+                "height_points": values[1]
+                    .parse::<f64>()
+                    .map_err(|_| "resize height must be a number")?,
+            })
+        }
+        "wait-pane" => wait_request(
+            pane_option(&positional)?,
+            serde_json::json!({
+                "kind": "pane_available"
+            }),
+            wait_timeout(&positional)?,
+            false,
+        ),
+        "wait-prompt" => wait_request(
+            pane_option(&positional)?,
+            serde_json::json!({
+                "kind": "prompt_ready"
+            }),
+            wait_timeout(&positional)?,
+            false,
+        ),
+        "wait-grid" => wait_request(
+            pane_option(&positional)?,
+            serde_json::json!({
+                "kind": "grid_synced"
+            }),
+            wait_timeout(&positional)?,
+            false,
+        ),
+        "wait-buffer" => {
+            let values = command_values(&positional, &[], &["--pane", "--timeout-ms"])?;
+            wait_request(
+                pane_option(&positional)?,
+                serde_json::json!({
+                    "kind": "buffer_contains",
+                    "text": joined_value(&values, "wait-buffer [--pane ID] [--] TEXT")?,
+                    "new_occurrence": true,
+                }),
+                wait_timeout(&positional)?,
+                true,
+            )
+        }
+        "raw" => {
+            let values = command_values(&positional, &[], &[])?;
+            let raw = joined_value(&values, "raw JSON")?;
+            serde_json::from_str(&raw).map_err(|error| format!("invalid raw JSON: {error}"))?
+        }
+        "shutdown" => serde_json::json!({ "method": "shutdown" }),
+        other => return Err(format!("unknown appctl command `{other}`")),
+    };
+    let response = appctl_request(&socket, &request)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response)
+            .map_err(|error| format!("formatting bridge response: {error}"))?
+    );
+    if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err("agent bridge returned an error".into())
+    }
+}
+
+fn wait_request(
+    pane_id: Option<u64>,
+    condition: serde_json::Value,
+    timeout_ms: u64,
+    full_buffer: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "method": "wait",
+        "pane_id": pane_id,
+        "condition": condition,
+        "timeout_ms": timeout_ms,
+        "full_buffer": full_buffer,
+    })
+}
+
+fn appctl_request(path: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    appctl_request_with_timeout(path, request, std::time::Duration::from_secs(70))
+}
+
+fn appctl_request_with_timeout(
+    path: &Path,
+    request: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(path)
+        .map_err(|error| format!("connecting to {}: {error}", path.display()))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| format!("setting response timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| format!("setting request timeout: {error}"))?;
+    serde_json::to_writer(&mut stream, request)
+        .map_err(|error| format!("writing request: {error}"))?;
+    stream
+        .write_all(b"\n")
+        .map_err(|error| format!("finishing request: {error}"))?;
+    let mut line = Vec::new();
+    BufReader::new(stream)
+        .take(64 * 1024 * 1024 + 1)
+        .read_until(b'\n', &mut line)
+        .map_err(|error| format!("reading response: {error}"))?;
+    if line.len() > 64 * 1024 * 1024 || !line.ends_with(b"\n") {
+        return Err("agent bridge response exceeds 64 MiB or is incomplete".into());
+    }
+    serde_json::from_slice(&line).map_err(|error| format!("invalid bridge response: {error}"))
+}
+
+fn option_value<'a>(args: &'a [String], option: &str) -> Result<Option<&'a str>, String> {
+    let Some(index) = args.iter().position(|arg| arg == option) else {
+        return Ok(None);
+    };
+    args.get(index + 1)
+        .map(String::as_str)
+        .map(Some)
+        .ok_or_else(|| format!("{option} requires a value"))
+}
+
+fn pane_option(args: &[&str]) -> Result<Option<u64>, String> {
+    let options_end = args
+        .iter()
+        .position(|arg| *arg == "--")
+        .unwrap_or(args.len());
+    let Some(index) = args[..options_end].iter().position(|arg| *arg == "--pane") else {
+        return Ok(None);
+    };
+    args.get(index + 1)
+        .ok_or_else(|| "--pane requires an id".to_owned())?
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| "pane id must be an integer".to_owned())
+}
+
+fn flag_present(args: &[&str], flag: &str) -> bool {
+    args.iter()
+        .take_while(|arg| **arg != "--")
+        .any(|arg| *arg == flag)
+}
+
+fn wait_timeout(args: &[&str]) -> Result<u64, String> {
+    let options_end = args
+        .iter()
+        .position(|arg| *arg == "--")
+        .unwrap_or(args.len());
+    let Some(index) = args[..options_end]
+        .iter()
+        .position(|arg| *arg == "--timeout-ms")
+    else {
+        return Ok(5_000);
+    };
+    args.get(index + 1)
+        .ok_or_else(|| "--timeout-ms requires a value".to_owned())?
+        .parse::<u64>()
+        .map_err(|_| "--timeout-ms must be an integer".to_owned())
+}
+
+fn command_values<'a>(
+    args: &'a [&str],
+    boolean_flags: &[&str],
+    value_options: &[&str],
+) -> Result<Vec<&'a str>, String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    let mut literal = false;
+    while index < args.len() {
+        if literal {
+            values.push(args[index]);
+            index += 1;
+            continue;
+        }
+        match args[index] {
+            "--" => {
+                literal = true;
+                index += 1;
+            }
+            option if value_options.contains(&option) => {
+                if index + 1 >= args.len() {
+                    return Err(format!("{option} requires a value"));
+                }
+                index += 2;
+            }
+            value if boolean_flags.contains(&value) => index += 1,
+            value => {
+                values.push(value);
+                index += 1;
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn one_value<'a>(values: &'a [&str], usage: &str) -> Result<&'a str, String> {
+    if values.len() == 1 {
+        Ok(values[0])
+    } else {
+        Err(format!("appctl {usage}"))
+    }
+}
+
+fn joined_value(values: &[&str], usage: &str) -> Result<String, String> {
+    if values.is_empty() {
+        Err(format!("appctl {usage}"))
+    } else {
+        Ok(values.join(" "))
+    }
+}
+
 /// The strings macOS shows when a program *inside* Metalterm asks for something guarded.
 ///
 /// A terminal is the parent process, so the prompt names this bundle, not the command the
@@ -1334,16 +1850,28 @@ fn finder_services() -> String {
     )
 }
 
-fn info_plist(build: &str, version: &str, number: &str) -> String {
+fn info_plist(build: &str, version: &str, number: &str, flavor: BundleFlavor) -> String {
+    let app_name = flavor.app_name();
+    let bundle_id = flavor.bundle_id();
+    let services = if flavor == BundleFlavor::Production {
+        finder_services()
+    } else {
+        String::new()
+    };
+    let sparkle = if flavor == BundleFlavor::Production {
+        sparkle_keys()
+    } else {
+        String::new()
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>{APP_NAME}</string>
-    <key>CFBundleDisplayName</key><string>{APP_NAME}</string>
-    <key>CFBundleExecutable</key><string>{APP_NAME}</string>
-    <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
+    <key>CFBundleName</key><string>{app_name}</string>
+    <key>CFBundleDisplayName</key><string>{app_name}</string>
+    <key>CFBundleExecutable</key><string>{app_name}</string>
+    <key>CFBundleIdentifier</key><string>{bundle_id}</string>
     <key>CFBundleIconFile</key><string>{ICON_NAME}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>{version}</string>
@@ -1358,8 +1886,8 @@ fn info_plist(build: &str, version: &str, number: &str) -> String {
         version = version,
         build = build,
         number = number,
-        services = finder_services(),
-        sparkle = sparkle_keys(),
+        services = services,
+        sparkle = sparkle,
         usage = usage_descriptions()
     )
 }
@@ -1403,7 +1931,7 @@ mod tests {
 
     #[test]
     fn the_bundle_advertises_folder_to_tab_and_window_services() {
-        let plist = info_plist("abc123", "0.1.6", "629");
+        let plist = info_plist("abc123", "0.1.6", "629", BundleFlavor::Production);
         assert_eq!(plist.matches("<key>NSServices</key>").count(), 1);
         assert_eq!(plist.matches("New Metalterm Tab Here").count(), 1);
         assert_eq!(plist.matches("New Metalterm Window Here").count(), 1);
@@ -1427,6 +1955,78 @@ mod tests {
         assert_eq!(bundle_kind(false, false), BundleKind::Native);
         assert_eq!(bundle_kind(true, false), BundleKind::Universal);
         assert_eq!(bundle_kind(true, true), BundleKind::Native);
+    }
+
+    #[test]
+    fn production_never_compiles_the_agent_bridge() {
+        assert_eq!(
+            BundleFlavor::Production.cargo_feature_args(),
+            ["--no-default-features"]
+        );
+        assert_eq!(
+            BundleFlavor::Agent.cargo_feature_args(),
+            ["--no-default-features", "--features", "agent-bridge"]
+        );
+    }
+
+    #[test]
+    fn agent_plist_has_a_separate_identity_and_no_updater_or_finder_services() {
+        let plist = info_plist("abc123", "0.1.6", "629", BundleFlavor::Agent);
+        assert!(plist.contains("dev.metalterm.Metalterm.Agent"));
+        assert!(!plist.contains("<key>NSServices</key>"));
+        assert!(!plist.contains("<key>SUFeedURL</key>"));
+        assert!(!plist.contains("<key>SUPublicEDKey</key>"));
+    }
+
+    #[test]
+    fn appctl_literal_separator_preserves_option_shaped_text() {
+        let args = ["--pane", "9", "--", "--full", "--pane"];
+        assert_eq!(pane_option(&args).unwrap(), Some(9));
+        assert_eq!(
+            command_values(&args, &[], &["--pane"]).unwrap(),
+            ["--full", "--pane"]
+        );
+        assert!(!flag_present(&args, "--full"));
+    }
+
+    #[test]
+    fn appctl_only_removes_flags_valid_for_that_command() {
+        assert_eq!(
+            command_values(&["--full"], &[], &["--pane"]).unwrap(),
+            ["--full"]
+        );
+        assert_eq!(
+            command_values(&["36", "--shift", "A", "a"], &["--shift"], &["--pane"],).unwrap(),
+            ["36", "A", "a"]
+        );
+    }
+
+    #[test]
+    fn non_buffer_waits_do_not_request_buffer_history() {
+        let prompt = wait_request(
+            None,
+            serde_json::json!({ "kind": "prompt_ready" }),
+            5_000,
+            false,
+        );
+        let buffer = wait_request(
+            None,
+            serde_json::json!({ "kind": "buffer_contains", "text": "ready" }),
+            5_000,
+            true,
+        );
+        assert_eq!(prompt["full_buffer"], false);
+        assert_eq!(buffer["full_buffer"], true);
+    }
+
+    #[test]
+    fn appctl_wait_timeout_is_parsed_without_becoming_search_text() {
+        let args = ["--timeout-ms", "12000", "ready"];
+        assert_eq!(wait_timeout(&args).unwrap(), 12_000);
+        assert_eq!(
+            command_values(&args, &[], &["--pane", "--timeout-ms"]).unwrap(),
+            ["ready"]
+        );
     }
 
     /// Both spellings of the button, and the page that carries neither.
