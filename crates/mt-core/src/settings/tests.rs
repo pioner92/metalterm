@@ -213,6 +213,39 @@ fn buffer_lift_is_one_live_off_smooth_spring_row() {
     );
 }
 
+#[test]
+fn scroll_smoothing_is_a_default_on_live_opt_out() {
+    let field = Field::SmoothScrolling;
+    assert_eq!(field.path(), ("scroll", "smooth"));
+    assert_eq!(field.section(), Section::Motion);
+    assert_eq!(field.apply(), Apply::Live);
+    assert_eq!(field.label(), "Smooth scrolling");
+    assert_eq!(field.sublabel(), "disable for Mos or external scrollers");
+    assert_eq!(field.default_value(), Value::Bool(true));
+    assert_eq!(control_of(field), Control::Toggle);
+
+    let mut settings = Settings::default();
+    assert_eq!(settings.get(field), Value::Bool(true));
+    assert!(settings.set(field, &Value::Bool(false)));
+    assert_eq!(settings.get(field), Value::Bool(false));
+    assert_eq!(settings.document.get("scroll", "smooth"), Some("false"));
+
+    settings.reset_one(field);
+    assert_eq!(settings.get(field), Value::Bool(true));
+    assert_eq!(settings.document.get("scroll", "smooth"), None);
+
+    let mut invalid = Settings {
+        document: Document::parse("[scroll]\nsmooth = \"no\"\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+    invalid.revalidate();
+    assert!(invalid.is_invalid(field));
+    assert_eq!(invalid.get(field), Value::Bool(true));
+    assert!(invalid.document.to_string().contains("smooth = \"no\""));
+}
+
 /// The three legacy status rows collapse conservatively into one switch. A mixed config
 /// means somebody explicitly disabled part of the motion, so the migration must not turn
 /// that part back on. The removed `drop` spelling still counts as enabled, even though the

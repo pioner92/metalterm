@@ -147,6 +147,7 @@ impl Renderer {
             running_status_tick: RunningStatusTick::default(),
             running_status_appearance: RunningStatusAppearance::default(),
             motion_enabled: true,
+            smooth_scrolling: true,
             cursor_shape: std::env::var("MT_CURSOR")
                 .ok()
                 .and_then(|v| CursorShape::parse(&v))
@@ -685,6 +686,9 @@ impl Renderer {
             }
             Field::CursorMotion => {
                 self.motion.cursor = variants::CursorMotion::parse(chip(value));
+            }
+            Field::SmoothScrolling => {
+                self.set_smooth_scrolling(value.as_bool().unwrap_or(true));
             }
             // The row is both switch and mode since 2026-08-19: `off` is a chip here
             // rather than a `Decay` toggle of its own. Both pools are emptied either way —

@@ -1725,6 +1725,8 @@ pub struct Renderer {
     running_status_appearance: RunningStatusAppearance,
     /// False under Reduce Motion.
     pub motion_enabled: bool,
+    /// Whether wheel and precise scrollback input receive Metalterm's own smoothing.
+    smooth_scrolling: bool,
     pub cursor_shape: CursorShape,
     decay: DecayPool,
     input_decay: InputDecayGate,

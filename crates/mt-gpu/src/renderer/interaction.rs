@@ -3,8 +3,74 @@ use super::*;
 type PathContext<'a> = ((u16, u16, u16), Option<&'a str>);
 
 impl Renderer {
+    #[cfg(test)]
+    pub(crate) fn smooth_scrolling(&self) -> bool {
+        self.smooth_scrolling
+    }
+
+    /// Routes one terminal-owned wheel or trackpad sample through the selected policy.
+    ///
+    /// Keeping the branch here gives real AppKit input and the synthetic scroll probe one
+    /// entry point. With smoothing enabled, the two existing paths below are unchanged;
+    /// disabling it makes both device kinds use the exact-distance drag path.
+    #[inline]
+    pub fn scroll_input(
+        &mut self,
+        delta_lines: f64,
+        event_at: f64,
+        precise: bool,
+        began: bool,
+        ended: bool,
+        now: f64,
+    ) -> bool {
+        if !self.smooth_scrolling {
+            // The precise path already rejects malformed device samples. Keep the direct
+            // compatibility path at least as defensive: a NaN must never enter the
+            // animator's position and poison every later scroll.
+            if !delta_lines.is_finite() {
+                return false;
+            }
+            self.pacer.note_input_activity(now);
+            return self.scroll_drag(delta_lines, now);
+        }
+        if precise {
+            self.scroll_precise(delta_lines, event_at, began, ended, now)
+        } else {
+            self.pacer.note_input_activity(now);
+            self.scroll_glide(delta_lines, now)
+        }
+    }
+
+    /// Applies the live setting without dropping scroll distance already accepted.
+    pub(super) fn set_smooth_scrolling(&mut self, enabled: bool) {
+        if self.smooth_scrolling == enabled {
+            return;
+        }
+        self.smooth_scrolling = enabled;
+        if enabled {
+            return;
+        }
+
+        let moved = self.scroll.finish_viewport_motion();
+        let pending = self.precise_scroll.take_pending();
+        if !moved && pending == 0.0 {
+            return;
+        }
+        let dead_zone = self.anchor_gap().0;
+        let max = self.max_scroll();
+        let moved = self.scroll.drag_visible(pending, dead_zone, max) || moved;
+        if moved {
+            let now = self.clock.now();
+            self.apply_scroll(now);
+            self.pacer.note_activity(now);
+            if self.rail_enabled {
+                self.rail.note_scroll(now);
+            }
+        }
+    }
+
     /// Queues a physical AppKit precise-scroll sample for display-cadence resampling.
-    /// The frame loop applies it with the same exact-distance drag path used by tests and
+    /// The frame loop applies it with the same exact-distance drag primitive used by
     /// selection autoscroll; only the timing is regularised.
     pub fn scroll_precise(
         &mut self,

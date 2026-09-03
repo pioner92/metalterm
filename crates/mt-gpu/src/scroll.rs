@@ -196,6 +196,18 @@ impl PreciseScrollResampler {
         self.urgent_lines = 0.0;
     }
 
+    /// Takes every accepted sample that has not reached the display yet.
+    ///
+    /// Used only when scroll smoothing is switched off live. Draining retains the
+    /// queue's capacity, so toggling the setting cannot make the next gesture allocate.
+    pub(crate) fn take_pending(&mut self) -> f64 {
+        self.finish_queued_on_next_frame();
+        let pending = self.urgent_lines;
+        self.last_event_at = None;
+        self.urgent_lines = 0.0;
+        pending
+    }
+
     pub(crate) fn is_pending(&self) -> bool {
         self.urgent_lines != 0.0 || !self.segments.is_empty()
     }
@@ -531,6 +543,18 @@ impl ScrollAnimator {
         true
     }
 
+    /// Lands only the user-owned viewport journey, leaving output Lift untouched.
+    ///
+    /// This is the transition from smooth to direct scrolling: distance already accepted
+    /// from a wheel or precise device must not disappear merely because the setting was
+    /// changed while it was still in flight.
+    pub(crate) fn finish_viewport_motion(&mut self) -> bool {
+        let moved = self.current != self.target || self.bottom_settle_is_active();
+        self.current = self.target;
+        self.cancel_bottom_settle();
+        moved
+    }
+
     pub fn jump_to_bottom(&mut self) {
         self.cancel_bottom_settle();
         self.current = 0.0;
@@ -824,6 +848,24 @@ mod tests {
 
         assert!((resampler.advance(1.0 / 120.0) - 3.0).abs() < 1e-9);
         assert!(!resampler.is_pending());
+    }
+
+    #[test]
+    fn taking_a_pending_precise_scroll_preserves_its_exact_distance() {
+        let mut resampler = PreciseScrollResampler::default();
+        let capacity = resampler.segments.capacity();
+        resampler.push(4.0, 19.0);
+        assert!((resampler.advance(1.0 / 120.0) - 2.0).abs() < 1e-9);
+        resampler.push(1.5, 19.0 + 1.0 / 60.0);
+
+        assert!((resampler.take_pending() - 3.5).abs() < 1e-9);
+        assert!(!resampler.is_pending());
+        assert_eq!(resampler.advance(1.0 / 120.0), 0.0);
+        assert_eq!(resampler.segments.capacity(), capacity);
+
+        // Taking the queue keeps its allocation and state reusable for the next gesture.
+        resampler.push(2.0, 20.0);
+        assert!((resampler.take_pending() - 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -1151,6 +1193,30 @@ mod tests {
         }
         assert!((s.position() - 3.0).abs() < 0.01, "never arrived");
         assert!(!s.is_animating());
+    }
+
+    #[test]
+    fn finishing_viewport_motion_lands_the_target_without_touching_feed() {
+        let mut scroll = ScrollAnimator::new();
+        scroll.glide(6.0, 100.0);
+        assert!(scroll.is_animating());
+        assert!(scroll.finish_viewport_motion());
+        assert_eq!(scroll.position(), 6.0);
+        assert_eq!(scroll.target(), 6.0);
+        assert!(!scroll.is_animating());
+
+        assert!(
+            !scroll.finish_viewport_motion(),
+            "settled state moved twice"
+        );
+
+        scroll.note_feed(2.0, 1.0, false);
+        assert!(scroll.feed_is_animating());
+        assert!(!scroll.finish_viewport_motion());
+        assert!(
+            scroll.feed_is_animating(),
+            "the scroll setting must not disable output Lift"
+        );
     }
 
     /// The same gesture must take the same wall-clock time whatever the display does.

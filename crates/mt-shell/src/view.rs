@@ -1122,8 +1122,9 @@ define_class!(
                 }
 
                 // A trackpad reports a distance the finger has already travelled, in
-                // points; a wheel reports notches. Only the first is a position, so only
-                // the first may be applied directly.
+                // points; a wheel reports notches. The renderer preserves that distinction
+                // while smoothing is enabled and applies the compatibility opt-out only
+                // to terminal-owned scrollback below.
                 let lines_delta = if precise {
                     let cell_h_points = {
                         let renderer = iv.renderer.borrow();
@@ -1209,20 +1210,16 @@ define_class!(
                 // it gets the explicit call.
                 // Positive deltaY is a push away from the user, which walks back through
                 // history.
-                if precise {
-                    // Preserve the finger's exact distance, but sample its path on every
-                    // display frame when AppKit reports more slowly than ProMotion draws.
-                    renderer.scroll_precise(
-                        lines_delta,
-                        event.timestamp(),
-                        began,
-                        ended,
-                        now,
-                    );
-                } else {
-                    renderer.pacer.note_input_activity(now);
-                    renderer.scroll_glide(lines_delta, now);
-                }
+                // Apply the scrollback policy only after program-owned mouse and
+                // alternate-screen routing have had their own unmodified event paths.
+                renderer.scroll_input(
+                    lines_delta,
+                    event.timestamp(),
+                    precise,
+                    began,
+                    ended,
+                    now,
+                );
             });
         }
 

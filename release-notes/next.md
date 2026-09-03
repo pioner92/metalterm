@@ -2,6 +2,7 @@
 
 - Added SGR-pixel mouse reporting for applications that request precise device-pixel coordinates.
 - Added the VS Code-compatible Palenight palette and kept the previous palette as Palenight Dark.
+- Added an option to disable scroll smoothing for compatibility with external scrolling utilities such as Mos.
 ## Changed
 
 - Removed command-output block folding, its keyboard shortcut, and its Motion setting.

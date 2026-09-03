@@ -1851,7 +1851,7 @@ impl TerminalView {
             renderer.pacer.note_activity(now);
         }
         // Synthetic trackpad drag, through the entry point a real gesture uses, so the
-        // measurement covers the path that actually runs. The distance uses the same
+        // measurement covers the selected smoothing policy too. The distance uses the same
         // display interval as the animation state, so 60 and 120 Hz cover equal ground
         // over equal wall-clock time.
         if warmed_up
@@ -1862,7 +1862,7 @@ impl TerminalView {
             // Claude Code was still drawing. What #63 is about is the scroll that happens
             // *after* such a program exits, and that needs the delay to be reachable.
             && now - first >= after
-            && !renderer.scroll_precise(rate * frame_dt, now, false, false, now)
+            && !renderer.scroll_input(rate * frame_dt, now, true, false, false, now)
         {
             // Reached the oldest line: start over, so the run keeps measuring
             // scrolling rather than measuring a stuck viewport.

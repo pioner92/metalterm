@@ -248,6 +248,7 @@ pub static TABS: &[Tab] = &[
                     Row::Wired(Field::StatusBarAnimation),
                     Row::Wired(Field::DecayMode),
                     Row::Wired(Field::CursorMotion),
+                    Row::Wired(Field::SmoothScrolling),
                 ],
                 cards: false,
                 ruled: false,

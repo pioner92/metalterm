@@ -182,6 +182,102 @@ fn motion_off_and_reduce_motion_land_an_inflight_precise_bottom_settle() {
     }
 }
 
+#[test]
+fn disabling_scroll_smoothing_lands_every_accepted_delta_once() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    // Do not inherit the developer's real shared config as a test precondition.
+    renderer.apply_setting(mt_core::Field::SmoothScrolling, &mt_core::Value::Bool(true));
+    assert!(renderer.smooth_scrolling());
+    // Applying the opt-out before a session exists must be a side-effect-free policy
+    // change, which is also the constructor lifecycle point for a persisted false value.
+    renderer.apply_setting(
+        mt_core::Field::SmoothScrolling,
+        &mt_core::Value::Bool(false),
+    );
+    assert!(!renderer.smooth_scrolling());
+    renderer.apply_setting(mt_core::Field::SmoothScrolling, &mt_core::Value::Bool(true));
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    let mut history = String::new();
+    for line in 0..200 {
+        history.push_str(&format!("line {line}\r\n"));
+    }
+    session.term_mut().advance(history.as_bytes(), 0);
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+    assert!(renderer.smooth_scrolling());
+
+    let dead_zone = renderer.anchor_gap().0;
+    let max = renderer.max_scroll();
+    assert!(max > dead_zone + 10.0);
+    assert!(renderer.scroll_input(4.0, 1.0, false, false, false, 1.0));
+    let glide_target = renderer.scroll.target();
+    assert!(renderer.scroll_input(2.0, 1.0, true, true, false, 1.0));
+    assert!(renderer.precise_scroll.is_pending());
+
+    renderer.apply_setting(
+        mt_core::Field::SmoothScrolling,
+        &mt_core::Value::Bool(false),
+    );
+    assert!(!renderer.smooth_scrolling());
+    assert!(!renderer.precise_scroll.is_pending());
+    assert!(!renderer.scroll.is_animating());
+    assert!((renderer.scroll.position() - (glide_target + 2.0)).abs() < 1e-9);
+    assert_eq!(
+        renderer.session.as_ref().expect("no session").view_offset(),
+        renderer.applied_scroll_lines,
+        "the live transition must update the model in the same transaction"
+    );
+
+    // Reapplying the same live value is a strict no-op, as settings broadcasts do.
+    let landed = renderer.scroll.position();
+    renderer.apply_setting(
+        mt_core::Field::SmoothScrolling,
+        &mt_core::Value::Bool(false),
+    );
+    assert_eq!(renderer.scroll.position(), landed);
+
+    // Both AppKit device classes now take the direct path, without leaving queued or
+    // animated distance behind.
+    let before_direct = renderer.scroll.position();
+    assert!(renderer.scroll_input(3.0, 2.0, false, false, false, 2.0));
+    assert!((renderer.scroll.position() - (before_direct + 3.0)).abs() < 1e-9);
+    assert!(!renderer.scroll.is_animating());
+    assert!(renderer.scroll_input(1.0, 2.1, true, true, false, 2.1));
+    assert!((renderer.scroll.position() - (before_direct + 4.0)).abs() < 1e-9);
+    assert!(!renderer.precise_scroll.is_pending());
+    assert!(!renderer.scroll.is_animating());
+    let after_direct = renderer.scroll.position();
+    assert!(!renderer.scroll_input(f64::NAN, 2.2, true, false, false, 2.2));
+    assert_eq!(renderer.scroll.position(), after_direct);
+    assert!(!renderer.precise_scroll.is_pending());
+
+    // The setting is scoped to wheel routing. Keyboard and command-owned glides remain
+    // available even while wheel smoothing is disabled.
+    assert!(renderer.scroll_glide(3.0, 2.0));
+    assert!(renderer.scroll.is_animating());
+
+    // Reduce Motion owns visual effects; this compatibility switch owns only scroll
+    // input routing. Neither setting is allowed to rewrite the other.
+    renderer.apply_setting(
+        mt_core::Field::ReduceMotion,
+        &mt_core::Value::Text(String::from("on")),
+    );
+    renderer.apply_setting(mt_core::Field::SmoothScrolling, &mt_core::Value::Bool(true));
+    assert!(renderer.smooth_scrolling());
+    assert!(!renderer.motion_enabled);
+}
+
 /// Starting a fast precise scroll at the live bottom necessarily visits a fractional
 /// first position on a 120 Hz panel. The spare model row must cover the pixels that open
 /// immediately above the pinned input; otherwise that one frame reads as 5–10 px of new

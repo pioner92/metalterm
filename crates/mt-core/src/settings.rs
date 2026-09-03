@@ -104,6 +104,7 @@ pub enum Field {
     Keypress,
     StatusBarAnimation,
     CursorMotion,
+    SmoothScrolling,
     DecayMode,
     Duration,
     ReduceMotion,
@@ -198,7 +199,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -216,6 +217,7 @@ impl Field {
         Self::Keypress,
         Self::StatusBarAnimation,
         Self::CursorMotion,
+        Self::SmoothScrolling,
         Self::DecayMode,
         Self::Duration,
         Self::ReduceMotion,
@@ -263,6 +265,7 @@ impl Field {
             Self::Keypress => ("motion", "keypress"),
             Self::StatusBarAnimation => ("motion", "status_bar_animation"),
             Self::CursorMotion => ("motion", "cursor_motion"),
+            Self::SmoothScrolling => ("scroll", "smooth"),
             Self::DecayMode => ("motion", "delete_mode"),
             Self::Duration => ("motion", "duration"),
             Self::ReduceMotion => ("motion", "reduce_motion"),
@@ -327,6 +330,7 @@ impl Field {
             | Self::Keypress
             | Self::StatusBarAnimation
             | Self::CursorMotion
+            | Self::SmoothScrolling
             | Self::DecayMode
             | Self::Duration
             | Self::ReduceMotion
@@ -430,6 +434,10 @@ impl Field {
             Self::Keypress => Value::Text(String::from("rise")),
             Self::StatusBarAnimation => Value::Text(String::from("on")),
             Self::CursorMotion => Value::Text(String::from("ease")),
+            // Preserve the scroll path every existing install already uses. Disabling it
+            // is an explicit compatibility mode for utilities that smooth wheel events
+            // before AppKit delivers them to Metalterm.
+            Self::SmoothScrolling => Value::Bool(true),
             Self::DecayMode => Value::Text(String::from("shatter")),
             // §9's ceiling is ~320 ms, above which it reads slow at 120 Hz; ships at 240,
             // under §9's own 260.
@@ -554,6 +562,7 @@ impl Field {
             Self::Keypress => "Keypress",
             Self::StatusBarAnimation => "Status bar",
             Self::CursorMotion => "Cursor motion",
+            Self::SmoothScrolling => "Smooth scrolling",
             Self::DecayMode => "Erase",
             Self::Duration => "Speed",
             Self::ReduceMotion => "Reduce motion",
@@ -604,6 +613,7 @@ impl Field {
             Self::Keypress => "per-glyph arrival while you type",
             Self::StatusBarAnimation => "path, counters, and width changes",
             Self::CursorMotion => "caret between cells",
+            Self::SmoothScrolling => "disable for Mos or external scrollers",
             // Not "clearing a line" any more: the row lists the character-scale modes,
             // and a line leaving the buffer is the application's removal, not the user's.
             Self::DecayMode => "the glyph you delete with Backspace",
@@ -1152,6 +1162,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::BlockDepth
         | Field::InputDock
         | Field::CursorBlink
+        | Field::SmoothScrolling
         | Field::WindowCloseOnExit
         | Field::TransparentBars
         | Field::WindowRestoreWindows
