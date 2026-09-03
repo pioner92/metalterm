@@ -131,6 +131,129 @@ impl Renderer {
         text.matches(needle).count()
     }
 
+    /// A textual snapshot for the opt-in agent bridge.
+    ///
+    /// This function is not present in the shipping renderer: the feature gate removes
+    /// both the walk and its call sites from the production binary. The snapshot is built
+    /// on demand and retains no copy of the terminal buffer between requests.
+    #[cfg(feature = "agent-bridge")]
+    pub fn buffer_text_for_agent(
+        &self,
+        full_buffer: bool,
+        max_bytes: usize,
+    ) -> (u64, u64, String, bool) {
+        let Some(session) = &self.session else {
+            return (0, 0, String::new(), false);
+        };
+        let cols = mt_core::GridSource::cols(session);
+        let mut range = if full_buffer {
+            session.line_range()
+        } else {
+            let first = session.line_at_row(0);
+            first..first.saturating_add(u64::from(mt_core::GridSource::rows(session)))
+        };
+        let mut truncated = false;
+        let worst_case_line = usize::from(cols).saturating_mul(4).saturating_add(1);
+        let retained_lines = (max_bytes / worst_case_line.max(1)).max(1) as u64;
+        if range.end.saturating_sub(range.start) > retained_lines {
+            range.start = range.end.saturating_sub(retained_lines);
+            truncated = true;
+        }
+        let mut first = range.start;
+        let last = range.end;
+        let mut text = String::new();
+        for line in range {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, cols, &mut text);
+            }
+            text.push('\n');
+        }
+        if text.len() > max_bytes {
+            let mut cut = text.len().saturating_sub(max_bytes);
+            while cut < text.len() && !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(end) = text[cut..].find('\n') {
+                cut += end + 1;
+            }
+            first = first
+                .saturating_add(text[..cut].bytes().filter(|byte| *byte == b'\n').count() as u64);
+            text.drain(..cut);
+            truncated = true;
+        }
+        (first, last, text, truncated)
+    }
+
+    /// Current shell-integration state and the newest block that reached command output.
+    #[cfg(feature = "agent-bridge")]
+    pub fn semantic_state_for_agent(&self) -> (&'static str, Option<u32>, Option<u32>) {
+        let Some(session) = &self.session else {
+            return ("unknown", None, None);
+        };
+        let phase = match session.semantic_phase() {
+            mt_core::SemanticPhase::Unknown => "unknown",
+            mt_core::SemanticPhase::Prompt => "prompt",
+            mt_core::SemanticPhase::Input => "input",
+            mt_core::SemanticPhase::Output => "output",
+            mt_core::SemanticPhase::Complete => "complete",
+        };
+        let current = session.command_blocks().next_back().map(|block| block.id);
+        let latest_output = session
+            .command_blocks()
+            .rev()
+            .find(|block| block.output_start.is_some())
+            .map(|block| block.id);
+        (phase, current, latest_output)
+    }
+
+    /// Text belonging only to one OSC 133 command-output span, never its echoed input.
+    #[cfg(feature = "agent-bridge")]
+    pub fn command_output_for_agent(&self, block_id: u32, max_bytes: usize) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let block = session
+            .command_blocks()
+            .find(|block| block.id == block_id)?;
+        let start = block.output_start?;
+        let line_range = session.line_range();
+        let buffer_last = line_range.end.checked_sub(1)?;
+        let end = block.finished_at.unwrap_or(mt_core::SemanticPoint {
+            line: buffer_last,
+            col: mt_core::GridSource::cols(session),
+        });
+        let first_line = start.line.max(line_range.start).min(buffer_last);
+        let last_line = end.line.max(first_line).min(buffer_last);
+        let cols = mt_core::GridSource::cols(session);
+        let mut text = String::new();
+        for absolute in first_line..=last_line {
+            let Some(line) = session.absolute_line(absolute) else {
+                continue;
+            };
+            let from = if absolute == start.line {
+                start.col.min(cols)
+            } else {
+                0
+            };
+            let to = if absolute == end.line {
+                end.col.min(cols)
+            } else {
+                cols
+            };
+            line.write_text(from, to.max(from), &mut text);
+            text.push('\n');
+            if text.len() > max_bytes {
+                break;
+            }
+        }
+        if text.len() > max_bytes {
+            let mut end = max_bytes.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Some(text)
+    }
+
     /// How far back the viewport may travel — history, less what §5's anchor has already
     /// pulled down to fill its gap.
     ///
@@ -692,6 +815,16 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(|session| session.semantic_phase() != mt_core::SemanticPhase::Unknown)
+    }
+
+    /// Whether shell integration says a live line editor currently owns input.
+    #[cfg(feature = "agent-bridge")]
+    pub fn prompt_ready_for_agent(&self) -> bool {
+        !self.child_exited()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.semantic_phase() == mt_core::SemanticPhase::Input)
     }
 
     /// Seconds since the shell was spawned, or `None` when there is no session.

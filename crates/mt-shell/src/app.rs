@@ -150,6 +150,12 @@ define_class!(
             )
         }
 
+        #[cfg(feature = "agent-bridge")]
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            guard("applicationWillTerminate:", crate::agent_bridge::cleanup_socket);
+        }
+
         /// Supplies the contextual menu shown on Metalterm's Dock icon.
         #[unsafe(method_id(applicationDockMenu:))]
         fn application_dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
@@ -611,6 +617,11 @@ pub(crate) fn unregister_view(view: &TerminalView) {
     });
 }
 
+#[cfg(feature = "agent-bridge")]
+pub(crate) fn agent_views() -> Vec<Retained<TerminalView>> {
+    LIVE_VIEWS.with_borrow(Clone::clone)
+}
+
 /// Records the pane that now owns the ⌘-hover, and hands back the pane that owned it
 /// before when that was a different one and still has an underline to put out.
 ///
@@ -789,6 +800,15 @@ pub fn run() {
     startup_mark("Services registered");
     app.finishLaunching();
     startup_mark("finishLaunching returned");
+    #[cfg(feature = "agent-bridge")]
+    let _agent_bridge = match crate::agent_bridge::start_from_args() {
+        Ok(bridge) => bridge,
+        Err(error) => {
+            crate::diag::log(format_args!("agent bridge: {error}"));
+            fatal(mtm, "Metalterm Agent Bridge cannot start", &error);
+            return;
+        }
+    };
     // Usually already handled by one of the two launch notifications. Kept as a cheap
     // safety call because both paths are idempotent through `INITIAL_WINDOW_SCHEDULED`.
     maybe_schedule_initial_window();

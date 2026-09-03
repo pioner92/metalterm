@@ -3,6 +3,8 @@
 //! Everything that touches AppKit lives here. `mt-gpu` below it knows about Metal and
 //! nothing about windows.
 
+#[cfg(feature = "agent-bridge")]
+pub mod agent_bridge;
 pub mod app;
 mod close;
 pub mod diag;

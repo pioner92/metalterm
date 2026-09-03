@@ -242,6 +242,57 @@ impl TerminalView {
         }
     }
 
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_id(&self) -> u64 {
+        self.ivars().pane_sequence
+    }
+
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_buffer_text(
+        &self,
+        full_buffer: bool,
+        max_bytes: usize,
+    ) -> (u64, u64, String, bool) {
+        self.ivars()
+            .renderer
+            .borrow()
+            .buffer_text_for_agent(full_buffer, max_bytes)
+    }
+
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_shell_ready(&self) -> bool {
+        self.ivars().renderer.borrow().prompt_ready_for_agent()
+    }
+
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_semantic_state(&self) -> (&'static str, Option<u32>, Option<u32>) {
+        self.ivars().renderer.borrow().semantic_state_for_agent()
+    }
+
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_command_output(&self, block_id: u32, max_bytes: usize) -> Option<String> {
+        self.ivars()
+            .renderer
+            .borrow()
+            .command_output_for_agent(block_id, max_bytes)
+    }
+
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_title(&self) -> Option<String> {
+        self.ivars().renderer.borrow().title().map(str::to_owned)
+    }
+
+    #[cfg(feature = "agent-bridge")]
+    pub(crate) fn agent_session_modes(&self) -> (bool, bool, bool, bool) {
+        let renderer = self.ivars().renderer.borrow();
+        (
+            renderer.application_cursor(),
+            renderer.application_keypad(),
+            renderer.newline_mode(),
+            renderer.bracketed_paste(),
+        )
+    }
+
     /// Counts a marker in the complete primary buffer, including scrollback.
     #[doc(hidden)]
     pub fn buffer_occurrences_for_test(&self, needle: &str) -> usize {

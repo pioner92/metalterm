@@ -110,6 +110,61 @@ Golden-frame tests render offscreen and read pixels back, so they need a Metal d
 but no window server. Each render pass gets its own test — a failure points at exactly
 one pipeline.
 
+## Agent bridge
+
+The local automation bridge is excluded from normal Metalterm builds. It requires both the
+compile-time `agent-bridge` feature and the runtime `--agent-bridge[=SOCKET]` flag. The
+production bundler and release pipeline always pass `--no-default-features`; the separate
+local-only agent bundle has its own bundle identifier, build directory, executable name, and
+no updater or Finder services. It is always native and never writes into `dist/`. Consequently
+a shipped `dist/Metalterm.app` contains no listener, bridge thread, JSON parser, socket path,
+or buffer-export code.
+
+Build and launch an isolated native agent instance. `agent-run` creates fresh settings for
+every process, refuses a live socket, removes a stale socket, and verifies the new process by
+PID and instance nonce before returning:
+
+```bash
+agent_dir=$(mktemp -d /private/tmp/metalterm-agent.XXXXXX)
+agent_socket="$agent_dir/bridge.sock"
+cargo xtask agent-run --release --socket "$agent_socket"
+export MT_AGENT_SOCKET="$agent_socket"
+```
+
+Control it with JSONL protocol version 1 through `appctl`:
+
+```bash
+cargo xtask appctl hello
+cargo xtask appctl wait-prompt
+cargo xtask appctl type $'printf "ready\\n"\r'
+cargo xtask appctl wait-buffer ready
+cargo xtask appctl snapshot --full
+cargo xtask appctl key 36 $'\r'
+cargo xtask appctl scroll -12
+cargo xtask appctl resize 900 640
+cargo xtask appctl shutdown
+rmdir "$agent_dir"
+```
+
+Without `--pane ID`, commands target the current first responder and then fall back to the
+first live pane. `snapshot` reports window/focus state, dimensions, drawable and viewport,
+terminal and session grids, cursor, modes, scrollback, selection, cwd, shell readiness,
+the current OSC 133 semantic phase and command IDs, frame counters, and visible or complete
+buffer text. Buffer export is capped and reports `buffer_truncated` rather than allowing an
+unbounded response. `wait-pane`, `wait-prompt`, and `wait-grid` poll only the state they need;
+`wait-prompt` means the shell is currently in its input phase. `wait-buffer TEXT` waits for a
+new occurrence and, after bridge input in an integrated shell, searches only a new command's
+output span so echoed command text and old scrollback cannot satisfy it. Use `--` before a
+literal value that is also an appctl option; wait commands accept `--timeout-ms N` up to the
+server's 60-second ceiling. For layout-sensitive key events, an optional third text argument
+supplies `charactersIgnoringModifiers`. `raw JSON` exposes the complete
+versioned protocol for clients that do not need an `appctl` convenience command.
+
+`type` calls the committed-text path and `scroll` directly moves terminal history. They are
+deterministic setup tools, not substitutes for a real AppKit/IME or wheel/trackpad event when
+that event-routing path is itself under test. `key` is dispatched through
+`NSApplication.sendEvent`.
+
 ## Bring-up flags
 
 All of these are read from the environment and unreachable from the UI.

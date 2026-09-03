@@ -1,3 +1,44 @@
+# Agent bridge for functional automation
+
+Prefer the opt-in Agent Bridge when a task needs reliable interaction with a running
+Metalterm instance: typing text, sending physical key events, reading visible or complete
+buffer contents, inspecting pane/grid/cursor/session state, scrolling, resizing, or waiting
+for a prompt, synchronized grid, alternate screen, or specific output. It is usually more
+deterministic than Accessibility keystrokes, coordinate clicks, and fixed sleeps.
+
+Build and launch the isolated local-only app with a unique socket path:
+
+```sh
+agent_dir=$(mktemp -d /private/tmp/metalterm-agent.XXXXXX)
+agent_socket="$agent_dir/bridge.sock"
+rtk cargo xtask agent-run --release --socket "$agent_socket"
+rtk cargo xtask appctl --socket "$agent_socket" wait-prompt
+rtk cargo xtask appctl --socket "$agent_socket" snapshot --full
+```
+
+Use `cargo xtask appctl --socket PATH ...` for bridge actions; see the `Agent bridge`
+section of `README.md` for the command set. Operate only the Agent instance created for the
+task, close it with `appctl shutdown` when the test is complete, and remove the empty
+agent-owned socket directory. Normal `bundle`, `run`, and release tasks do not compile the
+bridge, and the Agent bundle never belongs in `dist/`.
+
+The bridge's `type` action is committed-text injection and `scroll` is a direct history
+operation. They are preferred for deterministic setup and state assertions, but they do not
+prove the physical AppKit/IME `keyDown:` path or wheel/trackpad/mouse-reporting path. When the
+bug under test is specifically input-event routing, IME composition, gestures, inertial
+scrolling, or mouse reporting, use the bridge to inspect state and use the real event/UI path
+for the action being validated. `key` does enter through `NSApplication.sendEvent`, and its
+optional third text argument supplies `charactersIgnoringModifiers` for layout-sensitive keys.
+
+Do not use an Agent build for final performance, startup, memory, physical-footprint,
+allocation, bundle-size, frame-pacing, input-latency, tab-latency, parser-throughput, or
+release-contract evidence. Compiling and activating the bridge can add a small amount of
+code, one listener thread, socket/JSON work, and scheduling noise; the Agent app also has a
+separate bundle identity. For every final performance verdict, rebuild and measure the
+exact production artifact from `cargo xtask bundle --release` with no bridge flag or
+feature. The bridge remains appropriate for functional setup or assertions before a
+separate production-artifact performance run.
+
 # Performance preflight
 
 Performance is part of release correctness. Before creating a non-WIP commit, declaring a
