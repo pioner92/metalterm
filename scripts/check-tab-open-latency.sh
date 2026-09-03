@@ -1,7 +1,7 @@
 #!/bin/sh
-# Internal request-to-frame/tab-ready timing. AppleScript only delivers Command-T; every
-# measured clock starts inside Metalterm after the request reaches `open_tab`, so process
-# startup and Accessibility round-trip time cannot inflate the product metric.
+# Internal request-to-frame/tab-ready timing. An opt-in in-process timer delivers each
+# request on AppKit's main loop; every measured clock starts inside the same `open_tab`
+# implementation as Command-T. Menu/chord routing is covered separately by AppKit E2E.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -14,6 +14,14 @@ request_budget_ms=${MT_TAB_GATE_REQUEST_BUDGET_MS:-80}
 attach_budget_ms=${MT_TAB_GATE_ATTACH_BUDGET_MS:-150}
 binary_override=${MT_TAB_GATE_BINARY:-}
 samples_path=${MT_TAB_GATE_SAMPLES_PATH:-}
+
+if ! watchdog_seconds=$(awk -v seconds="$run_seconds" 'BEGIN {
+    if (seconds !~ /^[0-9]+([.][0-9]+)?$/ || seconds <= 0) exit 1
+    printf "%.3f", seconds + 10
+}'); then
+    echo "MT_TAB_GATE_SECONDS must be a positive number" >&2
+    exit 1
+fi
 
 case "$tabs" in
     ''|*[!0-9]*) echo "MT_TAB_GATE_TABS must be a positive integer" >&2; exit 1 ;;
@@ -35,9 +43,18 @@ fi
 probe_root=$(mktemp -d /private/tmp/metalterm-tab-latency.XXXXXX)
 log="$probe_root/app.log"
 owned_pid=''
+watchdog_pid=''
+timed_out="$probe_root/watchdog-timeout"
 cleanup() {
+    if [ -n "$watchdog_pid" ] && kill -0 "$watchdog_pid" 2>/dev/null; then
+        kill "$watchdog_pid" 2>/dev/null || true
+        wait "$watchdog_pid" 2>/dev/null || true
+    fi
     if [ -n "$owned_pid" ] && kill -0 "$owned_pid" 2>/dev/null; then
         kill "$owned_pid" 2>/dev/null || true
+        sleep 0.2
+        kill -9 "$owned_pid" 2>/dev/null || true
+        wait "$owned_pid" 2>/dev/null || true
     fi
     rm -rf -- "$probe_root"
 }
@@ -49,65 +66,55 @@ env \
     ZDOTDIR="$probe_root/zdot" \
     SHELL=/bin/zsh \
     MT_TAB_TRACE=1 \
+    MT_TAB_GATE_AUTORUN="$tabs" \
     MT_RUN_SECONDS="$run_seconds" \
     MT_FORCE_ACTIVE=1 \
+    MT_TEST_NO_FOCUS=1 \
     "$binary" > "$log" 2>&1 &
 owned_pid=$!
 
-deadline=$(( $(date +%s) + 10 ))
-until grep -q '^window-number ' "$log" 2>/dev/null; do
-    if ! kill -0 "$owned_pid" 2>/dev/null || [ "$(date +%s)" -ge "$deadline" ]; then
-        cat "$log" >&2
-        echo "timed out waiting for the first terminal window" >&2
-        exit 1
+(
+    sleep "$watchdog_seconds"
+    if kill -0 "$owned_pid" 2>/dev/null; then
+        : > "$timed_out"
+        kill "$owned_pid" 2>/dev/null || true
+        sleep 2
+        kill -9 "$owned_pid" 2>/dev/null || true
     fi
-    sleep 0.02
-done
+) &
+watchdog_pid=$!
 
-opened=0
-while [ "$opened" -lt "$tabs" ]; do
-    wanted=$((opened + 1))
-    attempt=1
-    while [ "$attempt" -le 3 ]; do
-        osascript - "$owned_pid" <<'APPLESCRIPT'
-on run argv
-  set wanted_pid to (item 1 of argv) as integer
-  tell application "System Events"
-    set candidate to first process whose unix id is wanted_pid
-    set frontmost of candidate to true
-    perform action "AXRaise" of window 1 of candidate
-    tell candidate to key code 17 using {command down}
-  end tell
-end run
-APPLESCRIPT
-        deadline=$(( $(date +%s) + 5 ))
-        while [ "$(grep -c 'display link started; request returned' "$log" || true)" -lt "$wanted" ]; do
-            if ! kill -0 "$owned_pid" 2>/dev/null; then
-                cat "$log" >&2
-                echo "app exited while opening tab $wanted" >&2
-                exit 1
-            fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-                break
-            fi
-            sleep 0.01
-        done
-        if [ "$(grep -c 'display link started; request returned' "$log" || true)" -ge "$wanted" ]; then
-            opened=$wanted
-            break
-        fi
-        echo "tab $wanted did not open on attempt $attempt; retrying" >&2
-        attempt=$((attempt + 1))
-    done
-    if [ "$opened" -lt "$wanted" ]; then
-        cat "$log" >&2
-        echo "tab $wanted did not return from its request after 3 attempts" >&2
-        exit 1
-    fi
-done
-
-wait "$owned_pid"
+if wait "$owned_pid"; then
+    run_status=0
+else
+    run_status=$?
+fi
 owned_pid=''
+if kill -0 "$watchdog_pid" 2>/dev/null; then
+    kill "$watchdog_pid" 2>/dev/null || true
+fi
+wait "$watchdog_pid" 2>/dev/null || true
+watchdog_pid=''
+
+if [ -e "$timed_out" ]; then
+    cat "$log" >&2
+    echo "tab-latency app exceeded its ${watchdog_seconds}s external deadline" >&2
+    exit 1
+fi
+if [ "$run_status" -ne 0 ]; then
+    cat "$log" >&2
+    echo "tab-latency app run exited with status $run_status" >&2
+    exit 1
+fi
+
+focus_fail_count=$(grep -c '^mt-no-focus: FAIL ' "$log" || true)
+focus_pass_count=$(grep -c '^mt-no-focus: PASS ' "$log" || true)
+wanted_focus_checks=$((tabs + 1))
+if [ "$focus_fail_count" -ne 0 ] || [ "$focus_pass_count" -ne "$wanted_focus_checks" ]; then
+    cat "$log" >&2
+    echo "no-focus contract failed: pass=$focus_pass_count fail=$focus_fail_count wanted=$wanted_focus_checks" >&2
+    exit 1
+fi
 
 first_file="$probe_root/first-frame"
 request_file="$probe_root/request"

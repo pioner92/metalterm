@@ -63,7 +63,8 @@ print -r -- "macos"$'\t'"$os_version ($os_build)" >> "$output/manifest.tsv"
 print -r -- "captured_at_utc"$'\t'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   >> "$output/manifest.tsv"
 
-print -u2 "capture[$label]: startup, idle/10k RAM, and PTY throughput"
+print -u2 "capture[$label]: foreground GUI measurements will activate Metalterm and send input; keep the desktop idle until they finish"
+print -u2 "capture[$label]: foreground startup, idle/10k RAM, and PTY throughput"
 "$root/scripts/benchmark-terminals.sh" \
   --app Metalterm \
   --metalterm-app "$bundle" \
@@ -72,7 +73,7 @@ print -u2 "capture[$label]: startup, idle/10k RAM, and PTY throughput"
   --samples "$output/core-samples.tsv" \
   --format tsv > "$output/core-summary.tsv"
 
-print -u2 "capture[$label]: native-tab RAM at 1/2/5/10/20"
+print -u2 "capture[$label]: native-tab RAM at 1/2/5/10/20 (focus required while Command-T is delivered)"
 "$root/scripts/profile-tab-memory.sh" \
   --app Metalterm \
   --bundle "$bundle" \

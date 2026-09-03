@@ -58,4 +58,6 @@ GUI-only columns do not include child-shell memory.
   all 12 Metalterm pipelines, ruling pipeline-state count out as the 220 MiB source.
 
 The benchmark is reproducible with `scripts/profile-tab-memory.sh`; use `--app`
-with `Metalterm`, `Ghostty`, `Rio`, or `Warp`, and `--samples` to retain raw TSV.
+with `Metalterm`, `Ghostty`, `Rio`, or `Warp`, and `--samples` to retain raw TSV. Opening
+multiple native tabs requires frontmost Command-T delivery; run it during an otherwise
+idle desktop session so the samples describe the terminal rather than competing UI work.

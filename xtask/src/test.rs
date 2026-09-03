@@ -24,6 +24,9 @@
 //! One build first, so the jobs only ever *run*: cargo releases the build-directory lock
 //! once compilation is done, and four `cargo test` invocations over a fresh target ran
 //! concurrently without a single `Blocking waiting for file lock` when measured.
+//! Each job also receives its own empty `XDG_CONFIG_HOME`; tests exercise checked-in defaults,
+//! not the developer's live font/theme settings, and separate jobs cannot write into one
+//! another's configuration while they overlap.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -43,7 +46,7 @@ const JOBS: [Job; 4] = [
     },
     Job {
         name: "appkit-panes",
-        cmd: "cargo test -p mt-shell --test pane_lifecycle --test tab_title --test close_confirmation",
+        cmd: "cargo test -p mt-shell --test pane_lifecycle --test tab_title --test close_confirmation --test window_restoration",
     },
     Job {
         name: "workspace",
@@ -59,6 +62,9 @@ pub fn test() -> Result<(), String> {
     let root = crate::workspace_root();
     let logs = root.join("target").join("xtask-test");
     std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
+    let config_root = logs.join(format!("config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&config_root);
+    std::fs::create_dir_all(&config_root).map_err(|e| format!("{}: {e}", config_root.display()))?;
 
     let started = Instant::now();
     println!("\x1b[1m── build ──\x1b[0m");
@@ -75,12 +81,15 @@ pub fn test() -> Result<(), String> {
     let mut running = Vec::new();
     for job in &JOBS {
         let log = logs.join(format!("{}.log", job.name));
+        let config = config_root.join(job.name);
+        std::fs::create_dir_all(&config).map_err(|e| format!("{}: {e}", config.display()))?;
         let file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let child = Command::new("/bin/sh")
             .arg("-c")
             // One pipe, so cargo's stderr and libtest's stdout keep their order in the log.
             .arg(format!("{} 2>&1", job.cmd))
             .current_dir(&root)
+            .env("XDG_CONFIG_HOME", &config)
             .stdout(Stdio::from(file))
             .stderr(Stdio::null())
             .spawn()
@@ -128,6 +137,7 @@ pub fn test() -> Result<(), String> {
         started.elapsed().as_secs_f64(),
         logs.display()
     );
+    let _ = std::fs::remove_dir_all(&config_root);
     if failed.is_empty() {
         return Ok(());
     }

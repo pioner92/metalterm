@@ -188,10 +188,10 @@ const STEPS: &[Step] = &[
     },
     Step {
         name: "appkit",
-        what: "real windows, panes, selectors and close sheets — the tests that put a TerminalView in an NSWindow",
+        what: "background AppKit windows, panes, selectors, close sheets and restoration",
         needs: &[Cap::Gpu, Cap::Shell],
         cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --test tab_title \
-              --test close_confirmation --no-fail-fast -- --nocapture",
+              --test close_confirmation --test window_restoration --no-fail-fast -- --nocapture",
     },
     Step {
         // A unit test can pin drawable ownership and pool depth, but only a visible,
@@ -200,7 +200,7 @@ const STEPS: &[Step] = &[
         // e9caec8 regression deterministic: its median was 5.519 ms here versus 0.053 ms
         // after restoring the Metal-owned drawable path.
         name: "frame-pacing",
-        what: "release frame cost and 60 Hz cadence with Settings over an active terminal",
+        what: "foreground release frame cost and 60 Hz cadence with Settings over an active terminal",
         needs: &[Cap::Gpu, Cap::Shell],
         cmd: "sh scripts/check-frame-pacing.sh",
     },
@@ -211,16 +211,17 @@ const STEPS: &[Step] = &[
         // One hundred samples are the minimum population in which p99 names a real tail
         // sample rather than an interpolation.
         name: "input-latency",
-        what: "release NSEvent-to-compositor latency and the direct PTY write path at 60 Hz",
+        what: "foreground release NSEvent-to-compositor latency and the direct PTY write path at 60 Hz",
         needs: &[Cap::Gpu, Cap::Shell],
         cmd: "sh scripts/check-input-latency.sh",
     },
     Step {
-        // Delivery uses Accessibility, but every measured clock starts inside `open_tab`
-        // after the command has arrived. That keeps automation startup out of the number
-        // while exercising the real native-tab, first-frame and asynchronous PTY path.
+        // Delivery is an opt-in main-run-loop timer, and every measured clock starts inside
+        // `open_tab`. Menu and Command-T routing are covered by the AppKit E2E step; the
+        // latency gate can therefore exercise the real native-tab, first-frame and
+        // asynchronous PTY path without Accessibility or stealing keyboard focus.
         name: "tab-latency",
-        what: "release new-tab request-to-first-frame and PTY-attach latency",
+        what: "background release new-tab request-to-first-frame and PTY-attach latency",
         needs: &[Cap::Gpu, Cap::Shell],
         cmd: "sh scripts/check-tab-open-latency.sh",
     },

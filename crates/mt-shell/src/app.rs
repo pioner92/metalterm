@@ -31,6 +31,7 @@ const DEFAULT_SIZE: NSSize = NSSize::new(1240.0, 772.0);
 const APPLE_PRESS_AND_HOLD_ENABLED: &str = "ApplePressAndHoldEnabled";
 
 static TAB_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+static TAB_GATE_AUTORUN_COUNT: OnceLock<Option<usize>> = OnceLock::new();
 
 fn terminal_keyboard_defaults() -> Retained<NSDictionary<NSString, AnyObject>> {
     let press_and_hold = NSString::from_str(APPLE_PRESS_AND_HOLD_ENABLED);
@@ -109,6 +110,18 @@ define_class!(
                     from_notification,
                 }));
                 maybe_schedule_initial_window();
+            });
+        }
+
+        /// Makes the no-focus probe fail if AppKit activates this process even briefly.
+        /// Point-in-time checks below cover the expected steady state; the delegate callback
+        /// also catches a transient activation between those checks.
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn application_did_become_active(&self, _notification: &NSNotification) {
+            guard("applicationDidBecomeActive:", || {
+                if no_focus_automation() {
+                    eprintln!("mt-no-focus: FAIL application became active");
+                }
             });
         }
 
@@ -266,6 +279,14 @@ define_class!(
                 crate::updater::start(mtm);
             });
         }
+
+        /// Opens the next tab requested by the opt-in latency harness. The timer runs on
+        /// AppKit's main loop, so the measured call is the same `open_tab` implementation
+        /// as Command-T without making another application surrender keyboard focus.
+        #[unsafe(method(openNextTabForGate))]
+        fn open_next_tab_for_gate(&self) {
+            guard("openNextTabForGate", || run_next_tab_for_gate(self));
+        }
     }
 );
 
@@ -339,6 +360,11 @@ thread_local! {
     /// The app delegate. AppKit does not retain a delegate, so this is what keeps it alive
     /// for the life of the process.
     static DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
+
+    /// Tabs still to open for `MT_TAB_GATE_AUTORUN`. Main-thread-only diagnostic state;
+    /// keeping it here avoids adding even one byte to every production window or pane.
+    static TAB_GATE_AUTORUN_REMAINING: Cell<usize> = const { Cell::new(0) };
+    static TAB_GATE_AUTORUN_STARTED: Cell<bool> = const { Cell::new(false) };
 
     /// Native tab groups retain their windows in AppKit, but keeping explicit Rust
     /// owners makes the lifetime unambiguous across the FFI boundary.
@@ -566,6 +592,88 @@ fn bring_up_launch() -> bool {
         || std::env::var_os("MT_RUN_SECONDS").is_some()
         || std::env::var_os("MT_SETTINGS_WINDOW").is_some()
         || std::env::var_os("MT_SPLITS").is_some()
+        || no_focus_automation()
+}
+
+/// An opt-in automation launch may need an on-screen window without becoming the frontmost
+/// macOS application. `MT_FORCE_ACTIVE` remains the renderer/pacer override; this independent
+/// switch controls only AppKit activation and keyboard focus.
+fn no_focus_automation() -> bool {
+    std::env::var("MT_TEST_NO_FOCUS").is_ok_and(|value| value == "1")
+}
+
+fn record_no_focus_state(app: &NSApplication, phase: &str) -> bool {
+    if !no_focus_automation() {
+        return true;
+    }
+    let inactive = !app.isActive();
+    eprintln!(
+        "mt-no-focus: {} inactive {phase}",
+        if inactive { "PASS" } else { "FAIL" }
+    );
+    inactive
+}
+
+fn schedule_next_tab_for_gate(delegate: &AppDelegate, delay: f64) {
+    unsafe {
+        let _: () = msg_send![
+            delegate,
+            performSelector: sel!(openNextTabForGate),
+            withObject: std::ptr::null::<AnyObject>(),
+            afterDelay: delay,
+        ];
+    }
+}
+
+/// Starts the tab-latency driver's in-process delivery. Its clocks begin inside
+/// `open_tab_starting`, so removing the old Accessibility/Command-T delivery does not
+/// remove any measured work; menu and chord routing remain covered by the AppKit E2E suite.
+fn schedule_tab_gate_autorun() {
+    let count = *TAB_GATE_AUTORUN_COUNT.get_or_init(|| {
+        std::env::var("MT_TAB_GATE_AUTORUN")
+            .ok()?
+            .parse::<usize>()
+            .ok()
+            .filter(|count| *count > 0)
+    });
+    let Some(count) = count else { return };
+    if TAB_GATE_AUTORUN_STARTED.replace(true) {
+        return;
+    }
+    TAB_GATE_AUTORUN_REMAINING.set(count);
+    let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
+        eprintln!("mt-tab-open: autorun has no application delegate");
+        return;
+    };
+    schedule_next_tab_for_gate(&delegate, 0.05);
+}
+
+fn run_next_tab_for_gate(delegate: &AppDelegate) {
+    let remaining = TAB_GATE_AUTORUN_REMAINING.get();
+    if remaining == 0 {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let opened = tab_parent_window(mtm)
+        .is_some_and(|parent| open_tab_starting(&parent, TabDirectory::Inherit));
+    if !opened {
+        TAB_GATE_AUTORUN_REMAINING.set(0);
+        eprintln!("mt-tab-open: autorun could not find or open a terminal tab");
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    if !record_no_focus_state(&app, "after tab") {
+        TAB_GATE_AUTORUN_REMAINING.set(0);
+        return;
+    }
+    TAB_GATE_AUTORUN_REMAINING.set(remaining - 1);
+    if remaining > 1 {
+        // Keep adjacent requests on separate main-loop turns, like the old external
+        // driver, while avoiding an arbitrary delay inside the measured request itself.
+        schedule_next_tab_for_gate(delegate, 0.05);
+    }
 }
 
 fn restarting() -> bool {
@@ -865,17 +973,26 @@ fn open_initial_window(mtm: MainThreadMarker) {
     if !center_on_requested_screen_for_bring_up(&window, mtm) && !restored {
         window.center();
     }
-    window.makeKeyAndOrderFront(None);
-    startup_mark("window ordered front");
     let activate_after_restart = std::env::args_os().any(|arg| arg == "--mt-restart-activate");
-    if std::env::var_os("MT_FORCE_ACTIVE").is_some() || activate_after_restart {
-        // Test bring-ups and a replacement after Input dock changes both need to come to the
-        // front. An occluded test window is throttled, and an occluded replacement looks lost.
+    if no_focus_automation() {
+        // Ordering without activation leaves keyboard focus with the application the
+        // developer was using when the probe began.
         window.orderFrontRegardless();
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
+        startup_mark("window ordered front");
+        let _ = record_no_focus_state(&app, "after initial window");
     } else {
-        app.activate();
+        window.makeKeyAndOrderFront(None);
+        startup_mark("window ordered front");
+        if std::env::var_os("MT_FORCE_ACTIVE").is_some() || activate_after_restart {
+            // Test bring-ups and a replacement after Input dock changes both need to come to
+            // the front. An occluded test window is throttled, and an occluded replacement
+            // looks lost.
+            window.orderFrontRegardless();
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        } else {
+            app.activate();
+        }
     }
 
     // Only now does the view have a screen, which is what both its backing scale and the
@@ -935,6 +1052,8 @@ fn open_initial_window(mtm: MainThreadMarker) {
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
+
+    schedule_tab_gate_autorun();
 }
 
 /// Gives the application the delegate that lets the last window close take the process
