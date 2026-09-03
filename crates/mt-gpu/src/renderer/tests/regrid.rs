@@ -305,6 +305,7 @@ fn a_family_the_machine_does_not_have_leaves_the_grid_drawing() {
         eprintln!("no Metal device; skipping");
         return;
     };
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
         eprintln!("no renderer; skipping");
         return;
@@ -412,6 +413,7 @@ fn changing_the_family_opens_a_different_atlas_rather_than_the_cached_one() {
         eprintln!("no Metal device; skipping");
         return;
     };
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
         eprintln!("no renderer; skipping");
         return;
