@@ -15,8 +15,8 @@
 use objc2::ClassType;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
-    NSPasteboardURLReadingFileURLsOnlyKey,
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSURL};
 
@@ -48,6 +48,26 @@ enum Materialised {
     Absent,
     Written(std::path::PathBuf),
     Unwritable,
+}
+
+/// Whether the pasteboard advertises anything [`prompt_paste`] can consume.
+///
+/// This reads only the pasteboard's type metadata. In particular it does not pull a string across
+/// the pasteboard server, decode an image, enumerate items, or materialise an image under
+/// `$TMPDIR`. It is therefore cheap enough for the one validation pass made when a context menu
+/// opens, while all payload work remains behind the user's Paste action.
+#[must_use]
+pub(crate) fn can_prompt_paste(pasteboard: &NSPasteboard) -> bool {
+    // SAFETY: AppKit initializes these process-wide constants.
+    let types = unsafe {
+        NSArray::from_slice(&[
+            NSPasteboardTypeFileURL,
+            NSPasteboardTypeString,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+        ])
+    };
+    pasteboard.availableTypeFromArray(&types).is_some()
 }
 
 /// Reads `pasteboard` in the order a terminal wants it.
@@ -353,6 +373,30 @@ mod tests {
 
     fn png_type() -> &'static NSPasteboardType {
         unsafe { NSPasteboardTypePNG }
+    }
+
+    fn tiff_type() -> &'static NSPasteboardType {
+        unsafe { NSPasteboardTypeTIFF }
+    }
+
+    #[test]
+    fn context_validation_reads_supported_types_without_a_payload() {
+        let pb = scratch();
+        assert!(!can_prompt_paste(&pb), "an empty pasteboard enabled Paste");
+
+        for (kind, bytes) in [
+            (string_type(), b"text".as_slice()),
+            (file_url_type(), b"file:///tmp/item".as_slice()),
+            (png_type(), b"png".as_slice()),
+            (tiff_type(), b"tiff".as_slice()),
+        ] {
+            pb.clearContents();
+            write(&pb, &[data_item(kind, bytes)]);
+            assert!(
+                can_prompt_paste(&pb),
+                "a supported pasteboard type did not enable Paste: {kind:?}"
+            );
+        }
     }
 
     #[test]

@@ -161,6 +161,39 @@ fn dock_index_at(
 }
 
 impl Renderer {
+    /// Whether Copy has an active terminal or input-dock selection to act on.
+    ///
+    /// Menu validation must not call [`Self::selected_text`]: that method deliberately walks the
+    /// complete selected scrollback and allocates the clipboard string. The anchors and dock
+    /// indices already carry the answer needed to enable a menu row, so this check is constant
+    /// time and allocation-free.
+    #[must_use]
+    pub fn has_copy_selection(&self) -> bool {
+        if let Some(selection) = self.dock_selection.filter(|_| self.dock_is_input()) {
+            let (first, end) = selection.ordered();
+            if first < end {
+                return true;
+            }
+        }
+        let (Some(session), Some(anchor), Some(head)) = (
+            self.session.as_ref(),
+            self.selection_anchor,
+            self.selection_head,
+        ) else {
+            return false;
+        };
+        if self.selection_alternate != self.on_alternate_screen() {
+            return false;
+        }
+        let lines = session.line_range();
+        let (first, last) = if anchor.line <= head.line {
+            (anchor.line, head.line)
+        } else {
+            (head.line, anchor.line)
+        };
+        first < lines.end && last >= lines.start
+    }
+
     pub(super) fn selected_dock_text(&self) -> Option<String> {
         let selection = self.dock_selection.filter(|_| self.dock_is_input())?;
         let text = self.session.as_ref()?.edit_line()?.text();
@@ -448,7 +481,9 @@ mod tests {
             .advance(b"\x1b]133;A\x07\x1b]7784;buf;16;alpha beta gamma\x07", 0);
         renderer.session = Some(session);
 
+        assert!(!renderer.has_copy_selection());
         assert!(renderer.select_dock_word(7, 1.0));
+        assert!(renderer.has_copy_selection());
         assert_eq!(renderer.selected_text().as_deref(), Some("beta"));
         renderer.update_dock_selection(1, 2.0);
         assert_eq!(renderer.selected_text().as_deref(), Some("alpha beta"));
@@ -487,6 +522,10 @@ mod tests {
         renderer.diff_dock_text();
         assert!(renderer.begin_dock_keyboard_selection(1.0));
         assert!(
+            !renderer.has_copy_selection(),
+            "an empty keyboard anchor enabled Copy"
+        );
+        assert!(
             renderer.send_dock_selection_input(b"\x1b[C", 1.1, false),
             "the arrow was not sent"
         );
@@ -501,6 +540,7 @@ mod tests {
             .term_mut()
             .advance(b"\x1b]7784;buf;16;alpha beta gamma\x07", 0);
         renderer.diff_dock_text();
+        assert!(renderer.has_copy_selection());
         assert_eq!(renderer.selected_text().as_deref(), Some("beta gamma"));
         renderer
             .session

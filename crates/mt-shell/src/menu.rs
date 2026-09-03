@@ -192,6 +192,91 @@ pub struct Item {
     pub children: &'static [Item],
 }
 
+/// State that is cheap to know when a terminal context menu opens.
+///
+/// There is deliberately no retained menu behind this. A menu belongs to the pane that requested
+/// it, and keeping one per pane would turn a discrete gesture into permanent heap
+/// residency. The caller samples these two booleans and builds the short native menu without
+/// retaining it as pane state; AppKit owns its normal one-shot tracking lifetime.
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalContextState {
+    pub can_copy: bool,
+    pub can_paste: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextGate {
+    Always,
+    Copy,
+    Paste,
+}
+
+impl ContextGate {
+    #[inline]
+    fn enabled(self, state: TerminalContextState) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Copy => state.can_copy,
+            Self::Paste => state.can_paste,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContextItem {
+    title: &'static str,
+    selector: &'static str,
+    gate: ContextGate,
+}
+
+const CONTEXT_SEPARATOR: ContextItem = ContextItem {
+    title: "",
+    selector: "",
+    gate: ContextGate::Always,
+};
+
+/// Stable rows keep the menu from moving under the pointer as selection or clipboard state
+/// changes. Unavailable Copy/Paste rows are disabled rather than removed.
+const TERMINAL_CONTEXT: &[ContextItem] = &[
+    ContextItem {
+        title: "Copy",
+        selector: "copy:",
+        gate: ContextGate::Copy,
+    },
+    ContextItem {
+        title: "Paste",
+        selector: "paste:",
+        gate: ContextGate::Paste,
+    },
+    CONTEXT_SEPARATOR,
+    ContextItem {
+        title: "Split Right",
+        selector: "splitRight:",
+        gate: ContextGate::Always,
+    },
+    ContextItem {
+        title: "Split Left",
+        selector: "splitLeft:",
+        gate: ContextGate::Always,
+    },
+    ContextItem {
+        title: "Split Down",
+        selector: "splitDown:",
+        gate: ContextGate::Always,
+    },
+    ContextItem {
+        title: "Split Up",
+        selector: "splitUp:",
+        gate: ContextGate::Always,
+    },
+    CONTEXT_SEPARATOR,
+    ContextItem {
+        title: "Clear Buffer",
+        selector: "clearBuffer:",
+        gate: ContextGate::Always,
+    },
+];
+
 const SEPARATOR: Item = Item {
     title: "",
     selector: "",
@@ -731,6 +816,7 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "terminate:" => sel!(terminate:),
         "copy:" => sel!(copy:),
         "paste:" => sel!(paste:),
+        "clearBuffer:" => sel!(clearBuffer:),
         "selectAll:" => sel!(selectAll:),
         "performMiniaturize:" => sel!(performMiniaturize:),
         "toggleMaximizePane:" => sel!(toggleMaximizePane:),
@@ -760,6 +846,45 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "toggleCommandPalette:" => sel!(toggleCommandPalette:),
         _ => return None,
     })
+}
+
+/// Builds the terminal surface's context menu for one tracking session.
+///
+/// Every item targets `pane` explicitly. A right-click does not necessarily make its pane first
+/// responder, so relying on the responder chain would let Copy, Paste or Split act on a different
+/// pane. Automatic validation is disabled because it only asks whether the target implements the
+/// selector; it cannot know the sampled selection or clipboard state and would re-enable rows we
+/// intentionally disabled.
+pub(crate) fn terminal_context_menu(
+    mtm: MainThreadMarker,
+    pane: &crate::view::TerminalView,
+    state: TerminalContextState,
+) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Metalterm"));
+    menu.setAutoenablesItems(false);
+    let target: &AnyObject = pane.as_ref();
+    for item in TERMINAL_CONTEXT {
+        if item.selector.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
+        let selector = selector_of(item.selector).expect("context menu item has a selector");
+        let entry = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(item.title),
+                Some(selector),
+                &NSString::from_str(""),
+            )
+        };
+        entry.setEnabled(item.gate.enabled(state));
+        // SAFETY: `pane` is the TerminalView currently serving `menuForEvent:` and implements
+        // every selector in this table. NSMenuItem stores its target as a zeroing weak reference,
+        // so retaining the one-shot menu cannot keep the pane alive or leave a dangling target.
+        unsafe { entry.setTarget(Some(target)) };
+        menu.addItem(&entry);
+    }
+    menu
 }
 
 /// Whether an item is aimed at [`MenuTarget`] instead of at the responder chain.
@@ -998,6 +1123,52 @@ mod tests {
         assert_eq!(HELP[0].selector, "reportIssue:");
         assert_eq!(HELP[1].title, "Release Notes");
         assert_eq!(HELP[1].selector, "viewReleaseNotes:");
+    }
+
+    #[test]
+    fn the_terminal_context_menu_has_stable_native_rows() {
+        let rows: Vec<_> = TERMINAL_CONTEXT
+            .iter()
+            .map(|item| (item.title, item.selector, item.gate))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("Copy", "copy:", ContextGate::Copy),
+                ("Paste", "paste:", ContextGate::Paste),
+                ("", "", ContextGate::Always),
+                ("Split Right", "splitRight:", ContextGate::Always),
+                ("Split Left", "splitLeft:", ContextGate::Always),
+                ("Split Down", "splitDown:", ContextGate::Always),
+                ("Split Up", "splitUp:", ContextGate::Always),
+                ("", "", ContextGate::Always),
+                ("Clear Buffer", "clearBuffer:", ContextGate::Always),
+            ]
+        );
+        for item in TERMINAL_CONTEXT
+            .iter()
+            .filter(|item| !item.selector.is_empty())
+        {
+            assert!(
+                selector_of(item.selector).is_some(),
+                "`{}` names an unknown selector `{}`",
+                item.title,
+                item.selector
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_context_copy_and_paste_gates_are_independent() {
+        for (can_copy, can_paste) in [(false, false), (true, false), (false, true), (true, true)] {
+            let state = TerminalContextState {
+                can_copy,
+                can_paste,
+            };
+            assert!(ContextGate::Always.enabled(state));
+            assert_eq!(ContextGate::Copy.enabled(state), can_copy);
+            assert_eq!(ContextGate::Paste.enabled(state), can_paste);
+        }
     }
 
     fn item(menu: &'static [Item], selector: &str) -> &'static Item {

@@ -846,6 +846,21 @@ impl Renderer {
         self.session.as_ref().is_some_and(|s| s.child_exited)
     }
 
+    /// Whether terminal input can be accepted right now.
+    ///
+    /// Before asynchronous session adoption, the existing bounded typeahead queue is a valid
+    /// destination. Once startup has failed, or an adopted child has exited, there is nowhere for
+    /// new bytes to go. This mirrors the lifecycle gates in `route_startup_input` without reading
+    /// or materialising the pasteboard just to validate a menu row.
+    #[must_use]
+    pub fn can_accept_terminal_input(&self) -> bool {
+        self.session
+            .as_ref()
+            .map_or(self.dock_startup != DockStartupState::Failed, |session| {
+                !session.child_exited
+            })
+    }
+
     /// How the child ended, or `None` while it is alive — and also for the pump or two
     /// between the reader's EOF and `waitpid` answering, which is why the shell reads
     /// this alongside `child_exited` rather than in place of it.

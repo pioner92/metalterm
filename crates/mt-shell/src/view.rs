@@ -12,7 +12,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
-    NSEventPhase, NSEventType, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
+    NSEventPhase, NSEventType, NSMenu, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSplitView,
     NSTextInputClient, NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
     NSWindowOrderingMode, NSWindowStyleMask,
@@ -31,7 +31,10 @@ use objc2_quartz_core::{
 };
 
 use mt_gpu::grid::TITLEBAR_POINTS;
-use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer, SelectionMove};
+use mt_gpu::{
+    Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer, SecondaryClickAction,
+    SelectionMove,
+};
 
 use crate::keys::{self, Modifiers};
 use crate::pasteboard::{self, PromptPaste};
@@ -798,6 +801,37 @@ define_class!(
 
     impl TerminalView {
 
+        /// A native menu built only for the tracking session that asked for it.
+        ///
+        /// There is no menu ivar, cache or observer: an idle pane owns no extra Objective-C
+        /// objects and no frame or model-pump path knows this feature exists. `menuForEvent:` is
+        /// also the AppKit path used by Control-click, keyboard context-menu requests and
+        /// Accessibility, so those entry points inherit the same receiving-pane targeting.
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
+            guard_with("menuForEvent:", None, || {
+                // An alternate-screen TUI, or a child that requested mouse reporting, keeps the
+                // secondary button. AppKit may ask for a menu before delivering Control-click's
+                // mouseDown:, so this gate has to live here as well as in rightMouseDown:.
+                let (can_copy, can_accept_paste) = {
+                    let renderer = self.ivars().renderer.borrow();
+                    if renderer.secondary_click_action() != SecondaryClickAction::OpenNativeMenu {
+                        return None;
+                    }
+                    (
+                        renderer.has_copy_selection(),
+                        renderer.can_accept_terminal_input(),
+                    )
+                };
+                let state = crate::menu::TerminalContextState {
+                    can_copy,
+                    can_paste: can_accept_paste
+                        && pasteboard::can_prompt_paste(&NSPasteboard::generalPasteboard()),
+                };
+                Some(crate::menu::terminal_context_menu(self.mtm(), self, state))
+            })
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             guard("mouseDown:", || {
@@ -1344,7 +1378,22 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            guard("rightMouseDown:", || self.report_button(event, MouseEvent::Press));
+            guard("rightMouseDown:", || {
+                // End the immutable borrow before either branch: mouse reporting takes a mutable
+                // renderer borrow, while `super` re-enters `menuForEvent:` synchronously.
+                let action = self.ivars().renderer.borrow().secondary_click_action();
+                match action {
+                    SecondaryClickAction::ReportToChild => {
+                        self.report_button(event, MouseEvent::Press);
+                    }
+                    SecondaryClickAction::OpenNativeMenu => {
+                        // NSView asks `menuForEvent:` and tracks the returned menu. Calling super
+                        // is required for the native context-menu path.
+                        let _: () = unsafe { msg_send![super(self), rightMouseDown: event] };
+                    }
+                    SecondaryClickAction::Ignore => {}
+                }
+            });
         }
 
         /// The matching release. Without it a program tracking button state sees the
@@ -1600,6 +1649,19 @@ define_class!(
                 if !self.paste_into_overlay() {
                     self.paste_clipboard();
                 }
+            });
+        }
+
+        /// Context-menu wording is deliberately "Clear Buffer", not "Reset Terminal": the
+        /// existing `⌘K` action drops the primary screen and scrollback while preserving the
+        /// prompt, whereas a real RIS reset also changes terminal protocols and modes.
+        #[unsafe(method(clearBuffer:))]
+        fn menu_clear_buffer(&self, _sender: Option<&AnyObject>) {
+            guard("clearBuffer:", || {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .clear_screen(current_time());
             });
         }
 

@@ -531,8 +531,11 @@ fn a_local_selection_does_not_manufacture_a_child_release() {
 #[test]
 fn a_release_is_owed_at_most_once_per_press() {
     let mut owed = ReleaseOwed::default();
+    assert!(!owed.is_owed(Button::Left));
     owed.mark_pressed(Button::Left, (3, 4));
+    assert!(owed.is_owed(Button::Left));
     assert!(owed.take_owed(Button::Left).is_some());
+    assert!(!owed.is_owed(Button::Left));
     assert!(owed.take_owed(Button::Left).is_none());
 }
 
@@ -551,10 +554,12 @@ fn buttons_owe_their_releases_independently() {
 fn a_drag_refreshes_an_owed_cell_without_creating_one() {
     let mut owed = ReleaseOwed::default();
     owed.note_drag(Button::Left, (5, 5));
+    assert!(!owed.is_owed(Button::Left));
     assert!(owed.take_owed(Button::Left).is_none());
 
     owed.mark_pressed(Button::Left, (3, 4));
     owed.note_drag(Button::Left, (5, 5));
+    assert!(owed.is_owed(Button::Left));
     assert_eq!(owed.take_owed(Button::Left), Some((5, 5)));
 }
 

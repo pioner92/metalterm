@@ -4,6 +4,7 @@
 - Added the VS Code-compatible Palenight palette and kept the previous palette as Palenight Dark.
 - Added active Python virtual-environment names to the session status bar when zsh uses the Input Dock.
 - Added an option to disable scroll smoothing for compatibility with external scrolling utilities such as Mos.
+- Added a native context menu to the normal terminal surface for copying, pasting, splitting panes, and clearing the buffer.
 ## Changed
 
 - Removed command-output block folding, its keyboard shortcut, and its Motion setting.

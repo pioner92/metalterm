@@ -1367,6 +1367,10 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
     session.term_mut().advance(setup.as_bytes(), 0);
     renderer.session = Some(session);
     renderer.refresh_row_infos();
+    assert!(
+        renderer.secondary_click_action() == SecondaryClickAction::OpenNativeMenu,
+        "the primary-screen shell did not expose its native context menu"
+    );
     let fill = renderer.anchor_gap().1;
     assert!(fill > 0, "the setup produced no sparse history fill");
 
@@ -1396,6 +1400,10 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
         renderer.poll_session(1.0 + f64::from(cycle) * 0.1);
         assert!(renderer.alt_screen());
         assert!(
+            renderer.secondary_click_action() == SecondaryClickAction::Ignore,
+            "an alternate-screen TUI exposed the native context menu"
+        );
+        assert!(
             renderer.scroll.is_at_bottom(),
             "primary scroll leaked into alt"
         );
@@ -1411,6 +1419,10 @@ fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
             .feed_bytes(b"\x1b[?1049l");
         renderer.poll_session(1.05 + f64::from(cycle) * 0.1);
         assert!(!renderer.alt_screen());
+        assert!(
+            renderer.secondary_click_action() == SecondaryClickAction::OpenNativeMenu,
+            "leaving the TUI did not restore the native context menu"
+        );
         assert!(
             (renderer.scroll.position().fract() - fractional).abs() < 1e-9,
             "alternate-screen cycle {cycle} accumulated fractional drift"

@@ -51,6 +51,8 @@ fn select_all_covers_history_and_the_occupied_live_screen() {
         eprintln!("no Metal device or no shell; skipping");
         return;
     };
+    assert!(renderer.can_accept_terminal_input());
+    assert!(!renderer.has_copy_selection());
     assert!(
         renderer.scroll_drag(8.0, 0.0),
         "the fixture did not enter history"
@@ -67,6 +69,7 @@ fn select_all_covers_history_and_the_occupied_live_screen() {
     };
 
     assert!(renderer.select_all(1.0), "the buffer was not selected");
+    assert!(renderer.has_copy_selection());
     let anchor = renderer.selection_anchor.expect("no select-all anchor");
     let head = renderer.selection_head.expect("no select-all head");
     assert_eq!((anchor.line, anchor.col), (first, 0));
@@ -84,6 +87,93 @@ fn select_all_covers_history_and_the_occupied_live_screen() {
         copied.starts_with("line-"),
         "history was not at the start: {copied:?}"
     );
+}
+
+#[test]
+fn copy_validation_rejects_a_selection_outside_retained_history() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    renderer
+        .session
+        .as_mut()
+        .expect("no session")
+        .set_history_limit(0);
+    let lines = renderer.session.as_ref().expect("no session").line_range();
+    assert!(lines.start > 0, "the fixture evicted no history");
+
+    for line in [lines.start - 1, lines.end.saturating_add(10)] {
+        let point = SelectionPoint { line, col: 0 };
+        renderer.selection_anchor = Some(point);
+        renderer.selection_head = Some(point);
+
+        assert_eq!(renderer.selected_text().as_deref(), Some(""));
+        assert!(
+            !renderer.has_copy_selection(),
+            "an out-of-range selection at line {line} enabled Copy for retained range {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn context_menu_yields_to_mouse_reporting_and_dead_sessions() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    assert_eq!(
+        renderer.secondary_click_action(),
+        SecondaryClickAction::OpenNativeMenu
+    );
+    assert!(renderer.can_accept_terminal_input());
+
+    let session = renderer.session.as_mut().expect("no session");
+    session.term_mut().advance(b"\x1b[?1000h", 0);
+    assert!(renderer.mouse_tracking_active());
+    assert!(
+        renderer.secondary_click_action() == SecondaryClickAction::ReportToChild,
+        "a child owning the pointer exposed the native context menu"
+    );
+
+    let session = renderer.session.as_mut().expect("no session");
+    session.term_mut().advance(b"\x1b[?1049h\x1b[?1000h", 0);
+    assert!(renderer.alt_screen());
+    assert_eq!(
+        renderer.secondary_click_action(),
+        SecondaryClickAction::ReportToChild,
+        "the alternate-screen gate stole a gesture owned by the child's mouse protocol"
+    );
+
+    let session = renderer.session.as_mut().expect("no session");
+    session.term_mut().advance(b"\x1b[?1000l", 0);
+    assert_eq!(
+        renderer.secondary_click_action(),
+        SecondaryClickAction::Ignore,
+        "an alternate-screen TUI without mouse reporting exposed native terminal actions"
+    );
+
+    let session = renderer.session.as_mut().expect("no session");
+    session.term_mut().advance(b"\x1b[?1049l", 0);
+    assert_eq!(
+        renderer.secondary_click_action(),
+        SecondaryClickAction::OpenNativeMenu,
+        "leaving the TUI did not restore the default-shell route"
+    );
+
+    let session = renderer.session.as_mut().expect("no session");
+    session.child_exited = true;
+    assert_eq!(
+        renderer.secondary_click_action(),
+        SecondaryClickAction::OpenNativeMenu
+    );
+    assert!(
+        !renderer.can_accept_terminal_input(),
+        "a dead PTY enabled Paste"
+    );
+    // The fixture owns a real shell. Restore the synthetic flag so its normal teardown still
+    // treats that process as live and closes it rather than trusting the test-only mutation.
+    renderer.session.as_mut().expect("no session").child_exited = false;
 }
 
 /// Selection is terminal chrome rather than an editable text field. A key that produces
@@ -132,11 +222,19 @@ fn overlay_escape_also_dismisses_the_terminal_selection() {
         };
         assert!(renderer.select_line((0, 1), 0.0));
         renderer.toggle_overlay(kind, 1.0);
+        assert!(
+            renderer.secondary_click_action() == SecondaryClickAction::Ignore,
+            "{kind:?} exposed actions for the terminal beneath it"
+        );
 
         let (outcome, _) = renderer.overlay_key(Key::Escape, Mods::default(), 2.0);
 
         assert_eq!(outcome, KeyOutcome::Consumed);
         assert!(!renderer.overlay_has_focus(), "{kind:?} stayed open");
+        assert!(
+            renderer.secondary_click_action() == SecondaryClickAction::OpenNativeMenu,
+            "closing {kind:?} did not restore the native context menu"
+        );
         assert_eq!(
             renderer.selected_text(),
             None,

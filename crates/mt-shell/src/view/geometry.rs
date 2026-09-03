@@ -438,6 +438,10 @@ pub(super) const fn button_index(button: Button) -> usize {
 pub(super) struct ReleaseOwed([Option<(u16, u16)>; 5]);
 
 impl ReleaseOwed {
+    pub(super) fn is_owed(&self, button: Button) -> bool {
+        self.0[button_index(button)].is_some()
+    }
+
     pub(super) fn mark_pressed(&mut self, button: Button, cell: (u16, u16)) {
         self.0[button_index(button)] = Some(cell);
     }

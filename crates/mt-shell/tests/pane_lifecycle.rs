@@ -33,7 +33,9 @@ use objc2_app_kit::{
     NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+};
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 use mt_shell::TerminalView;
@@ -99,6 +101,24 @@ fn menu_item_for_chord(
         }
     }
     None
+}
+
+fn right_click(view: &NSView, window: &NSWindow) -> Retained<NSEvent> {
+    let bounds = view.bounds();
+    let centre = NSPoint::new(bounds.size.width * 0.5, bounds.size.height * 0.5);
+    let in_window = view.convertPoint_toView(centre, None);
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::RightMouseDown,
+        in_window,
+        NSEventModifierFlags::empty(),
+        0.0,
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        0.0,
+    )
+    .expect("right-click event")
 }
 
 /// Sends a menu-owned chord through the real main menu. Divider chords deliberately are
@@ -220,6 +240,62 @@ fn main() {
             panes(&window).len(),
             guard_failures()
         ),
+    );
+
+    let context = first
+        .menuForEvent(&right_click(&first, &window))
+        .expect("default terminal returned no context menu");
+    let context_titles: Vec<_> = context
+        .itemArray()
+        .iter()
+        .map(|item| item.title().to_string())
+        .collect();
+    expect(
+        "the context menu has stable rows",
+        context_titles
+            == [
+                "Copy",
+                "Paste",
+                "",
+                "Split Right",
+                "Split Left",
+                "Split Down",
+                "Split Up",
+                "",
+                "Clear Buffer",
+            ],
+        format!("{context_titles:?}"),
+    );
+    let pane: &AnyObject = first.as_ref();
+    let targets_clicked_pane = context.itemArray().iter().all(|item| {
+        item.isSeparatorItem()
+            || item
+                .target()
+                .as_deref()
+                .is_some_and(|target| std::ptr::eq(target, pane))
+    });
+    let target_implements_every_action = context.itemArray().iter().all(|item| {
+        item.isSeparatorItem()
+            || item
+                .action()
+                .is_some_and(|action| first.respondsToSelector(action))
+    });
+    expect(
+        "every context action targets a pane that implements it",
+        !context.autoenablesItems() && targets_clicked_pane && target_implements_every_action,
+        format!(
+            "autoenables={}, clicked-pane targets={targets_clicked_pane}, actions implemented={target_implements_every_action}",
+            context.autoenablesItems()
+        ),
+    );
+    let copy_enabled = context
+        .itemAtIndex(0)
+        .expect("context menu has no Copy item")
+        .isEnabled();
+    expect(
+        "Copy is disabled without a selection",
+        !copy_enabled,
+        format!("Copy enabled {copy_enabled}"),
     );
 
     let frame_view = window
@@ -381,8 +457,8 @@ fn main() {
     }
     mt_shell::window_background::sync(&window);
 
-    // ⌘D #1 — the content view is moved *out* of the window into a detached split.
-    let _: () = unsafe { msg_send![&*first, splitRight: std::ptr::null::<AnyObject>()] };
+    // The context-menu action moves the content view *out* of the window into a detached split.
+    context.performActionForItemAtIndex(3);
     pump(0.6);
     expect(
         "the first split leaves the boundary clean",

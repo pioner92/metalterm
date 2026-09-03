@@ -20,6 +20,10 @@ fn the_constructor_grid_cannot_become_a_childs_initial_window_size() {
         eprintln!("no renderer; skipping");
         return;
     };
+    assert!(
+        renderer.can_accept_terminal_input(),
+        "the bounded startup typeahead was not exposed as an input destination"
+    );
 
     let pending = renderer.spawn_initial_session_async();
     assert!(
@@ -27,6 +31,11 @@ fn the_constructor_grid_cannot_become_a_childs_initial_window_size() {
         "a local validation error spawned a worker"
     );
     renderer.finish_initial_session(pending);
+
+    assert!(
+        !renderer.can_accept_terminal_input(),
+        "a failed startup still advertised Paste"
+    );
 
     assert!(
         renderer

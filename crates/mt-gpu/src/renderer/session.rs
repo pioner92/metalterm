@@ -1421,6 +1421,25 @@ impl Renderer {
             .is_some_and(|s| s.mouse_tracking().active())
     }
 
+    /// Chooses exactly one owner for a secondary-click gesture.
+    ///
+    /// Full-screen TUIs normally identify themselves with the alternate screen, while primary-
+    /// screen programs can explicitly own the pointer through a mouse-reporting mode. That
+    /// explicit ownership keeps the existing PTY route; without it, an alternate screen or a
+    /// Metalterm overlay suppresses actions for the terminal beneath it. Sampling those existing
+    /// bits keeps the default shell path exact without process polling, screen-content heuristics
+    /// or resident state.
+    #[must_use]
+    pub fn secondary_click_action(&self) -> SecondaryClickAction {
+        if self.mouse_tracking_active() {
+            SecondaryClickAction::ReportToChild
+        } else if self.alt_screen() || self.overlay_has_focus() {
+            SecondaryClickAction::Ignore
+        } else {
+            SecondaryClickAction::OpenNativeMenu
+        }
+    }
+
     /// Takes a pending OSC 52 clipboard write for the shell to put on the pasteboard.
     ///
     /// `clipboard.osc52 = off` drops it here rather than earlier. The request is still

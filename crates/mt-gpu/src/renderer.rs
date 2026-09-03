@@ -507,6 +507,18 @@ pub enum SelectionMove {
     Down,
 }
 
+/// Owner of one secondary-button press on the terminal surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryClickAction {
+    /// The child enabled a terminal mouse protocol and receives the gesture unchanged.
+    ReportToChild,
+    /// The ordinary primary-screen terminal may open its native AppKit menu.
+    OpenNativeMenu,
+    /// With no child mouse owner, an alternate-screen TUI or Metalterm overlay exposes neither
+    /// route.
+    Ignore,
+}
+
 /// What a character counts as when a double click picks out a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WordClass {

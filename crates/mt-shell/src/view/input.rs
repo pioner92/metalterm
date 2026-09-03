@@ -490,7 +490,15 @@ impl TerminalView {
         let iv = self.ivars();
         let button = button_of(event);
         let owed = if kind == MouseEvent::Release {
-            iv.release_owed.borrow_mut().take_owed(button)
+            let owed = iv.release_owed.borrow_mut().take_owed(button);
+            // A context menu or local gesture can begin while the child does not own the mouse,
+            // then see reporting enabled before mouse-up. Never synthesize the unmatched release.
+            let Some(owed) = owed else { return };
+            Some(owed)
+        } else if kind == MouseEvent::Drag && !iv.release_owed.borrow().is_owed(button) {
+            // The same ownership rule applies to a drag: only a press actually reported to the
+            // child can begin one. Motion without a button remains on the separate Motion path.
+            return;
         } else {
             None
         };
