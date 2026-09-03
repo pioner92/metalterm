@@ -332,17 +332,16 @@ impl Renderer {
         self.motion_enabled && self.flags_mask & fx::DECAY != 0 && now < self.decay.live_until
     }
 
-    /// Turns the terminal's deletions into decay bursts.
-    /// Whether a row draws nothing at all: a folded block's hidden rows, and the live
-    /// prompt the dock has taken over (§6).
+    /// Whether a row draws nothing at all: currently the live prompt the dock has taken
+    /// over (§6).
     ///
     /// Anything that paints *at* a row's coordinates rather than through the row's own
-    /// vertex path has to ask — the fold alpha lives in `RowInfo` and reaches the shader
+    /// vertex path has to ask — row alpha lives in `RowInfo` and reaches the shader
     /// with the row, so an effect that computes its own position never sees it.
     pub(super) fn row_is_hidden(&self, row: u16) -> bool {
         self.rows
             .get(usize::from(row))
-            .is_some_and(|info| info.packed & row_flags::FOLD_ALPHA_MASK == 0)
+            .is_some_and(|info| info.packed & row_flags::ROW_ALPHA_MASK == 0)
     }
 
     /// Works out which characters left the input, for the decay.
@@ -756,7 +755,7 @@ impl Renderer {
     ) {
         deletions.retain(|deletion| {
             // Both rows come from the model, so they are compared in the model's own space.
-            // The fold test is the one that needs the viewport's.
+            // The visibility test is the one that needs the viewport's.
             caret_row == Some(deletion.row)
                 && cursor_view_row(
                     f64::from(deletion.row),
@@ -975,7 +974,7 @@ impl Renderer {
         // The caret belongs to a cell, not to a place on the glass: scrolled back, it
         // travels down with its line and leaves the screen with it.
         let row = cursor_view_row(row, self.applied_scroll_lines, self.layout.rows)?;
-        // A folded block's hidden rows draw no glyphs, so they host no caret either.
+        // Hidden rows draw no glyphs, so they host no caret either.
         // `row` is fractional while a sub-line scroll is in flight; the caret belongs to
         // the row it sits in, which for a non-negative value is the truncation.
         if self.row_is_hidden(row as u16) {

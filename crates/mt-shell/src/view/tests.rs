@@ -46,7 +46,10 @@ fn the_chords_that_act_on_one_pane_are_all_claimed_as_pane_chords() {
     // The rest of the family — each one would otherwise run against the wrong shell.
     assert!(claims_pane_chord(vk::UP, cmd, "", true, false));
     assert!(claims_pane_chord(vk::DOWN, cmd, "", true, false));
-    assert!(claims_pane_chord(vk::RETURN, cmd, "", true, false));
+    assert!(
+        !claims_pane_chord(vk::RETURN, cmd, "", true, false),
+        "plain Command-Return has no pane action"
+    );
     for c in ["a", "c", "e", "f", "j", "k", "v", "d", "[", "]"] {
         assert!(
             claims_pane_chord(0, cmd, c, true, false),
@@ -176,7 +179,9 @@ fn s082_mouse_layout_baseline_is_visible() {
     let release_owed = std::mem::size_of::<ReleaseOwed>();
     let ivars = std::mem::size_of::<Ivars>();
     assert_eq!(
-        renderer, 10_136,
+        // Keep the exact renderer-owned state budget pinned.
+        renderer,
+        10_008,
         "Renderer layout changed from integrated parity baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");

@@ -100,6 +100,36 @@ fn the_old_decay_toggle_becomes_the_erase_rows_off_chip() {
 }
 
 #[test]
+fn the_removed_block_fold_key_leaves_with_the_feature() {
+    let mut settings = Settings {
+        document: Document::parse(
+            "[motion]\nblock_fold = \"stagger\"\nfuture_motion = \"keep me\"\n",
+        ),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+
+    settings.migrate();
+    let once = settings.document.to_string();
+    settings.migrate();
+
+    assert!(
+        !once.contains("block_fold"),
+        "the removed feature's key survived migration: {once}"
+    );
+    assert!(
+        once.contains("future_motion = \"keep me\""),
+        "an unrelated unknown setting was removed: {once}"
+    );
+    assert_eq!(
+        settings.document.to_string(),
+        once,
+        "migration is not idempotent"
+    );
+}
+
+#[test]
 fn removed_commit_and_snap_keys_preserve_the_supported_spring_lift() {
     let mut settings = Settings {
         document: Document::parse("[motion]\nnew_line = \"snap\"\ncommit = \"ripple\"\n"),

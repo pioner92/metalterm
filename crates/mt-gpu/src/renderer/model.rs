@@ -665,8 +665,6 @@ impl Renderer {
     }
 
     pub(super) fn refresh_row_infos(&mut self) {
-        self.fold_transition = None;
-        self.fold_seam = None;
         self.row_info_rebuilds += 1;
         self.rows_dock_owning = self.dock_is_input();
         let mut rows = std::mem::take(&mut self.rows);
@@ -689,12 +687,6 @@ impl Renderer {
         // dirty flag rather than adding a second one: both live in the same
         // `rebuild_overlay_layer` gate and both are cheap flat redraws.
         self.chrome_dirty = true;
-    }
-
-    pub(super) fn build_row_infos(&mut self) -> Vec<RowInfo> {
-        let mut rows = Vec::new();
-        self.build_row_infos_into(&mut rows);
-        rows
     }
 
     /// The sparse-session anchor: delegates the geometry to `GridLayout::feed_anchor_shift`.
@@ -818,8 +810,7 @@ impl Renderer {
     /// Builds the row buffer into `rows`, reusing its allocation.
     ///
     /// On the smooth-scroll path this is the whole per-event cost, so it allocates
-    /// nothing: the buffer is lent by the caller and the fold bookkeeping reuses a
-    /// scratch set rather than building one each time.
+    /// nothing: the buffer is lent by the caller and reused in place.
     pub(super) fn build_row_infos_into(&mut self, rows: &mut Vec<RowInfo>) {
         match self.session.as_ref() {
             Some(session) => self.layout.write_row_infos_from(session, rows),
@@ -838,35 +829,14 @@ impl Renderer {
             }
         }
 
-        // A folded block keeps its first output row visible and hides the rest. The
-        // rows of a block are contiguous by construction — a command occupies a run of
-        // consecutive lines — so "first output row of this block" is just "the block
-        // changed since the previous output row". That is one `u32` of state instead of
-        // a set built and thrown away on every scroll event.
-        //
-        // Block ids start at 1, so 0 is a safe "no block yet".
-        let mut previous_output_block = 0u32;
-        let mut hidden_before = 0u16;
         // The sub-line scroll offset. Applied here rather than in the layout because
-        // this is the one place every row's y is written, and it has to compose with
-        // the fold displacement rather than fight it.
+        // this is the one place every row's y is written.
         let scroll_shift = self.scroll_shift as f32;
         let anchor_shift = self.feed_anchor_shift();
         for row in rows.iter_mut() {
             row.y += scroll_shift + anchor_shift;
-            row.y -= f32::from(hidden_before) * self.layout.cell_h as f32;
-            let output = row.packed & (1 << 2) != 0;
-            let continues_block = output && row.block == previous_output_block;
-            if output {
-                previous_output_block = row.block;
-            }
-            let hidden = continues_block && self.folded_blocks.contains(&row.block);
-            let alpha = if hidden { 0 } else { 0xff };
             row.packed =
-                (row.packed & !row_flags::FOLD_ALPHA_MASK) | (alpha << row_flags::FOLD_ALPHA_SHIFT);
-            if hidden {
-                hidden_before = hidden_before.saturating_add(1);
-            }
+                (row.packed & !row_flags::ROW_ALPHA_MASK) | (0xff << row_flags::ROW_ALPHA_SHIFT);
         }
 
         // The settle needs where each row was before the rewrap. A row's y is a pure
@@ -903,9 +873,8 @@ impl Renderer {
     /// copy in the card band instead, so the row must draw nothing where it actually lives
     /// or the same text would appear twice in one frame.
     ///
-    /// Reuses the fold-alpha bits a folded block's hidden rows already use: this row's
-    /// alpha is recomputed from scratch every rebuild in `build_row_infos_into`, so there
-    /// is no prior state here to clobber or restore.
+    /// Row visibility is recomputed from scratch every rebuild in
+    /// `build_row_infos_into`, so there is no prior state here to clobber or restore.
     pub(super) fn pin_input_card(&self, rows: &mut [RowInfo]) {
         if !self.dock_is_input() {
             return;
@@ -923,133 +892,9 @@ impl Renderer {
         // none.
         for row in first..=last {
             if let Some(info) = rows.get_mut(usize::from(row)) {
-                info.packed &= !row_flags::FOLD_ALPHA_MASK;
+                info.packed &= !row_flags::ROW_ALPHA_MASK;
             }
         }
-    }
-
-    pub(super) fn advance_fold(&mut self, now: f64) {
-        let Some(transition) = &self.fold_transition else {
-            return;
-        };
-        let variant = self.motion.block_fold;
-        let scale = f64::from(self.motion.scale).max(0.0);
-        let container = FOLD_DURATION * scale;
-
-        // §1 `Off`: the height snaps. The chevron still rotates, because that is state,
-        // not motion — and it is not this function's to animate.
-        if variant == variants::BlockFold::Off || container <= 0.0 {
-            self.rows.clone_from(&transition.to);
-            self.fold_transition = None;
-            self.fold_seam = None;
-            self.slot_dirty.mark_row_info();
-            self.rebuild_overlays();
-            return;
-        }
-
-        let elapsed = now - transition.started;
-
-        // §1 `Seam`: a 2 px accent rule that grows at the fold line and fades —
-        // `height 0 → 2 px`, `opacity 0 → 1 → 0`, 340 ms closing / 220 ms opening.
-        self.fold_seam = (variant == variants::BlockFold::Seam).then(|| {
-            let span = (if transition.closing {
-                SEAM_CLOSING
-            } else {
-                SEAM_OPENING
-            }) * scale;
-            let t = (elapsed / span.max(1e-4)).clamp(0.0, 1.0) as f32;
-            // Opening runs the same keyframes reversed, so the rule collapses as the
-            // content comes back rather than growing over it.
-            let grow = if transition.closing { t } else { 1.0 - t };
-            (
-                transition.seam_y,
-                SEAM_THICKNESS * self.layout.scale as f32 * grow,
-                // 0 → 1 → 0: full at the midpoint, gone at both ends.
-                (t * std::f32::consts::PI).sin(),
-            )
-        });
-        let container_p = (elapsed / container).clamp(0.0, 1.0);
-        // The container's own curve, unchanged: every variant shares this envelope and
-        // differs only in how its rows behave inside it.
-        let container_p = container_p
-            * container_p
-            * container_p
-            * (container_p * (container_p * 6.0 - 15.0) + 10.0);
-
-        // Rows animate in index order opening and reverse index order closing; only the
-        // rows that actually move take part, so a fold at the bottom of a long scrollback
-        // does not stagger against three hundred stationary rows.
-        let moving: Vec<usize> = transition
-            .from
-            .iter()
-            .zip(&transition.to)
-            .enumerate()
-            .filter(|(_, (from, to))| {
-                (from.y - to.y).abs() > f32::EPSILON || from.packed != to.packed
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let count = moving.len();
-        let order: std::collections::HashMap<usize, usize> = moving
-            .iter()
-            .enumerate()
-            .map(|(rank, row)| (*row, rank))
-            .collect();
-
-        self.rows.clear();
-        self.rows
-            .extend(transition.from.iter().zip(&transition.to).enumerate().map(
-                |(index, (from, to))| {
-                    let rank = order.get(&index).copied().unwrap_or(0);
-                    let spec = variant.row(rank, count);
-                    // §10: no per-element delay outlives its container's duration.
-                    let delay = (spec.delay * scale).min(container);
-                    let span = (spec.span * scale).max(1e-4);
-                    let row_p = ((elapsed - delay) / span).clamp(0.0, 1.0);
-                    let eased = row_p * row_p * row_p * (row_p * (row_p * 6.0 - 15.0) + 10.0);
-
-                    let from_alpha =
-                        (from.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
-                    let to_alpha =
-                        (to.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
-                    // The row's own curve fades it; the container's carries it. Mixing the
-                    // two is what keeps a 300-row block reading as one motion.
-                    let lerped = f64::from(from_alpha)
-                        + (f64::from(to_alpha) - f64::from(from_alpha)) * container_p;
-                    let alpha = (lerped
-                        * f64::from(spec.from_alpha + (1.0 - spec.from_alpha) * eased as f32))
-                    .round()
-                    .clamp(0.0, 255.0) as u32;
-
-                    RowInfo {
-                        y: from.y
-                            + (to.y - from.y) * container_p as f32
-                            + spec.offset[1] * (1.0 - eased as f32),
-                        prev_y: from.y,
-                        block: to.block,
-                        packed: (to.packed & !row_flags::FOLD_ALPHA_MASK)
-                            | (alpha << row_flags::FOLD_ALPHA_SHIFT),
-                        dx: spec.offset[0] * (1.0 - eased as f32),
-                        wipe: if spec.wipe { eased as f32 } else { 1.0 },
-                    }
-                },
-            ));
-        self.slot_dirty.mark_row_info();
-
-        // The container may finish before the last row does, so the transition ends on
-        // whichever runs longer — otherwise a staggered tail is cut off mid-flight.
-        let last_row_end = (0..count)
-            .map(|rank| {
-                let spec = variant.row(rank, count);
-                (spec.delay * scale).min(container) + spec.span * scale
-            })
-            .fold(container, f64::max);
-        if elapsed >= last_row_end {
-            self.rows.clone_from(&transition.to);
-            self.fold_transition = None;
-            self.fold_seam = None;
-        }
-        self.rebuild_overlays();
     }
 
     /// Rebuilds the selection wash and the search highlights as element geometry.
@@ -1072,28 +917,6 @@ impl Renderer {
         // unconditionally — one element with two conditions, so the wash came and went
         // underneath text that stayed.
 
-        // The `Seam` variant's rule at the fold line. Drawn before the
-        // selection so a selected row still reads over it.
-        if let Some((y, height, alpha)) = self.fold_seam
-            && height > 0.0
-            && alpha > 0.01
-        {
-            let width = self.layout.cols as f64 * self.layout.cell_w;
-            overlays.push(ShapeInstance {
-                // Centred on the fold line: the rule grows out of the seam rather than
-                // hanging below it.
-                origin: [self.layout.column_x(0) as f32, y - height * 0.5],
-                size: [width as f32, height],
-                radius: 0.0,
-                stroke_w: 0.0,
-                fill: Role::Accent.at(&self.theme, alpha),
-                stroke_col: 0,
-                birth_ms: 0,
-                anim: 0,
-                square_corners: 0,
-            });
-        }
-
         // Selection: one rounded quad per *run* of rows, behind the glyphs. Rows that
         // match and touch are merged, and every corner facing another run is squared —
         // the band is one shape, not a stack of chips with notches between them.
@@ -1115,18 +938,15 @@ impl Renderer {
                 } else {
                     cols
                 };
-                // A row that draws nothing must not grow the run above it either, so the
-                // fold is tested here and not only inside `push_selection`. Skipping it
-                // leaves `previous` alone, which is what lets the next visible row read
-                // as adjacent — on screen it is, because a folded row takes no height.
+                // A row that draws nothing must not grow the run above it either.
                 let Some(info) = self.rows.get(usize::from(row)) else {
                     continue;
                 };
-                if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
+                if (info.packed & row_flags::ROW_ALPHA_MASK) == 0 {
                     continue;
                 }
-                // Adjacency is a question about pixels, not row numbers: a fold or a
-                // scroll in flight pulls apart rows whose numbers are consecutive.
+                // Adjacency is a question about pixels: a skipped input-dock row keeps
+                // its layout space and leaves a real gap between the visible runs.
                 let y = info.y;
                 let touching = previous
                     .is_some_and(|(_, _, prev_y)| (y - prev_y - cell_h).abs() < SELECTION_SEAM_EPS);
@@ -1164,7 +984,7 @@ impl Renderer {
                     let Some(info) = self.rows.get(usize::from(row)) else {
                         continue;
                     };
-                    if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
+                    if (info.packed & row_flags::ROW_ALPHA_MASK) == 0 {
                         continue;
                     }
                     kit.match_run(

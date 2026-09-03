@@ -981,13 +981,6 @@ fn catalogue() -> Vec<Command> {
             Action::FocusNextBlock,
         ),
         command(
-            "blocks.fold",
-            Scope::Blocks,
-            "fold the focused block",
-            Some("\u{2318}\u{23ce}"),
-            Action::ToggleFold,
-        ),
-        command(
             "settings.open",
             Scope::Settings,
             "open settings",

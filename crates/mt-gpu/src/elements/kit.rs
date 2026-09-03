@@ -28,7 +28,7 @@ const PITCH_OVER_CELL_PT: f64 = 2.0;
 
 /// §7.2's selection ease: `p += (target − p) · min(1, dt · 11)`.
 ///
-/// A sibling of the rates already in the tree — cursor 26, scroll 13, fold 9 — and it
+/// A sibling of the rates already in the tree — cursor 26 and scroll 13 — and it
 /// applies everywhere a `row()` moves: completion, fuzzy find, pickers and tables.
 pub const ROW_EASE_RATE: f64 = 11.0;
 

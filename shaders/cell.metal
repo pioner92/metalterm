@@ -4,7 +4,7 @@
 // Everything is in **device pixels**. The instance carries no geometry at all: the
 // column comes from the instance id, the row's y from a per-row buffer, and the quad
 // from the glyph table. That is what keeps the hot buffer at 20 bytes per cell and
-// lets a row scroll or fold without rewriting a single instance.
+// lets a row move without rewriting a single instance.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -150,18 +150,10 @@ struct GlyphEntry {
 
 struct RowInfo {
     float y;           // row top, device pixels
-    float prevY;       // pre-reflow / pre-fold y (S9)
+    float prevY;       // pre-reflow y (S9)
     uint  block;       // absolute block index (S5)
-    uint  packed;      // row flags, fold alpha (S5)
-    float dx;          // the fold variants `Converge` / `Drain`, device px
-    float wipe;        // §1 `Wipe`: left→right reveal, 1.0 when settled
+    uint  packed;      // row flags, row alpha
 };
-
-/// §1 `Wipe`: the row is revealed left→right, so a column past the front is not drawn.
-/// `wipe` is 1.0 in every other variant and in every settled row, so this is one compare.
-static inline bool wipedAway(RowInfo ri, uint col, uint cols) {
-    return ri.wipe < 1.0 && float(col) >= ri.wipe * float(max(cols, 1u));
-}
 
 struct BackgroundOut {
     float4 position [[position]];
@@ -330,7 +322,7 @@ vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id
     RowInfo row = rows[iid];
     BackgroundOut out;
     uint flags = row.packed & 0xFFu;
-    float foldAlpha = float((row.packed >> 8) & 0xFFu) / 255.0;
+    float rowAlpha = float((row.packed >> 8) & 0xFFu) / 255.0;
     if (row.block == 0u || !(U.flagsMask & FX_BLOCKS)) {
         out.position = offscreen();
         out.uv = 0.0;
@@ -377,7 +369,7 @@ vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id
     out.position = toClip(U, p);
     out.uv = 0.0;
     float4 color = unpackSrgb(packed);
-    out.color = float4(color.rgb, color.a * alpha * foldAlpha);
+    out.color = float4(color.rgb, color.a * alpha * rowAlpha);
     return out;
 }
 
@@ -407,21 +399,14 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         return out;
     }
 
-    float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
-    if (wipedAway(ri, col, U.cols)) {
-        out.position = offscreen();
-        out.uv = 0.0;
-        out.color = 0.0;
-        return out;
-    }
-
+    float rowAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     // Backgrounds tile, so they use the unsnapped cell edges — snapping each one
     // independently would open seams between neighbours. §9's settle therefore
     // interpolates the raw edge rather than going through `settlePen`.
     float toX0 = U.padX + float(col) * U.cellW;
     float fromX0 = ci.prevCol == 0xFFFF ? toX0 : U.padX + float(ci.prevCol) * U.cellW;
-    float x0 = mix(fromX0, toX0, U.reflowP) + ri.dx;
+    float x0 = mix(fromX0, toX0, U.reflowP);
     float y0 = mix(ri.prevY, ri.y, U.reflowP);
     // The last column covers the strip the grid could not divide into columns, when that
     // strip belongs to the program: `GridLayout::bleed_right` is where that is decided and
@@ -434,7 +419,7 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     out.uv = 0.0;
 
     float4 bg = unpackSrgb(ci.bg);
-    out.color = float4(bg.rgb, bg.a * foldAlpha);
+    out.color = float4(bg.rgb, bg.a * rowAlpha);
     return out;
 }
 
@@ -483,8 +468,8 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     uint col = cell % U.cols;
     uint row = cell / U.cols;
     RowInfo ri = rows[row];
-    float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
-    if (foldAlpha <= 0.0) {
+    float rowAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
+    if (rowAlpha <= 0.0) {
         out.position = offscreen();
         return out;
     }
@@ -547,7 +532,7 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     if (ci.flags & CF_BLINK) {
         fg.a *= U.blinkAlpha;
     }
-    out.color = float4(fg.rgb, fg.a * foldAlpha);
+    out.color = float4(fg.rgb, fg.a * rowAlpha);
     return out;
 }
 
@@ -631,7 +616,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     uint col = cellIndex % U.cols;
     uint row = cellIndex / U.cols;
     RowInfo ri = rows[row];
-    float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
+    float rowAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
 
     float age = ageSeconds(U, ci.birthMs);
     float2 quadOffset = g.offset;
@@ -681,10 +666,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         alpha *= statusP;
     }
 
-    // A cell whose entrance has not started yet is not drawn at all: `Stagger` holds the
-    // tail of a line back, `Wipe` holds the right of a folding row back, and a zero-alpha
-    // quad still costs a raster.
-    if (alpha <= 0.0 || wipedAway(ri, col, U.cols)) {
+    // A cell whose entrance has not started yet is not drawn at all: a zero-alpha quad
+    // still costs a raster.
+    if (alpha <= 0.0) {
         out.position = offscreen();
         out.uv = 0.0;
         out.colour = 0.0;
@@ -694,7 +678,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 settled = settlePen(U, ri, ci, col);
-    float2 pen = float2(settled.x + ri.dx, settled.y + U.baseline);
+    float2 pen = float2(settled.x, settled.y + U.baseline);
     // §4 `Pop` scales about the quad's own centre, so the glyph grows out of where it
     // sits rather than out of the pen.
     float2 pivot = quadOffset + quadSize * e.anchor;
@@ -743,7 +727,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (ri.packed & RF_DIMMED) {
         alpha *= 0.34;
     }
-    alpha *= foldAlpha;
+    alpha *= rowAlpha;
     out.colour = isColour;
     out.color = float4(fg.rgb, fg.a * alpha);
     return out;
@@ -764,7 +748,7 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
     // pass**, not a second sample: sampling both pages unconditionally would charge every
     // Latin letter a fetch from a page it never reads.
     //
-    // The vertex alpha still applies, so entrance, fold, dim and blink move it like a
+    // The vertex alpha still applies, so entrance, visibility, dim and blink move it like a
     // letter.
     if (in.colour > 0.5) {
         // Already premultiplied, and `_srgb` decoded it to linear on the way in, so the

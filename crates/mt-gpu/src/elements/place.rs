@@ -92,8 +92,6 @@ mod tests {
             prev_y: y,
             block: 0,
             packed: u32::from(tag) << row_flags::OBJECT_SHIFT,
-            dx: 0.0,
-            wipe: 1.0,
         }
     }
 
@@ -141,8 +139,6 @@ mod tests {
             prev_y: 0.0,
             block: 4,
             packed: u32::from(mt_core::row_flags::PROMPT) | (37 << row_flags::OBJECT_SHIFT),
-            dx: 0.0,
-            wipe: 1.0,
         }];
         let mut out = Vec::new();
 

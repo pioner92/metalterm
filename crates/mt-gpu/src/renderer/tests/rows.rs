@@ -104,7 +104,7 @@ fn pin_input_card_hides_the_live_row_instead_of_moving_it() {
         live_prompt_rows(session, session.semantic_phase()).expect("no live prompt found");
     for row in first..=last {
         assert_eq!(
-            renderer.rows[usize::from(row)].packed & row_flags::FOLD_ALPHA_MASK,
+            renderer.rows[usize::from(row)].packed & row_flags::ROW_ALPHA_MASK,
             0,
             "row {row} of the live prompt still draws its grid glyphs"
         );

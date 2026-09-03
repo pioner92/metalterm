@@ -4,6 +4,7 @@
 - Added the VS Code-compatible Palenight palette and kept the previous palette as Palenight Dark.
 ## Changed
 
+- Removed command-output block folding, its keyboard shortcut, and its Motion setting.
 - Replaced Commit and New line effects with one Buffer lift control offering Off, the original Smooth motion, and the former Snap motion as Spring.
 - Combined the status bar motion controls into one switch with Odometer counter animation.
 - Made cold starts show the terminal window and its stable input dock substantially faster.

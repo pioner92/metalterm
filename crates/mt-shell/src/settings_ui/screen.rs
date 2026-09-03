@@ -138,7 +138,9 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
 /// drives instead, and that same key becomes one `revalidate` has never heard of —
 /// `Field::ALL` no longer names it, so it is treated as an *unknown* key: preserved
 /// verbatim on the next save (§7's round-trip), silently doing nothing, never reported
-/// as `invalid in file`. Both `AgentLight` (2026-08-17: the field, `variants::AgentLight`
+/// as `invalid in file`. Keys explicitly retired by `Settings::migrate` are the
+/// exception: migration removes them before validation and the next settings save
+/// drops them from disk. Both `AgentLight` (2026-08-17: the field, `variants::AgentLight`
 /// and `elements::agent` are gone, `agent_light` is now unknown) and `FlashFx`
 /// (2026-08-17: the field and its `apply_setting` arm are gone, `diff_flash` is now
 /// unknown) took that second exit. The unreachable diff-flash renderer machinery was
@@ -241,7 +243,6 @@ pub static TABS: &[Tab] = &[
                 title: "TERMINAL MOTION",
                 note: "each effect has one clear owner \u{2014} speed applies across the section",
                 rows: &[
-                    Row::Wired(Field::BlockFold),
                     Row::Wired(Field::FeedLift),
                     Row::Wired(Field::Keypress),
                     Row::Wired(Field::StatusBarAnimation),
@@ -332,7 +333,6 @@ pub static TABS: &[Tab] = &[
                     Row::stub("Select all output", "", Stub::Keycap("\u{2318}A")),
                     Row::stub("Use selection for find", "", Stub::Keycap("\u{2318}E")),
                     Row::stub("Jump to selection", "", Stub::Keycap("\u{2318}J")),
-                    Row::stub("Fold / unfold block", "", Stub::Keycap("\u{2318}\u{23ce}")),
                     Row::stub("Copy", "", Stub::Keycap("\u{2318}C")),
                     Row::stub("Paste", "", Stub::Keycap("\u{2318}V")),
                 ],

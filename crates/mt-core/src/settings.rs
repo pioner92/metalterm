@@ -100,7 +100,6 @@ pub enum Field {
     CommandDuration,
     CommandGutter,
     BlockDepth,
-    BlockFold,
     FeedLift,
     Keypress,
     StatusBarAnimation,
@@ -199,7 +198,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 38] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -213,7 +212,6 @@ impl Field {
         Self::BlockDepth,
         // §3.1: within a section, most likely to be changed first. The variant rows are
         // what the Motion screen is for; the pass toggles below them are tuning.
-        Self::BlockFold,
         Self::FeedLift,
         Self::Keypress,
         Self::StatusBarAnimation,
@@ -261,7 +259,6 @@ impl Field {
             Self::CommandDuration => ("appearance", "command_duration_threshold"),
             Self::CommandGutter => ("appearance", "command_gutter"),
             Self::BlockDepth => ("appearance", "block_depth"),
-            Self::BlockFold => ("motion", "block_fold"),
             Self::FeedLift => ("motion", "feed_lift"),
             Self::Keypress => ("motion", "keypress"),
             Self::StatusBarAnimation => ("motion", "status_bar_animation"),
@@ -326,8 +323,7 @@ impl Field {
             | Self::CommandDuration
             | Self::CommandGutter
             | Self::BlockDepth => Section::Appearance,
-            Self::BlockFold
-            | Self::FeedLift
+            Self::FeedLift
             | Self::Keypress
             | Self::StatusBarAnimation
             | Self::CursorMotion
@@ -430,7 +426,6 @@ impl Field {
             Self::ReduceMotion => Value::Text(String::from("system")),
             // The Motion rows each name one default; keypress and erase ship a different
             // one here.
-            Self::BlockFold => Value::Text(String::from("height")),
             Self::FeedLift => Value::Text(String::from("smooth")),
             Self::Keypress => Value::Text(String::from("rise")),
             Self::StatusBarAnimation => Value::Text(String::from("on")),
@@ -555,7 +550,6 @@ impl Field {
             Self::CommandDuration => "Command duration",
             Self::CommandGutter => "Command gutter",
             Self::BlockDepth => "Block depth",
-            Self::BlockFold => "Block fold",
             Self::FeedLift => "Buffer lift",
             Self::Keypress => "Keypress",
             Self::StatusBarAnimation => "Status bar",
@@ -606,7 +600,6 @@ impl Field {
             Self::CommandDuration => "threshold \u{b7} 0\u{2013}10 s, then off",
             Self::CommandGutter => "left marks per command",
             Self::BlockDepth => "separation between command blocks",
-            Self::BlockFold => "collapsing a command's output",
             Self::FeedLift => "vertical movement when output advances",
             Self::Keypress => "per-glyph arrival while you type",
             Self::StatusBarAnimation => "path, counters, and width changes",
@@ -887,6 +880,10 @@ impl Settings {
             }
             self.document.remove("motion", "decay");
         }
+        // Command-output folding no longer exists. Remove its former setting from the
+        // in-memory document so the next user-initiated settings save does not preserve a
+        // key that can never have an effect. Unrelated unknown keys remain untouched.
+        self.document.remove("motion", "block_fold");
         // These two visual layers were removed completely. `Snap` also selected the one
         // non-default feed curve, so preserve that still-supported part as Spring. Every
         // other New line mode used the ordinary Smooth lift, including `off`; leaving the
@@ -1160,8 +1157,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::WindowRestoreWindows
         | Field::EnergySaving
         | Field::SubstituteSpinner => Control::Toggle,
-        Field::BlockFold
-        | Field::FeedLift
+        Field::FeedLift
         | Field::Keypress
         | Field::StatusBarAnimation
         | Field::CursorMotion
@@ -1203,15 +1199,6 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             ("Esc+", Value::Text(String::from("esc"))),
         ],
         // The Motion rows. Ship the settings names, not the exploration ids.
-        Field::BlockFold => vec![
-            text("off"),
-            text("height"),
-            text("stagger"),
-            text("wipe"),
-            text("converge"),
-            text("seam"),
-            text("drain"),
-        ],
         Field::FeedLift => vec![text("off"), text("smooth"), text("spring")],
         Field::Keypress => vec![
             text("off"),

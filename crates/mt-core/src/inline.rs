@@ -1,7 +1,7 @@
 //! Inline objects: output elements that occupy whole grid rows.
 //!
 //! An object is **not** a run of text lines. It reserves N rows and owns their
-//! drawing, but those rows are real grid rows: they scroll, fold and reflow with
+//! drawing, but those rows are real grid rows: they scroll and reflow with
 //! everything else, and they belong to the OSC 133 block that produced them.
 //!
 //! Keyed by **absolute line**, following [`SemanticPoint`](crate::SemanticPoint)'s
@@ -582,7 +582,7 @@ mod tests {
         InlineObject { kind, rows }
     }
 
-    /// An object occupies whole rows, so scrollback, reflow, folding and block
+    /// An object occupies whole rows, so scrollback, reflow and block
     /// navigation treat it like any other output.
     #[test]
     fn an_object_covers_exactly_the_rows_it_reserved() {

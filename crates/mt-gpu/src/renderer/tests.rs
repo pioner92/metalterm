@@ -229,7 +229,7 @@ fn first_fractional_precise_frame_keeps_text_joined_to_the_input_band() {
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.packed & row_flags::FOLD_ALPHA_MASK != 0)
+            .filter(|(_, row)| row.packed & row_flags::ROW_ALPHA_MASK != 0)
             .filter(|(row, _)| {
                 let row = *row as u16;
                 (0..renderer.layout.cols)

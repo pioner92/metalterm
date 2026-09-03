@@ -1287,9 +1287,8 @@ fn selection_band(anchor: (u16, u16), head: (u16, u16)) -> Option<(Vec<ShapeInst
     selection_band_with(anchor, head, |_| {})
 }
 
-/// As `selection_band`, but the row table can be doctored first — which is the only
-/// way to reach a folded row with no session attached, since the fold is derived
-/// from block semantics the placeholder rows do not carry.
+/// As `selection_band`, but the row table can be doctored first to exercise hidden-row
+/// geometry with no session attached.
 fn selection_band_with(
     anchor: (u16, u16),
     head: (u16, u16),
@@ -1366,39 +1365,12 @@ fn a_three_row_selection_rounds_only_its_outline() {
     );
 }
 
-/// A folded row draws nothing and takes no height, so the rows either side of it
-/// close up — and the band has to close up with them. Growing the run for a row
-/// that never paints would leave the next visible row overlapping what the run
-/// already covered, and two washes of 0.20 over the same pixels is a dark rule.
-#[test]
-fn a_folded_row_lets_the_band_close_over_it() {
-    let Some((band, cell_h)) = selection_band_with((0, 2), (u16::MAX, 4), |renderer| {
-        // Row 3 hidden, and the rows below it pulled up the way the row table does
-        // it — a folded row leaves no gap on screen.
-        renderer.rows[3].packed &= !row_flags::FOLD_ALPHA_MASK;
-        let cell_h = renderer.layout.cell_h as f32;
-        for row in renderer.rows.iter_mut().skip(4) {
-            row.y -= cell_h;
-        }
-    }) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    assert_eq!(band.len(), 1, "the two visible rows are one quad");
-    let expected = 2.0 * cell_h;
-    assert!(
-        (band[0].size[1] - expected).abs() < 1.0,
-        "the quad covers the two visible rows and not the folded one: {} vs {expected}",
-        band[0].size[1]
-    );
-}
-
-/// A fold that does leave a gap — rows that stay where they were — must not be
+/// Input-dock rows are hidden but remain in the layout, so their gap must not be
 /// bridged: two blocks, each rounded on all four corners.
 #[test]
 fn a_gap_in_the_rows_splits_the_band() {
     let Some((band, _)) = selection_band_with((0, 2), (u16::MAX, 4), |renderer| {
-        renderer.rows[3].packed &= !row_flags::FOLD_ALPHA_MASK;
+        renderer.rows[3].packed &= !row_flags::ROW_ALPHA_MASK;
     }) else {
         eprintln!("no Metal device; skipping");
         return;

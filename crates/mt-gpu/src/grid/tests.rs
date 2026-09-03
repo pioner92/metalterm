@@ -605,9 +605,9 @@ fn the_object_tag_rides_in_the_free_bits_of_packed() {
         "flags survive"
     );
     assert_eq!(
-        (packed >> row_flags::FOLD_ALPHA_SHIFT) & 0xff,
+        (packed >> row_flags::ROW_ALPHA_SHIFT) & 0xff,
         0xff,
-        "fold alpha survives"
+        "row alpha survives"
     );
     assert_eq!(
         (packed >> row_flags::OBJECT_SHIFT) & 0xffff,
@@ -735,10 +735,9 @@ fn layout_is_what_the_shader_expects() {
     // read from the wrong offset.
     assert_eq!(size_of::<CellInstance>(), 20);
     assert_eq!(align_of::<CellInstance>(), 4);
-    // 16 before the fold variants; `dx` and `wipe` take it to 24. Still per *row*,
-    // so a 60-row window pays 480 bytes rather than the 20-per-cell the instance
-    // buffer would.
-    assert_eq!(size_of::<RowInfo>(), 24);
+    // Per *row*, so a 60-row window pays 960 bytes rather than the 20-per-cell the
+    // instance buffer would.
+    assert_eq!(size_of::<RowInfo>(), 16);
     assert_eq!(align_of::<RowInfo>(), 4);
     assert_eq!(size_of::<mt_atlas::GlyphEntry>(), 32);
 }

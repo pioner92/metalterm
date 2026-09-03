@@ -73,12 +73,9 @@ impl Renderer {
             cell_ul: crate::grid::UnderlineColours::new(),
             rows: Vec::new(),
             focused_block: None,
-            folded_blocks: HashSet::new(),
-            fold_transition: None,
             semantic_event_ms: 0,
             semantic_event_block: 0,
             semantic_event_phase: SemanticPhase::Unknown,
-            fold_seam: None,
             motion: MotionVariants::default(),
             selection_anchor: None,
             selection_head: None,
@@ -402,9 +399,6 @@ impl Renderer {
             Action::FocusNextBlock => {
                 self.focus_command(1, now);
             }
-            Action::ToggleFold => {
-                self.toggle_focused_fold(now);
-            }
             Action::ClearSelection => {
                 self.clear_selection(now);
             }
@@ -655,9 +649,6 @@ impl Renderer {
             }
             // The variant rows. `chip` is the row's own default when the file holds
             // a chip this build does not know.
-            Field::BlockFold => {
-                self.motion.block_fold = variants::BlockFold::parse(chip(value));
-            }
             Field::FeedLift => {
                 self.motion.feed_lift = variants::FeedLift::parse(chip(value));
                 // `off` is a live promise: do not let a lift that was armed by the

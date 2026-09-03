@@ -859,7 +859,10 @@ pub(super) fn claims_pane_chord(
     if !plain_command {
         return false;
     }
-    if matches!(key_code, keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN) {
+    if is_maximize_chord(key_code, mods) {
+        return true;
+    }
+    if matches!(key_code, keys::vk::UP | keys::vk::DOWN) {
         return true;
     }
     // Unshifted only. `⌘⇧F` was claimed here too and then matched nothing in `on_key`, so
@@ -989,9 +992,6 @@ pub(super) fn font_size_chord(chars: &str, mods: Modifiers) -> Option<FontSizeCh
 }
 
 /// `⌘⇧↩` — Warp's Toggle Maximize Active Pane, and nothing else.
-///
-/// Shift is what tells it from `⌘⏎`, which folds the focused command and takes no notice of
-/// shift at all: without this the two chords were one, and the shifted form folded.
 pub(super) fn is_maximize_chord(key_code: u16, mods: Modifiers) -> bool {
     mods.command && mods.shift && !mods.control && !mods.option && key_code == keys::vk::RETURN
 }

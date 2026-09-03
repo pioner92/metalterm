@@ -28,8 +28,8 @@ struct FeedProbe {
     /// The block whose **drawn** row is watched, and that row's y last frame.
     ///
     /// The row buffer is what the shader reads, and it is not a pure function of the
-    /// quantities `content_origin` models: the fold displacement, the input card's
-    /// pin and `apply_scroll`'s incremental path all write into it. Measuring the
+    /// quantities `content_origin` models: the input card's pin and `apply_scroll`'s
+    /// incremental path both write into it. Measuring the
     /// model and calling it the picture is how a jump hides from a green test.
     tracked_block: u32,
     last_block_y: Option<f64>,
@@ -1392,7 +1392,7 @@ fn opening_and_closing_find_never_jumps() {
                 .renderer
                 .rows
                 .iter()
-                .filter(|r| r.packed & row_flags::FOLD_ALPHA_MASK == 0)
+                .filter(|r| r.packed & row_flags::ROW_ALPHA_MASK == 0)
                 .count(),
         );
     };

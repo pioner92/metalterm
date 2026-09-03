@@ -243,11 +243,6 @@ impl Renderer {
             // Different content in every row: the instance buffer has to be rebuilt.
             self.grid_dirty = true;
             self.mark_dirty();
-        } else if self.fold_transition.is_some() {
-            // Preserve the existing behaviour for the rare overlap with a fold: the
-            // transition owns row positions, so rebuild its settled destination.
-            self.refresh_row_infos();
-            self.slot_dirty.mark_row_info();
         } else if !self.grid_dirty {
             // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
             // the one a smooth gesture spends almost all of its time on. Every row and
@@ -972,7 +967,7 @@ impl Renderer {
             return None;
         }
         let (col, row) = self.rows.iter().enumerate().find_map(|(index, row)| {
-            let alpha = (row.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
+            let alpha = (row.packed & row_flags::ROW_ALPHA_MASK) >> row_flags::ROW_ALPHA_SHIFT;
             (alpha != 0 && y >= f64::from(row.y) && y < f64::from(row.y) + self.layout.cell_h)
                 .then_some((col, index as u16))
         })?;
@@ -1339,74 +1334,6 @@ impl Renderer {
         };
         self.focused_block = Some(blocks[next]);
         self.refresh_row_infos();
-        self.slot_dirty.mark_row_info();
-        self.pacer.note_activity(now);
-        true
-    }
-
-    /// Collapses or expands the focused command's output rows.
-    pub fn toggle_focused_fold(&mut self, now: f64) -> bool {
-        self.refresh_row_infos();
-        let block = self.focused_block.or_else(|| {
-            self.rows
-                .iter()
-                .rev()
-                .find_map(|row| (row.block != 0).then_some(row.block))
-        });
-        let Some(block) = block else { return false };
-        let output_rows = self
-            .rows
-            .iter()
-            .filter(|row| row.block == block && row.packed & (1 << 2) != 0)
-            .count();
-        if output_rows < 2 {
-            return false;
-        }
-
-        let from = self.rows.clone();
-        let closing = if self.folded_blocks.remove(&block) {
-            false
-        } else {
-            self.folded_blocks.insert(block);
-            true
-        };
-        self.focused_block = Some(block);
-        let to = self.build_row_infos();
-        // The fold line: where the block's first row ends up. §1 `Seam` draws its rule
-        // here, and it is the only variant that marks where the content went.
-        let seam_y = to
-            .iter()
-            .find(|row| row.block == block)
-            .map_or(0.0, |row| row.y);
-        if self.motion_enabled && self.motion.block_fold != variants::BlockFold::Off {
-            // §0.5: stay awake for the whole envelope *and* the staggered tail, which on
-            // `Stagger` or `Drain` outlives the container.
-            let scale = f64::from(self.motion.scale);
-            let rows = to.len();
-            let tail = (0..rows)
-                .map(|rank| {
-                    let spec = self.motion.block_fold.row(rank, rows);
-                    (spec.delay * scale).min(FOLD_DURATION * scale) + spec.span * scale
-                })
-                .fold(FOLD_DURATION * scale, f64::max);
-            let seam = if self.motion.block_fold == variants::BlockFold::Seam {
-                (if closing { SEAM_CLOSING } else { SEAM_OPENING }) * scale
-            } else {
-                0.0
-            };
-            self.fold_transition = Some(FoldTransition {
-                started: now,
-                from,
-                to,
-                seam_y,
-                closing,
-            });
-            self.pacer.note_animation(now, tail.max(seam));
-        } else {
-            self.rows = to;
-            self.fold_transition = None;
-            self.fold_seam = None;
-        }
         self.slot_dirty.mark_row_info();
         self.pacer.note_activity(now);
         true

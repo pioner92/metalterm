@@ -5,7 +5,6 @@
 //! the design's fast path, which is the state the terminal is in ~95% of the
 //! time. The offscreen target and composite arrive at S6.
 
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -444,8 +443,8 @@ const ATLAS_RESET_COOLDOWN: f64 = 2.0;
 /// about draw order and about sharing `matchRun`, not about restyling selection.
 pub(crate) const SELECTION_ALPHA: f32 = 0.20;
 /// How far two selection runs may drift and still count as touching. Half a device
-/// pixel: settled rows land within float noise of each other, and anything a fold or a
-/// scroll has genuinely pulled apart is further away than this.
+/// pixel: settled rows land within float noise of each other, while a retained layout
+/// row between two visible runs leaves a much larger gap.
 const SELECTION_SEAM_EPS: f32 = 0.5;
 
 /// Which corners of two vertically abutting selection runs face fill rather than air,
@@ -811,27 +810,6 @@ struct TypedRun {
     /// The newest, so the run outlives its last character's entrance and no longer.
     until_ms: u32,
 }
-
-/// The fold container animates height over **260 ms** at `s = 1`, in every variant.
-/// This was 180 ms before the Motion rows landed; the spec's figure wins, because the
-/// design makes 260 ms the base every other number is stated against.
-const FOLD_DURATION: f64 = 0.260;
-
-struct FoldTransition {
-    started: f64,
-    from: Vec<RowInfo>,
-    to: Vec<RowInfo>,
-    /// Where the block's rows went, in device pixels. The `Seam` variant
-    /// marks this line — it is the only variant that says *where* the content went.
-    seam_y: f32,
-    /// By design the seam runs 340 ms closing, 220 ms opening (the same keyframes reversed).
-    closing: bool,
-}
-
-/// §1 `Seam`: a 2 px accent rule, `height 0 → 2 px`, `opacity 0 → 1 → 0`.
-const SEAM_THICKNESS: f32 = 2.0;
-const SEAM_CLOSING: f64 = 0.340;
-const SEAM_OPENING: f64 = 0.220;
 
 /// The inclusive column span of the word under `col`.
 ///
@@ -1224,7 +1202,6 @@ fn push_match_runs(
 /// The Motion section's chosen chips, resolved from the settings file.
 #[derive(Debug, Clone, Copy)]
 struct MotionVariants {
-    block_fold: variants::BlockFold,
     feed_lift: variants::FeedLift,
     keypress: variants::Keypress,
     status_path: variants::StatusPath,
@@ -1239,7 +1216,6 @@ struct MotionVariants {
 impl Default for MotionVariants {
     fn default() -> Self {
         Self {
-            block_fold: variants::BlockFold::default(),
             feed_lift: variants::FeedLift::default(),
             keypress: variants::Keypress::default(),
             status_path: variants::StatusPath::default(),
@@ -1518,14 +1494,9 @@ pub struct Renderer {
     rows: Vec<RowInfo>,
     /// Keyboard-selected command block. Other blocks become a low-contrast focus lane.
     focused_block: Option<u32>,
-    folded_blocks: HashSet<u32>,
-    fold_transition: Option<FoldTransition>,
     semantic_event_ms: u32,
     semantic_event_block: u32,
     semantic_event_phase: SemanticPhase,
-    /// The `Seam` variant's rule as `(y, height, alpha)`, recomputed each frame of a fold and
-    /// consumed by `rebuild_overlays`. `None` in every other variant.
-    fold_seam: Option<(f32, f32, f32)>,
     /// The Motion variants and their duration multiplier. Live settings: read every
     /// frame, never uploaded per frame.
     motion: MotionVariants,

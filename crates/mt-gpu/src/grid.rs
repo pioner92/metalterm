@@ -2,7 +2,7 @@
 //! them to the shader.
 //!
 //! Layout rationale is in spec §4. The short version: the instance carries no geometry,
-//! so a row can scroll or fold by rewriting 16 bytes instead of a megabyte.
+//! so a row can move by rewriting 16 bytes instead of a megabyte.
 
 use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::{GridSource, RowSemantic};
@@ -193,8 +193,8 @@ fn set_row(rows: &mut [bool], count: &mut usize, row: u16, now: bool) {
 pub mod row_flags {
     pub const FOCUSED: u32 = 1 << 6;
     pub const DIMMED: u32 = 1 << 7;
-    pub const FOLD_ALPHA_SHIFT: u32 = 8;
-    pub const FOLD_ALPHA_MASK: u32 = 0xff << FOLD_ALPHA_SHIFT;
+    pub const ROW_ALPHA_SHIFT: u32 = 8;
+    pub const ROW_ALPHA_MASK: u32 = 0xff << ROW_ALPHA_SHIFT;
     /// The inline-object tag (`mt_core::row_object`), in bits 16..31 — the half of
     /// `packed` that no writer and no shader read has ever used.
     pub const OBJECT_SHIFT: u32 = 16;
@@ -205,9 +205,9 @@ pub mod row_flags {
 ///
 /// Prompt rows store their prompt column in bits 16..31; every other row stores its
 /// inline-object tag there. Those states cannot overlap: prompts are terminal text,
-/// while objects replace output rows. Sharing the field keeps [`RowInfo`] at 24 bytes.
+/// while objects replace output rows. Sharing the field keeps [`RowInfo`] at 16 bytes.
 ///
-/// Fold alpha starts fully opaque; the renderer writes it down as a block collapses.
+/// Row alpha starts fully opaque; the renderer clears it when chrome replaces a row.
 #[inline]
 fn pack_row(semantic: &RowSemantic) -> u32 {
     let upper = if semantic.flags & mt_core::row_flags::PROMPT != 0 {
@@ -216,33 +216,26 @@ fn pack_row(semantic: &RowSemantic) -> u32 {
         semantic.object
     };
     u32::from(semantic.flags)
-        | (0xff << row_flags::FOLD_ALPHA_SHIFT)
+        | (0xff << row_flags::ROW_ALPHA_SHIFT)
         | (u32::from(upper) << row_flags::OBJECT_SHIFT)
 }
 
-/// Per-row vertical state. 24 bytes, one per visible row plus margin.
+/// Per-row vertical state. 16 bytes, one per visible row plus margin.
 ///
-/// This is the buffer that makes fold expressible without touching the instance buffer:
-/// collapsing a block moves every row below it, and that is 24 bytes per row per frame
-/// rather than 20 bytes per *cell*.
+/// Keeping geometry here lets scrolling and reflow move one 16-byte record per row
+/// instead of touching every 20-byte cell instance.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowInfo {
     /// Row top in device pixels.
     pub y: f32,
-    /// Pre-reflow / pre-fold y, for the 420 ms lerp at S9.
+    /// Pre-reflow y, for the 420 ms lerp at S9.
     pub prev_y: f32,
     /// Absolute block index. A full `u32`, so the depth pass cannot invert after 256
     /// commands the way an 8-bit field would (spec §9.5).
     pub block: u32,
-    /// Bits 0..8 row flags, bits 8..16 fold alpha, rest reserved.
+    /// Bits 0..7 row flags, bits 8..15 row alpha, bits 16..31 object/prompt payload.
     pub packed: u32,
-    /// Horizontal offset in device pixels, for the fold variants `Converge` and
-    /// `Drain`. Zero for every other fold variant and for every settled row.
-    pub dx: f32,
-    /// The `Wipe` variant: the left→right reveal, as a fraction of the row's width. 1.0 is the
-    /// settled state and the only value any other variant ever writes.
-    pub wipe: f32,
 }
 
 impl Default for RowInfo {
@@ -252,8 +245,6 @@ impl Default for RowInfo {
             prev_y: 0.0,
             block: 0,
             packed: 0,
-            dx: 0.0,
-            wipe: 1.0,
         }
     }
 }
@@ -979,8 +970,6 @@ impl GridLayout {
                 prev_y: y,
                 block: semantic.block,
                 packed: pack_row(&semantic),
-                dx: 0.0,
-                wipe: 1.0,
             }
         }));
     }

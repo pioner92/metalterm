@@ -200,7 +200,7 @@ impl Term {
     /// index.
     ///
     /// The caller reserves the rows first, by writing `object.rows` newlines: they are
-    /// real grid rows, so scrollback, folding and block navigation need no special case
+    /// real grid rows, so scrollback and block navigation need no special case
     /// and the object scrolls with the output that produced it (§5).
     pub fn place_object(&mut self, line: u64, object: InlineObject) -> u16 {
         self.state.objects.insert(line, object)

@@ -23,7 +23,7 @@ fn cells(title: &str, query: &str) -> Option<(i32, Vec<u16>)> {
 /// listing alone overflowed the panel, because the catalogue's own group was a fifth
 /// one; four groups of three fit it with 11 pt to spare.
 ///
-/// `use` matches 26 rows across **three** groups — the 22 themes, three block commands
+/// `use` matches rows across **three** groups — the themes, the block-navigation commands
 /// whose titles carry u·s·e as a subsequence, and `toggle cursor easing`. Three is not
 /// *more* than `BROAD_GROUP_COUNT`, so §4's three-per-group cap does not apply and the
 /// full set is listed. That is a boundary: a fourth matching scope would re-apply the
@@ -128,8 +128,8 @@ fn two_clicks_run_a_destructive_row() {
 /// §5: "A prefix match always outranks a scattered subsequence."
 #[test]
 fn a_prefix_outranks_a_scatter() {
-    let prefix = cells("fold all blocks", "fol").expect("prefix").0;
-    let scatter = cells("focus previous block", "fol").expect("scatter").0;
+    let prefix = cells("format all buffers", "for").expect("prefix").0;
+    let scatter = cells("focus previous block", "for").expect("scatter").0;
     assert!(
         prefix > scatter,
         "prefix {prefix} did not beat scatter {scatter}"
@@ -140,22 +140,22 @@ fn a_prefix_outranks_a_scatter() {
 #[test]
 fn a_word_start_beats_a_mid_word_hit() {
     let start = cells("a nice thing", "n").expect("word start").0;
-    let middle = cells("unfold", "n").expect("mid word").0;
+    let middle = cells("inert", "n").expect("mid word").0;
     assert!(start > middle, "{start} did not beat {middle}");
 }
 
 #[test]
 fn a_query_that_is_not_a_subsequence_does_not_match() {
-    assert!(cells("fold all blocks", "zz").is_none());
+    assert!(cells("format all buffers", "zz").is_none());
     // And it leaves no cells behind for the next candidate to inherit.
     let mut out = Vec::new();
-    assert!(score("fold all blocks", "zz", &mut out).is_none());
+    assert!(score("format all buffers", "zz", &mut out).is_none());
 }
 
 #[test]
 fn matched_cells_come_back_ascending_and_in_the_right_places() {
-    let (_, cells) = cells("fold all blocks", "fab").expect("match");
-    assert_eq!(cells, vec![0, 5, 9]);
+    let (_, cells) = cells("format all buffers", "fab").expect("match");
+    assert_eq!(cells, vec![0, 4, 11]);
 }
 
 /// §4: headers disappear at five results or fewer.
@@ -583,12 +583,12 @@ fn every_command_obeys_the_naming_rules() {
 #[test]
 fn narrowing_agrees_with_ranking_from_scratch() {
     let mut incremental = Palette::in_memory();
-    for c in "fol".chars() {
+    for c in "fin".chars() {
         incremental.query.push(c);
         incremental.rank();
     }
     let mut cold = Palette::in_memory();
-    cold.query = String::from("fol");
+    cold.query = String::from("fin");
     cold.ranked_for = String::from("\u{0}");
     cold.rank();
 
@@ -601,18 +601,24 @@ fn narrowing_agrees_with_ranking_from_scratch() {
 #[test]
 fn recency_cannot_beat_a_better_match() {
     let mut palette = Palette::in_memory();
+    let prefix = palette
+        .commands
+        .iter()
+        .position(|c| c.id == "session.find")
+        .expect("a command");
+    palette.commands[prefix].title = String::from("format all buffers");
     let scattered = palette
         .commands
         .iter()
         .position(|c| c.title == "focus previous block")
         .expect("a command");
     palette.recency[scattered] = 100.0;
-    palette.query = String::from("fol");
+    palette.query = String::from("for");
     palette.ranked_for = String::from("\u{0}");
     palette.rank();
     assert_eq!(
         palette.selected_command().map(|c| c.title.as_str()),
-        Some("fold the focused block"),
+        Some("format all buffers"),
         "a saturated recency score outranked a prefix match"
     );
 }

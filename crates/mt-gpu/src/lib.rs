@@ -48,4 +48,4 @@ pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use search::{Pattern, SearchOptions};
 pub use shape::{ShapeInstance, ShapeUniforms};
 pub use uitext::{UiGlyphInstance, UiTextUniforms};
-pub use variants::{BlockFold, CursorMotion, FeedLift, Keypress};
+pub use variants::{CursorMotion, FeedLift, Keypress};

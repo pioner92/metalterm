@@ -272,8 +272,7 @@ fn shift_command_d_selects_the_horizontal_axis() {
     );
 }
 
-/// `⌘⇧↩` maximizes; `⌘⏎` folds. The fold arm does not look at shift, so without the
-/// shift test here the shifted chord would fold instead.
+/// `⌘⇧↩` maximizes; nearby Return chords do not.
 #[test]
 fn the_maximize_chord_is_command_shift_return_and_nothing_near_it() {
     let cmd_shift = Modifiers {
@@ -290,7 +289,7 @@ fn the_maximize_chord_is_command_shift_return_and_nothing_near_it() {
                 ..Default::default()
             }
         ),
-        "⌘⏎ is the fold toggle"
+        "plain Command-Return is not maximize"
     );
     assert!(
         !is_maximize_chord(
@@ -349,13 +348,13 @@ fn font_size_chord_reads_plus_minus_and_zero() {
 /// view that already answered two dozen, and a new `⌘`-anything can shadow a live one
 /// with no error anywhere — the chord simply starts doing the other thing.
 ///
-/// Every chord this app answered before the row is listed here by hand rather than
-/// derived, because deriving it from the same functions under test is how a sweep
-/// agrees with a bug. `claims_pane_chord` is the gate all of them pass through:
+/// Every still-supported chord this app answered before the row is listed here by hand
+/// rather than derived, because deriving it from the same functions under test is how a
+/// sweep agrees with a bug. `claims_pane_chord` is the gate all of them pass through:
 /// `performKeyEquivalent:` returns its answer, and a chord it stops claiming falls to
 /// the menu bar or to the child instead of running.
 #[test]
-fn every_chord_that_worked_before_this_row_is_still_claimed() {
+fn every_remaining_chord_that_worked_before_this_row_is_still_claimed() {
     let cmd = Modifiers {
         command: true,
         ..Modifiers::default()
@@ -381,7 +380,6 @@ fn every_chord_that_worked_before_this_row_is_still_claimed() {
         (0, "r", cmd_shift, true),          // ⌘⇧R  reset the settings section on screen
         (vk::UP, "", cmd, false),           // ⌘↑   previous command block
         (vk::DOWN, "", cmd, false),         // ⌘↓   next command block
-        (vk::RETURN, "", cmd, false),       // ⌘⏎  fold
         (vk::RETURN, "", cmd_shift, false), // ⌘⇧⏎ maximize pane
         (vk::LEFT, "", cmd, false),         // ⌘←   Ctrl-A to the shell
         (vk::RIGHT, "", cmd, false),        // ⌘→   Ctrl-E to the shell

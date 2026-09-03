@@ -55,7 +55,7 @@ constant uint ANIM_SLIDE         = 10u;
 constant uint ANIM_SOFT_SHADOW   = 13u;
 
 /// §7.2's selection ease, as the continuous form of `p += (target − p) · dt · 11`.
-/// A sibling of the rates already in the tree — cursor 26, scroll 13, fold 9.
+/// A sibling of the rates already in the tree — cursor 26 and scroll 13.
 constant float ROW_EASE_RATE = 11.0;
 /// Under a twentieth of a row is visually settled; past that the exponential is noise.
 constant float SLIDE_SETTLED_PX = 0.05;

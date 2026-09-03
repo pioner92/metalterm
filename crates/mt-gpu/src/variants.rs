@@ -2,9 +2,8 @@
 //!
 //! Each row is a small enum rather than a bit in [`crate::grid::fx`]: the passes are
 //! independent and compose, but a row's chips are mutually exclusive, and a bitmask
-//! cannot say "exactly one of seven". The discriminants are the wire format — the
-//! shader switches on them — so they must match `cell.metal`'s `KP_*` and `BF_*`
-//! constants.
+//! cannot encode that choice. The discriminants are the wire format — the
+//! shader switches on them — so they must match `cell.metal`'s constants.
 
 /// Parses a chip id, falling back to the row's default when the file holds something
 /// this build does not know. §7: an unknown value never becomes a different setting.
@@ -39,16 +38,6 @@ macro_rules! variant {
         }
     };
 }
-
-variant!(BlockFold, Height, {
-    "off" => Off,
-    "height" => Height,
-    "stagger" => Stagger,
-    "wipe" => Wipe,
-    "converge" => Converge,
-    "seam" => Seam,
-    "drain" => Drain,
-});
 
 variant!(FeedLift, Smooth, {
     "off" => Off,
@@ -318,90 +307,6 @@ mod decay_scale_tests {
     }
 }
 
-/// How one row behaves inside the fold's container envelope.
-///
-/// The container animates height in every variant; these are the *rows inside it*, which
-/// is the only thing the seven chips actually differ on.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FoldRow {
-    /// When this row starts, in seconds at `s = 1`. §10 caps it at the container's own
-    /// duration, which the renderer applies — an element delay may not outlive its
-    /// container.
-    pub delay: f64,
-    /// How long the row itself runs, in seconds at `s = 1`.
-    pub span: f64,
-    /// Where the row travels from, in device pixels relative to its settled position.
-    pub offset: [f32; 2],
-    /// The row's alpha at the start of its own span.
-    pub from_alpha: f32,
-    /// §1 `Wipe`: reveal the row left→right instead of scaling the container.
-    pub wipe: bool,
-}
-
-/// §1 `Height` sends each row further than the last. Left unbounded that is −1806 px on a
-/// 300-row block, so the ramp is capped: past this the cascade reads the same and the
-/// lowest rows no longer fly in from outside the window.
-const FOLD_CASCADE_MAX: f32 = 96.0;
-
-impl BlockFold {
-    /// `i` is the row's index within the fold, `n` the number of rows taking part.
-    #[must_use]
-    pub fn row(self, i: usize, n: usize) -> FoldRow {
-        let index = i as f64;
-        // The default row treatment, which `Wipe` and `Seam` also use — they differ from
-        // `Height` in the container and in the seam rule, not in the rows.
-        let height = FoldRow {
-            delay: index * 0.010,
-            span: 0.240,
-            offset: [0.0, -(((i + 1) as f32) * 6.0).min(FOLD_CASCADE_MAX)],
-            from_alpha: 0.2,
-            wipe: false,
-        };
-        match self {
-            Self::Off => FoldRow {
-                delay: 0.0,
-                span: 0.0,
-                offset: [0.0, 0.0],
-                from_alpha: 1.0,
-                wipe: false,
-            },
-            Self::Height | Self::Seam => height,
-            Self::Wipe => FoldRow {
-                wipe: true,
-                ..height
-            },
-            // Reads as a deal of cards.
-            Self::Stagger => FoldRow {
-                delay: index * 0.018,
-                span: 0.170,
-                offset: [0.0, -4.0],
-                from_alpha: 0.0,
-                wipe: false,
-            },
-            // Rows arrive from alternating sides, so the fold resolves middle-outward.
-            Self::Converge => {
-                let middle = n.saturating_sub(1) as f64 / 2.0;
-                FoldRow {
-                    delay: (index - middle).abs() * 0.016,
-                    span: 0.210,
-                    offset: [if i.is_multiple_of(2) { 26.0 } else { -26.0 }, 0.0],
-                    from_alpha: 0.0,
-                    wipe: false,
-                }
-            }
-            // The row order is inverted relative to `Stagger`, so the block empties from
-            // the bottom like a column of liquid.
-            Self::Drain => FoldRow {
-                delay: (n.saturating_sub(1).saturating_sub(i)) as f64 * 0.020,
-                span: 0.190,
-                offset: [-18.0, 0.0],
-                from_alpha: 0.0,
-                wipe: false,
-            },
-        }
-    }
-}
-
 impl Keypress {
     /// The longest this variant runs at `s = 1`, in seconds. Matches `cell.metal`'s
     /// `KP_*_DURATION`.
@@ -510,65 +415,6 @@ mod tests {
         // §5: this row has no `off`, so an unknown value must not invent one.
         assert_eq!(CursorMotion::parse("off"), CursorMotion::Ease);
         assert_eq!(CursorMotion::parse("snap"), CursorMotion::Snap);
-    }
-
-    /// §1: `Converge` resolves from the middle outward and arrives from alternating
-    /// sides; `Drain` inverts `Stagger`'s row order so the block empties from the bottom.
-    #[test]
-    fn the_fold_variants_order_their_rows_as_the_spec_describes() {
-        let n = 9;
-
-        // Converge: the middle row starts first, the ends last, and the sides alternate.
-        let middle = BlockFold::Converge.row(4, n);
-        assert_eq!(middle.delay, 0.0, "the middle row did not start first");
-        assert!(BlockFold::Converge.row(0, n).delay > middle.delay);
-        assert_eq!(
-            BlockFold::Converge.row(8, n).delay,
-            BlockFold::Converge.row(0, n).delay
-        );
-        assert!(BlockFold::Converge.row(0, n).offset[0] > 0.0);
-        assert!(BlockFold::Converge.row(1, n).offset[0] < 0.0);
-
-        // Drain: the last row starts first, the first row last — inverted from Stagger.
-        assert_eq!(BlockFold::Drain.row(n - 1, n).delay, 0.0);
-        assert!(BlockFold::Drain.row(0, n).delay > BlockFold::Drain.row(n - 1, n).delay);
-        assert_eq!(BlockFold::Stagger.row(0, n).delay, 0.0);
-        assert!(BlockFold::Stagger.row(n - 1, n).delay > 0.0);
-
-        // §1: `Off` is a real state — no delay, no travel, no fade.
-        let off = BlockFold::Off.row(3, n);
-        assert_eq!(
-            (off.delay, off.span, off.offset, off.from_alpha),
-            (0.0, 0.0, [0.0, 0.0], 1.0)
-        );
-
-        // Only `Wipe` clips.
-        for variant in [
-            BlockFold::Off,
-            BlockFold::Height,
-            BlockFold::Stagger,
-            BlockFold::Converge,
-            BlockFold::Seam,
-            BlockFold::Drain,
-        ] {
-            assert!(!variant.row(0, n).wipe, "{variant:?} claimed a wipe");
-        }
-        assert!(BlockFold::Wipe.row(0, n).wipe);
-    }
-
-    /// §1 sends each `Height` row further than the last. Unbounded that is −1806 px on a
-    /// 300-row block, which would fly the lowest rows in from outside the window.
-    #[test]
-    fn the_height_cascade_is_bounded() {
-        for i in [0, 5, 50, 299] {
-            let offset = BlockFold::Height.row(i, 300).offset[1];
-            assert!(
-                (-FOLD_CASCADE_MAX..=0.0).contains(&offset),
-                "row {i} travels {offset} px"
-            );
-        }
-        // It still ramps where it matters — the top rows are not all clamped together.
-        assert!(BlockFold::Height.row(0, 300).offset[1] > BlockFold::Height.row(5, 300).offset[1]);
     }
 
     /// §0.1's easings are real cubic-beziers, so they must pin their endpoints exactly

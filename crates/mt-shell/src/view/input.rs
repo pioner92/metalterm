@@ -956,21 +956,8 @@ impl TerminalView {
             return;
         }
 
-        // `⌘⇧↩` before the fold below, which takes `⌘⏎` and never looked at shift — the two
-        // chords were one until this arm went in.
         if is_maximize_chord(key_code, mods) {
             self.toggle_maximized();
-            return;
-        }
-
-        if mods.command
-            && !mods.control
-            && !mods.option
-            && !mods.shift
-            && key_code == keys::vk::RETURN
-        {
-            let now = current_time();
-            self.ivars().renderer.borrow_mut().toggle_focused_fold(now);
             return;
         }
 

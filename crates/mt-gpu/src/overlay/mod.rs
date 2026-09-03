@@ -480,7 +480,6 @@ pub enum Action {
     ScrollToBottom,
     FocusPreviousBlock,
     FocusNextBlock,
-    ToggleFold,
     ClearSelection,
     /// Destructive: takes the screen and the history, keeping the prompt row.
     Clear,

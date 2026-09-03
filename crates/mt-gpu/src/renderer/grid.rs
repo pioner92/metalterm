@@ -452,7 +452,7 @@ impl DurationPaintOptions<'_> {
 ///
 /// These are renderer-owned cells, not terminal model cells. That keeps the annotation
 /// out of selection, copy and search while letting the existing row buffer carry it
-/// through scroll, reflow, folds and command-block motion without another draw pass.
+/// through scroll, reflow and command-block motion without another draw pass.
 pub(super) fn paint_command_durations(
     atlas: &mut Atlas,
     layout: &GridLayout,
@@ -584,7 +584,7 @@ impl Renderer {
             return None;
         }
         let info = self.rows.get(usize::from(row))?;
-        if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
+        if (info.packed & row_flags::ROW_ALPHA_MASK) == 0 {
             return None;
         }
         overlays.push(ShapeInstance {
@@ -1028,7 +1028,6 @@ impl Renderer {
         if self.grid_dirty {
             self.rebuild_grid();
         }
-        self.advance_fold(now);
         self.text
             .sync_shapes(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
             .ok()?;
@@ -1049,7 +1048,7 @@ impl Renderer {
         // the caret variants' one hard constraint, and plainly visible on `Snap`,
         // which is 0 ms and should arrive with the glyph.
         //
-        // Nothing between the two reads the caret: the grid, the fold and the overlays
+        // Nothing between the two reads the caret: the grid and the overlays
         // are all built from the session and from `self.top`, and every consumer of
         // `Cursor::position` runs in `encode_frame`.
         // **One caret, one animator.** When the dock is the input surface the caret is
