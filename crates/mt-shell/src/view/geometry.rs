@@ -1,15 +1,17 @@
 use super::*;
 
+/// Three buffers are intentional: the display link owns one while Core Animation may
+/// still be scanning out another. With two, callback work became more expensive without
+/// moving the display link's presentation target closer to input.
+pub(crate) const MAX_DRAWABLE_COUNT: usize = 3;
+pub(crate) const DISPLAY_SYNC_ENABLED: bool = true;
+
 pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>) {
     layer.setDevice(Some(device));
     layer.setPixelFormat(DRAWABLE_FORMAT);
     layer.setFramebufferOnly(true);
-    // Keep at most one drawable ahead of the one being scanned out. Display-sync on the
-    // layer itself added another 2-4 refreshes after the GPU had finished; presentation
-    // is instead paced by the display link and input's bounded echo wake, so the finished
-    // drawable can enter Core Animation immediately.
-    layer.setMaximumDrawableCount(2);
-    layer.setDisplaySyncEnabled(false);
+    layer.setMaximumDrawableCount(MAX_DRAWABLE_COUNT);
+    layer.setDisplaySyncEnabled(DISPLAY_SYNC_ENABLED);
     layer.setPresentsWithTransaction(false);
 
     // Tag the layer sRGB explicitly, as the design requires. Without this the drawable is
@@ -44,8 +46,8 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     // (`resize_drawable`, `presentsWithTransaction`).
     layer.setContentsGravity(unsafe { kCAGravityTopLeft });
 
-    // `CADisplayLink` does not own drawables. The frame callback acquires one late, after
-    // model preparation, so it can target the immediately upcoming refresh.
+    // CAMetalDisplayLink owns drawable acquisition and hands each update its drawable;
+    // no independent `nextDrawable()` call may compete with it on the main thread.
 }
 
 pub(super) fn is_window_visible(window: &NSWindow) -> bool {

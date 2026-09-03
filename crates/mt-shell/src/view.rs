@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
@@ -26,7 +26,8 @@ use objc2_foundation::{
 };
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{
-    CADisplayLink, CAFrameRateRange, CALayer, CAMetalLayer, CATransaction, kCAGravityTopLeft,
+    CAFrameRateRange, CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
+    CAMetalDisplayLinkUpdate, CAMetalLayer, CATransaction, kCAGravityTopLeft,
 };
 
 use mt_gpu::grid::TITLEBAR_POINTS;
@@ -142,6 +143,7 @@ thread_local! {
 }
 
 static LATENCY_AUTORUN_KEYS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+static LATENCY_AUTORUN_DELAY_SECONDS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.
@@ -313,7 +315,7 @@ pub struct Ivars {
     /// Packed `0xRRGGBBAA` currently on the layer's `backgroundColor`, so
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,
-    link: RefCell<Option<Retained<CADisplayLink>>>,
+    link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
     link_down_for_resize: Cell<bool>,
@@ -605,15 +607,6 @@ define_class!(
                 // lifetime until that separate host-input capability is implemented.
                 let _: () = unsafe { msg_send![super(self), keyUp: event] };
             });
-        }
-
-        /// VSync callback. The generic display link deliberately carries no drawable:
-        /// the view acquires one only after terminal state is ready, leaving Metal the
-        /// whole remainder of the current refresh interval instead of accepting the
-        /// multi-frame presentation horizon of `CAMetalDisplayLink`.
-        #[unsafe(method(displayLinkTick:))]
-        fn display_link_tick(&self, link: &CADisplayLink) {
-            guard("displayLinkTick:", || self.on_frame(link));
         }
 
         #[unsafe(method(pollInputEcho))]
@@ -1898,6 +1891,17 @@ define_class!(
         #[unsafe(method(closeAfterChildExit))]
         fn close_after_child_exit(&self) {
             guard("closeAfterChildExit", || self.on_close_after_child_exit());
+        }
+    }
+
+    unsafe impl CAMetalDisplayLinkDelegate for TerminalView {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn metal_display_link_needs_update(
+            &self,
+            _link: &CAMetalDisplayLink,
+            update: &CAMetalDisplayLinkUpdate,
+        ) {
+            guard("metalDisplayLink:needsUpdate:", || self.on_frame(update));
         }
     }
 

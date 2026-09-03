@@ -119,7 +119,9 @@ use super::STARTUP_GRACE_SECONDS;
 use super::child_owns_mouse_release;
 use super::claims_pane_chord;
 use super::divider_position;
-use super::input::{mouse_device_coordinates, next_presentation_target, rounded_grid_mouse_pixel};
+use super::input::{
+    latency_autorun_delay_seconds, mouse_device_coordinates, rounded_grid_mouse_pixel,
+};
 use super::input_loss_is_audible;
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
@@ -147,23 +149,25 @@ use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{Renderer, SelectionMove};
 
 #[test]
-fn low_latency_target_before_the_first_display_tick_is_one_interval_ahead() {
-    let now = 4_000_000.0;
-    let interval = 1.0 / 120.0;
-    let target = next_presentation_target(0.0, now, interval);
-    assert!((target - (now + interval)).abs() < f64::EPSILON);
+fn metal_display_link_owns_three_display_synced_drawables() {
+    assert_eq!(super::geometry::MAX_DRAWABLE_COUNT, 3);
+    assert!(super::geometry::DISPLAY_SYNC_ENABLED);
 }
 
 #[test]
-fn low_latency_target_preserves_display_phase_without_iterating_from_boot() {
-    let interval = 1.0 / 120.0;
-    let previous = 10.0;
-    let now = previous + interval * 1_000_000.25;
-    let target = next_presentation_target(previous, now, interval);
-    assert!(target > now);
-    assert!(target - now <= interval);
-    let phase = (target - previous) / interval;
-    assert!((phase - phase.round()).abs() < 1e-7);
+fn periodic_frames_are_driven_by_the_metal_drawable_update() {
+    let callback: fn(&super::TerminalView, &super::CAMetalDisplayLinkUpdate) =
+        super::TerminalView::on_frame;
+    let _ = callback;
+}
+
+#[test]
+fn periodic_and_input_echo_paths_never_acquire_a_drawable_on_the_main_thread() {
+    let source = include_str!("input.rs");
+    assert!(
+        !source.contains(".nextDrawable()"),
+        "the display link must supply periodic drawables; synchronous nextDrawable can block scrolling"
+    );
 }
 
 #[test]
@@ -207,6 +211,15 @@ fn s082_mouse_host_mapping_release_sample() {
     }
     let ns = started.elapsed().as_secs_f64() * 1_000_000_000.0 / OPS as f64;
     println!("s082_host_button_mapping_ns_per_op={ns:.9}");
+}
+
+#[test]
+fn input_latency_autorun_interval_is_explicit_and_bounded() {
+    assert_eq!(latency_autorun_delay_seconds(None), 0.060);
+    assert_eq!(latency_autorun_delay_seconds(Some("80")), 0.080);
+    for invalid in ["", "nan", "15.9", "1000.1", "nope"] {
+        assert_eq!(latency_autorun_delay_seconds(Some(invalid)), 0.060);
+    }
 }
 
 #[test]

@@ -1,0 +1,41 @@
+group	metric	unit	0.1.8 (5fcaadf)	master (911cf80f-dirty)	best target	assessment
+artifact	Universal app bundle	MiB	14.4	14.8	14.4	master +2.8%; within 15.5 MiB contract
+startup	Fresh process to visible window p50	ms	285.026	281.662	281.662	master 1.2% faster
+startup	Fresh process to visible window p90	ms	306.412	296.777	296.777	master 3.1% faster
+memory	Idle GUI RSS	MiB	104.0	104.5	104.0	+0.5%; noise band
+memory	GUI RSS after 10000 lines	MiB	118.0	118.4	118.0	+0.3%; noise band
+memory	Run-matched 10000-line RSS delta	MiB	13.9	13.8	13.8	master 0.7% lower
+throughput	PTY 10000-line p50 order-balanced	ms	68.9	69.1	68.9	+0.3%; no stable ordering effect
+throughput	PTY 10000-line p90 order-balanced	ms	70.0	71.9	70.0	+2.7%; noise band
+tabs	1-tab GUI RSS	MiB	104.031	104.562	104.031	+0.5%; noise band
+tabs	1-tab GUI physical footprint	MiB	315.470	306.813	306.813	master 2.7% lower
+tabs	2-tab GUI RSS	MiB	120.688	121.438	120.688	+0.6%; noise band
+tabs	2-tab GUI physical footprint	MiB	381.845	328.517	328.517	master 14.0% lower
+tabs	5-tab GUI RSS	MiB	125.672	125.906	125.672	+0.2%; noise band
+tabs	5-tab GUI physical footprint	MiB	566.626	378.360	378.360	master 33.2% lower
+tabs	10-tab GUI RSS	MiB	134.547	133.688	133.688	master 0.6% lower
+tabs	10-tab GUI physical footprint	MiB	875.720	461.704	461.704	master 47.3% lower
+tabs	20-tab GUI RSS	MiB	152.375	149.906	149.906	master 1.6% lower
+tabs	20-tab GUI physical footprint	MiB	1494.486	629.689	629.689	master 57.9% lower
+tabs	20-tab process-family RSS	MiB	262.859	245.672	245.672	master 6.5% lower
+tabs	20-tab process-family footprint	MiB	1576.822	698.556	698.556	master 55.7% lower
+settings	Settings-open GUI RSS	MiB	161.953	162.391	161.953	+0.3%; noise band
+settings	Settings-open GUI footprint	MiB	381.017	372.298	372.298	master 2.3% lower
+settings	Settings-open family RSS	MiB	167.578	167.297	167.297	master 0.2% lower
+settings	Settings-open family footprint	MiB	385.189	375.845	375.845	master 2.4% lower
+frame	60 Hz steady cadence	Hz	60.000	60.000	60.000	equal; no post-warm-up long interval
+frame	Worst steady callback interval	ms	16.670	16.670	16.670	equal; one refresh period
+frame	CPU mean per frame	ms	0.144	0.127	0.127	master 11.8% lower
+frame	CPU worst frame	ms	n/a	0.284	0.284	0.1.8 report lacked this field
+frame	GPU mean per frame	ms	0.194	0.177	0.177	master 8.8% lower
+frame	GPU worst frame	ms	0.201	0.182	0.182	master 9.5% lower
+frame	Peak post-warm-up upload	bytes	0	0	0	equal
+input	NSEvent to compositor p50/p95/p99	ms	n/a	60.185–75.984 / 66.576–83.613 / 67.169–85.008	60.185 / 66.576 / 67.169	compositor varied by one VSync between identical-binary runs
+input	Input-handler p99	ms	n/a	0.142–0.460	0.142	100/100 samples used direct idle-PTY path
+input	Event-to-dirty / scheduled-to-commit / commit-to-GPU p99	ms	n/a	2.859–3.586 / 0.258–0.328 / 0.903–0.957	2.859 / 0.258 / 0.903	app-local stages remained below 5 / 1 / 2 ms
+input	Late compositor presentations	count / 100	n/a	0–100	0	app commits-after-target stayed 0; compositor result remains visible as margin
+tab-open	Request to first frame p50/p90	ms	n/a	36.158 / 38.972	36.158 / 38.972	0.1.8 artifact has no compatible trace
+tab-open	Request to PTY attach p50/p90	ms	n/a	36.838 / 39.393	36.838 / 39.393	0.1.8 artifact has no compatible trace
+parser	Whole-buffer throughput	MB/s	181.6	179.0–195.7	195.7	no stable regression across repeated runs
+parser	Chunked throughput	MB/s	186.1	179.3–194.1	194.1	no stable regression across repeated runs
+parser	Allocations / requested memory	count / MiB	9034 / 5.8	9034 / 5.8	9034 / 5.8	equal

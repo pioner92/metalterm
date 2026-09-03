@@ -115,6 +115,17 @@ impl Hud {
             / self.filled as f32
     }
 
+    /// Largest CPU cost of one frame over the ring.
+    ///
+    /// The drawable-starvation regression was intermittent: a mean could look healthy
+    /// while one frame spent several milliseconds waiting on the main thread.
+    pub fn cpu_max(&self) -> f32 {
+        let start = if self.filled < RING { 0 } else { self.head };
+        (0..self.filled)
+            .map(|i| self.cpu_ms[(start + i) % RING])
+            .fold(0.0, f32::max)
+    }
+
     /// One-line summary for the debug overlay and for stdout during bring-up.
     ///
     /// Reports the distribution over the ring, not the last frame. A single frame's
@@ -133,11 +144,12 @@ impl Hud {
             )
         };
         format!(
-            "gpu {} · cpu {:.3} mean ms · {} inst · {} draws · \
+            "gpu {} · cpu {:.3} mean / {:.3} max ms · {} inst · {} draws · \
              up {} B now / {} B peak · {}/{} frames uploaded nothing · \
              {} dirty rows · {} particles · queue peak {} KiB · parse {:.3} ms",
             gpu,
             self.cpu_mean(),
+            self.cpu_max(),
             s.instances,
             s.draw_calls,
             s.bytes_uploaded,
@@ -202,6 +214,21 @@ mod tests {
         hud.push(stats(4.0));
         assert_eq!(hud.gpu_max(), 4.0);
         assert_eq!(hud.gpu_mean(), 3.0);
+    }
+
+    #[test]
+    fn cpu_max_and_mean_ignore_unfilled_slots() {
+        let mut hud = Hud::new();
+        hud.push(FrameStats {
+            cpu_ms: 2.0,
+            ..Default::default()
+        });
+        hud.push(FrameStats {
+            cpu_ms: 4.0,
+            ..Default::default()
+        });
+        assert_eq!(hud.cpu_max(), 4.0);
+        assert_eq!(hud.cpu_mean(), 3.0);
     }
 }
 

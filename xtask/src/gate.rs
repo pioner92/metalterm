@@ -194,6 +194,37 @@ const STEPS: &[Step] = &[
               --test close_confirmation --no-fail-fast -- --nocapture",
     },
     Step {
+        // A unit test can pin drawable ownership and pool depth, but only a visible,
+        // optimized app can prove that the main thread is not waiting several milliseconds
+        // inside an otherwise correct frame. Five short samples make the intermittent
+        // e9caec8 regression deterministic: its median was 5.519 ms here versus 0.053 ms
+        // after restoring the Metal-owned drawable path.
+        name: "frame-pacing",
+        what: "release frame cost and 60 Hz cadence with Settings over an active terminal",
+        needs: &[Cap::Gpu, Cap::Shell],
+        cmd: "sh scripts/check-frame-pacing.sh",
+    },
+    Step {
+        // The direct PTY write and compositor path are both latency-sensitive. The test
+        // drives one real NSEvent at a time on a forced 60 Hz display, refuses partial
+        // populations/fallback writes/invalid Metal timestamps, and keeps p99 in view.
+        // One hundred samples are the minimum population in which p99 names a real tail
+        // sample rather than an interpolation.
+        name: "input-latency",
+        what: "release NSEvent-to-compositor latency and the direct PTY write path at 60 Hz",
+        needs: &[Cap::Gpu, Cap::Shell],
+        cmd: "sh scripts/check-input-latency.sh",
+    },
+    Step {
+        // Delivery uses Accessibility, but every measured clock starts inside `open_tab`
+        // after the command has arrived. That keeps automation startup out of the number
+        // while exercising the real native-tab, first-frame and asynchronous PTY path.
+        name: "tab-latency",
+        what: "release new-tab request-to-first-frame and PTY-attach latency",
+        needs: &[Cap::Gpu, Cap::Shell],
+        cmd: "sh scripts/check-tab-open-latency.sh",
+    },
+    Step {
         // **Its own step, and `--test-threads=1` is why.** These tests read process-wide
         // resident memory; run beside their siblings in `model` they measure the other
         // tests' allocations, which is METHOD §7's +4 MB → +651 MB. `model` cannot carry
@@ -223,6 +254,12 @@ const STEPS: &[Step] = &[
         needs: &[Cap::Shell],
         cmd: "cargo test -p mt-core --test command_latency --no-fail-fast \
               -- --test-threads=1 --nocapture",
+    },
+    Step {
+        name: "parser-performance",
+        what: "release parser/model throughput and allocation budget on the fixed 25k-line corpus",
+        needs: &[],
+        cmd: "sh scripts/check-parser-performance.sh",
     },
     Step {
         name: "app",
@@ -916,7 +953,7 @@ mod tests {
     }
 
     /// `R9d-01`. The standing command in sixteen session blocks was
-    /// `cargo xtask gate seam model app oracle` — four of eight steps, `mt-gpu`'s among the
+    /// `cargo xtask gate seam model app oracle` — four of fourteen steps, `mt-gpu`'s among the
     /// four it never named — and the verdict printed
     /// `PARTIAL — everything that ran, passed` over it without naming one missing step.
     /// A step that was not asked for and a step with nothing to run printed the same
@@ -936,8 +973,12 @@ mod tests {
                 "shell-unit",
                 "crash-report",
                 "appkit",
+                "frame-pacing",
+                "input-latency",
+                "tab-latency",
                 "stress",
-                "cmd-latency"
+                "cmd-latency",
+                "parser-performance"
             ],
             "the selection arithmetic no longer reports what a named subset leaves out"
         );

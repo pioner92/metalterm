@@ -8,11 +8,12 @@
 - Combined the status bar motion controls into one switch with Odometer counter animation.
 - Made cold starts show the terminal window and its stable input dock substantially faster.
 - Made new tabs appear immediately while their shell and integration are prepared off the UI thread.
-- Reduced typing latency by sending ready terminal input immediately and keeping fewer frames queued ahead of it.
+- Reduced typing latency by sending ready terminal input immediately.
 - Cut multi-tab memory use by releasing full-size Metal drawable buffers for inactive tabs.
 
 ## Fixed
 
+- Restored smooth, low-cost terminal and Settings scrolling by preventing Metal drawable waits from blocking the main thread.
 - Made Shift-click and plain Shift-arrow keys extend or shrink terminal selections from their fixed edge.
 - Restored continuous text input when holding letter keys on macOS without duplicating IME or composed text.
 - Preserved the real initial terminal size and custom zsh key bindings without leaving stray prompt symbols during accelerated cold starts.

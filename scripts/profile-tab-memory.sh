@@ -190,13 +190,32 @@ session_count() {
 }
 
 wait_for_sessions() {
-  local pid=$1 expected=$2 deadline=$((SECONDS + 20)) actual
+  local pid=$1 expected=$2 timeout_seconds=${3:-20} actual
+  local deadline=$((SECONDS + timeout_seconds))
   while (( SECONDS < deadline )); do
     actual=$(session_count "$pid")
     (( actual == expected )) && return 0
     sleep 0.02
   done
   print -u2 "timed out waiting for $expected tab sessions; found $(session_count "$pid")"
+  return 1
+}
+
+open_tab_and_wait() {
+  local pid=$1 expected=$2 attempt actual
+  for attempt in 1 2 3; do
+    new_tab "$pid"
+    if wait_for_sessions "$pid" "$expected" 5; then
+      return 0
+    fi
+    actual=$(session_count "$pid")
+    if (( actual > expected )); then
+      print -u2 "opening tab $expected overshot to $actual sessions"
+      return 1
+    fi
+    print -u2 "tab $expected did not open on attempt $attempt; retrying"
+  done
+  print -u2 "failed to open tab $expected after 3 attempts"
   return 1
 }
 
@@ -291,9 +310,8 @@ for (( run = 1; run <= runs; ++run )); do
   current=1
   for wanted in $counts; do
     while (( current < wanted )); do
-      new_tab "$owned_pid"
       current=$((current + 1))
-      wait_for_sessions "$owned_pid" "$current"
+      open_tab_and_wait "$owned_pid" "$current"
     done
     sleep "$settle_seconds"
     family_output=$(family_pids "$owned_pid")

@@ -1,0 +1,56 @@
+metric	direction	target	limit	unit	note
+core.bundle_disk_footprint_mib	max	14.4	15.5	MiB	Universal app bundle allocated size
+core.launch_to_onscreen_window_p50_ms	max	281.662	310	ms	Fresh process to Accessibility-visible window midpoint
+core.launch_to_onscreen_window_p90_ms	max	296.777	330	ms	Fresh process startup tail
+core.observer_uncertainty_p90_ms	max	1.435	5	ms	Harness observation uncertainty
+core.idle_app_rss_p50_mib	max	104.0	112	MiB	One idle terminal after settling
+core.app_rss_after_10k_lines_p50_mib	max	118.0	127	MiB	One terminal after 10000 ASCII lines
+core.run_matched_rss_delta_p50_mib	max	13.8	17	MiB	Per-run 10000-line RSS increase
+core.pty_10k_lines_write_p50_ms	max	68.9	75	ms	End-to-end PTY drain; target uses order-balanced repeat
+core.pty_10k_lines_write_p90_ms	max	70.0	78	ms	End-to-end PTY drain tail; target uses order-balanced repeat
+tabs.tabs_1.main_rss_mib	max	104.031	112	MiB	GUI process RSS
+tabs.tabs_1.main_physical_footprint_mib	max	306.813	340	MiB	GUI process physical footprint
+tabs.tabs_2.main_rss_mib	max	120.688	130	MiB	GUI process RSS
+tabs.tabs_2.main_physical_footprint_mib	max	328.517	365	MiB	GUI process physical footprint
+tabs.tabs_5.main_rss_mib	max	125.672	136	MiB	GUI process RSS
+tabs.tabs_5.main_physical_footprint_mib	max	378.360	420	MiB	GUI process physical footprint
+tabs.tabs_10.main_rss_mib	max	133.688	146	MiB	GUI process RSS
+tabs.tabs_10.main_physical_footprint_mib	max	461.704	515	MiB	GUI process physical footprint
+tabs.tabs_20.main_rss_mib	max	149.906	165	MiB	GUI process RSS
+tabs.tabs_20.main_physical_footprint_mib	max	629.689	705	MiB	GUI process physical footprint
+tabs.tabs_20.family_rss_mib	max	245.672	270	MiB	App plus shells RSS
+tabs.tabs_20.family_physical_footprint_mib	max	698.556	785	MiB	App plus shells physical footprint
+settings.tabs_1.main_rss_mib	max	161.953	175	MiB	One terminal with Settings open
+settings.tabs_1.main_physical_footprint_mib	max	372.298	410	MiB	One terminal with Settings open
+settings.tabs_1.family_rss_mib	max	167.297	180	MiB	Settings process family RSS
+settings.tabs_1.family_physical_footprint_mib	max	375.845	415	MiB	Settings process family physical footprint
+frame.steady_hz	min	60	59	Hz	Forced-60-Hz Settings-over-terminal scroll
+frame.steady_long_intervals	exact	0	0	count	Intervals above one refresh after 1.5-second warm-up
+frame.max_interval_ms	max	16.670	20	ms	Worst steady callback interval
+frame.cpu_mean_ms	max	0.127	0.5	ms	Median HUD CPU mean across five runs
+frame.cpu_max_ms	max	0.284	2	ms	Median HUD worst frame across five runs
+frame.gpu_mean_ms	max	0.177	0.30	ms	Median HUD GPU mean across five runs
+frame.gpu_max_ms	max	0.182	0.75	ms	Median HUD GPU max across five runs
+frame.draw_calls	max	6	10	count	Dirty-frame submissions in fixed four-second scenario
+frame.upload_peak_bytes	exact	0	0	bytes	Peak upload after history warm-up
+frame.parse_ms	max	0.921	2	ms	Fixed 10000-line history parse
+input.samples	min	100	100	count	Valid NSEvent-to-compositor samples
+input.direct	min	100	100	count	Samples using the direct idle-PTY path
+input.commits_after_target	exact	0	0	count	App command buffers committed after the display-link update target
+input.missed_vsync	max	0	100	count	Core Animation presentations over half a refresh later than target
+input.redundant_frames	max	300	450	count	Extra submissions while 100 input samples await presentation
+input.p50_ms	max	60.185	90	ms	NSEvent to CAMetalDrawable presentedTime; allows one compositor VSync of variance
+input.p95_ms	max	66.576	95	ms	NSEvent to compositor tail; allows one compositor VSync of variance
+input.p99_ms	max	67.169	100	ms	NSEvent to compositor tail; allows one compositor VSync of variance
+input.handler_p99_ms	max	0.142	1	ms	NSEvent handler CPU time
+input.event_to_dirty_p99_ms	max	2.859	5	ms	NSEvent through PTY echo and parser dirtying
+input.scheduled_to_commit_p99_ms	max	0.258	1	ms	App scheduling and command-buffer encoding
+input.commit_to_gpu_p99_ms	max	0.903	2	ms	GPU completion after command-buffer commit
+tab_open.tabs	exact	5	5	count	Tabs opened in one measured run
+tab_open.first_frame_p90_ms	max	38.972	50	ms	Internal request to first frame
+tab_open.request_p90_ms	max	39.501	80	ms	Internal request completion
+tab_open.pty_attach_p90_ms	max	39.393	150	ms	Internal request to asynchronous PTY attach
+parser.whole_mb_s	min	195.7	160	MB/s	Fixed 25000-line whole-buffer corpus
+parser.chunked_mb_s	min	194.1	160	MB/s	Fixed 25000-line chunked corpus
+parser.allocations	max	9034	9034	count	Parser allocation count
+parser.requested_mib	max	5.8	6.0	MiB	Parser requested allocation bytes

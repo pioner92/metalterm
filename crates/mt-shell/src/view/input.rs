@@ -1,5 +1,16 @@
 use super::*;
 
+const DEFAULT_LATENCY_AUTORUN_INTERVAL_SECONDS: f64 = 0.060;
+
+pub(super) fn latency_autorun_delay_seconds(value: Option<&str>) -> f64 {
+    value
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && (16.0..=1_000.0).contains(value))
+        .map_or(DEFAULT_LATENCY_AUTORUN_INTERVAL_SECONDS, |value| {
+            value / 1_000.0
+        })
+}
+
 thread_local! {
     /// Off-main-thread first-session work waiting to be adopted by its view.
     ///
@@ -294,29 +305,6 @@ pub(super) fn mouse_device_coordinates(x: f64, y: f64, bounds_height: f64, scale
 pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32> {
     let pixel = (position - origin).round();
     (pixel.is_finite() && pixel >= 0.0 && pixel <= f64::from(u32::MAX)).then_some(pixel as u32)
-}
-
-/// First refresh estimate strictly after `now`, retaining the phase of the last real
-/// display-link target. This must be O(1): input can arrive before the first callback,
-/// when `previous == 0` and host uptime may already be millions of seconds.
-pub(super) fn next_presentation_target(previous: f64, now: f64, nominal: f64) -> f64 {
-    let nominal = if nominal.is_finite() && nominal > 0.0 {
-        nominal
-    } else {
-        1.0 / 60.0
-    };
-    if !now.is_finite() {
-        return previous;
-    }
-    if !previous.is_finite() || previous <= 0.0 {
-        return now + nominal;
-    }
-    if previous > now {
-        return previous;
-    }
-    let steps = ((now - previous) / nominal).floor() + 1.0;
-    let target = previous + steps * nominal;
-    if target > now { target } else { now + nominal }
 }
 
 impl TerminalView {
@@ -1131,22 +1119,14 @@ impl TerminalView {
         }
 
         let now = current_time();
-        let (changed, presented) = {
-            let mut renderer = iv.renderer.borrow_mut();
-            let changed = renderer.poll_session(now);
-            let presented = changed && self.present_low_latency_frame(&mut renderer, now);
-            (changed, presented)
-        };
-        if presented {
+        let changed = iv.renderer.borrow_mut().poll_session(now);
+        if changed {
+            // The Metal display link owns drawable acquisition. Leave the dirty frame for
+            // its next VSync callback instead of risking a main-thread wait here.
             iv.input_poll_attempts.set(0);
             self.sync_mouse_moved_events();
             self.sync_window_title();
             return;
-        }
-
-        if changed {
-            self.sync_mouse_moved_events();
-            self.sync_window_title();
         }
 
         let remaining = iv.input_poll_attempts.get().saturating_sub(1);
@@ -1157,36 +1137,6 @@ impl TerminalView {
             // restore this callback's bounded remainder for a retry of the same key.
             iv.input_poll_attempts.set(remaining);
         }
-    }
-
-    fn present_low_latency_frame(&self, renderer: &mut Renderer, now: f64) -> bool {
-        let iv = self.ivars();
-        if !iv.sized.get() || iv.drawable_suspended.get() {
-            return false;
-        }
-        let Some(cpu_start) = renderer.prepare_frame(now, 0.0) else {
-            return false;
-        };
-        let nominal = 1.0 / f64::from(iv.last_refresh.get().max(1.0));
-        let target = next_presentation_target(iv.last_timestamp.get(), now, nominal);
-        let scheduled_at = current_time();
-        if mt_core::latency::enabled() {
-            mt_core::latency::mark_frame_scheduled(
-                renderer.latency_session_id(),
-                target,
-                target,
-                scheduled_at,
-                nominal,
-            );
-        }
-        let Some(drawable) = iv.layer.nextDrawable() else {
-            renderer.note_dropped_drawable();
-            renderer.pacer.wake_once(now);
-            return false;
-        };
-        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
-        iv.submitted.set(iv.submitted.get() + 1);
-        true
     }
 
     pub(super) fn select_all_buffer(&self) {
@@ -1472,7 +1422,7 @@ impl TerminalView {
 
     /// Starts the frame loop. Must be called **after** the window is on screen.
     ///
-    /// The view-created `CADisplayLink` binds to its current display. Called from
+    /// A `CAMetalDisplayLink` binds to its layer's current display. Called from
     /// `viewDidMoveToWindow` — which runs during `setContentView`, before the window
     /// has a screen — it can bind to no display and never fire. Measured: 0 ticks in
     /// 6 s.
@@ -1481,14 +1431,18 @@ impl TerminalView {
         if iv.link.borrow().is_some() || self.window().is_none() {
             return;
         }
-        // Ask AppKit for the view-bound link rather than constructing a process-global
-        // one. This follows the window when it moves between displays.
-        let link = unsafe { self.displayLinkWithTarget_selector(self, sel!(displayLinkTick:)) };
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &iv.layer);
+        let delegate: &ProtocolObject<dyn CAMetalDisplayLinkDelegate> =
+            ProtocolObject::from_ref(self);
+        link.setDelegate(Some(delegate));
+        // One frame gives this lightweight renderer the lowest input-to-photon latency;
+        // Apple only permits 1.0 or 2.0 here.
+        link.setPreferredFrameLatency(1.0);
 
-        // Ask for the panel's full rate, but do not make input latency depend on the
-        // callback cadence: current macOS may still deliver this generic link at 60 Hz
-        // on ProMotion. PTY echo owns a separate bounded wake and can submit between
-        // callbacks; the link remains the VSync-aligned animation/model clock.
+        // The generic CADisplayLink used by the regression settled at 60 Hz on this
+        // MacBook's ProMotion panel even when its range requested 120. The Metal-specific
+        // link follows the layer's display and supplies the drawable without a competing
+        // synchronous nextDrawable call on the main thread.
         *iv.link.borrow_mut() = Some(link.clone());
         self.sync_frame_rate_range();
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
@@ -1610,12 +1564,19 @@ impl TerminalView {
             && !mt_core::latency::report_complete()
             && !self.ivars().latency_autorun_armed.replace(true)
         {
+            let delay = *LATENCY_AUTORUN_DELAY_SECONDS.get_or_init(|| {
+                latency_autorun_delay_seconds(
+                    std::env::var("MT_INPUT_LATENCY_AUTORUN_INTERVAL_MS")
+                        .ok()
+                        .as_deref(),
+                )
+            });
             unsafe {
                 let _: () = msg_send![
                     self,
                     performSelector: sel!(postLatencyProbeKey),
                     withObject: std::ptr::null::<AnyObject>(),
-                    afterDelay: 0.060f64,
+                    afterDelay: delay,
                 ];
             }
         }
@@ -1796,7 +1757,7 @@ impl TerminalView {
         window.setTitle(&next);
     }
 
-    pub(super) fn on_frame(&self, link: &CADisplayLink) {
+    pub(super) fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
         let iv = self.ivars();
         iv.ticks.set(iv.ticks.get() + 1);
 
@@ -1808,16 +1769,10 @@ impl TerminalView {
         }
         self.arm_latency_probe_autorun();
 
-        // Animate for the VSync this callback is preparing. This stays correct when
-        // ProMotion changes cadence dynamically.
-        let now = link.targetTimestamp();
+        // Apple defines this as the animation timestamp for a CAMetalDisplayLink update.
+        // It stays correct when ProMotion changes cadence dynamically.
+        let now = update.targetPresentationTimestamp();
         let nominal = 1.0 / f64::from(iv.last_refresh.get().max(1.0));
-        let reported_interval = now - link.timestamp();
-        let callback_interval = if reported_interval.is_finite() && reported_interval > 0.0 {
-            reported_interval
-        } else {
-            nominal
-        };
         let previous = iv.last_timestamp.replace(now);
         let frame_dt = display_frame_delta(previous, now, nominal);
         let first = if iv.first_timestamp.get() == 0.0 {
@@ -1834,7 +1789,7 @@ impl TerminalView {
             iv.steady_ticks.set(iv.steady_ticks.get() + 1);
             let interval = now - previous;
             iv.max_interval.set(iv.max_interval.get().max(interval));
-            if interval > callback_interval * 1.5 {
+            if interval > nominal * 1.5 {
                 iv.long_intervals.set(iv.long_intervals.get() + 1);
                 if iv.log_long {
                     eprintln!(
@@ -1993,32 +1948,23 @@ impl TerminalView {
         if iv.input_poll_armed.get() && !content_changed {
             return;
         }
-        // Prepare first, then acquire the drawable as late as possible. At the measured
-        // sub-millisecond GPU time this leaves almost a full refresh interval to hit the
-        // callback's target VSync and avoids queuing presentation several frames ahead.
+        // CAMetalDisplayLink already owns this update's drawable. Prepare and commit before
+        // its presentation deadline; no frame path may call nextDrawable on the main thread.
         let frame_scheduled_at = current_time();
         let Some(cpu_start) = renderer.prepare_frame(now, frame_dt) else {
             return;
         };
-        let requested_present = link.targetTimestamp();
         if mt_core::latency::enabled() {
             mt_core::latency::mark_frame_scheduled(
                 renderer.latency_session_id(),
-                requested_present,
-                requested_present,
+                update.targetTimestamp(),
+                update.targetPresentationTimestamp(),
                 frame_scheduled_at,
                 nominal,
             );
         }
 
-        let Some(drawable) = iv.layer.nextDrawable() else {
-            renderer.note_dropped_drawable();
-            // `prepare_frame` consumed the pacer's one-shot dirty latch. Owe another
-            // attempt so a transient drawable shortage cannot strand fresh terminal
-            // output until some unrelated later event.
-            renderer.pacer.wake_once(now);
-            return;
-        };
+        let drawable = update.drawable();
         renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
         let startup_content_ready = renderer.startup_content_ready();
         let startup_prompt_ready = renderer.shell_reached_prompt();
