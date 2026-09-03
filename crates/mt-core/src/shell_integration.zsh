@@ -45,6 +45,8 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -g _metalterm_reported_buffer=
   typeset -g _metalterm_reported_suggestion=
   typeset -gi _metalterm_reported_plain=0
+  typeset -g _metalterm_reported_virtual_env=
+  typeset -gi _metalterm_virtual_env_reported=0
   # Beyond this size the real terminal grid keeps ownership. Publishing a truncated
   # prefix would make the visible command disagree with what Enter submits.
   typeset -gri _metalterm_buffer_max=1024
@@ -335,6 +337,46 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # path and the branch it polls git for both hang off this, and without it the bar is
     # blank however well the 133 markers land. bash and fish have always reported it.
     printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
+  }
+
+  # Python activation edits `PS1`, but MetalTerm deliberately owns the visible prompt so
+  # the hidden grid row and the Input Dock cannot disagree. Preserve the useful part as
+  # structured session context instead. This runs only at a command boundary, and the
+  # cached value makes unchanged prompts write nothing.
+  _metalterm_report_virtual_env() {
+    # A dockless zsh still paints Python's PS1 prefix in the terminal grid. Reporting it
+    # to chrome as well would show the same environment twice. This context exists only
+    # for the mode where MetalTerm deliberately replaces that visible prompt.
+    (( _metalterm_input_dock_mode )) || return 0
+    setopt localoptions extendedglob
+    local label=
+    if [[ -n ${VIRTUAL_ENV-} ]]; then
+      local fallback=${${VIRTUAL_ENV%/}:t}
+      local name=${VIRTUAL_ENV_PROMPT:-$fallback}
+      name=${name##[[:space:]]##}
+      name=${name%%[[:space:]]##}
+      # A whitespace-only custom prompt conveys no name. Falling back keeps a malformed
+      # activation script from leaving a meaningless `()` in the bar.
+      [[ -z $name ]] && name=$fallback
+      # Current CPython activation scripts store the decorated prompt plus trailing
+      # whitespace; some environment managers store only the bare name. Accept both
+      # without doubling the customary parentheses.
+      if [[ -z $name ]]; then
+        label=
+      elif [[ $name == \(*\) ]]; then
+        label=$name
+      else
+        label="($name)"
+      fi
+    fi
+    if (( _metalterm_virtual_env_reported )) \
+      && [[ $label == $_metalterm_reported_virtual_env ]]; then
+      return 0
+    fi
+    _metalterm_virtual_env_reported=1
+    _metalterm_reported_virtual_env=$label
+    _metalterm_escape_report "$label"
+    printf '\e]7786;venv;%s\a' "$REPLY"
   }
 
   # Runs after every other precmd, so it has the last word on what the prompt is.
@@ -753,6 +795,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # leaving a shell-visible option changed until the first `preexec` (or forever when
     # the first action is Ctrl-D).
     _metalterm_restore_startup_prompt_spacer
+    # User hooks such as direnv may activate or replace an environment during precmd.
+    # `line-init` is after all of them even when a late-loaded plugin appended its hook
+    # after our nominally-last precmd, so chrome describes the prompt actually on screen.
+    _metalterm_report_virtual_env
     _metalterm_reported_cursor=-1
     _metalterm_reported_buffer=
     _metalterm_reported_suggestion=

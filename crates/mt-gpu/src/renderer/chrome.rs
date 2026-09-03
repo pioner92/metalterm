@@ -577,8 +577,10 @@ impl Renderer {
             w: self.layout.viewport[0],
             h: height,
         };
+        let (path, virtual_env) = status_context(&self.status_bar_cwd);
         let model = crate::elements::statusbar::SessionStatus {
-            path: &self.status_bar_cwd,
+            virtual_env,
+            path,
             branch: &self.git_status.branch,
             added: self.git_status.added,
             modified: self.git_status.modified,

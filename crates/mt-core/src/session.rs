@@ -1235,6 +1235,11 @@ impl Session {
         self.term.edit_line_revision()
     }
 
+    /// Python virtual-environment label last reported by shell integration.
+    pub fn virtual_env(&self) -> &str {
+        self.term.virtual_env()
+    }
+
     /// Switches the palette live; see `Term::set_theme` for what moves.
     pub fn set_theme(&mut self, theme: Theme) {
         self.term.set_theme(theme);

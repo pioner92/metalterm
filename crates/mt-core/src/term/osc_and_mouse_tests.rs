@@ -654,10 +654,61 @@ fn osc_7784_ignores_a_subcommand_it_does_not_know() {
 }
 
 #[test]
+fn osc_7786_records_and_clears_the_virtual_environment() {
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b]7786;venv;(work\\x3bcopy)\x07");
+    assert_eq!(t.virtual_env(), "(work;copy)");
+
+    // Prompt boundaries retire editable text, not the environment that owns the prompt.
+    feed(&mut t, "\x1b]133;A\x07");
+    assert_eq!(t.virtual_env(), "(work;copy)");
+
+    feed(&mut t, "\x1b]7786;venv;(work\\x3bcopy)\x07");
+    assert_eq!(t.virtual_env(), "(work;copy)");
+    feed(&mut t, "\x1b]7786;venv;\x07");
+    assert_eq!(t.virtual_env(), "");
+}
+
+#[test]
+fn osc_7786_ignores_unknown_or_incomplete_shell_context_reports() {
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b]7786;venv;(.venv)\x1b\\");
+    assert_eq!(t.virtual_env(), "(.venv)");
+
+    feed(&mut t, "\x1b]7786;unknown;(wrong)\x07");
+    feed(&mut t, "\x1b]7786\x07");
+    assert_eq!(t.virtual_env(), "(.venv)");
+}
+
+#[test]
+fn ris_clears_shell_context_from_the_previous_program() {
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b]7786;venv;(.venv)\x07");
+    feed(&mut t, "\x1bc");
+    assert_eq!(t.virtual_env(), "");
+}
+
+#[test]
 fn osc_7_records_the_working_directory() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b]7;file://host/Users/alex/src\x07");
     assert_eq!(t.state.cwd.as_deref(), Some("/Users/alex/src"));
+}
+
+#[test]
+fn osc_7_rejects_a_nul_that_could_corrupt_packed_shell_context() {
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b]7;file://host/Users/alex/src\x07");
+    feed(&mut t, "\x1b]7786;venv;(.venv)\x07");
+    feed(&mut t, "\x1b]7;file://host/evil%00cwd\x07");
+
+    assert_eq!(t.state.cwd.as_deref(), Some("/Users/alex/src"));
+    assert_eq!(t.virtual_env(), "(.venv)");
+    assert_eq!(
+        t.state.cwd_marks.len(),
+        1,
+        "an invalid path entered cwd history even though it was not current"
+    );
 }
 
 /// Shells percent-encode anything outside the unreserved set, so a directory with a

@@ -14,6 +14,7 @@
 
 ## Fixed
 
+- Displayed active Python virtual environments before the path in the session status bar when zsh uses the Input Dock.
 - Restored smooth, low-cost terminal and Settings scrolling by preventing Metal drawable waits from blocking the main thread.
 - Made Shift-click and plain Shift-arrow keys extend or shrink terminal selections from their fixed edge.
 - Restored continuous text input when holding letter keys on macOS without duplicating IME or composed text.

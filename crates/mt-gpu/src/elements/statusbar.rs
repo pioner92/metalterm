@@ -1,4 +1,4 @@
-//! The session window's status bar — path, branch, and git dirty
+//! The session window's status bar — shell context, path, branch, and git dirty
 //! counts, always on, below the input dock. Distinct from `elements::status::Status`,
 //! which is a pill-based editor status *line* reachable only via the `ui status` inline
 //! command; this element is plain coloured text and is window chrome, not buffer content.
@@ -16,6 +16,9 @@ const TEXT_WEIGHT: f64 = 0.0;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionStatus<'a> {
+    /// Display-ready Python virtual-environment label, including its customary brackets.
+    /// Empty when no environment is active.
+    pub virtual_env: &'a str,
     pub path: &'a str,
     /// Empty when the cwd is not a git worktree — the whole branch/counts run is skipped.
     pub branch: &'a str,
@@ -87,8 +90,10 @@ fn elapsed_ms(now: u32, started: u32) -> Option<u32> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GlyphGroup {
+    VirtualEnv,
+    EnvironmentSeparator,
     Path,
-    Separator,
+    GitSeparator,
     Branch,
     Added,
     Modified,
@@ -127,6 +132,8 @@ struct KeyedGlyph {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnedStatus {
+    /// `<path>\0<virtual-env>` when context is present. One allocation keeps the cache
+    /// footprint unchanged while still making environment changes animation events.
     path: String,
     branch: String,
     added: u32,
@@ -146,7 +153,19 @@ struct LayoutKey {
 
 impl OwnedStatus {
     fn matches(&self, model: &SessionStatus<'_>) -> bool {
-        self.path == model.path
+        // Avoid searching the (potentially long) cwd for the separator on every chrome
+        // redraw. The current model gives us the exact byte boundary to validate.
+        let path_matches = if model.virtual_env.is_empty() {
+            self.path == model.path
+        } else {
+            let boundary = model.path.len();
+            let bytes = self.path.as_bytes();
+            bytes.len() == boundary + 1 + model.virtual_env.len()
+                && bytes[boundary] == 0
+                && &bytes[..boundary] == model.path.as_bytes()
+                && &bytes[boundary + 1..] == model.virtual_env.as_bytes()
+        };
+        path_matches
             && self.branch == model.branch
             && self.added == model.added
             && self.modified == model.modified
@@ -156,8 +175,13 @@ impl OwnedStatus {
     }
 
     fn from_model(model: &SessionStatus<'_>) -> Self {
+        let mut path = model.path.to_owned();
+        if !model.virtual_env.is_empty() {
+            path.push('\0');
+            path.push_str(model.virtual_env);
+        }
         Self {
-            path: model.path.to_owned(),
+            path,
             branch: model.branch.to_owned(),
             added: model.added,
             modified: model.modified,
@@ -222,7 +246,7 @@ impl StatusBarCache {
                 self.run.push(StatusRun {
                     text: "\u{2502}".to_owned(),
                     color: sep_colour,
-                    group: GlyphGroup::Separator,
+                    group: GlyphGroup::GitSeparator,
                 });
                 self.run.push(StatusRun {
                     text: model.branch.to_owned(),
@@ -273,6 +297,20 @@ impl StatusBarCache {
         self.transition_old.clear();
     }
 
+    /// Starts the next PTY with no visual or animation history from the previous one.
+    /// The git run cache remains reusable because its key fully describes its contents;
+    /// session-specific glyph positions and snapshots do not cross this boundary.
+    pub(crate) fn reset_session(&mut self) {
+        self.cancel_motion();
+        self.snapshot = None;
+        self.settled.clear();
+        self.next.clear();
+        self.sources.clear();
+        self.old_used.clear();
+        self.branch_changed = false;
+        self.layout_key = None;
+    }
+
     /// Drops the CPU/GPU transition payload once its last visible frame has landed.
     /// The caller rebuilds chrome once; without that cleanup, expired exit glyphs would
     /// remain in the shared top draw and be rejected by the shader forever.
@@ -293,7 +331,7 @@ impl StatusBarCache {
 }
 
 struct KeyedText<'a> {
-    group_indices: &'a mut [u16; 8],
+    group_indices: &'a mut [u16; 10],
     out: &'a mut Vec<KeyedGlyph>,
     sources: &'a mut Vec<u32>,
     tracked: bool,
@@ -402,8 +440,8 @@ impl StatusBarCache {
 
         self.old_used.clear();
         self.old_used.resize(self.transition_old.len(), false);
-        let mut old_start = [usize::MAX; 8];
-        let mut old_len = [0usize; 8];
+        let mut old_start = [usize::MAX; 10];
+        let mut old_len = [0usize; 10];
         for (old_index, old) in self.transition_old.iter().enumerate() {
             let slot = old.group.slot();
             old_start[slot] = old_start[slot].min(old_index);
@@ -418,7 +456,7 @@ impl StatusBarCache {
             let old_index =
                 (offset < old_len[slot]).then(|| old_start[slot].saturating_add(offset));
             let whole_group_changed = match new.group {
-                GlyphGroup::Separator | GlyphGroup::Branch => self.branch_changed,
+                GlyphGroup::GitSeparator | GlyphGroup::Branch => self.branch_changed,
                 _ => false,
             };
             let mode = transition_mode(new.group, motion);
@@ -464,9 +502,8 @@ impl StatusBarCache {
     }
 }
 
-/// Draws the bar. §7: `path (--f4, leaf --f2) · │ --d5 · branch --ok · +n --ok ~n --l
-/// ?n --d2 · ↑n --d2`. No pills — the anatomy diagram shows plain text runs separated by
-/// two spaces, unlike `Status`/`Shell`'s pill segments.
+/// Draws the bar. Shell context is a leading optional run, preserving the familiar
+/// `path │ branch` adjacency: `(.venv) │ path │ branch +n ~n ?n ↑n`.
 pub fn draw(
     kit: &mut Kit,
     rect: Rect,
@@ -571,24 +608,16 @@ pub fn draw(
     let status_start = kit.glyph_len();
     cache.next.clear();
     cache.sources.clear();
-    let mut group_indices = [0u16; 8];
+    let mut group_indices = [0u16; 10];
 
-    // §7 reads left to right as one run — `path │ branch +3 ~1 ?9 ↑2` — so it is laid out
-    // that way. The path is the only variable-width part, and it is measured first so the
-    // run behind it starts at a known pen rather than being right-aligned away from it.
+    // The familiar status run stays adjacent — `path │ branch +3 ~1 ?9 ↑2`. Optional
+    // shell context leads it instead of being inserted between path and Git state.
     cache.update_git_run(model, sep_colour, ok, modified_colour, dim2, dirty_colour);
     let git_width: f64 = cache
         .run
         .iter()
         .map(|run| text_w(kit, &run.text) + gap)
         .sum();
-    let mut keyed = KeyedText {
-        group_indices: &mut group_indices,
-        out: &mut cache.next,
-        sources: &mut cache.sources,
-        tracked,
-    };
-
     // The path loses its head first — the leaf identifies the location, the head does
     // not — and the leaf is a tier brighter than the rest of it (§7).
     // `~` rather than the whole of `/Users/<name>`: on a narrow pane the home prefix eats
@@ -596,16 +625,80 @@ pub fn draw(
     // a session is under it. Drawn as its own run so the head and leaf stay borrowed
     // slices and nothing is allocated per frame.
     let (tilde, head, leaf) = path_runs(model.path, home_dir());
+    const ELLIPSIS: &str = "\u{2026}";
+    let tilde_w = if tilde { text_w(kit, "~") } else { 0.0 };
+    let head_w = text_w(kit, head);
+    let leaf_w = text_w(kit, leaf);
+    let mark_w = text_w(kit, ELLIPSIS);
+    let environment_separator_width = if model.path.is_empty() {
+        0.0
+    } else {
+        text_w(kit, "\u{2502}") + gap * 2.0
+    };
+    // Optional context must never make the established path/Git run wider. Reserve the
+    // path's identifying leaf (and its truncation mark when it has a head) plus all Git
+    // state first. If those already exhaust a narrow pane, omit the environment entirely.
+    let head_mark_width = if head.is_empty() { 0.0 } else { mark_w };
+    let minimum_path_width = tilde_w + leaf_w + head_mark_width;
+    let available_env_width =
+        (right - left - git_width - minimum_path_width - environment_separator_width).max(0.0);
+    // A custom `venv --prompt` label is user-controlled. Keep it visible but bounded so
+    // it cannot consume the path and Git state. The percentage handles narrow panes;
+    // the character-cell ceiling handles very wide ones.
+    let (env_label, env_truncated) = if model.virtual_env.is_empty() {
+        ("", false)
+    } else {
+        let env_cap = ((right - left) * 0.30)
+            .min(text_w(kit, "000000000000000000"))
+            .min(available_env_width);
+        fit_prefix(kit, model.virtual_env, env_cap)
+    };
+    let env_label_width = if env_label.is_empty() && !env_truncated {
+        0.0
+    } else {
+        let truncation_width = if env_truncated {
+            text_w(kit, ELLIPSIS)
+        } else {
+            0.0
+        };
+        text_w(kit, env_label) + truncation_width
+    };
+    let environment_separates_path = env_label_width > 0.0 && !model.path.is_empty();
+    let env_width = if environment_separates_path {
+        env_label_width + text_w(kit, "\u{2502}") + gap * 2.0
+    } else {
+        env_label_width
+    };
+    let mut keyed = KeyedText {
+        group_indices: &mut group_indices,
+        out: &mut cache.next,
+        sources: &mut cache.sources,
+        tracked,
+    };
     // Its width comes off the budget like any other: left out, the path overruns by
     // exactly one glyph and pushes the git run off the right edge of the bar.
-    let tilde_w = if tilde { text_w(kit, "~") } else { 0.0 };
-    let budget = (right - left - git_width - tilde_w).max(0.0);
+    let budget = (right - left - env_width - git_width - tilde_w).max(0.0);
     let mut x = left;
+    if env_label_width > 0.0 {
+        x += keyed.draw(kit, env_label, [x, y], ok, GlyphGroup::VirtualEnv);
+        if env_truncated {
+            x += keyed.draw(kit, ELLIPSIS, [x, y], ok, GlyphGroup::VirtualEnv);
+        }
+        if environment_separates_path {
+            x += gap;
+            x += keyed.draw(
+                kit,
+                "\u{2502}",
+                [x, y],
+                sep_colour,
+                GlyphGroup::EnvironmentSeparator,
+            );
+            x += gap;
+        }
+    }
     if tilde {
         x += keyed.draw(kit, "~", [x, y], path_colour, GlyphGroup::Path);
     }
-    let head_w = text_w(kit, head);
-    let leaf_w = text_w(kit, leaf);
     if head_w + leaf_w <= budget {
         x += keyed.draw(kit, head, [x, y], path_colour, GlyphGroup::Path);
         x += keyed.draw(kit, leaf, [x, y], leaf_colour, GlyphGroup::Path);
@@ -613,10 +706,8 @@ pub fn draw(
         // Drop whole characters off the front of the head until what is left fits behind
         // an ellipsis. The leaf is never cut: losing it would leave a path that names no
         // directory at all.
-        const ELLIPSIS: &str = "\u{2026}";
-        let mark = text_w(kit, ELLIPSIS);
         let mut start = 0;
-        while start < head.len() && mark + text_w(kit, &head[start..]) + leaf_w > budget {
+        while start < head.len() && mark_w + text_w(kit, &head[start..]) + leaf_w > budget {
             start += head[start..].chars().next().map_or(1, char::len_utf8);
         }
         for (text, colour) in [
@@ -634,6 +725,40 @@ pub fn draw(
     }
 
     cache.finish_layout(kit, status_start, model, motion, tracked);
+}
+
+/// Returns the longest UTF-8 prefix that fits beside an ellipsis. The model is already
+/// bounded to 128 characters. Binary search keeps font shaping to at most eight probes
+/// for that bound, while repeated `char_indices` walks remain allocation-free.
+fn fit_prefix<'a>(kit: &mut Kit<'_>, text: &'a str, max_width: f64) -> (&'a str, bool) {
+    const ELLIPSIS: &str = "\u{2026}";
+    if text.is_empty() || kit.text_width(text, TEXT_PT, TEXT_WEIGHT) <= max_width {
+        return (text, false);
+    }
+    let mark = kit.text_width(ELLIPSIS, TEXT_PT, TEXT_WEIGHT);
+    if mark > max_width {
+        return ("", false);
+    }
+    let char_count = text.chars().count();
+    let mut low = 0;
+    let mut high = char_count;
+    while low < high {
+        let chars = (low + high + 1) / 2;
+        let end = text
+            .char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(offset, _)| offset);
+        if kit.text_width(&text[..end], TEXT_PT, TEXT_WEIGHT) + mark <= max_width {
+            low = chars;
+        } else {
+            high = chars - 1;
+        }
+    }
+    let end = text
+        .char_indices()
+        .nth(low)
+        .map_or(text.len(), |(offset, _)| offset);
+    (&text[..end], true)
 }
 
 /// A path split into everything before its last component and the component itself.
@@ -728,6 +853,7 @@ mod tests {
 
     fn model() -> SessionStatus<'static> {
         SessionStatus {
+            virtual_env: "",
             path: "~/CLionProjects/tui_tt",
             branch: "main",
             added: 3,
@@ -745,6 +871,17 @@ mod tests {
         model: &SessionStatus<'_>,
         motion: StatusMotion,
     ) -> DrawList {
+        draw_cached_at_width(atlas, faces, cache, model, motion, 1600.0)
+    }
+
+    fn draw_cached_at_width(
+        atlas: &mut Atlas,
+        faces: &mut UiFaces,
+        cache: &mut StatusBarCache,
+        model: &SessionStatus<'_>,
+        motion: StatusMotion,
+        width: f64,
+    ) -> DrawList {
         let mut list = DrawList::default();
         let theme = default_theme();
         let m = Metrics::new(SCALE, 6.0 * SCALE, 16.0 * SCALE);
@@ -754,7 +891,7 @@ mod tests {
             Rect {
                 x: 0.0,
                 y: 0.0,
-                w: 1600.0,
+                w: width,
                 h: 28.0 * SCALE,
             },
             model,
@@ -770,6 +907,382 @@ mod tests {
                 && (glyph.anim >> 4) & 0x03 == phase
                 && (glyph.anim >> 6) & 0x03 == mode
         })
+    }
+
+    fn group_text(cache: &StatusBarCache, group: GlyphGroup) -> String {
+        cache
+            .next
+            .iter()
+            .filter(|glyph| glyph.group == group)
+            .filter_map(|glyph| char::from_u32(glyph.source))
+            .collect()
+    }
+
+    #[test]
+    fn an_inactive_environment_preserves_the_original_path_and_git_run() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &model(),
+            StatusMotion::default(),
+        );
+
+        assert_eq!(group_text(&cache, GlyphGroup::VirtualEnv), "");
+        assert_eq!(group_text(&cache, GlyphGroup::EnvironmentSeparator), "");
+        assert_eq!(group_text(&cache, GlyphGroup::Path), model().path);
+        assert_eq!(group_text(&cache, GlyphGroup::GitSeparator), "│");
+        assert_eq!(group_text(&cache, GlyphGroup::Branch), model().branch);
+    }
+
+    #[test]
+    fn an_active_virtual_environment_leads_the_path_and_git_run() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let active = SessionStatus {
+            virtual_env: "(.venv)",
+            ..model()
+        };
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion::default(),
+        );
+
+        assert_eq!(group_text(&cache, GlyphGroup::VirtualEnv), "(.venv)");
+        assert_eq!(group_text(&cache, GlyphGroup::EnvironmentSeparator), "│");
+        assert!(
+            cache
+                .next
+                .iter()
+                .filter(|glyph| glyph.group == GlyphGroup::VirtualEnv)
+                .all(|glyph| glyph.glyph.color == Role::Ok.color(&default_theme())),
+            "the environment label must use the calm success colour"
+        );
+        let env_right = cache
+            .next
+            .iter()
+            .filter(|glyph| glyph.group == GlyphGroup::VirtualEnv)
+            .map(|glyph| glyph.glyph.origin[0])
+            .fold(f32::MIN, f32::max);
+        let path_left = cache
+            .next
+            .iter()
+            .filter(|glyph| glyph.group == GlyphGroup::Path)
+            .map(|glyph| glyph.glyph.origin[0])
+            .fold(f32::MAX, f32::min);
+        let git_left = cache
+            .next
+            .iter()
+            .filter(|glyph| glyph.group == GlyphGroup::GitSeparator)
+            .map(|glyph| glyph.glyph.origin[0])
+            .fold(f32::MAX, f32::min);
+        assert!(env_right < path_left, "environment must precede the path");
+        assert!(
+            path_left < git_left,
+            "path must remain adjacent before Git state"
+        );
+    }
+
+    #[test]
+    fn an_environment_without_a_path_draws_no_dangling_separator() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let active = SessionStatus {
+            virtual_env: "(.venv)",
+            path: "",
+            branch: "",
+            ..model()
+        };
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion::default(),
+        );
+
+        assert_eq!(group_text(&cache, GlyphGroup::VirtualEnv), "(.venv)");
+        assert_eq!(group_text(&cache, GlyphGroup::EnvironmentSeparator), "");
+        assert_eq!(group_text(&cache, GlyphGroup::GitSeparator), "");
+    }
+
+    #[test]
+    fn activating_an_environment_slides_it_in_and_reflows_the_existing_status() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let inactive = model();
+        let active = SessionStatus {
+            virtual_env: "(.venv)",
+            ..inactive
+        };
+        let motion = StatusMotion {
+            enabled: true,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &inactive, motion);
+        let list = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion {
+                now_ms: 200,
+                ..motion
+            },
+        );
+        assert!(has_status_anim(
+            &list,
+            ui_anim::StatusPhase::Enter as u32,
+            ui_anim::StatusMode::Slide as u32
+        ));
+        assert!(has_status_anim(
+            &list,
+            ui_anim::StatusPhase::Stay as u32,
+            ui_anim::StatusMode::Reflow as u32
+        ));
+
+        let leaving = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &inactive,
+            StatusMotion {
+                now_ms: 600,
+                ..motion
+            },
+        );
+        assert!(has_status_anim(
+            &leaving,
+            ui_anim::StatusPhase::Exit as u32,
+            ui_anim::StatusMode::Slide as u32
+        ));
+        assert!(has_status_anim(
+            &leaving,
+            ui_anim::StatusPhase::Stay as u32,
+            ui_anim::StatusMode::Reflow as u32
+        ));
+    }
+
+    #[test]
+    fn a_new_session_cannot_replay_the_previous_environment_transition() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let inactive = model();
+        let active = SessionStatus {
+            virtual_env: "(.venv)",
+            ..inactive
+        };
+        let motion = StatusMotion {
+            enabled: true,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &inactive, motion);
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion {
+                now_ms: 200,
+                ..motion
+            },
+        );
+        assert!(cache.transition_started_ms.is_some());
+        let git_generation = cache.generation;
+
+        cache.reset_session();
+        assert!(cache.snapshot.is_none());
+        assert!(cache.settled.is_empty());
+        assert!(cache.transition_old.is_empty());
+        assert!(cache.transition_started_ms.is_none());
+
+        let first_frame = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &inactive,
+            StatusMotion {
+                now_ms: 300,
+                ..motion
+            },
+        );
+        assert!(
+            first_frame
+                .glyphs
+                .iter()
+                .all(|glyph| glyph.anim & 0x0f != ui_anim::STATUS),
+            "the first frame of a new PTY replayed the old PTY's transition"
+        );
+        assert_eq!(
+            cache.generation, git_generation,
+            "resetting session-local glyph history threw away the reusable Git run"
+        );
+    }
+
+    #[test]
+    fn status_motion_off_snaps_environment_changes_without_transition_glyphs() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let inactive = model();
+        let active = SessionStatus {
+            virtual_env: "(.venv)",
+            ..inactive
+        };
+        let motion = StatusMotion {
+            enabled: true,
+            path: variants::StatusPath::Off,
+            counters: variants::StatusCounters::Off,
+            reflow: false,
+            now_ms: 100,
+            ..StatusMotion::default()
+        };
+        let _ = draw_cached(&mut atlas, &mut faces, &mut cache, &inactive, motion);
+        let snapped = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion {
+                now_ms: 200,
+                ..motion
+            },
+        );
+
+        assert!(
+            snapped
+                .glyphs
+                .iter()
+                .all(|glyph| glyph.anim & 0x0f != ui_anim::STATUS),
+            "motion=off must not leave an environment transition alive"
+        );
+        assert_eq!(group_text(&cache, GlyphGroup::VirtualEnv), "(.venv)");
+    }
+
+    #[test]
+    fn a_long_custom_environment_label_is_truncated_in_the_status_bar() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let long = SessionStatus {
+            virtual_env: "(a-very-long-project-specific-python-environment)",
+            ..model()
+        };
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &long,
+            StatusMotion::default(),
+        );
+        let visible = group_text(&cache, GlyphGroup::VirtualEnv);
+        assert!(
+            visible.ends_with('…'),
+            "custom label was not truncated: {visible}"
+        );
+        assert!(visible.len() < long.virtual_env.len());
+    }
+
+    #[test]
+    fn a_unicode_environment_label_truncates_on_a_character_boundary() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let label = format!("({})", "🐍".repeat(40));
+        let model = SessionStatus {
+            virtual_env: &label,
+            ..model()
+        };
+        let _ = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &model,
+            StatusMotion::default(),
+        );
+
+        let visible = group_text(&cache, GlyphGroup::VirtualEnv);
+        assert!(visible.ends_with('…'));
+        assert!(visible.is_char_boundary(visible.len()));
+        assert!(!visible.contains('�'));
+    }
+
+    #[test]
+    fn an_unchanged_active_environment_uses_the_warm_status_cache() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let active = SessionStatus {
+            virtual_env: "(.venv)",
+            ..model()
+        };
+        let cold = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion::default(),
+        );
+        let warm = draw_cached(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion::default(),
+        );
+
+        assert_eq!(cold.glyphs, warm.glyphs);
+        assert!(
+            cache.next.is_empty(),
+            "an unchanged environment rebuilt status diff metadata"
+        );
+    }
+
+    #[test]
+    fn a_narrow_bar_omits_environment_before_it_can_widen_the_existing_run() {
+        let active = SessionStatus {
+            virtual_env: "(project-environment)",
+            ..model()
+        };
+        let width = 420.0;
+        let (inactive, _) = draw_model(&model(), width);
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut cache = StatusBarCache::default();
+        let active_list = draw_cached_at_width(
+            &mut atlas,
+            &mut faces,
+            &mut cache,
+            &active,
+            StatusMotion::default(),
+            width,
+        );
+        let rightmost = |list: &DrawList| {
+            list.glyphs
+                .iter()
+                .map(|glyph| glyph.origin[0])
+                .fold(f32::MIN, f32::max)
+        };
+        assert!(
+            rightmost(&active_list) <= rightmost(&inactive),
+            "the environment widened the existing status run: {} > {}",
+            rightmost(&active_list),
+            rightmost(&inactive)
+        );
+        assert_eq!(group_text(&cache, GlyphGroup::VirtualEnv), "");
+        assert_eq!(group_text(&cache, GlyphGroup::EnvironmentSeparator), "");
     }
 
     #[test]

@@ -290,6 +290,16 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
                 t.edit_line_revision = t.edit_line_revision.wrapping_add(1);
             }
         }
+        // Shell-owned context for chrome. Unlike the line-editor report this survives
+        // OSC 133's prompt boundary: activation changes the next prompt's context, not
+        // the editable command buffer.
+        kind if kind == crate::shell_context::OSC => {
+            if params.get(1).copied() != Some(crate::shell_context::SUB_VIRTUAL_ENV) {
+                return;
+            }
+            let raw = params.get(2).copied().unwrap_or_default();
+            t.title_stack.update_virtual_env(raw);
+        }
         // Opt-in shell-startup profiler markers. They are consumed here rather than
         // painted into the grid; a trace must never change what the terminal displays.
         b"7785" => {

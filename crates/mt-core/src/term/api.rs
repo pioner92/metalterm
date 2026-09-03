@@ -390,4 +390,9 @@ impl Term {
     pub fn edit_line_revision(&self) -> u64 {
         self.state.edit_line_revision
     }
+
+    /// Python virtual-environment label last reported by shell integration.
+    pub(crate) fn virtual_env(&self) -> &str {
+        self.state.title_stack.virtual_env()
+    }
 }

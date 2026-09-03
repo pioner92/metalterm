@@ -511,3 +511,204 @@ fn zsh_integration_reports_the_working_directory() {
         "the prompt reported no working directory; got:\n{prompt}"
     );
 }
+
+/// Reproduces the reported bug through a real zsh PTY: Python activation prefixes PS1,
+/// while MetalTerm owns the visible prompt. The environment therefore needs its own
+/// structured report, and deactivation must withdraw it at the next prompt.
+#[test]
+fn zsh_reports_python_virtual_environment_activation_and_deactivation() {
+    let shell = std::env::var_os("SHELL").unwrap_or_default();
+    if !shell.as_bytes().ends_with(b"/zsh") {
+        return;
+    }
+    let root = scratch_dir("zsh-virtual-env");
+    let environment = root.join(".venv");
+    let bin = environment.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let activate = bin.join("activate");
+    fs::write(
+        &activate,
+        format!(
+            "deactivate () {{\n\
+               unset VIRTUAL_ENV\n\
+               unset VIRTUAL_ENV_PROMPT\n\
+             }}\n\
+             VIRTUAL_ENV='{}'\n\
+             export VIRTUAL_ENV\n\
+             VIRTUAL_ENV_PROMPT='.venv'\n\
+             export VIRTUAL_ENV_PROMPT\n\
+             if [ -z \"${{VIRTUAL_ENV_DISABLE_PROMPT:-}}\" ]; then\n\
+               PS1=\"(.venv) ${{PS1-}}\"\n\
+             fi\n",
+            environment.display()
+        ),
+    )
+    .unwrap();
+
+    let mut session = crate::Session::spawn(size()).expect("could not spawn zsh");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && session.edit_line().is_none() {
+        session.pump(0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        session.edit_line().is_some(),
+        "zsh never reached its prompt"
+    );
+
+    // Status-bar context is independent of PS1. Environment managers and custom prompts
+    // routinely set this variable precisely so activation does not edit their prompt;
+    // MetalTerm must still report the active interpreter context.
+    session.write(
+        format!(
+            "export VIRTUAL_ENV_DISABLE_PROMPT=20; source '{}'\r",
+            activate.display()
+        )
+        .as_bytes(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && session.virtual_env() != "(.venv)" {
+        session.pump(0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        session.virtual_env(),
+        "(.venv)",
+        "activation report never reached the terminal model"
+    );
+
+    session.write(b"deactivate\r");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !session.virtual_env().is_empty() {
+        session.pump(0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        session.virtual_env(),
+        "",
+        "deactivation report never cleared the terminal model"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn zsh_virtual_environment_reports_are_normalized_escaped_and_deduplicated() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let pty =
+        Pty::spawn_shell(size(), default_theme(), None, shell, None).expect("could not spawn zsh");
+    let empty_report = "\x1b]7786;venv;\x07";
+    let initial = read_until(&pty, empty_report, Duration::from_secs(10));
+    assert!(
+        initial.contains("\x1b]7786;venv;\x07"),
+        "the initial prompt did not establish empty environment context:\n{initial:?}"
+    );
+
+    pty.write(b"export VIRTUAL_ENV='/private/tmp/work/' VIRTUAL_ENV_PROMPT='  work;copy  '\r")
+        .unwrap();
+    let escaped_report = "\x1b]7786;venv;(work\\x3bcopy)\x07";
+    let active = read_until(&pty, escaped_report, Duration::from_secs(10));
+    assert!(
+        active.contains(escaped_report),
+        "the label was not trimmed, decorated, or escaped:\n{active:?}"
+    );
+
+    // Calling the command-boundary reporter again with identical state must be silent;
+    // otherwise every prompt would add avoidable PTY traffic.
+    pty.write(b"_metalterm_report_virtual_env; printf 'MT_VENV_DEDUPE_%s\\n' READY\r")
+        .unwrap();
+    let unchanged = read_until(&pty, "MT_VENV_DEDUPE_READY", Duration::from_secs(10));
+    assert!(
+        !unchanged.contains("\x1b]7786;"),
+        "an unchanged environment was reported again:\n{unchanged:?}"
+    );
+
+    pty.write(b"export VIRTUAL_ENV_PROMPT='(decorated)'\r")
+        .unwrap();
+    let decorated_report = "\x1b]7786;venv;(decorated)\x07";
+    let decorated = read_until(&pty, decorated_report, Duration::from_secs(10));
+    assert!(
+        decorated.contains(decorated_report)
+            && !decorated.contains("\x1b]7786;venv;((decorated))\x07"),
+        "an already-decorated prompt was wrapped twice:\n{decorated:?}"
+    );
+
+    // A whitespace-only prompt is not a useful label; the path basename is, including
+    // when an environment manager leaves a trailing slash on VIRTUAL_ENV.
+    pty.write(b"export VIRTUAL_ENV_PROMPT='   '\r").unwrap();
+    let fallback_report = "\x1b]7786;venv;(work)\x07";
+    let fallback = read_until(&pty, fallback_report, Duration::from_secs(10));
+    assert!(
+        fallback.contains(fallback_report),
+        "the path basename did not replace an empty custom prompt:\n{fallback:?}"
+    );
+
+    pty.write(b"unset VIRTUAL_ENV VIRTUAL_ENV_PROMPT\r")
+        .unwrap();
+    let inactive = read_until(&pty, empty_report, Duration::from_secs(10));
+    assert!(
+        inactive.contains("\x1b]7786;venv;\x07"),
+        "deactivation did not clear shell context:\n{inactive:?}"
+    );
+}
+
+#[test]
+fn dockless_zsh_does_not_duplicate_the_visible_python_prompt_in_the_status_bar() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some(
+            "export VIRTUAL_ENV=/private/tmp/.venv VIRTUAL_ENV_PROMPT=.venv".to_owned(),
+        ),
+        input_dock: false,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn dockless zsh");
+    let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+
+    assert!(
+        !prompt.contains("\x1b]7786;"),
+        "dockless zsh would draw the environment in both PS1 and chrome:\n{prompt:?}"
+    );
+
+    // Exercise the guard itself. Merely observing the initial prompt would also pass if
+    // the reporter lost its dockless check, because no line-init hook calls it in this
+    // mode. Split the marker so the echoed command cannot satisfy `read_until` early.
+    pty.write(b"_metalterm_report_virtual_env; printf 'MT_DOCKLESS_%s\\n' VENV_GUARD\r")
+        .unwrap();
+    let guarded = read_until(&pty, "MT_DOCKLESS_VENV_GUARD", Duration::from_secs(10));
+    assert!(
+        !guarded.contains("\x1b]7786;"),
+        "the reporter bypassed its dockless guard when called directly:\n{guarded:?}"
+    );
+}
+
+#[test]
+fn zsh_reports_an_environment_activated_by_a_user_precmd_hook_without_one_prompt_delay() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let pty =
+        Pty::spawn_shell(size(), default_theme(), None, shell, None).expect("could not spawn zsh");
+    let _ = read_until(&pty, "\x1b]7786;venv;\x07", Duration::from_secs(10));
+
+    pty.write(
+        b"_activate_from_user_precmd() { export VIRTUAL_ENV=/private/tmp/hooked VIRTUAL_ENV_PROMPT=hooked; }; precmd_functions+=(_activate_from_user_precmd)\r",
+    )
+    .unwrap();
+    let report = "\x1b]7786;venv;(hooked)\x07";
+    let prompt = read_until(&pty, report, Duration::from_secs(10));
+    assert!(
+        prompt.contains(report),
+        "shell context was sampled before the user's precmd hook:\n{prompt:?}"
+    );
+}

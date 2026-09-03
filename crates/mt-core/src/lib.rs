@@ -17,6 +17,7 @@ pub mod screen;
 pub mod semantic;
 pub mod session;
 pub mod settings;
+mod shell_context;
 pub mod source;
 pub mod term;
 pub mod theme;

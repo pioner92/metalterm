@@ -121,7 +121,7 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
                 t.title = String::new();
                 t.title_revision = t.title_revision.wrapping_add(1);
             }
-            t.title_stack = Vec::new();
+            t.title_stack = crate::shell_context::ShellContext::default();
             t.cwd = None;
             t.cwd_local = false;
             t.cwd_marks = VecDeque::new();

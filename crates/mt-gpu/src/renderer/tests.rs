@@ -364,9 +364,13 @@ fn native_acceptance_is_revision_safe_and_defers_to_zle() {
     );
 
     renderer.dock_revision = 42;
+    renderer.status_bar_cwd = "/work/api\0(.venv)".to_owned();
+    renderer.chrome_dirty = false;
     renderer.close_session();
     assert_eq!(renderer.dock_revision, 0);
     assert_eq!(renderer.native_suggestion, "");
+    assert_eq!(status_context(&renderer.status_bar_cwd), ("/work/api", ""));
+    assert!(renderer.chrome_dirty);
     assert!(!renderer.accept_native_suggestion(0.0));
 }
 
@@ -532,6 +536,70 @@ fn the_status_bar_animation_switch_controls_the_whole_shared_chrome_transition()
             .any(|glyph| glyph.anim & 0xf == crate::uitext::ui_anim::STATUS),
         "the renderer dropped the status transition before uploading chrome"
     );
+}
+
+#[test]
+fn shell_context_refreshes_the_status_bar_environment() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(b"\x1b]7786;venv;(.venv)\x07", 0);
+    renderer.session = Some(session);
+    renderer.chrome_dirty = false;
+
+    renderer.poll_session(1.0);
+    assert_eq!(status_context(&renderer.status_bar_cwd).1, "(.venv)");
+    assert!(renderer.chrome_dirty);
+
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\x1b]7;file://localhost/work/api\x07", 0);
+    renderer.poll_session(1.05);
+    assert_eq!(status_context(&renderer.status_bar_cwd).0, "/work/api");
+    assert_eq!(
+        status_context(&renderer.status_bar_cwd).1,
+        "(.venv)",
+        "a cwd refresh overwrote the environment stored beside it"
+    );
+
+    renderer.chrome_dirty = false;
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\x1b]7786;venv;\x07", 0);
+    renderer.poll_session(1.1);
+    assert_eq!(status_context(&renderer.status_bar_cwd).1, "");
+    assert!(renderer.chrome_dirty);
+}
+
+#[test]
+fn packed_renderer_status_context_updates_each_field_independently() {
+    let mut context = String::new();
+    update_status_context_virtual_env(&mut context, "(.venv)");
+    assert_eq!(status_context(&context), ("", "(.venv)"));
+
+    update_status_context_cwd(&mut context, "/work/api");
+    assert_eq!(status_context(&context), ("/work/api", "(.venv)"));
+
+    update_status_context_cwd(&mut context, "/work/api/src");
+    update_status_context_virtual_env(&mut context, "");
+    assert_eq!(context, "/work/api/src");
+    assert_eq!(status_context(&context), ("/work/api/src", ""));
 }
 
 #[test]

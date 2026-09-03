@@ -801,6 +801,9 @@ impl Renderer {
                 // compare the new PTY's revision counter with the old PTY's counter. Both
                 // counters start at zero and can otherwise collide on the first report.
                 self.dock_revision = 0;
+                update_status_context_virtual_env(&mut self.status_bar_cwd, "");
+                self.status_bar_cache.reset_session();
+                self.chrome_dirty = true;
                 self.native_suggestion = "";
                 self.startup_prompt_input_sent = false;
                 self.session = Some(session);
@@ -950,6 +953,9 @@ impl Renderer {
         self.inline_agent_confirmed = false;
         self.session_started = None;
         self.dock_revision = 0;
+        update_status_context_virtual_env(&mut self.status_bar_cwd, "");
+        self.status_bar_cache.reset_session();
+        self.chrome_dirty = true;
         self.native_suggestion = "";
         // Dropping the watcher drops the `Sender` its thread is parked on, which is the
         // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).

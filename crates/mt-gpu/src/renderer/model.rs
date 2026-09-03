@@ -230,8 +230,17 @@ impl Renderer {
         let mut status_changed = false;
         if let Some(session) = &self.session {
             let cwd = session.cwd().unwrap_or("");
-            if cwd != self.status_bar_cwd {
-                self.status_bar_cwd = cwd.to_string();
+            let virtual_env = session.virtual_env();
+            let (drawn_cwd, drawn_virtual_env) = status_context(&self.status_bar_cwd);
+            let cwd_changed = cwd != drawn_cwd;
+            let virtual_env_changed = virtual_env != drawn_virtual_env;
+            if cwd_changed {
+                update_status_context_cwd(&mut self.status_bar_cwd, cwd);
+                self.chrome_dirty = true;
+                status_changed = true;
+            }
+            if virtual_env_changed {
+                update_status_context_virtual_env(&mut self.status_bar_cwd, virtual_env);
                 self.chrome_dirty = true;
                 status_changed = true;
             }

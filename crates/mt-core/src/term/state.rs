@@ -18,7 +18,7 @@ impl TermState {
             objects_trimmed_to: 0,
             cell_width_px: 0,
             cell_height_px: 0,
-            title_stack: Vec::new(),
+            title_stack: crate::shell_context::ShellContext::default(),
             in_band_size_reports: false,
             theme,
             base_fg: theme.fg,
@@ -138,6 +138,12 @@ impl TermState {
     }
 
     pub(super) fn record_cwd(&mut self, path: String, local: bool) {
+        // NUL cannot occur in a Unix path. ShellContext uses it as the boundary between
+        // cwd and optional chrome metadata, so a malformed OSC 7 must not be allowed to
+        // turn one field into two or replace a valid location with an unopenable one.
+        if path.contains('\0') {
+            return;
+        }
         if self.cwd.as_deref() == Some(path.as_str()) && self.cwd_local == local {
             return;
         }
@@ -1420,7 +1426,7 @@ impl TermState {
         if self.title_stack.len() >= TITLE_STACK_MAX_DEPTH {
             self.title_stack.remove(0);
         }
-        self.title_stack.push(self.title.clone());
+        self.title_stack.push(&self.title);
     }
 
     /// `CSI 23 t` — restore the last parked title. An empty stack is a no-op, not a

@@ -119,7 +119,7 @@ impl EditLine {
 /// Reverses the shell's escaping. An unrecognised escape keeps both of its characters
 /// rather than being dropped: this decodes a report, and losing a character silently is
 /// worse than showing a stray backslash.
-fn unescape(raw: &[u8], out: &mut String) {
+pub(crate) fn unescape(raw: &[u8], out: &mut String) {
     let text = String::from_utf8_lossy(raw);
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {

@@ -1442,6 +1442,34 @@ fn flush_startup_typeahead(payload: &mut StartupError, session: &Session) -> boo
     true
 }
 
+fn status_context(value: &str) -> (&str, &str) {
+    value.split_once('\0').unwrap_or((value, ""))
+}
+
+fn update_status_context_cwd(value: &mut String, cwd: &str) {
+    if let Some(separator) = value.find('\0') {
+        value.replace_range(..separator, cwd);
+    } else {
+        value.clear();
+        value.push_str(cwd);
+    }
+}
+
+fn update_status_context_virtual_env(value: &mut String, virtual_env: &str) {
+    if virtual_env.is_empty() {
+        if let Some(separator) = value.find('\0') {
+            value.truncate(separator);
+        }
+        return;
+    }
+    if let Some(separator) = value.find('\0') {
+        value.truncate(separator + 1);
+    } else {
+        value.push('\0');
+    }
+    value.push_str(virtual_env);
+}
+
 pub struct Renderer {
     /// Device, queue, pipelines and the atlas cache, shared with every other terminal
     /// in the process.
@@ -1787,6 +1815,8 @@ pub struct Renderer {
     /// another repo-less directory — where `GitStatus` stays the empty default on both
     /// sides — still repaints the path text; `git_status`'s own equality check alone
     /// cannot see that.
+    /// `<cwd>\0<virtual-env>` when shell context is active. The two values share the
+    /// existing cwd allocation so optional status metadata does not grow every renderer.
     status_bar_cwd: String,
     /// Caches the git branch/counts run `draw_status_bar` draws — see
     /// `elements::statusbar::StatusBarCache`.

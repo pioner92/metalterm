@@ -162,7 +162,7 @@ pub struct TermState {
     /// `PushWindowTitle` and does nothing with it, `term/src/terminalstate/mod.rs:2097`).
     /// The `Vec` grows only as a program pushes, so an unused stack is three words; the
     /// cap bounds a program that pushes without popping, not ordinary use.
-    title_stack: Vec<String>,
+    title_stack: crate::shell_context::ShellContext,
     /// `?2048`: the child wants an unsolicited size report whenever the grid changes.
     /// A mode bit here; the bytes and the trigger are [`Self::in_band_size_report`]'s,
     /// the same split `?1004` and `?2031` take.

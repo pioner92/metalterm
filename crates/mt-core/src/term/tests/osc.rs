@@ -376,6 +376,7 @@ fn csi_t_title_stack_reads_the_sub_parameter() {
 #[test]
 fn the_title_stack_is_bounded_and_drops_the_oldest() {
     let mut t = term(20, 5);
+    feed(&mut t, "\x1b]7786;venv;(.venv)\x07");
     for i in 0..TITLE_STACK_MAX_DEPTH + 10 {
         feed(&mut t, &format!("\x1b]0;t{i}\x07"));
         feed(&mut t, "\x1b[22;0t");
@@ -392,9 +393,14 @@ fn the_title_stack_is_bounded_and_drops_the_oldest() {
         "the newest push must survive the overflow"
     );
     assert_eq!(
-        t.state.title_stack[0],
+        &t.state.title_stack[0],
         format!("t{}", 10),
         "the oldest ten were dropped"
+    );
+    assert_eq!(
+        t.virtual_env(),
+        "(.venv)",
+        "title-stack eviction removed adjacent shell context"
     );
 }
 
@@ -403,15 +409,20 @@ fn the_title_stack_is_bounded_and_drops_the_oldest() {
 #[test]
 fn ris_clears_the_title_stack_and_decstr_does_not() {
     let mut t = term(20, 5);
-    feed(&mut t, "\x1b]0;first\x07\x1b[22;0t\x1b]0;second\x07");
+    feed(
+        &mut t,
+        "\x1b]0;first\x07\x1b[22;0t\x1b]0;second\x07\x1b]7786;venv;(.venv)\x07",
+    );
     feed(&mut t, "\x1b[!p");
     assert_eq!(
         t.state.title_stack.len(),
         1,
         "DECSTR keeps the parked titles"
     );
+    assert_eq!(t.virtual_env(), "(.venv)", "DECSTR keeps shell context");
     feed(&mut t, "\x1bc");
     assert!(t.state.title_stack.is_empty(), "RIS clears them");
+    assert_eq!(t.virtual_env(), "", "RIS clears shell context");
 }
 
 /// **H12 — `?2048`, in-band size reports.** Setting the mode emits one report at
