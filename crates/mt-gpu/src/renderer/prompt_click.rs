@@ -52,7 +52,7 @@ impl Renderer {
         device: [f64; 2],
         cell: Option<(u16, u16)>,
     ) -> Option<PromptClickCandidate> {
-        if let Some(target) = self.dock_prompt_click_target_at(device) {
+        if let Some(target) = self.dock_caret_boundary_at(device) {
             let session = self.session.as_ref()?;
             let line = session.edit_line()?;
             return Some(PromptClickCandidate {
@@ -115,6 +115,47 @@ impl Renderer {
             .as_ref()
             .is_some_and(|session| session.write(&out));
         self.mouse_scratch = out;
+        if accepted {
+            self.pacer.note_input_activity(now);
+        }
+        accepted
+    }
+
+    /// Moves the shell editor's real cursor to the active end of a settled dock
+    /// selection. Pointer motion stays entirely local; this is called once on mouse-up so
+    /// the next ordinary key is ordered after one compact cursor synchronization rather
+    /// than after a stream of writes from `mouseDragged:`.
+    ///
+    /// The selection names the exact `dock_text` snapshot. If the shell changed that
+    /// buffer during the gesture, fail closed and let the next model reconciliation clear
+    /// the stale range instead of moving within a different command.
+    pub fn sync_dock_selection_head(&mut self, now: f64) -> bool {
+        let Some(target) = self.dock_selection_head() else {
+            return false;
+        };
+        let (current, chars) = {
+            let Some(session) = self.session.as_ref() else {
+                return false;
+            };
+            let Some(line) = session.edit_line() else {
+                return false;
+            };
+            if self.dock_text != line.text() {
+                return false;
+            }
+            (line.cursor(), line.text().chars().count())
+        };
+        let mut out = [0u8; 64];
+        let Some(len) = super::dock_selection::encode_dock_cursor(&mut out, chars, target) else {
+            return false;
+        };
+        if current == target {
+            return true;
+        }
+        let accepted = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.write(&out[..len]));
         if accepted {
             self.pacer.note_input_activity(now);
         }

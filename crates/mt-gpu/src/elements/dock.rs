@@ -72,6 +72,33 @@ pub struct Dock<'a> {
     pub selection: Option<(usize, usize)>,
 }
 
+/// Extended graphemes with the same additive cell widths used by the dock text run.
+/// Keeping windows and pointer boundaries on these spans prevents cursor synchronization
+/// from placing subsequent shell input inside an emoji sequence or combining cluster.
+pub(crate) fn grapheme_spans(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, usize, f64)> + '_ {
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, first) = chars.next()?;
+        let mut state = mt_core::width::GraphemeState::new();
+        state.continues(first);
+        let mut end = start + first.len_utf8();
+        let mut count = 1;
+        let mut width = f64::from(char_width(first));
+        while let Some(&(byte, ch)) = chars.peek() {
+            if !state.continues(ch) {
+                break;
+            }
+            chars.next();
+            end = byte + ch.len_utf8();
+            count += 1;
+            width += f64::from(char_width(ch));
+        }
+        Some((start..end, count, width))
+    })
+}
+
 /// The slice of `command` to draw and where the caret sits inside it, both in
 /// characters, given a budget in **cells**.
 ///
@@ -95,27 +122,25 @@ fn window(text: &str, cursor: usize, budget: f64) -> (std::ops::Range<usize>, f6
 
     let mut start = 0usize;
     if caret > budget {
-        for (byte, ch) in text.char_indices() {
-            if caret <= budget {
+        for (span, _, width) in grapheme_spans(text) {
+            if caret <= budget || span.end > caret_byte {
                 break;
             }
-            caret -= f64::from(char_width(ch));
-            start = byte + ch.len_utf8();
+            caret -= width;
+            start = span.end;
         }
-        start = start.min(caret_byte);
     }
 
     // Clip the tail too: the design language drops content rather than drawing through
     // the edge of the surface it is on.
     let mut end = start;
     let mut used = 0.0f64;
-    for (byte, ch) in text[start..].char_indices() {
-        let width = f64::from(char_width(ch));
+    for (span, _, width) in grapheme_spans(&text[start..]) {
         if used + width > budget {
             break;
         }
         used += width;
-        end = start + byte + ch.len_utf8();
+        end = start + span.end;
     }
     (start..end, caret)
 }
@@ -917,6 +942,21 @@ mod tests {
     #[test]
     fn the_window_counts_cells_not_characters() {
         assert_eq!(window("日本", 2, 10.0), (0..6, 4.0));
+    }
+
+    #[test]
+    fn neither_window_edge_splits_a_grapheme() {
+        for cluster in ["e\u{301}", "👍🏻", "👩‍👩‍👧‍👦", "🇺🇸"] {
+            let text = format!("{cluster}xy");
+            let (visible, caret) = window(&text, text.chars().count(), 2.0);
+            assert_eq!(&text[visible], "xy", "left clipping split {cluster:?}");
+            assert_eq!(caret, 2.0);
+
+            let text = format!("x{cluster}y");
+            let width: f64 = cluster.chars().map(|ch| f64::from(char_width(ch))).sum();
+            let (visible, _) = window(&text, 0, width + 0.5);
+            assert_eq!(&text[visible], "x", "right clipping split {cluster:?}");
+        }
     }
 
     /// The prompt is accent, the command is foreground — §6's two roles, and the only

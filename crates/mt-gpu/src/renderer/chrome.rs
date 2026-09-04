@@ -820,9 +820,22 @@ impl Renderer {
         };
         let m = self.dock_metrics();
 
-        let (command, cursor, shell_suggestion) =
+        let (command, shell_cursor, shell_suggestion) =
             self.session.as_ref().map_or(("", 0, ""), dock_command);
-        let suggestion = dock_suggestion(shell_suggestion, self.native_suggestion);
+        // A selection's active boundary is the editor caret. Window the command around
+        // that boundary as well, or a reversed drag on a long input can move the caret
+        // outside the slice the dock actually draws. The shell cursor remains separate:
+        // it is synchronized once on mouse-up and remains the authority for PTY editing.
+        let selection_head = self.dock_selection_head();
+        let cursor = selection_head.unwrap_or(shell_cursor);
+        // Echo and completion belong to the shell cursor. Showing either at the local
+        // selection head would attach shell-owned decoration to a position it never
+        // reported, so active selection suppresses both until it is dismissed.
+        let suggestion = selection_head.map_or_else(
+            || dock_suggestion(shell_suggestion, self.native_suggestion),
+            |_| "",
+        );
+        let echo = selection_head.is_none().then_some(self.dock_echo).flatten();
         let selection = self.dock_selection.map(DockSelection::ordered);
         let now_ms = self.clock.time_ms();
 
@@ -836,7 +849,7 @@ impl Renderer {
                 cursor,
                 suggestion,
                 now_ms: self.dock_keypress_birth_ms,
-                echo: self.dock_echo,
+                echo,
                 typed: &self.dock_typed,
                 selection,
             },
@@ -963,6 +976,12 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(|s| dock_owns_input(s, s.semantic_phase()))
+    }
+
+    /// Whether AppKit should treat the dock band as a live editable text surface.
+    #[must_use]
+    pub fn input_dock_active(&self) -> bool {
+        self.dock_is_input()
     }
 
     /// Whether the visual dock surface, including its one shared caret, is on screen.

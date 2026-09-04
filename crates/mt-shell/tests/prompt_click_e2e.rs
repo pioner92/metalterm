@@ -214,10 +214,16 @@ fn drag_select(
     active: usize,
     expected: &str,
 ) -> Result<(), String> {
-    let (mut start, _) = wait_for_point(&fixture.pane, current, anchor)?;
-    let (mut end, _) = wait_for_point(&fixture.pane, current, active)?;
-    start.x += 2.0;
-    end.x += 2.0;
+    // Pointer selection speaks caret boundaries. Preserve the old helper contract — its
+    // anchor/active arguments name inclusive characters — while aiming the real AppKit
+    // events at the half-open boundaries surrounding them.
+    let (start_boundary, end_boundary) = if anchor <= active {
+        (anchor, active.saturating_add(1))
+    } else {
+        (anchor.saturating_add(1), active)
+    };
+    let (start, _) = wait_for_point(&fixture.pane, current, start_boundary)?;
+    let (end, _) = wait_for_point(&fixture.pane, current, end_boundary)?;
     send_mouse(fixture, NSEventType::LeftMouseDown, start)?;
     send_mouse(fixture, NSEventType::LeftMouseDragged, end)?;
     send_mouse(fixture, NSEventType::LeftMouseUp, end)?;
@@ -364,11 +370,13 @@ fn drag_selection_then_delete(
         // the real mouse selectors create the selection before a real Backspace enters
         // `keyDown:`. In the grid control the same visual selection remains copy-only.
         let (mut start, actual_dock) = wait_for_point(&fixture.pane, 17, 13)?;
-        let (mut end, _) = wait_for_point(&fixture.pane, 17, 15)?;
-        // `prompt_click_point_for_test` returns a caret boundary. Move two points into
-        // the target glyph so selection hit-testing cannot round onto its predecessor.
-        start.x += 2.0;
-        end.x += 2.0;
+        let (mut end, _) = wait_for_point(&fixture.pane, 17, if dock { 16 } else { 15 })?;
+        if !dock {
+            // The dock is boundary-based; the terminal grid intentionally remains
+            // inclusive-cell selection and needs points inside the two endpoint cells.
+            start.x += 2.0;
+            end.x += 2.0;
+        }
         if actual_dock != dock {
             return Err(format!(
                 "dock={dock} selection resolved on dock={actual_dock}"
@@ -397,6 +405,122 @@ fn drag_selection_then_delete(
         } else {
             assert_command(&fixture.pane, "SELECT_ABCD", "SELECT_AE")
         }
+    })();
+    fixture.close();
+    result
+}
+
+fn blank_tail_drag_selects_text_and_syncs_the_active_edge(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "blank-tail-selection-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let command = "echo BLANK_ABCDE";
+        insert_text(&fixture.pane, command);
+        let len = command.chars().count();
+        let (eol, actual_dock) = wait_for_point(&fixture.pane, len, len)?;
+        let (previous, _) = wait_for_point(&fixture.pane, len, len - 1)?;
+        if !actual_dock {
+            return Err("blank-tail test resolved on the terminal grid".to_owned());
+        }
+        let mut blank_tail = eol;
+        blank_tail.x += (eol.x - previous.x).abs().max(1.0) * 5.0;
+        let (head, _) = wait_for_point(&fixture.pane, len, len - 3)?;
+        send_mouse(&fixture, NSEventType::LeftMouseDown, blank_tail)?;
+        send_mouse(&fixture, NSEventType::LeftMouseDragged, head)?;
+        send_mouse(&fixture, NSEventType::LeftMouseUp, head)?;
+        if !wait_until(3.0, || {
+            fixture.pane.selected_text_for_test().as_deref() == Some("CDE")
+        }) {
+            return Err(format!(
+                "blank-tail drag selected {:?} instead of CDE",
+                fixture.pane.selected_text_for_test()
+            ));
+        }
+        // Mouse-up must move the real ZLE cursor to the active (left) edge exactly once.
+        // A following ordinary insertion proves ordering without using a test-only cursor.
+        insert_text(&fixture.pane, "X\r");
+        assert_command(&fixture.pane, "BLANK_ABXCDE", "BLANK_ABCDEX")
+    })();
+    fixture.close();
+    result
+}
+
+fn multi_click_syncs_the_caret_to_the_right_edge(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "multi-click-caret-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        // The selected word must not already end at the shell cursor: an EOL-only
+        // assertion also passed when mouse-up never synchronized the caret at all.
+        let word_command = "echo EDGE WORD TAIL";
+        insert_text(&fixture.pane, word_command);
+        let len = word_command.chars().count();
+        let word_start = "echo EDGE ".chars().count();
+        let (mut word, _) = wait_for_point(&fixture.pane, len, word_start)?;
+        let (next, _) = wait_for_point(&fixture.pane, len, word_start + 1)?;
+        word.x += (next.x - word.x).abs() * 0.25;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseDown, word, 2)?;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseUp, word, 2)?;
+        if fixture.pane.selected_text_for_test().as_deref() != Some("WORD") {
+            return Err(format!(
+                "double click selected {:?} instead of WORD",
+                fixture.pane.selected_text_for_test()
+            ));
+        }
+        insert_text(&fixture.pane, "X\r");
+        assert_command(&fixture.pane, "EDGE WORDX TAIL", "EDGE WORD TAILX")?;
+        wait_for_prompt(&fixture.pane, true)?;
+
+        let line_command = "echo LINE_EDGE";
+        insert_text(&fixture.pane, line_command);
+        let len = line_command.chars().count();
+        let (line, _) = wait_for_point(&fixture.pane, len, 2)?;
+        send_mouse(&fixture, NSEventType::LeftMouseDown, line)?;
+        send_mouse(&fixture, NSEventType::LeftMouseUp, line)?;
+        let (line, _) = wait_for_point(&fixture.pane, 2, 2)?;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseDown, line, 3)?;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseUp, line, 3)?;
+        if fixture.pane.selected_text_for_test().as_deref() != Some(line_command) {
+            return Err(format!(
+                "triple click selected {:?} instead of the whole line",
+                fixture.pane.selected_text_for_test()
+            ));
+        }
+        insert_text(&fixture.pane, "X\r");
+        assert_command(&fixture.pane, "LINE_EDGEX", "ecXho LINE_EDGE")
+    })();
+    fixture.close();
+    result
+}
+
+fn stale_dock_press_cannot_select_a_replacement_report(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "stale-dock-press");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let command = "echo STALE_A";
+        insert_text(&fixture.pane, command);
+        let len = command.chars().count();
+        let (start, _) = wait_for_point(&fixture.pane, len, len)?;
+        send_mouse(&fixture, NSEventType::LeftMouseDown, start)?;
+        // A pending keyboard or shell edit can become authoritative after mouse-down
+        // but before the drag threshold is crossed. Its indices belong to a new line.
+        insert_text(&fixture.pane, "B");
+        let (end, _) = wait_for_point(&fixture.pane, len + 1, 0)?;
+        send_mouse(&fixture, NSEventType::LeftMouseDragged, end)?;
+        send_mouse(&fixture, NSEventType::LeftMouseUp, end)?;
+        if fixture.pane.selected_text_for_test().is_some() {
+            return Err("a stale dock press selected text from the replacement report".to_owned());
+        }
+        insert_text(&fixture.pane, "X\r");
+        assert_command(&fixture.pane, "STALE_ABX", "Xecho STALE_AB")
     })();
     fixture.close();
     result
@@ -810,6 +934,24 @@ fn main() {
                     "word and line selection",
                     checked_case("word and line selection", || {
                         word_and_line_selection_delete(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "blank-tail selection",
+                    checked_case("blank-tail selection", || {
+                        blank_tail_drag_selects_text_and_syncs_the_active_edge(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "multi-click caret edge",
+                    checked_case("multi-click caret edge", || {
+                        multi_click_syncs_the_caret_to_the_right_edge(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "stale dock press",
+                    checked_case("stale dock press", || {
+                        stale_dock_press_cannot_select_a_replacement_report(mtm, &ctx)
                     }),
                 ),
                 (

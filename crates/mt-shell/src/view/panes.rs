@@ -1048,6 +1048,7 @@ impl TerminalView {
         // Font size and interface scale both move the cell, and the window's resize
         // lattice is measured in cells.
         self.sync_resize_increments();
+        self.invalidate_text_cursor_rects();
         // The divider takes its colours and its band from this pane, and AppKit has no
         // idea either changed: the panes repaint through Metal and the divider would keep
         // the old theme until something else marked it dirty.

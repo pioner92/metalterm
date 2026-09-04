@@ -37,6 +37,16 @@ impl DockSelection {
     }
 }
 
+fn dock_pointer_selection(len: usize, boundary: usize) -> Option<DockSelection> {
+    (boundary <= len).then_some(DockSelection {
+        anchor: boundary,
+        head: boundary,
+        grain: SelectionGrain::Cell,
+        anchor_span: (boundary, boundary),
+        follows_cursor: false,
+    })
+}
+
 /// The inclusive character span of the dock word under `index`.
 ///
 /// This is the string equivalent of the grid's `word_bounds`, with one extra rule the
@@ -169,6 +179,55 @@ fn append_decimal(out: &mut [u8; 64], len: &mut usize, value: usize) {
     *len += count;
 }
 
+/// The shell publishes at most 1024 characters in the dock, so the complete absolute
+/// cursor request fits in 20 bytes and one widget invocation even across the whole line.
+pub(super) fn encode_dock_cursor(out: &mut [u8; 64], chars: usize, target: usize) -> Option<usize> {
+    if chars > 1024 || target > chars {
+        return None;
+    }
+    let mut len = mt_core::PROMPT_DOCK_CURSOR.len();
+    out[..len].copy_from_slice(mt_core::PROMPT_DOCK_CURSOR);
+    append_decimal(out, &mut len, chars);
+    out[len] = b';';
+    len += 1;
+    append_decimal(out, &mut len, target);
+    out[len] = b'~';
+    Some(len + 1)
+}
+
+/// Returns the same selection with only its active edge moved. All indices remain caret
+/// boundaries; word-grained drags inspect the character immediately beyond the crossed
+/// half-cell, while the opening word remains stable when the pointer moves inside it.
+fn moved_dock_selection_head(
+    text: &str,
+    mut selection: DockSelection,
+    boundary: usize,
+) -> DockSelection {
+    let len = text.chars().count();
+    let boundary = boundary.min(len);
+    let (start, end) = selection.anchor_span;
+    let before = boundary < start;
+    let after = boundary > end;
+    (selection.anchor, selection.head) = match selection.grain {
+        SelectionGrain::Cell => (start, boundary),
+        SelectionGrain::Word if before => {
+            let head = dock_word_bounds(text, boundary).map_or(boundary, |(first, _)| first);
+            (end, head)
+        }
+        SelectionGrain::Word if after => {
+            let character = boundary.saturating_sub(1).min(len.saturating_sub(1));
+            let head = dock_word_bounds(text, character)
+                .map_or(boundary, |(_, last)| last.saturating_add(1));
+            (start, head)
+        }
+        SelectionGrain::Word => (start, end),
+        // The dock is one logical line. Its line-grained selection is already the
+        // complete buffer and cannot grow by dragging within this surface.
+        SelectionGrain::Line => (start, end),
+    };
+    selection
+}
+
 /// Character under a device-space point in the custom input dock.
 ///
 /// The geometry carries the already-windowed byte span, so a drag over a 100,000-character
@@ -180,7 +239,6 @@ fn dock_index_at(
     band: (f64, f64),
     viewport_width: f64,
     point: [f64; 2],
-    clamp_tail: bool,
 ) -> Option<usize> {
     if text.is_empty()
         || point[0] < geometry.text_x
@@ -193,29 +251,21 @@ fn dock_index_at(
     let visible = text.get(geometry.visible_byte_start..geometry.visible_byte_end)?;
     let target = ((point[0] - geometry.text_x) / geometry.cell.max(1.0)).max(0.0);
     let mut cells = 0.0;
-    let mut last = None;
     for (offset, ch) in visible.chars().enumerate() {
         let width = f64::from(mt_core::char_width(ch));
         if width == 0.0 {
             continue;
         }
         let index = geometry.hidden_chars + offset;
-        last = Some(index);
         if target < cells + width {
             return Some(index);
         }
         cells += width;
     }
-    if clamp_tail {
-        last.or_else(|| {
-            (geometry.hidden_chars < text.chars().count()).then_some(geometry.hidden_chars)
-        })
-    } else {
-        None
-    }
+    None
 }
 
-/// Nearest caret boundary in the dock. Unlike the selection hit-test, the complete
+/// Nearest caret boundary in the dock. Unlike the character hit-test, the complete
 /// terminal-owned band is interactive: the prompt side means start, blank tail means the
 /// end of the visible edit window, and an empty buffer still has boundary zero.
 fn dock_caret_index_at(
@@ -238,32 +288,39 @@ fn dock_caret_index_at(
     let visible = text.get(geometry.visible_byte_start..geometry.visible_byte_end)?;
     let target = (point[0] - geometry.text_x) / geometry.cell.max(1.0);
     let mut cells = 0.0;
-    for (offset, ch) in visible.chars().enumerate() {
-        let width = f64::from(mt_core::char_width(ch));
+    let mut index = geometry.hidden_chars;
+    for (_, count, width) in crate::elements::dock::grapheme_spans(visible) {
         if width == 0.0 {
+            index += count;
             continue;
         }
-        let index = geometry.hidden_chars + offset;
         if target < cells + width * 0.5 {
             return Some(index);
         }
         if target < cells + width {
-            let mut boundary = index + 1;
-            for mark in visible.chars().skip(offset + 1) {
-                if mt_core::char_width(mark) != 0 {
-                    break;
-                }
-                boundary += 1;
-            }
-            return Some(boundary);
+            return Some(index + count);
         }
         cells += width;
+        index += count;
     }
-    Some(geometry.hidden_chars + visible.chars().count())
+    Some(index)
 }
 
 impl Renderer {
-    pub(super) fn dock_prompt_click_target_at(&self, point: [f64; 2]) -> Option<usize> {
+    /// Witness for a dock-owned pointer gesture. A new shell report cancels the old
+    /// press even when its numeric boundary would still fit in the replacement line.
+    pub fn dock_pointer_revision(&self) -> Option<u64> {
+        self.dock_is_input()
+            .then(|| {
+                self.session
+                    .as_ref()
+                    .map(mt_core::Session::edit_line_revision)
+            })
+            .flatten()
+    }
+
+    /// Nearest editable caret boundary anywhere in the terminal-owned dock band.
+    pub fn dock_caret_boundary_at(&self, point: [f64; 2]) -> Option<usize> {
         let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
         let text = self.session.as_ref()?.edit_line()?.text();
         dock_caret_index_at(
@@ -325,47 +382,45 @@ impl Renderer {
             self.layout.card_band(),
             self.layout.viewport[0],
             point,
-            false,
         )
     }
 
-    /// Drag variant of [`Self::dock_text_index_at`]. Once a gesture began in the dock,
-    /// leaving its band must not drop samples: x clamps to the visible text window and y
-    /// is kept inside the band, like a terminal selection held past a row edge.
-    pub fn dock_text_drag_index_at(&self, mut point: [f64; 2]) -> Option<usize> {
+    /// Nearest caret boundary for a drag already owned by the input dock.
+    ///
+    /// Selection edges are positions *between* characters, in `0..=len`: that is what
+    /// lets a press in the blank tail begin as an empty selection at EOL and acquire text
+    /// only after the pointer crosses it. Once the gesture began, leaving the band must
+    /// not drop samples, so both axes clamp back into the terminal-owned surface.
+    pub fn dock_drag_boundary_at(&self, mut point: [f64; 2]) -> Option<usize> {
         let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
         let text = self.session.as_ref()?.edit_line()?.text();
         let band = self.layout.card_band();
-        point[0] = point[0].clamp(
-            geometry.text_x,
-            (self.layout.viewport[0] - f64::EPSILON).max(geometry.text_x),
-        );
+        // EPSILON is the spacing around 1.0, not around a viewport-sized number.
+        // Subtracting it from ordinary widths rounds back to the excluded far edge.
+        point[0] = point[0].clamp(0.0, self.layout.viewport[0].next_down().max(0.0));
         point[1] = band.0 + band.1 * 0.5;
-        dock_index_at(text, &geometry, band, self.layout.viewport[0], point, true)
+        dock_caret_index_at(text, &geometry, band, self.layout.viewport[0], point)
     }
 
-    /// Begins a character-grained drag in the input dock.
-    pub fn begin_dock_selection(&mut self, index: usize, now: f64) -> bool {
+    /// Begins a character-grained drag at a caret boundary in the input dock.
+    pub fn begin_dock_selection(&mut self, boundary: usize, now: f64) -> bool {
         let len = self
             .session
             .as_ref()
             .and_then(|session| session.edit_line())
             .map_or(0, |line| line.text().chars().count());
-        if index >= len || !self.dock_is_input() {
+        if !self.dock_is_input() {
             return false;
         }
+        let Some(selection) = dock_pointer_selection(len, boundary) else {
+            return false;
+        };
         let had_grid =
             self.selection_anchor.take().is_some() | self.selection_head.take().is_some();
         if had_grid {
             self.rebuild_overlays();
         }
-        self.dock_selection = Some(DockSelection {
-            anchor: index,
-            head: index + 1,
-            grain: SelectionGrain::Cell,
-            anchor_span: (index, index + 1),
-            follows_cursor: false,
-        });
+        self.dock_selection = Some(selection);
         self.chrome_dirty = true;
         self.pacer.note_activity(now);
         true
@@ -428,8 +483,8 @@ impl Renderer {
         true
     }
 
-    /// Extends an input-dock selection to the character under the drag head.
-    pub fn update_dock_selection(&mut self, index: usize, now: f64) {
+    /// Extends an input-dock selection to the caret boundary under the drag head.
+    pub fn update_dock_selection(&mut self, boundary: usize, now: f64) {
         let Some(mut selection) = self.dock_selection else {
             return;
         };
@@ -441,39 +496,21 @@ impl Renderer {
         else {
             return;
         };
-        let len = text.chars().count();
-        if len == 0 {
-            return;
-        }
-        let index = index.min(len - 1);
-        let (start, end) = selection.anchor_span;
-        let backwards = index < start;
-        selection.anchor = if backwards { end } else { start };
-        selection.head = match selection.grain {
-            SelectionGrain::Cell => {
-                if backwards {
-                    index
-                } else {
-                    index + 1
-                }
-            }
-            SelectionGrain::Word => dock_word_bounds(text, index).map_or(index, |(first, last)| {
-                if backwards { first } else { last + 1 }
-            }),
-            SelectionGrain::Line => {
-                if backwards {
-                    0
-                } else {
-                    len
-                }
-            }
-        };
+        selection = moved_dock_selection_head(text, selection, boundary);
         if self.dock_selection == Some(selection) {
             return;
         }
         self.dock_selection = Some(selection);
         self.chrome_dirty = true;
         self.pacer.note_activity(now);
+    }
+
+    /// Active end of a pointer/keyboard dock selection, for the one visual caret and the
+    /// mouse-up ZLE synchronization. Empty selections at either buffer boundary are valid.
+    pub(super) fn dock_selection_head(&self) -> Option<usize> {
+        self.dock_selection
+            .filter(|_| self.dock_is_input())
+            .map(|selection| selection.head)
     }
 
     /// Arms a selection whose moving edge follows the shell's real caret.
@@ -544,6 +581,97 @@ mod tests {
 
         let decomposed = "cafe\u{301} noir";
         assert_eq!(dock_word_bounds(decomposed, 3), Some((0, 4)));
+    }
+
+    #[test]
+    fn dock_cursor_sync_is_one_bounded_absolute_request() {
+        let mut out = [0u8; 64];
+        for (chars, target, expected) in [
+            (0, 0, "\x1b[27;9;71~0;0~"),
+            (10, 3, "\x1b[27;9;71~10;3~"),
+            (1024, 0, "\x1b[27;9;71~1024;0~"),
+            (1024, 1024, "\x1b[27;9;71~1024;1024~"),
+        ] {
+            let len = encode_dock_cursor(&mut out, chars, target).unwrap();
+            assert_eq!(&out[..len], expected.as_bytes());
+            assert!(len <= 20, "cursor movement grew with the travel distance");
+        }
+        assert!(encode_dock_cursor(&mut out, 10, 11).is_none());
+        assert!(encode_dock_cursor(&mut out, 1025, 1).is_none());
+    }
+
+    #[test]
+    fn pointer_selection_starts_empty_at_every_caret_boundary() {
+        for boundary in 0..=4 {
+            let selection = dock_pointer_selection(4, boundary).unwrap();
+            assert_eq!(selection.ordered(), (boundary, boundary));
+            assert_eq!(dock_selection_text("abcd", selection), None);
+        }
+        assert!(dock_pointer_selection(4, 5).is_none());
+        assert_eq!(
+            dock_pointer_selection(0, 0).unwrap().ordered(),
+            (0, 0),
+            "an empty input lost its sole caret boundary"
+        );
+    }
+
+    #[test]
+    fn blank_tail_drag_acquires_only_real_text_and_can_reverse() {
+        let text = "alpha beta";
+        let mut selection = dock_pointer_selection(text.chars().count(), 10).unwrap();
+        selection = moved_dock_selection_head(text, selection, 6);
+        assert_eq!(selection.ordered(), (6, 10));
+        assert_eq!(
+            dock_selection_text(text, selection).as_deref(),
+            Some("beta")
+        );
+
+        selection = moved_dock_selection_head(text, selection, 10);
+        assert_eq!(selection.ordered(), (10, 10));
+        assert_eq!(dock_selection_text(text, selection), None);
+
+        selection = moved_dock_selection_head(text, selection, 11);
+        assert_eq!(
+            selection.ordered(),
+            (10, 10),
+            "a pointer past the dock invented selectable blank characters"
+        );
+        selection = moved_dock_selection_head(text, selection, 3);
+        assert_eq!(selection.ordered(), (3, 10));
+        selection = moved_dock_selection_head(text, selection, 8);
+        assert_eq!(
+            selection.ordered(),
+            (8, 10),
+            "reversing a drag moved its fixed EOL anchor"
+        );
+    }
+
+    #[test]
+    fn word_and_line_drags_keep_their_opening_grain() {
+        let text = "one two three";
+        let word = DockSelection {
+            anchor: 4,
+            head: 7,
+            grain: SelectionGrain::Word,
+            anchor_span: (4, 7),
+            follows_cursor: false,
+        };
+        assert_eq!(moved_dock_selection_head(text, word, 5).ordered(), (4, 7));
+        assert_eq!(moved_dock_selection_head(text, word, 1).ordered(), (0, 7));
+        assert_eq!(
+            moved_dock_selection_head(text, word, text.chars().count()).ordered(),
+            (4, 13)
+        );
+
+        let line = DockSelection {
+            anchor: 0,
+            head: 13,
+            grain: SelectionGrain::Line,
+            anchor_span: (0, 13),
+            follows_cursor: false,
+        };
+        assert_eq!(moved_dock_selection_head(text, line, 0), line);
+        assert_eq!(moved_dock_selection_head(text, line, 13), line);
     }
 
     #[test]
@@ -667,6 +795,7 @@ mod tests {
         );
 
         assert!(renderer.begin_dock_selection(1, 2.0));
+        renderer.update_dock_selection(2, 2.0);
         assert_eq!(renderer.delete_dock_selection(0.0, 2.1), Some(true));
         assert!(
             renderer.dock_selection.is_none(),
@@ -674,6 +803,7 @@ mod tests {
         );
 
         assert!(renderer.begin_dock_selection(1, 3.0));
+        renderer.update_dock_selection(2, 3.0);
         renderer
             .session
             .as_mut()
@@ -688,6 +818,10 @@ mod tests {
         assert!(
             renderer.dock_selection.is_some(),
             "a rejected stale edit mutated selection state before fallback"
+        );
+        assert!(
+            !renderer.sync_dock_selection_head(3.2),
+            "the new caret sync accepted a selection from an older buffer report"
         );
     }
 
@@ -717,6 +851,7 @@ mod tests {
         assert_eq!(keyboard.kitty_flags(), 1);
         assert_eq!(keyboard.modify_other_keys(), 2);
         assert!(renderer.begin_dock_selection(1, 1.0));
+        renderer.update_dock_selection(2, 1.0);
 
         // Keep the Session object and its edit-line report, but stop its writer. This is
         // the real rejection condition `Session::write` checks during tab teardown.
@@ -753,6 +888,7 @@ mod tests {
         renderer.session = Some(session);
         renderer.diff_dock_text();
         assert!(renderer.begin_dock_selection(1, 1.0));
+        renderer.update_dock_selection(2, 1.0);
         renderer.set_preedit("かな", 1.1);
         assert!(
             renderer.dock_selection.is_none(),
@@ -939,24 +1075,20 @@ mod tests {
         let band = (10.0, 40.0);
 
         assert_eq!(
-            dock_index_at(text, &geometry, band, 300.0, [100.0, 20.0], false),
+            dock_index_at(text, &geometry, band, 300.0, [100.0, 20.0]),
             Some(4)
         );
         assert_eq!(
-            dock_index_at(text, &geometry, band, 300.0, [119.0, 20.0], false),
+            dock_index_at(text, &geometry, band, 300.0, [119.0, 20.0]),
             Some(4)
         );
         assert_eq!(
-            dock_index_at(text, &geometry, band, 300.0, [121.0, 20.0], false),
+            dock_index_at(text, &geometry, band, 300.0, [121.0, 20.0]),
             Some(5)
         );
         assert_eq!(
-            dock_index_at(text, &geometry, band, 300.0, [299.0, 20.0], false),
+            dock_index_at(text, &geometry, band, 300.0, [299.0, 20.0]),
             None
-        );
-        assert_eq!(
-            dock_index_at(text, &geometry, band, 300.0, [299.0, 20.0], true),
-            Some(10)
         );
     }
 
@@ -965,11 +1097,11 @@ mod tests {
         let text = "left日本right";
         let geometry = geometry();
         assert_eq!(
-            dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [99.0, 20.0], false),
+            dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [99.0, 20.0]),
             None
         );
         assert_eq!(
-            dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [120.0, 50.0], false),
+            dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [120.0, 50.0]),
             None
         );
     }
@@ -1016,5 +1148,114 @@ mod tests {
             dock_caret_index_at(text, &geometry, (10.0, 40.0), 300.0, [106.0, 20.0]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn pointer_caret_cannot_land_inside_an_extended_emoji_cluster() {
+        for cluster in ["e\u{301}", "👍🏻", "👩‍👩‍👧‍👦", "🇺🇸", "1\u{fe0f}\u{20e3}"]
+        {
+            let text = format!("{cluster}x");
+            let geometry = crate::elements::dock::DockGeometry {
+                visible_byte_start: 0,
+                visible_byte_end: text.len(),
+                hidden_chars: 0,
+                hidden_cells: 0.0,
+                ..geometry()
+            };
+            let chars = cluster.chars().count();
+            let width: f64 = cluster
+                .chars()
+                .map(|ch| f64::from(mt_core::char_width(ch)))
+                .sum();
+            for part in [0.1, 0.49, 0.51, 0.9] {
+                let caret = dock_caret_index_at(
+                    &text,
+                    &geometry,
+                    (10.0, 40.0),
+                    300.0,
+                    [100.0 + width * 10.0 * part, 20.0],
+                );
+                assert_eq!(
+                    caret,
+                    Some(if part < 0.5 { 0 } else { chars }),
+                    "{cluster:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dock_window_and_visual_caret_follow_the_active_selection_edge() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;10;alpha beta\x07", 0);
+        renderer.session = Some(session);
+        renderer.dock_startup = DockStartupState::Active;
+        renderer.diff_dock_text();
+        // This test installs the session directly instead of taking the model pump path.
+        // Bring the row ownership through the same reconciliation that path performs
+        // before asking the dock to draw over it.
+        renderer.refresh_row_infos();
+
+        assert!(renderer.begin_dock_selection(10, 1.0));
+        renderer.update_dock_selection(6, 1.1);
+        renderer.rebuild_overlay_layer(1.1);
+        let geometry = renderer.dock_geometry.expect("dock geometry");
+        assert_eq!(geometry.hidden_chars, 0);
+        assert_eq!(geometry.caret_cells, 6.0);
+        assert_eq!(renderer.dock_caret_cell(), Some((6, renderer.layout.rows)));
+        for x in [
+            renderer.layout.viewport[0],
+            renderer.layout.viewport[0] + 100.0,
+        ] {
+            assert_eq!(
+                renderer.dock_drag_boundary_at([x, -100.0]),
+                Some(10),
+                "leaving the right edge dropped a drag sample instead of clamping to EOL"
+            );
+        }
+        assert_eq!(
+            renderer
+                .session
+                .as_ref()
+                .unwrap()
+                .edit_line()
+                .unwrap()
+                .cursor(),
+            10,
+            "local drag moved the shell cursor before mouse-up"
+        );
+
+        let long = "x".repeat(200);
+        let report = format!("\x1b]7784;buf;200;{long}\x07");
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(report.as_bytes(), 0);
+        renderer.diff_dock_text();
+        assert!(renderer.begin_dock_selection(200, 2.0));
+        renderer.update_dock_selection(0, 2.1);
+        renderer.rebuild_overlay_layer(2.1);
+        let geometry = renderer.dock_geometry.expect("long dock geometry");
+        assert_eq!(
+            geometry.hidden_chars, 0,
+            "the long-line window stayed parked on the shell cursor"
+        );
+        assert_eq!(geometry.caret_cells, 0.0);
     }
 }

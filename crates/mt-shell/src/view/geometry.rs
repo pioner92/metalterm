@@ -180,6 +180,70 @@ pub(super) fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
         && point.y < rect.origin.y + rect.size.height
 }
 
+/// Which terminal-owned text surfaces advertise native text selection to AppKit.
+/// Kept as two bits so the display-link pump can compare it without allocating or
+/// invalidating cursor rects unless ownership actually changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TextCursorPolicy {
+    pub(super) grid: bool,
+    pub(super) dock: bool,
+}
+
+pub(super) const fn text_cursor_policy(
+    overlay_open: bool,
+    input_dock: bool,
+    child_mouse_tracking: bool,
+) -> TextCursorPolicy {
+    TextCursorPolicy {
+        // A child which requested mouse reports owns ordinary grid gestures. Advertising
+        // text selection there would promise an action the next press does not perform.
+        grid: !overlay_open && !child_mouse_tracking,
+        // The dock is terminal chrome and is routed before child mouse reporting.
+        dock: !overlay_open && input_dock,
+    }
+}
+
+/// Converts the renderer's top-left-origin device-pixel geometry to AppKit's
+/// bottom-left-origin point geometry.
+pub(super) fn device_rect_in_view(
+    bounds_height: f64,
+    scale: f64,
+    [x, y, width, height]: [f64; 4],
+) -> NSRect {
+    let scale = scale.max(f64::EPSILON);
+    NSRect::new(
+        NSPoint::new(x / scale, bounds_height - (y + height) / scale),
+        NSSize::new(width / scale, height / scale),
+    )
+}
+
+/// Device-space hit testing for renderer rectangles. Keeping the same half-open far
+/// edges as [`rect_contains`] prevents two adjacent text surfaces from both claiming a
+/// boundary pixel.
+pub(super) fn device_rect_contains([left, top, width, height]: [f64; 4], [x, y]: [f64; 2]) -> bool {
+    x >= left && y >= top && x < left + width && y < top + height
+}
+
+pub(super) fn text_cursor_contains(
+    policy: TextCursorPolicy,
+    layout: &mt_gpu::GridLayout,
+    [x, y]: [f64; 2],
+) -> bool {
+    let grid = policy.grid
+        && device_rect_contains(
+            [
+                layout.pad_x,
+                layout.pad_y,
+                f64::from(layout.cols) * layout.cell_w,
+                f64::from(layout.rows) * layout.cell_h,
+            ],
+            [x, y],
+        );
+    let (dock_top, dock_height) = layout.card_band();
+    grid || (policy.dock
+        && device_rect_contains([0.0, dock_top, layout.viewport[0], dock_height], [x, y]))
+}
+
 /// Whether the window should be posting `mouseMoved:`.
 ///
 /// This is a per-motion cost on the main thread, so the answer has to be `false` the
@@ -489,20 +553,6 @@ pub(super) fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> boo
     let dx = current[0] - origin[0];
     let dy = current[1] - origin[1];
     dx * dx + dy * dy >= SELECTION_DRAG_THRESHOLD_POINTS * SELECTION_DRAG_THRESHOLD_POINTS
-}
-
-/// The caret boundary a Dock press owns. Text hit-testing gives the exact character for
-/// ordinary selection; click-to-move extends ownership to the prompt side, empty input,
-/// and blank tail. Keeping that nearest boundary is what lets a later mouseDragged turn
-/// the candidate into selection instead of committing a click after a real drag.
-pub(super) const fn dock_press_index(
-    text_index: Option<usize>,
-    prompt_click_index: Option<usize>,
-) -> Option<usize> {
-    match text_index {
-        Some(index) => Some(index),
-        None => prompt_click_index,
-    }
 }
 
 /// Only an unmodified first click may move the live shell cursor. Caps Lock is not an
@@ -1563,10 +1613,47 @@ mod prompt_click_tests {
     }
 
     #[test]
-    fn the_prompt_side_and_blank_tail_keep_a_dock_drag_origin() {
-        assert_eq!(dock_press_index(Some(4), Some(5)), Some(4));
-        assert_eq!(dock_press_index(None, Some(0)), Some(0));
-        assert_eq!(dock_press_index(None, Some(20)), Some(20));
-        assert_eq!(dock_press_index(None, None), None);
+    fn text_cursor_policy_matches_pointer_ownership() {
+        assert_eq!(
+            text_cursor_policy(false, true, false),
+            TextCursorPolicy {
+                grid: true,
+                dock: true
+            }
+        );
+        assert_eq!(
+            text_cursor_policy(false, true, true),
+            TextCursorPolicy {
+                grid: false,
+                dock: true
+            },
+            "child mouse reporting stole the terminal-owned dock"
+        );
+        assert_eq!(
+            text_cursor_policy(true, true, false),
+            TextCursorPolicy {
+                grid: false,
+                dock: false
+            },
+            "an overlay advertised the obscured text behind it"
+        );
+    }
+
+    #[test]
+    fn device_cursor_rect_flips_and_scales_once() {
+        let rect = device_rect_in_view(400.0, 2.0, [20.0, 40.0, 200.0, 60.0]);
+        assert_eq!(rect.origin, NSPoint::new(10.0, 350.0));
+        assert_eq!(rect.size, NSSize::new(100.0, 30.0));
+    }
+
+    #[test]
+    fn device_cursor_hit_rect_is_half_open() {
+        let rect = [20.0, 40.0, 200.0, 60.0];
+        assert!(device_rect_contains(rect, [20.0, 40.0]));
+        assert!(device_rect_contains(rect, [219.999, 99.999]));
+        assert!(!device_rect_contains(rect, [220.0, 50.0]));
+        assert!(!device_rect_contains(rect, [50.0, 100.0]));
+        assert!(!device_rect_contains(rect, [19.999, 50.0]));
+        assert!(!device_rect_contains(rect, [50.0, 39.999]));
     }
 }

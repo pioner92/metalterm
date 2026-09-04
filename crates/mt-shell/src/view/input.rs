@@ -308,6 +308,56 @@ pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32
 }
 
 impl TerminalView {
+    /// Font/interface-scale and layout changes can move the rectangles without changing
+    /// input ownership. AppKit cannot observe renderer-only geometry changes.
+    pub(super) fn invalidate_text_cursor_rects(&self) {
+        self.ivars().text_cursor_policy.set(None);
+        self.sync_text_cursor_rects();
+    }
+
+    /// Invalidates native cursor rectangles only on a real ownership transition.
+    pub(super) fn sync_text_cursor_rects(&self) {
+        let policy = {
+            let renderer = self.ivars().renderer.borrow();
+            text_cursor_policy(
+                renderer.overlay_has_focus(),
+                renderer.input_dock_active(),
+                renderer.mouse_tracking_active(),
+            )
+        };
+        if self.ivars().text_cursor_policy.replace(Some(policy)) == Some(policy) {
+            return;
+        }
+        if let Some(window) = self.window() {
+            window.invalidateCursorRectsForView(self);
+        }
+        // `invalidateCursorRectsForView:` can immediately install the rebuilt I-beam
+        // under the pointer. A live command-link hover has higher priority and does not
+        // get another `set_link_cursor(true)` call until the pointer moves, so restore
+        // its explicit cursor on this rare policy edge.
+        if self.ivars().link_cursor.get() {
+            NSCursor::pointingHandCursor().set();
+        }
+    }
+
+    fn pointer_is_over_selectable_text(&self) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        let in_window = window.convertPointFromScreen(NSEvent::mouseLocation());
+        let local = self.convertPoint_fromView(in_window, None);
+        if !rect_contains(self.bounds(), local) {
+            return false;
+        }
+        let renderer = self.ivars().renderer.borrow();
+        let policy = text_cursor_policy(
+            renderer.overlay_has_focus(),
+            renderer.input_dock_active(),
+            renderer.mouse_tracking_active(),
+        );
+        text_cursor_contains(policy, renderer.layout(), self.device_point(local))
+    }
+
     /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, the child
     /// enabled DECSET 1003, or the header Settings button needs hover feedback.
     ///
@@ -337,6 +387,7 @@ impl TerminalView {
                 .overlay_pointer(None, current_time());
         }
         self.sync_link_hover(armed, None);
+        self.sync_text_cursor_rects();
     }
 
     /// The ⌘-hover affordance: the underline `set_link_hover` paints, and the pointing
@@ -422,6 +473,8 @@ impl TerminalView {
         }
         if over_link {
             NSCursor::pointingHandCursor().set();
+        } else if self.pointer_is_over_selectable_text() {
+            NSCursor::IBeamCursor().set();
         } else {
             NSCursor::arrowCursor().set();
         }
@@ -1940,6 +1993,9 @@ impl TerminalView {
         let link_cursor_update = renderer.take_link_cursor_update();
         self.close_if_child_exited(&renderer);
         drop(renderer);
+        if content_changed {
+            self.sync_text_cursor_rects();
+        }
         if let Some(over_link) = link_cursor_update {
             self.set_link_cursor(over_link);
         }

@@ -900,6 +900,39 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     return 0
   }
 
+  # Mouse motion stays in the renderer. Its release sends one absolute boundary rather
+  # than running a separate cursor widget and redraw for every intervening character.
+  # Match the reported buffer length before moving, so a queued insertion/deletion
+  # cannot reinterpret the boundary in a differently sized command.
+  _metalterm_dock_cursor() {
+    setopt localoptions no_err_return
+    local payload= ch= length_text target_text
+    integer i valid=1
+    for (( i = 0; i < 10; i++ )); do
+      (( PENDING > 0 || KEYS_QUEUED_COUNT > 0 )) || return 0
+      read -r -k 1 ch || return 0
+      [[ $ch == '~' ]] && break
+      if [[ $ch == [0-9] || $ch == ';' ]]; then
+        payload+=$ch
+      else
+        valid=0
+      fi
+    done
+    (( valid )) && [[ $ch == '~' ]] || return 0
+    length_text=${payload%%;*}
+    target_text=${payload#*;}
+    [[ $length_text != $payload && -n $length_text && -n $target_text \
+      && $target_text != *';'* ]] || return 0
+    [[ $length_text == <-> && $target_text == <-> ]] || return 0
+    integer length=$(( 10#$length_text ))
+    integer target=$(( 10#$target_text ))
+    (( length == ${#BUFFER} && length <= _metalterm_buffer_max \
+      && target >= 0 && target <= length )) || return 0
+    [[ $BUFFER != *$'\n'* ]] || return 0
+    CURSOR=$target
+    return 0
+  }
+
   _metalterm_setup_click_move() {
     (( ${_metalterm_click_move_ready:-0} )) && return 0
     setopt localoptions no_err_return
@@ -916,8 +949,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     done
     if (( _metalterm_input_dock_mode )); then
       zle -N _metalterm_delete_selection
+      zle -N _metalterm_dock_cursor
       for map in emacs viins vicmd main; do
         bindkey -M "$map" '^[[27;9;88~' _metalterm_delete_selection
+        bindkey -M "$map" '^[[27;9;71~' _metalterm_dock_cursor
       done
     fi
     return 0

@@ -1697,6 +1697,10 @@ fn a_program_echoing_a_keystroke_gets_the_keypress_entrance() {
         return;
     };
     renderer.resize(1200.0, 700.0, 2.0);
+    // The test is about the enabled Keypress path, not the developer's live settings or
+    // a settings test running beside it. Declare that prerequisite explicitly.
+    renderer.motion_enabled = true;
+    renderer.motion.keypress = variants::Keypress::Extrude;
     let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
         eprintln!("no shell; skipping");
         return;

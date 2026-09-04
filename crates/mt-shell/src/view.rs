@@ -170,7 +170,7 @@ struct SelectionOrigin {
 #[derive(Clone, Copy)]
 enum SelectionTarget {
     Grid((u16, u16)),
-    Dock(usize),
+    Dock { boundary: usize, revision: u64 },
 }
 
 /// The message a panic carried, from the payload `catch_unwind` hands back.
@@ -422,6 +422,9 @@ pub struct Ivars {
     /// it from PTY output, so it is checked by the model pump but written to AppKit only
     /// on an edge.
     mouse_moved_enabled: Cell<Option<bool>>,
+    /// Last text-cursor ownership registered with AppKit. Cursor rectangles are rebuilt
+    /// on ownership or layout changes; ordinary frames and pointer samples do no work.
+    text_cursor_policy: Cell<Option<TextCursorPolicy>>,
     /// Last rate asked of the display link, so a move between screens is reported once
     /// rather than on every focus and occlusion change.
     last_refresh: Cell<f32>,
@@ -546,6 +549,52 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        /// Native text-selection cursor for the terminal grid and the complete editable
+        /// dock band, including its blank tail. AppKit owns the tracking; no permanent
+        /// `mouseMoved:` hit-test is added to the input path.
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            guard("resetCursorRects", || {
+                let renderer = self.ivars().renderer.borrow();
+                let policy = text_cursor_policy(
+                    renderer.overlay_has_focus(),
+                    renderer.input_dock_active(),
+                    renderer.mouse_tracking_active(),
+                );
+                self.ivars().text_cursor_policy.set(Some(policy));
+                let layout = *renderer.layout();
+                drop(renderer);
+                let bounds = self.bounds();
+                let ibeam = NSCursor::IBeamCursor();
+                if policy.grid {
+                    self.addCursorRect_cursor(
+                        device_rect_in_view(
+                            bounds.size.height,
+                            layout.scale,
+                            [
+                                layout.pad_x,
+                                layout.pad_y,
+                                f64::from(layout.cols) * layout.cell_w,
+                                f64::from(layout.rows) * layout.cell_h,
+                            ],
+                        ),
+                        &ibeam,
+                    );
+                }
+                if policy.dock {
+                    let (top, height) = layout.card_band();
+                    self.addCursorRect_cursor(
+                        device_rect_in_view(
+                            bounds.size.height,
+                            layout.scale,
+                            [0.0, top, layout.viewport[0], height],
+                        ),
+                        &ibeam,
+                    );
+                }
+            });
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -915,20 +964,25 @@ define_class!(
                 // The dock is a terminal-owned input surface drawn over the grid's
                 // reserved band. Route it before mouse reporting so a drag that begins
                 // there can never leak a synthetic press into the child underneath.
-                let dock_index = dock_press_index(
-                    iv.renderer.borrow().dock_text_index_at(device),
-                    prompt_click.and_then(mt_gpu::PromptClickCandidate::dock_target),
-                );
-                if let Some(index) = dock_index {
+                let (dock_character, dock_boundary, dock_revision) = {
+                    let renderer = iv.renderer.borrow();
+                    (
+                        renderer.dock_text_index_at(device),
+                        renderer.dock_caret_boundary_at(device),
+                        renderer.dock_pointer_revision(),
+                    )
+                };
+                if let (Some(boundary), Some(revision)) = (dock_boundary, dock_revision) {
                     iv.selection_origin.set(Some(SelectionOrigin {
                         point: [point.x, point.y],
-                        target: SelectionTarget::Dock(index),
+                        target: SelectionTarget::Dock { boundary, revision },
                     }));
                     let clicks = event.clickCount();
                     let mut renderer = iv.renderer.borrow_mut();
                     match clicks % 3 {
-                        2 => {
-                            renderer.select_dock_word(index, now);
+                        2 if dock_character
+                            .is_some_and(|index| renderer.select_dock_word(index, now)) =>
+                        {
                             iv.selection_dragging.set(true);
                         }
                         0 if clicks >= 3 => {
@@ -1058,7 +1112,7 @@ define_class!(
                     return;
                 }
                 if let Some(origin) = iv.selection_origin.get()
-                    && let SelectionTarget::Dock(index) = origin.target
+                    && let SelectionTarget::Dock { boundary, revision } = origin.target
                 {
                     if !iv.selection_dragging.get()
                         && !selection_drag_started(origin.point, [point.x, point.y])
@@ -1067,12 +1121,16 @@ define_class!(
                     }
                     let now = current_time();
                     let mut renderer = iv.renderer.borrow_mut();
+                    if renderer.dock_pointer_revision() != Some(revision) {
+                        renderer.clear_dock_selection(now);
+                        return;
+                    }
                     if !iv.selection_dragging.replace(true)
-                        && !renderer.begin_dock_selection(index, now)
+                        && !renderer.begin_dock_selection(boundary, now)
                     {
                         return;
                     }
-                    if let Some(head) = renderer.dock_text_drag_index_at(
+                    if let Some(head) = renderer.dock_drag_boundary_at(
                         location.device.unwrap_or_else(|| self.device_point(point)),
                     ) {
                         renderer.update_dock_selection(head, now);
@@ -1362,6 +1420,14 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             guard("mouseUp:", || {
                 let iv = self.ivars();
+                let selection_was_dragging = iv.selection_dragging.get();
+                let dock_revision = iv
+                    .selection_origin
+                    .get()
+                    .and_then(|origin| match origin.target {
+                        SelectionTarget::Dock { revision, .. } => Some(revision),
+                        SelectionTarget::Grid(_) => None,
+                    });
                 // A rail drag was never reported to a child program (`mouseDown:`
                 // returned before `report_mouse`), so its release is not either.
                 if iv.rail_dragging.take().is_some() {
@@ -1377,7 +1443,7 @@ define_class!(
                 let tracking_active = iv.renderer.borrow().mouse_tracking_active();
                 if child_owns_mouse_release(
                     tracking_active,
-                    iv.selection_dragging.get(),
+                    iv.selection_dragging.get() || dock_revision.is_some(),
                     owed.is_some(),
                 ) {
                     let location = self.event_grid_location(event);
@@ -1409,6 +1475,14 @@ define_class!(
                     );
                 } else {
                     iv.prompt_click.set(None);
+                }
+                if selection_was_dragging && let Some(revision) = dock_revision {
+                    let mut renderer = iv.renderer.borrow_mut();
+                    if renderer.dock_pointer_revision() == Some(revision) {
+                        renderer.sync_dock_selection_head(current_time());
+                    } else {
+                        renderer.clear_dock_selection(current_time());
+                    }
                 }
                 iv.selection_origin.set(None);
                 iv.selection_dragging.set(false);

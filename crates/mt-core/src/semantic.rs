@@ -52,6 +52,10 @@ pub const PROMPT_CLICK_RIGHT: &[u8] = b"\x1b[27;9;67~";
 /// same PTY write by `<first>;<end>~`, using half-open character offsets into ZLE's
 /// current `BUFFER`. It is intentionally absent from physical keyboards and terminfo.
 pub const PROMPT_SELECTION_DELETE: &[u8] = b"\x1b[27;9;88~";
+/// Sets the dock selection's active caret in one ZLE widget. The same PTY write appends
+/// `<buffer-length>;<target>~` in characters; ZLE rejects a changed buffer length or an
+/// out-of-range boundary before changing its cursor.
+pub const PROMPT_DOCK_CURSOR: &[u8] = b"\x1b[27;9;71~";
 
 /// A validated move within the current live shell input.
 ///

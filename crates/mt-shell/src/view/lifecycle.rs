@@ -170,6 +170,7 @@ impl TerminalView {
             scroll_carry: Cell::new(0.0),
             scroll_carry_owner: Cell::new(0),
             mouse_moved_enabled: Cell::new(None),
+            text_cursor_policy: Cell::new(None),
             last_refresh: Cell::new(0.0),
             observed_layout_window: RefCell::new(None),
             system_top_inset: Cell::new(0.0),
@@ -617,6 +618,8 @@ impl TerminalView {
             self.encode_deferred_resize_frame(&mut renderer, now);
         }
         drop(renderer);
+
+        self.invalidate_text_cursor_rects();
 
         // The drag stands the link down and `viewDidEndLiveResize` puts it back. If that
         // pairing ever broke, the window would never draw again — so the restart is also

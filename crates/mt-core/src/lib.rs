@@ -41,8 +41,8 @@ pub use screen::{
     NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor, ext_flags, flags,
 };
 pub use semantic::{
-    CommandBlock, PROMPT_CLICK_LEFT, PROMPT_CLICK_RIGHT, PROMPT_SELECTION_DELETE, PromptClickPlan,
-    PromptClickTransport, SemanticPhase, SemanticPoint,
+    CommandBlock, PROMPT_CLICK_LEFT, PROMPT_CLICK_RIGHT, PROMPT_DOCK_CURSOR,
+    PROMPT_SELECTION_DELETE, PromptClickPlan, PromptClickTransport, SemanticPhase, SemanticPoint,
 };
 pub use session::{ChildExit, CloseRisk, PathBase, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};

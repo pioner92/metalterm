@@ -1498,6 +1498,119 @@ fn private_selection_delete_runs_in_vi_insert_and_command_maps() {
 }
 
 #[test]
+fn private_dock_cursor_moves_once_and_rejects_stale_or_malformed_packets() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some(
+            "bindkey -N metalterm-cursor-e2e emacs; bindkey -A metalterm-cursor-e2e main; \
+             _mt_user_right() { BUFFER+=Z; }; zle -N _mt_user_right; \
+             bindkey -M metalterm-cursor-e2e '^[[C' _mt_user_right; \
+             _mt_seed_cursor() { BUFFER='echo MT_MAX'; \
+               while (( ${#BUFFER} < 1024 )); do BUFFER+=' '; done; CURSOR=1024; }; \
+             zle -N _mt_seed_cursor; bindkey -M metalterm-cursor-e2e '^X^L' _mt_seed_cursor"
+                .to_owned(),
+        ),
+        input_dock: true,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn zsh for dock cursor synchronization");
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+
+    let mut input = "echo MT_A日本B".as_bytes().to_vec();
+    input.extend_from_slice(crate::PROMPT_DOCK_CURSOR);
+    input.extend_from_slice(b"12;9~X\r");
+    pty.write(&input).unwrap();
+    let output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        output.contains("MT_AX日本B\r\n"),
+        "absolute cursor positioning counted bytes or ignored the active edge:\n{output:?}"
+    );
+
+    // The transport bypasses the user's ordinary Right binding, which remains intact.
+    pty.write(b"echo USER_\x1b[C\r").unwrap();
+    let ordinary = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(ordinary.contains("USER_Z\r\n"), "{ordinary:?}");
+
+    pty.write(b"\x18\x0c").unwrap();
+    let _ = read_until(&pty, "\x1b]7784;buf;1024;", Duration::from_secs(10));
+    let mut move_to_start = crate::PROMPT_DOCK_CURSOR.to_vec();
+    move_to_start.extend_from_slice(b"1024;0~");
+    pty.write(&move_to_start).unwrap();
+    let start = read_until(&pty, "\x1b]7784;buf;0;", Duration::from_secs(10));
+    assert_eq!(
+        start.matches("\x1b]7784;buf;").count(),
+        1,
+        "crossing a full dock buffer emitted intermediate cursor reports: {start:?}"
+    );
+    let mut move_to_end = crate::PROMPT_DOCK_CURSOR.to_vec();
+    move_to_end.extend_from_slice(b"1024;1024~\r");
+    pty.write(&move_to_end).unwrap();
+    let end = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(end.contains("MT_MAX\r\n"), "{end:?}");
+
+    for payload in ["8;0~", "9;10~", ";0~", "9;~", "9;x~", "9;0;1~"] {
+        let mut invalid = b"echo SAFE".to_vec();
+        invalid.extend_from_slice(crate::PROMPT_DOCK_CURSOR);
+        invalid.extend_from_slice(payload.as_bytes());
+        invalid.extend_from_slice(b"X\r");
+        pty.write(&invalid).unwrap();
+        let output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+        assert!(
+            output.contains("SAFEX\r\n"),
+            "rejected cursor packet {payload:?} moved the caret or leaked payload:\n{output:?}"
+        );
+    }
+
+    let mut incomplete = b"echo WAIT".to_vec();
+    incomplete.extend_from_slice(crate::PROMPT_DOCK_CURSOR);
+    pty.write(&incomplete).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    pty.write(b"X\r").unwrap();
+    let output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        output.contains("WAITX\r\n"),
+        "truncated cursor packet blocked ZLE or swallowed the next key:\n{output:?}"
+    );
+}
+
+#[test]
+fn private_dock_cursor_runs_in_vi_insert_and_command_maps() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some("bindkey -v".to_owned()),
+        input_dock: true,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn vi-mode zsh for dock cursor synchronization");
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+
+    let mut viins = b"echo VIINS_AB".to_vec();
+    viins.extend_from_slice(crate::PROMPT_DOCK_CURSOR);
+    viins.extend_from_slice(b"13;12~X\r");
+    pty.write(&viins).unwrap();
+    let inserted = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(inserted.contains("VIINS_AXB\r\n"), "{inserted:?}");
+
+    pty.write(b"echo VICMD_AB\x1b").unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let mut vicmd = crate::PROMPT_DOCK_CURSOR.to_vec();
+    vicmd.extend_from_slice(b"13;11~iX\r");
+    pty.write(&vicmd).unwrap();
+    let commanded = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(commanded.contains("VICMD_XAB\r\n"), "{commanded:?}");
+}
+
+#[test]
 fn private_selection_delete_is_not_installed_without_the_input_dock() {
     let shell = std::ffi::OsStr::new("/bin/zsh");
     if !Path::new(shell).exists() {
@@ -1510,7 +1623,8 @@ fn private_selection_delete_is_not_installed_without_the_input_dock() {
             "bindkey -N metalterm-dockless-delete emacs; \
              bindkey -A metalterm-dockless-delete main; \
              _mt_user_private() { BUFFER+=X; }; zle -N _mt_user_private; \
-             bindkey -M metalterm-dockless-delete '^[[27;9;88~' _mt_user_private"
+             bindkey -M metalterm-dockless-delete '^[[27;9;88~' _mt_user_private; \
+             bindkey -M metalterm-dockless-delete '^[[27;9;71~' _mt_user_private"
                 .to_owned(),
         ),
         input_dock: false,
@@ -1521,11 +1635,12 @@ fn private_selection_delete_is_not_installed_without_the_input_dock() {
 
     let mut input = b"echo DOCKLESS_".to_vec();
     input.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    input.extend_from_slice(crate::PROMPT_DOCK_CURSOR);
     input.push(b'\r');
     pty.write(&input).unwrap();
-    let output = read_until(&pty, "DOCKLESS_X\r\n", Duration::from_secs(10));
+    let output = read_until(&pty, "DOCKLESS_XX\r\n", Duration::from_secs(10));
     assert!(
-        output.contains("DOCKLESS_X\r\n"),
+        output.contains("DOCKLESS_XX\r\n"),
         "dockless integration replaced the user's private key binding:\n{output:?}"
     );
 }
