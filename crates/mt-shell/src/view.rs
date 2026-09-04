@@ -392,6 +392,8 @@ pub struct Ivars {
     window_appearance: Cell<Option<(usize, bool)>>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
+    /// A validated live-input click, recomputed on release before any bytes are sent.
+    prompt_click: Cell<Option<mt_gpu::PromptClickCandidate>>,
     /// Presses reported to the child that have not been matched by a release yet.
     release_owed: RefCell<ReleaseOwed>,
     selection_dragging: Cell<bool>,
@@ -552,6 +554,9 @@ define_class!(
                 // Focus loss ends a physical repeat series even if macOS never delivers
                 // the matching keyUp: (for example while switching tabs or applications).
                 self.clear_text_input_repeat();
+                // The matching mouseUp may arrive after a tab/window transition. It must
+                // not commit a cursor move armed in a responder that no longer owns input.
+                self.ivars().prompt_click.set(None);
                 unsafe { msg_send![super(self), resignFirstResponder] }
             })
         }
@@ -839,6 +844,7 @@ define_class!(
                 let point = location.point;
                 let cell = location.cell;
                 let iv = self.ivars();
+                iv.prompt_click.set(None);
                 // An open panel takes the pointer as well as the keyboard. Outside it,
                 // the click dismisses — the design's click-through.
                 if iv.renderer.borrow().overlay_has_focus() {
@@ -897,11 +903,22 @@ define_class!(
                     iv.autoscroll_from.set(None);
                     return;
                 }
+                let prompt_click = prompt_click_armed(event.clickCount(), event.modifierFlags())
+                    .then(|| {
+                        iv.renderer
+                            .borrow()
+                            .prompt_click_candidate_at(device, cell)
+                    })
+                    .flatten();
+                iv.prompt_click.set(prompt_click);
                 let now = current_time();
                 // The dock is a terminal-owned input surface drawn over the grid's
                 // reserved band. Route it before mouse reporting so a drag that begins
                 // there can never leak a synthetic press into the child underneath.
-                let dock_index = iv.renderer.borrow().dock_text_index_at(device);
+                let dock_index = dock_press_index(
+                    iv.renderer.borrow().dock_text_index_at(device),
+                    prompt_click.and_then(mt_gpu::PromptClickCandidate::dock_target),
+                );
                 if let Some(index) = dock_index {
                     iv.selection_origin.set(Some(SelectionOrigin {
                         point: [point.x, point.y],
@@ -985,6 +1002,7 @@ define_class!(
                         now,
                     )
                 {
+                    iv.prompt_click.set(None);
                     iv.release_owed
                         .borrow_mut()
                         .mark_pressed(button_of(event), cell);
@@ -1024,6 +1042,11 @@ define_class!(
                 let location = self.event_grid_location(event);
                 let point = location.point;
                 let cell = location.cell;
+                if iv.selection_origin.get().is_some_and(|origin| {
+                    selection_drag_started(origin.point, [point.x, point.y])
+                }) {
+                    iv.prompt_click.set(None);
+                }
                 // A thumb drag owns the gesture exclusively — it neither reports to a
                 // child program nor falls through to selection, the same way a
                 // selection drag already in progress does not restart as a fresh one.
@@ -1369,6 +1392,24 @@ define_class!(
                         );
                     }
                 }
+                if !iv.selection_dragging.get()
+                    && owed.is_none()
+                    && prompt_click_armed(event.clickCount(), event.modifierFlags())
+                    && let Some(candidate) = iv.prompt_click.take()
+                {
+                    let location = self.event_grid_location(event);
+                    let device = location
+                        .device
+                        .unwrap_or_else(|| self.device_point(location.point));
+                    iv.renderer.borrow_mut().commit_prompt_click(
+                        candidate,
+                        device,
+                        location.cell,
+                        current_time(),
+                    );
+                } else {
+                    iv.prompt_click.set(None);
+                }
                 iv.selection_origin.set(None);
                 iv.selection_dragging.set(false);
                 // Mouse-up ends an autoscroll however far outside the window it finished.
@@ -1586,6 +1627,7 @@ define_class!(
                     // `close_pane` does exactly that with a split's survivor — and a hover
                     // left set would come back underlined, over a cursor cache still
                     // reading "pointing hand".
+                    self.ivars().prompt_click.set(None);
                     self.clear_link_hover();
                     crate::app::unregister_view(self);
                 }

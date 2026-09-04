@@ -162,6 +162,7 @@ impl TerminalView {
             window_opacity: Cell::new(f64::INFINITY),
             window_appearance: Cell::new(None),
             selection_origin: Cell::new(None),
+            prompt_click: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
             rail_dragging: Cell::new(None),
@@ -325,6 +326,37 @@ impl TerminalView {
     /// Text named by the renderer's current selection; never touches `NSPasteboard`.
     pub fn selected_text_for_test(&self) -> Option<String> {
         self.ivars().renderer.borrow().selected_text()
+    }
+
+    /// A window-coordinate point that the production prompt hit-test resolves to
+    /// `(current, target)`, plus whether that point is in the Input Dock. The AppKit E2E
+    /// uses the point to construct a real mouse event; it does not invoke the click action.
+    #[doc(hidden)]
+    pub fn prompt_click_point_for_test(
+        &self,
+        current: usize,
+        target: usize,
+    ) -> Option<(NSPoint, bool)> {
+        let (device, candidate) = self
+            .ivars()
+            .renderer
+            .borrow_mut()
+            .prompt_click_point_for_test(current, target, current_time())?;
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor())
+            .max(1.0);
+        let local = NSPoint::new(
+            device[0] / scale,
+            self.bounds().size.height - device[1] / scale,
+        );
+        Some((self.convertPoint_toView(local, None), candidate.is_dock()))
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn prompt_click_state_for_test(&self) -> (bool, bool, bool) {
+        self.ivars().renderer.borrow().prompt_click_state_for_test()
     }
 
     pub fn hud_summary(&self) -> String {

@@ -2092,6 +2092,8 @@ mod session;
 pub use session::PendingSession;
 
 mod dock_selection;
+mod prompt_click;
+pub use prompt_click::PromptClickCandidate;
 #[path = "renderer/interaction.rs"]
 mod interaction;
 use dock_selection::DockSelection;

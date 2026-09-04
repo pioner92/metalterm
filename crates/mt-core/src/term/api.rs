@@ -314,6 +314,77 @@ impl Term {
         self.state.semantic.blocks()
     }
 
+    /// Plans a click-to-move operation for the current OSC 133 input.
+    ///
+    /// The scan is allocation-free and touches only the logical input rows between `B`
+    /// and the requested point. Hard line boundaries fail closed; soft wraps continue.
+    /// This keeps completion output, multiline editors and stale scrollback prompts from
+    /// receiving synthetic keys.
+    #[must_use]
+    pub fn prompt_click_plan(&self, col: u16, row: u16) -> Option<crate::PromptClickPlan> {
+        if self.state.screen.mode() == crate::ScreenMode::Alternate
+            || self.state.screen.view_offset() != 0
+            || self.semantic_phase() != crate::SemanticPhase::Input
+            || row >= self.rows()
+        {
+            return None;
+        }
+        let block = self.command_blocks().back()?;
+        if block.is_complete()
+            || block.output_start.is_some()
+            || block.prompt_click == crate::PromptClickTransport::Disabled
+        {
+            return None;
+        }
+        let clicked = crate::SemanticPoint {
+            line: self.line_at_row(row),
+            col,
+        };
+        if clicked.line < block.prompt_start.line
+            || (clicked.line == block.prompt_start.line && clicked.col < block.prompt_start.col)
+        {
+            // Ghostty's region gate is lexicographic, not merely row-based: text earlier
+            // on the same row can belong to output that preceded a prompt drawn mid-line.
+            return None;
+        }
+        if matches!(
+            block.prompt_click,
+            crate::PromptClickTransport::ClickEventsAbsolute
+                | crate::PromptClickTransport::ClickEventsRelative
+        ) {
+            // Native transports receive coordinates and resolve their own multiline
+            // editor/pager layout. Applying the synthetic single-line scan here rejected
+            // the hard boundaries these protocols exist to support.
+            let relative_row = clicked.line.checked_sub(block.prompt_start.line)?;
+            let event_row = match block.prompt_click {
+                crate::PromptClickTransport::ClickEventsRelative => {
+                    u16::try_from(relative_row).ok()?
+                }
+                _ => row,
+            };
+            return Some(crate::PromptClickPlan {
+                current: 0,
+                target: 0,
+                transport: block.prompt_click,
+                event_cell: (col, event_row),
+            });
+        }
+
+        let start = block.input_start?;
+        let current_point = crate::SemanticPoint {
+            line: self.cursor_line(),
+            col: self.cursor().0,
+        };
+        let current = logical_input_offset(self, start, current_point, false)?;
+        let target = logical_input_offset(self, start, clicked, true)?;
+        Some(crate::PromptClickPlan {
+            current,
+            target,
+            transport: block.prompt_click,
+            event_cell: (col, row),
+        })
+    }
+
     /// The shell's line-editor buffer, or `None` when no shell has reported one.
     pub fn edit_line(&self) -> Option<&EditLine> {
         self.state.edit_line.as_ref()
@@ -395,4 +466,62 @@ impl Term {
     pub(crate) fn virtual_env(&self) -> &str {
         self.state.title_stack.virtual_env()
     }
+}
+
+fn logical_input_offset(
+    term: &Term,
+    start: crate::SemanticPoint,
+    point: crate::SemanticPoint,
+    clamp_prompt_prefix: bool,
+) -> Option<usize> {
+    if point.line < start.line
+        || (point.line == start.line && point.col < start.col && !clamp_prompt_prefix)
+    {
+        return None;
+    }
+    if point.line == start.line && point.col <= start.col {
+        return Some(0);
+    }
+
+    let mut offset = 0usize;
+    let mut caret_prefix = false;
+    for line_no in start.line..=point.line {
+        let line = term.absolute_line(line_no)?;
+        let first = if line_no == start.line { start.col } else { 0 };
+        let end = if line_no == point.line {
+            point.col.min(line.len())
+        } else {
+            line.len()
+        };
+        for cell in first..end {
+            let (scalar_count, scalar) = line.text_scalar_info(cell);
+            if caret_prefix && scalar.is_some_and(|ch| matches!(ch, '@'..='_' | '?')) {
+                // Readline/ZLE render one control character as two printable cells (`^I`,
+                // `^[`, ...). The terminal cannot distinguish that from two literal input
+                // characters, so a synthetic character delta would be unsafe. Native
+                // click-event transports returned before this scan and remain unaffected.
+                return None;
+            }
+            caret_prefix = scalar == Some('^');
+            offset = offset.checked_add(scalar_count)?;
+        }
+        if line_no == point.line {
+            if caret_prefix
+                && line
+                    .text_scalar_info(end)
+                    .1
+                    .is_some_and(|ch| matches!(ch, '@'..='_' | '?'))
+            {
+                // A click between the two rendered halves is just as ambiguous as a
+                // click after them. The loop excludes the cell at the click boundary,
+                // so check that boundary explicitly before accepting the offset.
+                return None;
+            }
+            return Some(offset);
+        }
+        if !line.wrapped() {
+            return None;
+        }
+    }
+    None
 }

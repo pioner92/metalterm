@@ -40,7 +40,10 @@ pub use screen::{
     CLUSTER_COMPACTION_MIN_DEAD, ClusterCompaction, ClusterId, Deletion, LinkId, NO_CLUSTER,
     NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor, ext_flags, flags,
 };
-pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
+pub use semantic::{
+    CommandBlock, PROMPT_CLICK_LEFT, PROMPT_CLICK_RIGHT, PromptClickPlan, PromptClickTransport,
+    SemanticPhase, SemanticPoint,
+};
 pub use session::{ChildExit, CloseRisk, PathBase, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};
 pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};

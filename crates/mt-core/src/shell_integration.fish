@@ -29,7 +29,7 @@ if not set -q METALTERM_SHELL_INTEGRATION_ACTIVE
             printf '\033]133;D;%d\a' $_metalterm_last_status
             set -g _metalterm_command_running 0
         end
-        printf '\033]133;A\a'
+        printf '\033]133;A;cl=line\a'
         printf '\033]7;file://%s%s\033\\' (hostname) "$PWD"
     end
 

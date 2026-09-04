@@ -399,7 +399,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # Pure deliberately prints a newline from its precmd; emitting `A` in the status hook
     # above marked the blank row it left behind, so the semantic status colour was applied
     # there while the visible `❯` on the next row kept the ordinary foreground.
-    printf '\e]133;A\a'
+    printf '\e]133;A;cl=line;mt=click-v1\a'
     # Only when something actually replaced it. Assigning `PROMPT` on every prompt even
     # when the value is identical is not free: it made a live-resize drag leave three
     # copies of the output on screen where one belonged, which `mt-gpu`'s
@@ -848,6 +848,39 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     fi
 
     _metalterm_install_zle_hooks
+  }
+
+  # Private cursor steps used only by click-to-move. They bypass ordinary arrow bindings,
+  # so Right cannot accept an autosuggestion and a plugin cannot turn a click into history
+  # navigation. The sequences are intentionally absent from real keyboards.
+  _metalterm_click_left() {
+    (( CURSOR > 0 )) && (( CURSOR-- ))
+    return 0
+  }
+  _metalterm_click_right() {
+    (( CURSOR < ${#BUFFER} )) && (( CURSOR++ ))
+    return 0
+  }
+  _metalterm_setup_click_move() {
+    (( ${_metalterm_click_move_ready:-0} )) && return 0
+    setopt localoptions no_err_return
+    typeset -gi _metalterm_click_move_ready=1
+    zle -N _metalterm_click_left
+    zle -N _metalterm_click_right
+    local map key
+    # `main` may name a user-created map rather than one of the three standard roots.
+    # The wrapper calls this after shell.startup_command, so its final active map is also
+    # covered. Binding an alias and its target twice is harmless.
+    for map in emacs viins vicmd main; do
+      for key in '^[[27;9;68~' '^[[27;9;67~'; do
+        if [[ $key == '^[[27;9;68~' ]]; then
+          bindkey -M "$map" "$key" _metalterm_click_left
+        else
+          bindkey -M "$map" "$key" _metalterm_click_right
+        fi
+      done
+    done
+    return 0
   }
 
   # The three widgets the pinned input rides on, as one string. No fork, no subshell — it

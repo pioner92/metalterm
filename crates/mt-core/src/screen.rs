@@ -720,6 +720,39 @@ impl LineRef<'_> {
             .is_some_and(|cell| cell.text_present() && cell.flags() & flags::WIDE_TRAIL == 0)
     }
 
+    /// Unicode-scalar count and, when unadorned, the cell's one plain scalar.
+    ///
+    /// Shell editor cursors are character offsets, not terminal columns. Most cells own
+    /// one scalar, a wide glyph still owns one, while a combining or ZWJ cluster owns the
+    /// complete sequence stored beside its base cell. Prompt click planning also uses the
+    /// plain scalar to recognise caret notation for control characters. Returning both in
+    /// one allocation-free lookup avoids reading cell/cluster/mark metadata twice.
+    #[must_use]
+    pub(crate) fn text_scalar_info(&self, col: u16) -> (usize, Option<char>) {
+        let index = usize::from(col);
+        let Some(&cell) = self.cells.get(index) else {
+            return (0, None);
+        };
+        if !cell.text_present() || cell.flags() & flags::WIDE_TRAIL != 0 {
+            return (0, None);
+        }
+        if let Some(text) = self
+            .clusters
+            .and_then(|clusters| clusters.get(index))
+            .filter(|&&id| id != NO_CLUSTER)
+            .and_then(|&id| self.cluster_table?.text(id))
+        {
+            return (text.len(), None);
+        }
+        let marks = self
+            .marks
+            .and_then(|marks| marks.get(index))
+            .map_or(0, |marks| {
+                marks.iter().take_while(|&&ch| ch != '\0').count()
+            });
+        (1 + marks, (marks == 0).then(|| cell.ch()))
+    }
+
     /// Inclusive columns between the first and last textual cells on this line.
     ///
     /// Spaces inside those bounds remain part of the text, while the implicit blank

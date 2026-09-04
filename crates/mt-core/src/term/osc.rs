@@ -258,8 +258,44 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
                 .get(2)
                 .and_then(|value| std::str::from_utf8(value).ok())
                 .and_then(|value| value.parse::<i32>().ok());
+            // A native coordinate event is stronger than synthetic cursor steps. Some
+            // integrations preserve older fallback fields while adding click_events, so
+            // option order must not make the terminal choose the less capable transport.
+            let prompt_click = if marker == b'A'
+                && params.get(2..).is_some_and(|options| {
+                    options.iter().any(|option| *option == b"click_events=2")
+                }) {
+                crate::PromptClickTransport::ClickEventsRelative
+            } else if marker == b'A'
+                && params.get(2..).is_some_and(|options| {
+                    options.iter().any(|option| *option == b"click_events=1")
+                })
+            {
+                crate::PromptClickTransport::ClickEventsAbsolute
+            } else if marker == b'A'
+                && params
+                    .get(2..)
+                    .is_some_and(|options| options.iter().any(|option| *option == b"mt=click-v1"))
+            {
+                crate::PromptClickTransport::Metalterm
+            } else if marker == b'A'
+                && params.get(2..).is_some_and(|options| {
+                    options
+                        .iter()
+                        .any(|option| matches!(*option, b"cl=line" | b"cl=m" | b"cl=v" | b"cl=w"))
+                })
+            {
+                // Ghostty currently routes every advertised `cl` capability through the
+                // same conservative single-line left/right implementation. Preserve all
+                // four protocol spellings even though the richer vertical algorithms are
+                // likewise not implemented yet.
+                crate::PromptClickTransport::Line
+            } else {
+                crate::PromptClickTransport::Disabled
+            };
             let point = t.semantic_point();
-            t.semantic.marker(marker, point, t.now_ms, status);
+            t.semantic
+                .marker_with_prompt_click(marker, point, t.now_ms, status, prompt_click);
             // A new prompt forgets the reported buffer rather than emptying it. The
             // shell that draws this prompt may not be the one that drew the last —
             // `exec bash` keeps the `A` marker and loses the buffer reports — and

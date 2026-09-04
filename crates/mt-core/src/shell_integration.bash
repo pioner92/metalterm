@@ -30,7 +30,7 @@ if [ -z "${METALTERM_SHELL_INTEGRATION_ACTIVE-}" ]; then
   _metalterm_precmd() {
     local command_status=$?
     printf '\033]133;D;%d\a' "$command_status"
-    printf '\033]133;A\a'
+    printf '\033]133;A;cl=line;mt=click-v1\a'
     _metalterm_at_prompt=1
     # OSC 7 keeps the terminal's idea of the working directory current.
     printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$PWD"
@@ -64,4 +64,13 @@ if [ -z "${METALTERM_SHELL_INTEGRATION_ACTIVE-}" ]; then
     *) PS1="$PS1\[\033]133;B\a\]" ;;
   esac
   trap '_metalterm_debug' DEBUG
+  # `bind` without `-m` touches only Readline's current keymap. A user whose rc selected
+  # vi mode would therefore get the private click keys in vi-insert but not vi-command;
+  # selecting vi later through shell.startup_command left both vi maps untouched. Install
+  # the two side-effect-free movements explicitly in every standard editing root.
+  for _metalterm_keymap in emacs-standard vi-insert vi-command; do
+    bind -m "$_metalterm_keymap" '"\e[27;9;68~": backward-char' 2>/dev/null || true
+    bind -m "$_metalterm_keymap" '"\e[27;9;67~": forward-char' 2>/dev/null || true
+  done
+  unset _metalterm_keymap
 fi

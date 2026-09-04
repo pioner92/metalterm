@@ -1276,6 +1276,16 @@ impl Session {
         self.term.semantic_phase()
     }
 
+    /// Revision of the OSC 133 state used to invalidate a pointer gesture if a new
+    /// prompt or command boundary arrives between mouse-down and mouse-up.
+    pub fn semantic_revision(&self) -> u64 {
+        self.term.semantic_revision()
+    }
+
+    pub fn prompt_click_plan(&self, col: u16, row: u16) -> Option<crate::PromptClickPlan> {
+        self.term.prompt_click_plan(col, row)
+    }
+
     pub fn command_blocks(&self) -> impl DoubleEndedIterator<Item = &CommandBlock> {
         self.term.command_blocks().iter()
     }

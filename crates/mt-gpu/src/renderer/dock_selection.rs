@@ -160,7 +160,65 @@ fn dock_index_at(
     }
 }
 
+/// Nearest caret boundary in the dock. Unlike the selection hit-test, the complete
+/// terminal-owned band is interactive: the prompt side means start, blank tail means the
+/// end of the visible edit window, and an empty buffer still has boundary zero.
+fn dock_caret_index_at(
+    text: &str,
+    geometry: &crate::elements::dock::DockGeometry,
+    band: (f64, f64),
+    viewport_width: f64,
+    point: [f64; 2],
+) -> Option<usize> {
+    if point[0] < 0.0
+        || point[0] >= viewport_width
+        || point[1] < band.0
+        || point[1] >= band.0 + band.1
+    {
+        return None;
+    }
+    if point[0] < geometry.text_x || text.is_empty() {
+        return Some(0);
+    }
+    let visible = text.get(geometry.visible_byte_start..geometry.visible_byte_end)?;
+    let target = (point[0] - geometry.text_x) / geometry.cell.max(1.0);
+    let mut cells = 0.0;
+    for (offset, ch) in visible.chars().enumerate() {
+        let width = f64::from(mt_core::char_width(ch));
+        if width == 0.0 {
+            continue;
+        }
+        let index = geometry.hidden_chars + offset;
+        if target < cells + width * 0.5 {
+            return Some(index);
+        }
+        if target < cells + width {
+            let mut boundary = index + 1;
+            for mark in visible.chars().skip(offset + 1) {
+                if mt_core::char_width(mark) != 0 {
+                    break;
+                }
+                boundary += 1;
+            }
+            return Some(boundary);
+        }
+        cells += width;
+    }
+    Some(geometry.hidden_chars + visible.chars().count())
+}
+
 impl Renderer {
+    pub(super) fn dock_prompt_click_target_at(&self, point: [f64; 2]) -> Option<usize> {
+        let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
+        let text = self.session.as_ref()?.edit_line()?.text();
+        dock_caret_index_at(
+            text,
+            &geometry,
+            self.layout.card_band(),
+            self.layout.viewport[0],
+            point,
+        )
+    }
     /// Whether Copy has an active terminal or input-dock selection to act on.
     ///
     /// Menu validation must not call [`Self::selected_text`]: that method deliberately walks the
@@ -630,6 +688,50 @@ mod tests {
         assert_eq!(
             dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [120.0, 50.0], false),
             None
+        );
+    }
+
+    #[test]
+    fn caret_hit_testing_owns_empty_prompt_tail_and_nearest_boundaries() {
+        let geometry = geometry();
+        let band = (10.0, 40.0);
+        assert_eq!(
+            dock_caret_index_at("", &geometry, band, 300.0, [40.0, 20.0]),
+            Some(0)
+        );
+        assert_eq!(
+            dock_caret_index_at("left日本right", &geometry, band, 300.0, [99.0, 20.0]),
+            Some(0),
+            "the prompt side did not mean the start of the editor"
+        );
+        assert_eq!(
+            dock_caret_index_at("left日本right", &geometry, band, 300.0, [100.0, 20.0]),
+            Some(4)
+        );
+        assert_eq!(
+            dock_caret_index_at("left日本right", &geometry, band, 300.0, [111.0, 20.0]),
+            Some(5),
+            "a wide glyph's right half did not choose its trailing boundary"
+        );
+        assert_eq!(
+            dock_caret_index_at("left日本right", &geometry, band, 300.0, [299.0, 20.0]),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn caret_hit_testing_never_splits_a_combining_cluster() {
+        let text = "e\u{301}x";
+        let geometry = crate::elements::dock::DockGeometry {
+            visible_byte_start: 0,
+            visible_byte_end: text.len(),
+            hidden_chars: 0,
+            hidden_cells: 0.0,
+            ..geometry()
+        };
+        assert_eq!(
+            dock_caret_index_at(text, &geometry, (10.0, 40.0), 300.0, [106.0, 20.0]),
+            Some(2)
         );
     }
 }

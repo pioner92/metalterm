@@ -27,6 +27,43 @@ pub enum SemanticPhase {
     Complete,
 }
 
+/// How a terminal may ask the shell editor to move its live input cursor.
+///
+/// `Line` is OSC 133's portable `cl=line` contract: synthesize the shell's ordinary
+/// cursor keys. `Metalterm` is advertised only by our injected integrations and uses
+/// private, side-effect-free bindings, so a Right step cannot accept an autosuggestion
+/// or inherit a plugin's custom arrow binding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptClickTransport {
+    #[default]
+    Disabled,
+    Line,
+    Metalterm,
+    ClickEventsAbsolute,
+    ClickEventsRelative,
+}
+
+/// Private keys installed by Metalterm's shell integrations. Repetition is deliberate:
+/// a complete click move is still submitted to the PTY in one write, while each editor
+/// receives ordinary one-character widget invocations and remains the cursor authority.
+pub const PROMPT_CLICK_LEFT: &[u8] = b"\x1b[27;9;68~";
+pub const PROMPT_CLICK_RIGHT: &[u8] = b"\x1b[27;9;67~";
+
+/// A validated move within the current live shell input.
+///
+/// For synthetic transports, offsets are logical displayed characters from OSC 133 `B`,
+/// not bytes or terminal columns. Native click-event transports leave both offsets at zero:
+/// the shell receives the coordinate and remains the sole authority for its editor layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptClickPlan {
+    pub current: usize,
+    pub target: usize,
+    pub transport: PromptClickTransport,
+    /// SGR mouse coordinates before the protocol's one-based encoding. Relative mode
+    /// changes only the row, matching OSC 133 `click_events=2`.
+    pub event_cell: (u16, u16),
+}
+
 /// One prompt / command / output lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandBlock {
@@ -38,6 +75,7 @@ pub struct CommandBlock {
     pub started_ms: Option<u32>,
     pub finished_ms: Option<u32>,
     pub exit_code: Option<i32>,
+    pub prompt_click: PromptClickTransport,
 }
 
 impl SemanticPoint {
@@ -170,8 +208,25 @@ impl SemanticTracker {
     }
 
     pub fn marker(&mut self, marker: u8, point: SemanticPoint, now_ms: u32, status: Option<i32>) {
+        self.marker_with_prompt_click(
+            marker,
+            point,
+            now_ms,
+            status,
+            PromptClickTransport::Disabled,
+        );
+    }
+
+    pub fn marker_with_prompt_click(
+        &mut self,
+        marker: u8,
+        point: SemanticPoint,
+        now_ms: u32,
+        status: Option<i32>,
+        prompt_click: PromptClickTransport,
+    ) {
         match marker {
-            b'A' => self.prompt(point),
+            b'A' => self.prompt(point, prompt_click),
             b'B' => {
                 let block = self.current_or_insert(point);
                 let point = block.furthest().max_of(point);
@@ -212,7 +267,23 @@ impl SemanticTracker {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    fn prompt(&mut self, point: SemanticPoint) {
+    fn prompt(&mut self, point: SemanticPoint, prompt_click: PromptClickTransport) {
+        // Fish and injected integrations can both mark the same prompt. The event handler
+        // writes its A before fish's built-in renderer writes another A at the exact same
+        // point. Treating the second marker as a new prompt loses `cl=line` on fish 4.0;
+        // treating it as a capability refinement preserves the portable fallback, while
+        // fish 4.1+'s native click_events marker supersedes it. Once B has arrived, or the
+        // point changed, this is a genuinely new prompt and must still open a new block.
+        if self.phase == SemanticPhase::Prompt
+            && let Some(current) = self.blocks.back_mut()
+            && current.prompt_start == point
+            && current.input_start.is_none()
+            && current.output_start.is_none()
+            && current.finished_at.is_none()
+        {
+            current.prompt_click = stronger_prompt_click(current.prompt_click, prompt_click);
+            return;
+        }
         // A new prompt is also a reliable boundary when a shell integration omits D
         // (for example after `exec`, interrupt, or a partially installed hook).
         if let Some(previous) = self.blocks.back_mut()
@@ -220,21 +291,21 @@ impl SemanticTracker {
         {
             previous.finished_at = Some(point);
         }
-        self.push_block(point);
+        self.push_block(point, prompt_click);
         self.phase = SemanticPhase::Prompt;
     }
 
     fn current_or_insert(&mut self, point: SemanticPoint) -> &mut CommandBlock {
         let needs_block = self.blocks.back().is_none_or(CommandBlock::is_complete);
         if needs_block {
-            self.push_block(point);
+            self.push_block(point, PromptClickTransport::Disabled);
         }
         self.blocks
             .back_mut()
             .expect("a command block was inserted")
     }
 
-    fn push_block(&mut self, point: SemanticPoint) {
+    fn push_block(&mut self, point: SemanticPoint, prompt_click: PromptClickTransport) {
         if self.blocks.len() == MAX_COMMAND_BLOCKS {
             self.blocks.pop_front();
         }
@@ -249,7 +320,28 @@ impl SemanticTracker {
             started_ms: None,
             finished_ms: None,
             exit_code: None,
+            prompt_click,
         });
+    }
+}
+
+const fn stronger_prompt_click(
+    current: PromptClickTransport,
+    incoming: PromptClickTransport,
+) -> PromptClickTransport {
+    const fn rank(transport: PromptClickTransport) -> u8 {
+        match transport {
+            PromptClickTransport::Disabled => 0,
+            PromptClickTransport::Line => 1,
+            PromptClickTransport::Metalterm => 2,
+            PromptClickTransport::ClickEventsAbsolute => 3,
+            PromptClickTransport::ClickEventsRelative => 4,
+        }
+    }
+    if rank(incoming) > rank(current) {
+        incoming
+    } else {
+        current
     }
 }
 
@@ -259,6 +351,46 @@ mod tests {
 
     fn point(line: u64, col: u16) -> SemanticPoint {
         SemanticPoint { line, col }
+    }
+
+    #[test]
+    fn duplicate_prompt_markers_merge_the_strongest_click_capability() {
+        let mut tracker = SemanticTracker::default();
+        let at = point(7, 3);
+        tracker.marker_with_prompt_click(b'A', at, 10, None, PromptClickTransport::Line);
+        tracker.marker(b'A', at, 11, None);
+        assert_eq!(tracker.blocks().len(), 1);
+        assert_eq!(
+            tracker.blocks().back().unwrap().prompt_click,
+            PromptClickTransport::Line,
+            "fish 4.0's plain built-in A erased the injected fallback"
+        );
+
+        tracker.marker_with_prompt_click(
+            b'A',
+            at,
+            12,
+            None,
+            PromptClickTransport::ClickEventsAbsolute,
+        );
+        assert_eq!(tracker.blocks().len(), 1);
+        assert_eq!(
+            tracker.blocks().back().unwrap().prompt_click,
+            PromptClickTransport::ClickEventsAbsolute,
+            "fish 4.1+'s native transport did not supersede the fallback"
+        );
+
+        tracker.marker(b'B', point(7, 5), 13, None);
+        tracker.marker(b'A', at, 14, None);
+        assert_eq!(
+            tracker.blocks().len(),
+            2,
+            "an A after input started was folded into the previous prompt"
+        );
+        assert_eq!(
+            tracker.blocks().back().unwrap().prompt_click,
+            PromptClickTransport::Disabled
+        );
     }
 
     /// A9, the OSC 133 half: the spec is the only witness available for `C`, `D` and block

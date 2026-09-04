@@ -1,4 +1,5 @@
 use super::*;
+use crate::{PromptClickPlan, PromptClickTransport};
 
 fn term(cols: u16, rows: u16) -> Term {
     Term::new(cols, rows)
@@ -829,6 +830,282 @@ fn osc_133_tracks_command_boundaries_without_rendering_them() {
     assert_eq!(block.duration_ms(), Some(75));
     assert_eq!(t.semantic_phase(), SemanticPhase::Complete);
     assert_eq!(t.semantic_revision(), 4);
+}
+
+#[test]
+fn osc_133_prompt_click_capability_is_explicit_and_prompt_scoped() {
+    let mut t = term(20, 3);
+    t.advance(b"\x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc", 100);
+    assert_eq!(
+        t.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::Line
+    );
+
+    t.advance(
+        b"\r\n\x1b]133;A;cl=line;mt=click-v1\x07$ \x1b]133;B\x07x",
+        200,
+    );
+    assert_eq!(
+        t.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::Metalterm
+    );
+
+    t.advance(
+        b"\r\n\x1b]133;A;click_events=1\x07$ \x1b]133;B\x07native",
+        250,
+    );
+    assert_eq!(
+        t.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::ClickEventsAbsolute
+    );
+
+    t.advance(
+        b"\r\n\x1b]133;A;cl=line;mt=click-v1;click_events=2\x07$ \x1b]133;B\x07strongest",
+        275,
+    );
+    assert_eq!(
+        t.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::ClickEventsRelative,
+        "a synthetic fallback outranked the native coordinate protocol"
+    );
+
+    t.advance(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07plain", 300);
+    assert_eq!(
+        t.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::Disabled,
+        "a shell that stopped advertising support inherited the previous prompt"
+    );
+    assert!(t.prompt_click_plan(3, 2).is_none());
+}
+
+#[test]
+fn every_ghostty_cl_spelling_enables_the_conservative_line_transport() {
+    for option in ["cl=line", "cl=m", "cl=v", "cl=w"] {
+        let mut t = term(20, 3);
+        let marker = format!("\x1b]133;A;{option}\x07$ \x1b]133;B\x07abc");
+        t.advance(marker.as_bytes(), 100);
+        assert_eq!(
+            t.command_blocks().back().unwrap().prompt_click,
+            PromptClickTransport::Line,
+            "OSC 133 {option} was not recognized"
+        );
+        assert_eq!(t.prompt_click_plan(3, 0).unwrap().target, 1);
+    }
+}
+
+#[test]
+fn duplicate_osc_133_a_at_the_same_point_preserves_and_upgrades_click_support() {
+    let mut fish_40 = term(20, 3);
+    fish_40.advance(
+        b"\x1b]133;A;cl=line\x07\x1b]133;A\x07$ \x1b]133;B\x07abc",
+        100,
+    );
+    assert_eq!(fish_40.command_blocks().len(), 1);
+    assert_eq!(
+        fish_40.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::Line
+    );
+
+    let mut fish_41 = term(20, 3);
+    fish_41.advance(
+        b"\x1b]133;A;cl=line\x07\x1b]133;A;click_events=1\x07$ \x1b]133;B\x07abc",
+        100,
+    );
+    assert_eq!(fish_41.command_blocks().len(), 1);
+    assert_eq!(
+        fish_41.command_blocks().back().unwrap().prompt_click,
+        PromptClickTransport::ClickEventsAbsolute
+    );
+}
+
+#[test]
+fn prompt_click_plans_character_steps_and_clamps_the_same_row_prompt() {
+    let mut t = term(20, 3);
+    t.advance(
+        b"\x1b]133;A;cl=line;mt=click-v1\x07$ \x1b]133;B\x07abcdefghij\x1b[4D",
+        100,
+    );
+
+    assert_eq!(
+        t.prompt_click_plan(4, 0),
+        Some(PromptClickPlan {
+            current: 6,
+            target: 2,
+            transport: PromptClickTransport::Metalterm,
+            event_cell: (4, 0),
+        })
+    );
+    assert_eq!(t.prompt_click_plan(0, 0).unwrap().target, 0);
+    assert_eq!(t.prompt_click_plan(19, 0).unwrap().target, 10);
+}
+
+#[test]
+fn prompt_click_counts_soft_wraps_wide_glyphs_and_explicit_spaces_once() {
+    let mut wrapped = term(5, 3);
+    wrapped.advance(
+        "\x1b]133;A;cl=line\x07$ \x1b]133;B\x07ab 日x".as_bytes(),
+        100,
+    );
+    let plan = wrapped.prompt_click_plan(2, 1).unwrap();
+    assert_eq!(plan.current, 5);
+    assert_eq!(
+        plan.target, 4,
+        "the wide trail counted as another character"
+    );
+
+    let mut hard = term(10, 3);
+    hard.advance(b"\x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc\r\ndef", 100);
+    assert!(
+        hard.prompt_click_plan(1, 0).is_none(),
+        "a hard newline was treated as a continuation of one editable line"
+    );
+}
+
+#[test]
+fn native_prompt_click_events_cross_hard_lines_and_encode_relative_rows() {
+    let mut absolute = term(10, 4);
+    absolute.advance(
+        b"\x1b]133;A;click_events=1\x07$ \x1b]133;B\x07abc\r\ndef\r\nghi",
+        100,
+    );
+    assert_eq!(
+        absolute.prompt_click_plan(2, 2),
+        Some(PromptClickPlan {
+            current: 0,
+            target: 0,
+            transport: PromptClickTransport::ClickEventsAbsolute,
+            event_cell: (2, 2),
+        }),
+        "the shell-authoritative click was rejected by a hard line"
+    );
+
+    let mut relative = term(10, 4);
+    relative.advance(
+        b"header\r\n\x1b]133;A;click_events=2\x07$ \x1b]133;B\x07x\r\ny",
+        100,
+    );
+    assert_eq!(
+        relative.prompt_click_plan(4, 2),
+        Some(PromptClickPlan {
+            current: 0,
+            target: 0,
+            transport: PromptClickTransport::ClickEventsRelative,
+            event_cell: (4, 1),
+        })
+    );
+    assert!(
+        relative.prompt_click_plan(4, 0).is_none(),
+        "a click above the current prompt was reported to the shell"
+    );
+
+    let mut offscreen_prompt = term(5, 2);
+    offscreen_prompt.advance(
+        b"\x1b]133;A;click_events=2\x07$ \x1b]133;B\x07a\r\nb\r\nc",
+        100,
+    );
+    assert_eq!(
+        offscreen_prompt.prompt_click_plan(1, 1).unwrap().event_cell,
+        (1, 2),
+        "relative y was measured from the viewport instead of the prompt start"
+    );
+
+    let mut mid_row_prompt = term(20, 2);
+    mid_row_prompt.advance(b"old \x1b]133;A;click_events=1\x07$ \x1b]133;B\x07abc", 100);
+    assert!(
+        mid_row_prompt.prompt_click_plan(2, 0).is_none(),
+        "text before a mid-row prompt was reported as part of the prompt"
+    );
+    assert!(mid_row_prompt.prompt_click_plan(4, 0).is_some());
+
+    let mut synthetic_mid_row = term(20, 2);
+    synthetic_mid_row.advance(b"old \x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc", 100);
+    assert!(synthetic_mid_row.prompt_click_plan(2, 0).is_none());
+    assert_eq!(
+        synthetic_mid_row.prompt_click_plan(4, 0).unwrap().target,
+        0,
+        "the visible prompt prefix no longer clamped to the input start"
+    );
+}
+
+#[test]
+fn synthetic_prompt_click_fails_closed_on_control_character_notation() {
+    let mut t = term(20, 3);
+    t.advance(
+        b"\x1b]133;A;cl=line;mt=click-v1\x07$ \x1b]133;B\x07a^Ib",
+        100,
+    );
+    assert!(
+        t.prompt_click_plan(6, 0).is_none(),
+        "two rendered cells for one possible control character produced an unsafe delta"
+    );
+    assert!(
+        t.prompt_click_plan(4, 0).is_none(),
+        "a click between the two rendered halves produced an unsafe delta"
+    );
+
+    let mut native = term(20, 3);
+    native.advance(b"\x1b]133;A;click_events=1\x07$ \x1b]133;B\x07a^Ib", 100);
+    assert!(
+        native.prompt_click_plan(6, 0).is_some(),
+        "a shell-authoritative click was unnecessarily rejected"
+    );
+
+    let mut wrapped = term(4, 3);
+    wrapped.advance(
+        b"\x1b]133;A;cl=line;mt=click-v1\x07$ \x1b]133;B\x07a^Ib",
+        100,
+    );
+    assert!(
+        wrapped.prompt_click_plan(2, 1).is_none(),
+        "caret notation split by a soft wrap escaped the ambiguity guard"
+    );
+}
+
+#[test]
+fn prompt_click_preserves_shell_character_offsets_for_combining_and_zwj_clusters() {
+    let mut combining = term(20, 3);
+    combining.apply_metalterm_profile();
+    combining.advance(
+        "\x1b]133;A;cl=line\x07$ \x1b]133;B\x07e\u{301}x".as_bytes(),
+        100,
+    );
+    assert_eq!(combining.prompt_click_plan(3, 0).unwrap().target, 2);
+
+    let mut zwj = term(20, 3);
+    zwj.apply_metalterm_profile();
+    zwj.advance("\x1b]133;A;cl=line\x07$ \x1b]133;B\x07👨‍👩‍👧‍👦x".as_bytes(), 100);
+    assert_eq!(
+        zwj.prompt_click_plan(4, 0).unwrap().target,
+        "👨‍👩‍👧‍👦".chars().count()
+    );
+}
+
+#[test]
+fn prompt_click_fails_closed_outside_the_live_primary_input() {
+    let mut before_b = term(20, 3);
+    before_b.advance(b"\x1b]133;A;cl=line\x07$ ", 100);
+    assert!(before_b.prompt_click_plan(3, 0).is_none());
+
+    let mut t = term(20, 3);
+    t.advance(b"\x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc", 100);
+    t.advance(b"\x1b]133;C\x07", 110);
+    assert!(t.prompt_click_plan(3, 0).is_none());
+
+    let mut alternate = term(20, 3);
+    alternate.advance(b"\x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc", 100);
+    alternate.advance(b"\x1b[?1049h", 110);
+    assert!(alternate.prompt_click_plan(3, 0).is_none());
+
+    let mut scrolled = term(20, 3);
+    scrolled.advance(
+        b"old1\r\nold2\r\nold3\r\n\x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc",
+        100,
+    );
+    assert_eq!(scrolled.state.screen.scroll_view(1), 1);
+    assert!(
+        scrolled.prompt_click_plan(3, 2).is_none(),
+        "a historical viewport accepted a live-input click"
+    );
 }
 
 #[test]

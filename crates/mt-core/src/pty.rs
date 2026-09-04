@@ -1890,6 +1890,10 @@ fn zsh_interactive_wrapper(trace: bool) -> String {
         rc.push_str(&zsh_trace_marker("startup-command:end"));
     }
     rc.push_str("fi\n");
+    // The startup command is allowed to replace zsh's active `main` keymap. Install the
+    // private click bindings only after it has done so, otherwise a custom map created
+    // here would silently lose click-to-move on the very first prompt.
+    rc.push_str("_metalterm_setup_click_move\n");
     // Whatever the prompt ended up as — ours, or the startup command's — is what the
     // per-prompt re-assertion restores. Captured rather than hardcoded so that override
     // keeps working against a theme that rebuilds `PROMPT` every time.

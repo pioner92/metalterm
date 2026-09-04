@@ -41,8 +41,8 @@ pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use mt_core::{Button, MouseEvent, MouseModifiers};
 pub use overlay::{Key, KeyOutcome, Kind as OverlayKind, Mods, Overlay, ShellAction};
 pub use renderer::{
-    PendingSession, Present, Renderer, RendererError, ResizeState, SecondaryClickAction,
-    SelectionMove, rgb_bytes, srgb_to_linear, theme_bg_srgb,
+    PendingSession, Present, PromptClickCandidate, Renderer, RendererError, ResizeState,
+    SecondaryClickAction, SelectionMove, rgb_bytes, srgb_to_linear, theme_bg_srgb,
 };
 pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use search::{Pattern, SearchOptions};

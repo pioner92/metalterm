@@ -41,6 +41,10 @@ name = "e2e"
 harness = false
 
 [[test]]
+name = "prompt_click_e2e"
+harness = false
+
+[[test]]
 name = "tab_title"
 harness = false
 

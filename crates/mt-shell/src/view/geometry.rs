@@ -491,6 +491,32 @@ pub(super) fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> boo
     dx * dx + dy * dy >= SELECTION_DRAG_THRESHOLD_POINTS * SELECTION_DRAG_THRESHOLD_POINTS
 }
 
+/// The caret boundary a Dock press owns. Text hit-testing gives the exact character for
+/// ordinary selection; click-to-move extends ownership to the prompt side, empty input,
+/// and blank tail. Keeping that nearest boundary is what lets a later mouseDragged turn
+/// the candidate into selection instead of committing a click after a real drag.
+pub(super) const fn dock_press_index(
+    text_index: Option<usize>,
+    prompt_click_index: Option<usize>,
+) -> Option<usize> {
+    match text_index {
+        Some(index) => Some(index),
+        None => prompt_click_index,
+    }
+}
+
+/// Only an unmodified first click may move the live shell cursor. Caps Lock is not an
+/// editing modifier and is deliberately ignored.
+pub(super) fn prompt_click_armed(click_count: isize, modifiers: NSEventModifierFlags) -> bool {
+    click_count == 1
+        && !modifiers.intersects(
+            NSEventModifierFlags::Shift
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Option
+                | NSEventModifierFlags::Command,
+        )
+}
+
 pub(super) fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
     y >= (view_height - TITLEBAR_POINTS).max(0.0) && y <= view_height
 }
@@ -1515,5 +1541,32 @@ pub(super) fn even_dividers(split: &NSSplitView) {
             divider_position(total, panes, thickness, index),
             index as isize,
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_click_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_first_unmodified_click_arms_cursor_movement() {
+        assert!(prompt_click_armed(1, NSEventModifierFlags::CapsLock));
+        assert!(!prompt_click_armed(2, NSEventModifierFlags::empty()));
+        for modifier in [
+            NSEventModifierFlags::Shift,
+            NSEventModifierFlags::Control,
+            NSEventModifierFlags::Option,
+            NSEventModifierFlags::Command,
+        ] {
+            assert!(!prompt_click_armed(1, modifier));
+        }
+    }
+
+    #[test]
+    fn the_prompt_side_and_blank_tail_keep_a_dock_drag_origin() {
+        assert_eq!(dock_press_index(Some(4), Some(5)), Some(4));
+        assert_eq!(dock_press_index(None, Some(0)), Some(0));
+        assert_eq!(dock_press_index(None, Some(20)), Some(20));
+        assert_eq!(dock_press_index(None, None), None);
     }
 }
