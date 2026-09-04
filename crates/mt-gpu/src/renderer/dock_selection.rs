@@ -89,20 +89,7 @@ pub(super) fn dock_word_bounds(text: &str, index: usize) -> Option<(usize, usize
 /// Allocation happens here and therefore only when an action actually asks for the
 /// selected text. The settled selection and every drag sample carry indices alone.
 pub(super) fn dock_selection_text(text: &str, selection: DockSelection) -> Option<String> {
-    let chars = text.chars().count();
-    let (first, mut end) = selection.ordered();
-    if first >= chars || first >= end {
-        return None;
-    }
-    end = end.min(chars);
-    // A combining mark is painted in the base's cell. Copying that painted cell without
-    // its marks would silently change the character the user selected.
-    for ch in text.chars().skip(end) {
-        if mt_core::char_width(ch) != 0 {
-            break;
-        }
-        end += 1;
-    }
+    let (first, end) = dock_selection_range(text, selection)?;
     let start = text
         .char_indices()
         .nth(first)
@@ -112,6 +99,74 @@ pub(super) fn dock_selection_text(text: &str, selection: DockSelection) -> Optio
         .nth(end)
         .map_or(text.len(), |(byte, _)| byte);
     Some(text[start..end].to_owned())
+}
+
+/// Resolves the painted selection to a half-open character range in the current report.
+/// Pointer hit-testing names displayed cells, so neither edge may split the extended
+/// grapheme occupying that cell: combining marks, variation selectors, emoji modifiers,
+/// ZWJ families and regional-indicator flags all move as one unit. Copy and deletion use
+/// this same range and therefore cannot disagree about the text the band represents.
+fn dock_selection_range(text: &str, selection: DockSelection) -> Option<(usize, usize)> {
+    let chars = text.chars().count();
+    let (first, end) = selection.ordered();
+    if first >= chars || first >= end {
+        return None;
+    }
+    let end = end.min(chars);
+    let mut state = mt_core::width::GraphemeState::new();
+    let mut cluster_start = 0;
+    let mut expanded_first = None;
+    let mut expanded_end = None;
+    for (index, ch) in text.chars().enumerate() {
+        let continues = state.continues(ch);
+        if !continues {
+            if index >= end {
+                expanded_end = Some(index);
+                break;
+            }
+            cluster_start = index;
+        }
+        if index == first {
+            expanded_first = Some(cluster_start);
+        }
+    }
+    Some((expanded_first?, expanded_end.unwrap_or(chars)))
+}
+
+/// Builds the complete private ZLE request in a caller-owned stack buffer. The largest
+/// dock report needs only 20 bytes; no formatting machinery or heap allocation enters
+/// the key path.
+pub(super) fn encode_dock_selection_delete(
+    out: &mut [u8; 64],
+    text: &str,
+    selection: DockSelection,
+) -> Option<usize> {
+    let (first, end) = dock_selection_range(text, selection)?;
+    let mut len = mt_core::PROMPT_SELECTION_DELETE.len();
+    out[..len].copy_from_slice(mt_core::PROMPT_SELECTION_DELETE);
+    append_decimal(out, &mut len, first);
+    out[len] = b';';
+    len += 1;
+    append_decimal(out, &mut len, end);
+    out[len] = b'~';
+    Some(len + 1)
+}
+
+fn append_decimal(out: &mut [u8; 64], len: &mut usize, value: usize) {
+    let mut digits = [0u8; 20];
+    let mut value = value;
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let count = digits.len() - start;
+    out[*len..*len + count].copy_from_slice(&digits[start..]);
+    *len += count;
 }
 
 /// Character under a device-space point in the custom input dock.
@@ -489,6 +544,234 @@ mod tests {
 
         let decomposed = "cafe\u{301} noir";
         assert_eq!(dock_word_bounds(decomposed, 3), Some((0, 4)));
+    }
+
+    #[test]
+    fn selection_delete_is_one_compact_character_range_request() {
+        let mut out = [0u8; 64];
+        let forward = DockSelection {
+            anchor: 9,
+            head: 11,
+            grain: SelectionGrain::Cell,
+            anchor_span: (9, 10),
+            follows_cursor: false,
+        };
+        let len = encode_dock_selection_delete(&mut out, "echo MT_A日本B", forward).unwrap();
+        assert_eq!(&out[..len], b"\x1b[27;9;88~9;11~");
+
+        let len = encode_dock_selection_delete(
+            &mut out,
+            "echo MT_A日本B",
+            DockSelection {
+                anchor: 11,
+                head: 9,
+                ..forward
+            },
+        )
+        .unwrap();
+        assert_eq!(&out[..len], b"\x1b[27;9;88~9;11~");
+
+        let longest_report = "a".repeat(1_024);
+        let len = encode_dock_selection_delete(
+            &mut out,
+            &longest_report,
+            DockSelection {
+                anchor: 1_000,
+                head: 1_024,
+                ..forward
+            },
+        )
+        .unwrap();
+        assert_eq!(&out[..len], b"\x1b[27;9;88~1000;1024~");
+        assert_eq!(len, 20, "the largest report must stay one tiny PTY write");
+    }
+
+    #[test]
+    fn selection_delete_matches_copy_for_complete_graphemes_and_rejects_empty_ranges() {
+        let selected = DockSelection {
+            anchor: 1,
+            head: 2,
+            grain: SelectionGrain::Cell,
+            anchor_span: (1, 2),
+            follows_cursor: false,
+        };
+        let text = "Ae\u{301}B";
+        assert_eq!(
+            dock_selection_text(text, selected).as_deref(),
+            Some("e\u{301}")
+        );
+        let mut out = [0u8; 64];
+        let len = encode_dock_selection_delete(&mut out, text, selected).unwrap();
+        assert_eq!(&out[..len], b"\x1b[27;9;88~1;3~");
+
+        for (text, expected_end) in [
+            ("A👨\u{200d}👩\u{200d}👧\u{200d}👦B", 8),
+            ("A👩🏽B", 3),
+            ("A🇮🇹B", 3),
+            ("A✈️B", 3),
+        ] {
+            let len = encode_dock_selection_delete(&mut out, text, selected).unwrap();
+            assert_eq!(
+                &out[..len],
+                format!("\x1b[27;9;88~1;{expected_end}~").as_bytes(),
+                "a visible grapheme was split in {text:?}"
+            );
+            let expected: String = text.chars().skip(1).take(expected_end - 1).collect();
+            assert_eq!(
+                dock_selection_text(text, selected).as_deref(),
+                Some(expected.as_str()),
+                "copy and deletion disagreed for {text:?}"
+            );
+        }
+
+        assert!(
+            encode_dock_selection_delete(
+                &mut out,
+                text,
+                DockSelection {
+                    head: 1,
+                    ..selected
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn renderer_claims_only_a_current_nonempty_dock_selection() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;4;abcd\x07", 0);
+        renderer.session = Some(session);
+        renderer.dock_startup = DockStartupState::Active;
+        renderer.diff_dock_text();
+
+        assert!(renderer.begin_dock_keyboard_selection(1.0));
+        assert_eq!(
+            renderer.delete_dock_selection(0.0, 1.1),
+            None,
+            "an empty keyboard anchor swallowed ordinary Backspace"
+        );
+
+        assert!(renderer.begin_dock_selection(1, 2.0));
+        assert_eq!(renderer.delete_dock_selection(0.0, 2.1), Some(true));
+        assert!(
+            renderer.dock_selection.is_none(),
+            "an accepted edit left a stale selection painted"
+        );
+
+        assert!(renderer.begin_dock_selection(1, 3.0));
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(b"\x1b]7784;buf;5;abcde\x07", 0);
+        assert_eq!(
+            renderer.delete_dock_selection(0.0, 3.1),
+            None,
+            "indices from an older report were applied to new shell text"
+        );
+        assert!(
+            renderer.dock_selection.is_some(),
+            "a rejected stale edit mutated selection state before fallback"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_is_claimed_without_fallback_and_keeps_the_selection() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(
+            b"\x1b]133;A\x07\x1b]7784;buf;4;abcd\x07\x1b[>1u\x1b[>4;2m",
+            0,
+        );
+        renderer.session = Some(session);
+        renderer.dock_startup = DockStartupState::Active;
+        renderer.diff_dock_text();
+        let keyboard = renderer.keyboard_protocol();
+        assert_eq!(keyboard.kitty_flags(), 1);
+        assert_eq!(keyboard.modify_other_keys(), 2);
+        assert!(renderer.begin_dock_selection(1, 1.0));
+
+        // Keep the Session object and its edit-line report, but stop its writer. This is
+        // the real rejection condition `Session::write` checks during tab teardown.
+        renderer.session.as_mut().unwrap().shutdown();
+        assert_eq!(
+            renderer.delete_dock_selection(0.0, 1.1),
+            Some(false),
+            "a selected Delete fell through to an unrelated encoded key"
+        );
+        assert!(
+            renderer.dock_selection.is_some(),
+            "a write the PTY rejected erased the only recoverable selection witness"
+        );
+    }
+
+    #[test]
+    fn ime_and_multiline_input_cannot_leave_an_editable_dock_selection() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;4;abcd\x07", 0);
+        renderer.session = Some(session);
+        renderer.diff_dock_text();
+        assert!(renderer.begin_dock_selection(1, 1.0));
+        renderer.set_preedit("かな", 1.1);
+        assert!(
+            renderer.dock_selection.is_none(),
+            "IME left a dock selection"
+        );
+        assert_eq!(renderer.delete_dock_selection(0.0, 1.2), None);
+
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(b"\x1b]7784;buf;8;for x in 1\\ndo echo $x\x07", 0);
+        renderer.diff_dock_text();
+        assert!(
+            !renderer.begin_dock_selection(1, 2.0),
+            "a multiline report became editable in the one-row dock"
+        );
+        assert_eq!(renderer.delete_dock_selection(0.0, 2.1), None);
     }
 
     #[test]

@@ -1020,6 +1020,43 @@ impl Renderer {
         self.send_input_with_selection(bytes, now, text_deletion, true)
     }
 
+    /// Deletes the non-empty selection in the live custom input as one private ZLE edit.
+    /// `None` leaves the physical key to the ordinary terminal encoder; `Some` means the
+    /// selection owned it, including a failed PTY write which must beep rather than send a
+    /// second, unrelated Backspace.
+    pub fn delete_dock_selection(&mut self, event_timestamp: f64, now: f64) -> Option<bool> {
+        let selection = self.dock_selection.filter(|_| self.dock_is_input())?;
+        let line = self.session.as_ref()?.edit_line()?;
+        // The band names `dock_text`, the exact report `diff_dock_text` last accepted.
+        // A newer report that has not reached that reconciliation must fail closed rather
+        // than apply old indices to new shell text.
+        if self.dock_text != line.text() {
+            return None;
+        }
+
+        let mut out = [0u8; 64];
+        let len =
+            super::dock_selection::encode_dock_selection_delete(&mut out, line.text(), selection)?;
+
+        let latency_session_id = if mt_core::latency::enabled() {
+            self.session.as_ref().map(Session::latency_session_id)
+        } else {
+            None
+        };
+        if let Some(session_id) = latency_session_id {
+            mt_core::latency::begin(session_id, event_timestamp, now);
+        }
+        let accepted = self.send_input_with_selection(&out[..len], now, true, true);
+        if !accepted {
+            if let Some(session_id) = latency_session_id {
+                mt_core::latency::cancel_unwritten(session_id);
+            }
+        } else {
+            self.clear_dock_selection(now);
+        }
+        Some(accepted)
+    }
+
     fn send_input_with_selection(
         &mut self,
         bytes: &[u8],

@@ -1,4 +1,4 @@
-//! AppKit acceptance coverage for click-to-move in the live shell input.
+//! AppKit acceptance coverage for click-to-move and editable selection in live input.
 //!
 //! The lower layers exhaustively test prompt semantics, Unicode hit-testing and PTY
 //! payloads. This executable supplies the missing native boundary: a real window and zsh,
@@ -11,8 +11,10 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{MainThreadMarker, NSNotFound, NSPoint, NSRange, NSString};
 
@@ -78,6 +80,15 @@ fn mouse_event(
     event_type: NSEventType,
     point: NSPoint,
 ) -> Result<objc2::rc::Retained<NSEvent>, String> {
+    mouse_event_with_clicks(fixture, event_type, point, 1)
+}
+
+fn mouse_event_with_clicks(
+    fixture: &Fixture,
+    event_type: NSEventType,
+    point: NSPoint,
+    click_count: isize,
+) -> Result<objc2::rc::Retained<NSEvent>, String> {
     NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         event_type,
         point,
@@ -86,7 +97,7 @@ fn mouse_event(
         fixture.window.windowNumber(),
         None,
         0,
-        1,
+        click_count,
         0.0,
     )
     .ok_or_else(|| format!("could not create {event_type:?}"))
@@ -94,6 +105,24 @@ fn mouse_event(
 
 fn send_mouse(fixture: &Fixture, event_type: NSEventType, point: NSPoint) -> Result<(), String> {
     let event = mouse_event(fixture, event_type, point)?;
+    send_mouse_event(fixture, event_type, &event)
+}
+
+fn send_mouse_with_clicks(
+    fixture: &Fixture,
+    event_type: NSEventType,
+    point: NSPoint,
+    click_count: isize,
+) -> Result<(), String> {
+    let event = mouse_event_with_clicks(fixture, event_type, point, click_count)?;
+    send_mouse_event(fixture, event_type, &event)
+}
+
+fn send_mouse_event(
+    fixture: &Fixture,
+    event_type: NSEventType,
+    event: &NSEvent,
+) -> Result<(), String> {
     // The fixture process has `Prohibited` activation policy so it cannot steal focus from
     // the developer. Such a window cannot become key, and NSApp intentionally consumes its
     // first synthetic click as activation. Offer the real NSEvent to the exact responder
@@ -103,16 +132,102 @@ fn send_mouse(fixture: &Fixture, event_type: NSEventType, point: NSPoint) -> Res
     unsafe {
         match event_type {
             NSEventType::LeftMouseDown => {
-                let _: () = objc2::msg_send![pane, mouseDown: &*event];
+                let _: () = objc2::msg_send![pane, mouseDown: event];
             }
             NSEventType::LeftMouseDragged => {
-                let _: () = objc2::msg_send![pane, mouseDragged: &*event];
+                let _: () = objc2::msg_send![pane, mouseDragged: event];
             }
             NSEventType::LeftMouseUp => {
-                let _: () = objc2::msg_send![pane, mouseUp: &*event];
+                let _: () = objc2::msg_send![pane, mouseUp: event];
             }
             _ => return Err(format!("unsupported mouse event {event_type:?}")),
         }
+    }
+    Ok(())
+}
+
+fn send_key_down(
+    fixture: &Fixture,
+    key_code: u16,
+    characters: &str,
+    flags: NSEventModifierFlags,
+) -> Result<(), String> {
+    send_key_down_repeated(fixture, key_code, characters, flags, false)
+}
+
+fn send_key_down_repeated(
+    fixture: &Fixture,
+    key_code: u16,
+    characters: &str,
+    flags: NSEventModifierFlags,
+    repeated: bool,
+) -> Result<(), String> {
+    send_key_down_to(
+        &fixture.pane,
+        &fixture.window,
+        key_code,
+        characters,
+        flags,
+        repeated,
+    )
+}
+
+fn send_key_down_to(
+    pane: &TerminalView,
+    window: &NSWindow,
+    key_code: u16,
+    characters: &str,
+    flags: NSEventModifierFlags,
+    repeated: bool,
+) -> Result<(), String> {
+    let text = NSString::from_str(characters);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        flags,
+        0.0,
+        window.windowNumber(),
+        None,
+        &text,
+        &text,
+        repeated,
+        key_code,
+    )
+    .ok_or_else(|| "could not create key-down event".to_owned())?;
+    let pane: &objc2_app_kit::NSView = pane;
+    unsafe {
+        if flags.contains(NSEventModifierFlags::Command) {
+            let claimed: bool = objc2::msg_send![pane, performKeyEquivalent: &*event];
+            if claimed {
+                return Ok(());
+            }
+        }
+        let _: () = objc2::msg_send![pane, keyDown: &*event];
+    }
+    Ok(())
+}
+
+fn drag_select(
+    fixture: &Fixture,
+    current: usize,
+    anchor: usize,
+    active: usize,
+    expected: &str,
+) -> Result<(), String> {
+    let (mut start, _) = wait_for_point(&fixture.pane, current, anchor)?;
+    let (mut end, _) = wait_for_point(&fixture.pane, current, active)?;
+    start.x += 2.0;
+    end.x += 2.0;
+    send_mouse(fixture, NSEventType::LeftMouseDown, start)?;
+    send_mouse(fixture, NSEventType::LeftMouseDragged, end)?;
+    send_mouse(fixture, NSEventType::LeftMouseUp, end)?;
+    if !wait_until(3.0, || {
+        fixture.pane.selected_text_for_test().as_deref() == Some(expected)
+    }) {
+        return Err(format!(
+            "drag {anchor}..{active} selected {:?} instead of {expected:?}",
+            fixture.pane.selected_text_for_test()
+        ));
     }
     Ok(())
 }
@@ -233,6 +348,311 @@ fn drag_cancels_click(
     result
 }
 
+fn drag_selection_then_delete(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+    dock: bool,
+    key_code: u16,
+    characters: &str,
+    fixture_name: &str,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, fixture_name);
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, dock)?;
+        insert_text(&fixture.pane, "echo SELECT_ABCDE");
+        // Character indices 13..16 are BCD. Both points cross the production hit-test;
+        // the real mouse selectors create the selection before a real Backspace enters
+        // `keyDown:`. In the grid control the same visual selection remains copy-only.
+        let (mut start, actual_dock) = wait_for_point(&fixture.pane, 17, 13)?;
+        let (mut end, _) = wait_for_point(&fixture.pane, 17, 15)?;
+        // `prompt_click_point_for_test` returns a caret boundary. Move two points into
+        // the target glyph so selection hit-testing cannot round onto its predecessor.
+        start.x += 2.0;
+        end.x += 2.0;
+        if actual_dock != dock {
+            return Err(format!(
+                "dock={dock} selection resolved on dock={actual_dock}"
+            ));
+        }
+        send_mouse(&fixture, NSEventType::LeftMouseDown, start)?;
+        send_mouse(&fixture, NSEventType::LeftMouseDragged, end)?;
+        send_mouse(&fixture, NSEventType::LeftMouseUp, end)?;
+        let selected = fixture.pane.selected_text_for_test();
+        if selected.as_deref() != Some("BCD") {
+            return Err(format!(
+                "dock={dock} drag selected {selected:?} instead of BCD"
+            ));
+        }
+        send_key_down(
+            &fixture,
+            key_code,
+            characters,
+            NSEventModifierFlags::empty(),
+        )?;
+        insert_text(&fixture.pane, "\r");
+        if dock {
+            assert_command(&fixture.pane, "SELECT_AE", "SELECT_ABCD")
+        } else if key_code == 0x75 {
+            assert_command(&fixture.pane, "SELECT_ABCDE", "SELECT_AE")
+        } else {
+            assert_command(&fixture.pane, "SELECT_ABCD", "SELECT_AE")
+        }
+    })();
+    fixture.close();
+    result
+}
+
+fn keyboard_selection_then_backspace(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "keyboard-selection-delete-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        insert_text(&fixture.pane, "echo KEY_ABCDE");
+        // Selection starts from the shell-authoritative caret, so wait until the committed
+        // text has reached OSC 7784 rather than arming against the preceding empty report.
+        let _ = wait_for_point(&fixture.pane, 14, 14)?;
+        for expected in ["E", "DE", "CDE"] {
+            send_key_down(&fixture, 0x7b, "\u{f702}", NSEventModifierFlags::Shift)?;
+            if !wait_until(3.0, || {
+                fixture.pane.selected_text_for_test().as_deref() == Some(expected)
+            }) {
+                return Err(format!(
+                    "Shift+Left selected {:?} instead of {expected}",
+                    fixture.pane.selected_text_for_test()
+                ));
+            }
+        }
+        send_key_down(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&fixture.pane, "\r");
+        assert_command(&fixture.pane, "KEY_AB", "KEY_ABCDE")
+    })();
+    fixture.close();
+    result
+}
+
+fn reverse_drag_then_backspace(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "reverse-selection-delete-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let command = "echo REVERSE_ABCDE";
+        insert_text(&fixture.pane, command);
+        let len = command.chars().count();
+        drag_select(&fixture, len, len - 2, len - 4, "BCD")?;
+        send_key_down(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&fixture.pane, "\r");
+        assert_command(&fixture.pane, "REVERSE_AE", "REVERSE_ABCDE")
+    })();
+    fixture.close();
+    result
+}
+
+fn repeated_backspace_continues_after_selection(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "selection-repeat-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let command = "echo REPEAT_ABCDE";
+        insert_text(&fixture.pane, command);
+        let len = command.chars().count();
+        drag_select(&fixture, len, len - 4, len - 2, "BCD")?;
+        send_key_down(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        send_key_down_repeated(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty(), true)?;
+        insert_text(&fixture.pane, "\r");
+        assert_command(&fixture.pane, "REPEAT_E", "REPEAT_AE")
+    })();
+    fixture.close();
+    result
+}
+
+fn modified_backspace_deletes_selection(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "selection-modifiers-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let cases = [
+            NSEventModifierFlags::Shift,
+            NSEventModifierFlags::Option,
+            NSEventModifierFlags::Control,
+            NSEventModifierFlags::Command,
+            NSEventModifierFlags::Shift | NSEventModifierFlags::Option,
+        ];
+        for (index, flags) in cases.into_iter().enumerate() {
+            let command = format!("echo MOD{index}_ABCDE");
+            insert_text(&fixture.pane, &command);
+            let len = command.chars().count();
+            drag_select(&fixture, len, len - 4, len - 2, "BCD")?;
+            send_key_down(&fixture, 0x33, "\x7f", flags)?;
+            insert_text(&fixture.pane, "\r");
+            assert_command(
+                &fixture.pane,
+                &format!("MOD{index}_AE"),
+                &format!("MOD{index}_ABCDE"),
+            )?;
+            wait_for_prompt(&fixture.pane, true)?;
+        }
+        Ok(())
+    })();
+    fixture.close();
+    result
+}
+
+fn word_and_line_selection_delete(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "selection-grains-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let word_command = "echo WORD TAIL";
+        insert_text(&fixture.pane, word_command);
+        let (mut word, _) = wait_for_point(
+            &fixture.pane,
+            word_command.chars().count(),
+            "echo W".chars().count(),
+        )?;
+        word.x += 2.0;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseDown, word, 2)?;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseUp, word, 2)?;
+        if fixture.pane.selected_text_for_test().as_deref() != Some("WORD") {
+            return Err(format!(
+                "double click selected {:?} instead of WORD",
+                fixture.pane.selected_text_for_test()
+            ));
+        }
+        send_key_down(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&fixture.pane, "\r");
+        assert_command(&fixture.pane, "TAIL", "WORD TAIL")?;
+        wait_for_prompt(&fixture.pane, true)?;
+
+        let line_command = "echo WHOLE_BAD";
+        insert_text(&fixture.pane, line_command);
+        let (mut line, _) = wait_for_point(
+            &fixture.pane,
+            line_command.chars().count(),
+            "echo W".chars().count(),
+        )?;
+        line.x += 2.0;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseDown, line, 3)?;
+        send_mouse_with_clicks(&fixture, NSEventType::LeftMouseUp, line, 3)?;
+        if fixture.pane.selected_text_for_test().as_deref() != Some(line_command) {
+            return Err(format!(
+                "triple click selected {:?} instead of the complete line",
+                fixture.pane.selected_text_for_test()
+            ));
+        }
+        send_key_down(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&fixture.pane, "echo WHOLE_OK\r");
+        assert_command(&fixture.pane, "WHOLE_OK", "WHOLE_BAD")
+    })();
+    fixture.close();
+    result
+}
+
+fn split_pane_keeps_selection_local(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let fixture = Fixture::new(mtm, ctx, "selection-pane-locality-dock");
+    let result = (|| {
+        wait_for_prompt(&fixture.pane, true)?;
+        let left_command = "echo LEFT_ABCDE";
+        insert_text(&fixture.pane, left_command);
+        let len = left_command.chars().count();
+        drag_select(&fixture, len, len - 4, len - 2, "BCD")?;
+
+        let _: () =
+            unsafe { objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()] };
+        if !wait_until(3.0, || fixture.panes().len() == 2) {
+            return Err(format!("split produced {} pane(s)", fixture.panes().len()));
+        }
+        let right = fixture
+            .panes()
+            .into_iter()
+            .find(|pane| !std::ptr::eq::<TerminalView>(&**pane, &*fixture.pane))
+            .ok_or_else(|| "split did not expose a distinct right pane".to_owned())?;
+        wait_for_prompt(&right, true)?;
+        fixture.window.makeFirstResponder(Some(&*right));
+        insert_text(&right, "echo RIGHT_ABCDE");
+        send_key_down_to(
+            &right,
+            &fixture.window,
+            0x33,
+            "\x7f",
+            NSEventModifierFlags::empty(),
+            false,
+        )?;
+        insert_text(&right, "\r");
+        assert_command(&right, "RIGHT_ABCD", "RIGHT_AE")?;
+        if fixture.pane.selected_text_for_test().as_deref() != Some("BCD") {
+            return Err(format!(
+                "input in the right pane changed the left selection to {:?}",
+                fixture.pane.selected_text_for_test()
+            ));
+        }
+
+        fixture.window.makeFirstResponder(Some(&*fixture.pane));
+        send_key_down(&fixture, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&fixture.pane, "\r");
+        assert_command(&fixture.pane, "LEFT_AE", "LEFT_ABCDE")
+    })();
+    fixture.close();
+    result
+}
+
+fn tab_keeps_selection_local(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+) -> Result<(), String> {
+    let first = Fixture::new(mtm, ctx, "selection-tab-left-dock");
+    let second = Fixture::new(mtm, ctx, "selection-tab-right-dock");
+    let result = (|| {
+        wait_for_prompt(&first.pane, true)?;
+        wait_for_prompt(&second.pane, true)?;
+        let first_command = "echo TABLEFT_ABCDE";
+        insert_text(&first.pane, first_command);
+        let len = first_command.chars().count();
+        drag_select(&first, len, len - 4, len - 2, "BCD")?;
+
+        first
+            .window
+            .addTabbedWindow_ordered(&second.window, NSWindowOrderingMode::Above);
+        pump(0.1);
+        second.window.makeFirstResponder(Some(&*second.pane));
+        insert_text(&second.pane, "echo TABRIGHT_ABCDE");
+        send_key_down(&second, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&second.pane, "\r");
+        assert_command(&second.pane, "TABRIGHT_ABCD", "TABRIGHT_AE")?;
+        if first.pane.selected_text_for_test().as_deref() != Some("BCD") {
+            return Err(format!(
+                "input in the second tab changed the first selection to {:?}",
+                first.pane.selected_text_for_test()
+            ));
+        }
+
+        first.window.makeFirstResponder(Some(&*first.pane));
+        send_key_down(&first, 0x33, "\x7f", NSEventModifierFlags::empty())?;
+        insert_text(&first.pane, "\r");
+        assert_command(&first.pane, "TABLEFT_AE", "TABLEFT_ABCDE")
+    })();
+    // A non-selected tab reports itself hidden, but it still owns a live PTY. Close both
+    // tab windows explicitly before the generic fixture teardown checks visibility.
+    first.window.close();
+    second.window.close();
+    pump(0.1);
+    first.close();
+    second.close();
+    result
+}
+
 fn focus_loss_cancels_click(
     mtm: MainThreadMarker,
     ctx: &std::rc::Rc<GpuContext>,
@@ -314,6 +734,40 @@ fn main() {
                 "drag",
                 checked_case("drag", || drag_cancels_click(mtm, &ctx, dock)),
             ),
+            (
+                "selection Backspace",
+                checked_case("selection Backspace", || {
+                    drag_selection_then_delete(
+                        mtm,
+                        &ctx,
+                        dock,
+                        0x33,
+                        "\x7f",
+                        if dock {
+                            "selection-backspace-dock"
+                        } else {
+                            "selection-backspace-grid"
+                        },
+                    )
+                }),
+            ),
+            (
+                "selection Forward Delete",
+                checked_case("selection Forward Delete", || {
+                    drag_selection_then_delete(
+                        mtm,
+                        &ctx,
+                        dock,
+                        0x75,
+                        "\u{f728}",
+                        if dock {
+                            "selection-forward-delete-dock"
+                        } else {
+                            "selection-forward-delete-grid"
+                        },
+                    )
+                }),
+            ),
         ] {
             match result {
                 Ok(()) => println!("ok   dock={dock} {name}"),
@@ -322,10 +776,59 @@ fn main() {
         }
     }
     match install_mode(&root, true) {
-        Ok(()) => match checked_case("focus loss", || focus_loss_cancels_click(mtm, &ctx)) {
-            Ok(()) => println!("ok   dock=true focus loss"),
-            Err(error) => failures.push(format!("dock=true focus loss: {error}")),
-        },
+        Ok(()) => {
+            for (name, result) in [
+                (
+                    "focus loss",
+                    checked_case("focus loss", || focus_loss_cancels_click(mtm, &ctx)),
+                ),
+                (
+                    "keyboard selection Backspace",
+                    checked_case("keyboard selection Backspace", || {
+                        keyboard_selection_then_backspace(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "reverse drag Backspace",
+                    checked_case("reverse drag Backspace", || {
+                        reverse_drag_then_backspace(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "repeated Backspace",
+                    checked_case("repeated Backspace", || {
+                        repeated_backspace_continues_after_selection(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "modified Backspace",
+                    checked_case("modified Backspace", || {
+                        modified_backspace_deletes_selection(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "word and line selection",
+                    checked_case("word and line selection", || {
+                        word_and_line_selection_delete(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "split pane locality",
+                    checked_case("split pane locality", || {
+                        split_pane_keeps_selection_local(mtm, &ctx)
+                    }),
+                ),
+                (
+                    "tab locality",
+                    checked_case("tab locality", || tab_keeps_selection_local(mtm, &ctx)),
+                ),
+            ] {
+                match result {
+                    Ok(()) => println!("ok   dock=true {name}"),
+                    Err(error) => failures.push(format!("dock=true {name}: {error}")),
+                }
+            }
+        }
         Err(error) => failures.push(format!("dock=true focus loss setup: {error}")),
     }
 
@@ -336,11 +839,11 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&root);
     if failures.is_empty() {
-        println!("prompt_click_e2e: 7/7 passed");
+        println!("prompt_click_e2e: 18/18 passed");
     } else {
         for failure in &failures {
             eprintln!("FAIL {failure}");
         }
-        panic!("prompt_click_e2e: {}/7 failed", failures.len());
+        panic!("prompt_click_e2e: {}/18 failed", failures.len());
     }
 }

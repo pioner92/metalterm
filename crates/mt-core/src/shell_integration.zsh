@@ -861,25 +861,65 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     (( CURSOR < ${#BUFFER} )) && (( CURSOR++ ))
     return 0
   }
+
+  # One compact terminal-to-ZLE edit for a selection in the custom input dock. The
+  # trigger and its short ASCII payload arrive in the same PTY write; a bounded read
+  # consumes `<first>;<end>~`, validates it against the live BUFFER, then changes BUFFER
+  # and CURSOR once. Ordinary Backspace, user key bindings and the kill ring are never
+  # involved. A truncated or malformed payload is rejected and changes nothing.
+  _metalterm_delete_selection() {
+    setopt localoptions no_err_return
+    local payload= ch= first_text last_text prefix suffix
+    integer i valid=1
+    for (( i = 0; i < 10; i++ )); do
+      # `read -t` is explicitly unavailable inside ZLE. Check its two immediate-input
+      # counters instead, so a truncated private packet can never block the editor or
+      # consume the user's next physical key.
+      (( PENDING > 0 || KEYS_QUEUED_COUNT > 0 )) || return 0
+      read -r -k 1 ch || return 0
+      [[ $ch == '~' ]] && break
+      if [[ $ch == [0-9] || $ch == ';' ]]; then
+        payload+=$ch
+      else
+        valid=0
+      fi
+    done
+    (( valid )) && [[ $ch == '~' ]] || return 0
+    first_text=${payload%%;*}
+    last_text=${payload#*;}
+    [[ $first_text != $payload && -n $first_text && -n $last_text \
+      && $last_text != *';'* ]] || return 0
+    [[ $first_text == <-> && $last_text == <-> ]] || return 0
+    integer first=$(( 10#$first_text ))
+    integer last=$(( 10#$last_text ))
+    (( first >= 0 && first < last && last <= ${#BUFFER} )) || return 0
+    prefix=${BUFFER[1,$first]}
+    suffix=${BUFFER[$(( last + 1 )),-1]}
+    BUFFER=$prefix$suffix
+    CURSOR=$first
+    return 0
+  }
+
   _metalterm_setup_click_move() {
     (( ${_metalterm_click_move_ready:-0} )) && return 0
     setopt localoptions no_err_return
     typeset -gi _metalterm_click_move_ready=1
     zle -N _metalterm_click_left
     zle -N _metalterm_click_right
-    local map key
+    local map
     # `main` may name a user-created map rather than one of the three standard roots.
     # The wrapper calls this after shell.startup_command, so its final active map is also
     # covered. Binding an alias and its target twice is harmless.
     for map in emacs viins vicmd main; do
-      for key in '^[[27;9;68~' '^[[27;9;67~'; do
-        if [[ $key == '^[[27;9;68~' ]]; then
-          bindkey -M "$map" "$key" _metalterm_click_left
-        else
-          bindkey -M "$map" "$key" _metalterm_click_right
-        fi
-      done
+      bindkey -M "$map" '^[[27;9;68~' _metalterm_click_left
+      bindkey -M "$map" '^[[27;9;67~' _metalterm_click_right
     done
+    if (( _metalterm_input_dock_mode )); then
+      zle -N _metalterm_delete_selection
+      for map in emacs viins vicmd main; do
+        bindkey -M "$map" '^[[27;9;88~' _metalterm_delete_selection
+      done
+    fi
     return 0
   }
 

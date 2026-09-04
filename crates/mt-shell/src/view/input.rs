@@ -1018,6 +1018,27 @@ impl TerminalView {
             return;
         }
 
+        // The dock is an editable shell-reported surface, unlike a terminal-buffer
+        // selection. Any physical backward/forward deletion removes its non-empty range
+        // in one private ZLE operation. Empty keyboard anchors, grid selections, TUIs and
+        // stale reports return `None` and retain the ordinary terminal encoding below.
+        let text_deletion = keys::is_text_deletion(key_code, mods);
+        if text_deletion {
+            let now = current_time();
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            if let Some(accepted) = renderer.delete_dock_selection(event.timestamp(), now) {
+                let audible = input_loss_is_audible(accepted, renderer.child_exited());
+                drop(renderer);
+                if accepted {
+                    self.schedule_input_echo_poll();
+                }
+                if audible {
+                    objc2_app_kit::NSBeep();
+                }
+                return;
+            }
+        }
+
         let (application_cursor, application_keypad, newline_mode, keyboard) = {
             let renderer = self.ivars().renderer.borrow();
             let keyboard = renderer.keyboard_protocol();
@@ -1066,7 +1087,6 @@ impl TerminalView {
         };
 
         let now = current_time();
-        let text_deletion = keys::is_text_deletion(key_code, terminal_mods);
         let mut renderer = self.ivars().renderer.borrow_mut();
         let accepted = if dock_selection_arrow {
             renderer.send_dock_selection_input(&bytes, now, text_deletion)

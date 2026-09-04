@@ -1247,6 +1247,289 @@ fn private_prompt_click_steps_move_zsh_in_both_dock_modes() {
     }
 }
 
+/// A terminal-owned selection must be removed by one shell-authoritative edit. The
+/// payload uses character offsets, not UTF-8 bytes: deleting the two CJK characters is
+/// the case that would expose either byte slicing or a fallback to ordinary Backspace.
+#[test]
+fn private_selection_delete_removes_the_exact_unicode_range() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: None,
+        input_dock: true,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn zsh for selection delete");
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+
+    let mut input = "echo MT_A日本B".as_bytes().to_vec();
+    // Private trigger followed by the selected half-open character range and terminator.
+    input.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    input.extend_from_slice(b"9;11~");
+    input.push(b'\r');
+    pty.write(&input).unwrap();
+
+    let output = read_until(&pty, "MT_AB\r\n", Duration::from_secs(10));
+    assert!(
+        output.contains("MT_AB\r\n"),
+        "the selected Unicode range was not removed atomically:\n{output:?}"
+    );
+    assert!(
+        !output.contains("MT_A日本\r\n"),
+        "the selection fell through to one ordinary Backspace"
+    );
+}
+
+#[test]
+fn private_selection_delete_preserves_user_bindings_and_rejects_bad_payloads() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        // The private binding is installed after this creates `main`; the user's real
+        // Backspace remains theirs and is the negative control for the special path.
+        startup_command: Some(
+            "bindkey -N metalterm-delete-e2e emacs; bindkey -A metalterm-delete-e2e main; \
+             _mt_user_bs() { BUFFER+=Z; }; zle -N _mt_user_bs; \
+             bindkey -M metalterm-delete-e2e '^?' _mt_user_bs; \
+             _mt_seed_cut() { CUTBUFFER=KEEP; }; zle -N _mt_seed_cut; \
+             bindkey -M metalterm-delete-e2e '^X^K' _mt_seed_cut; \
+             _mt_seed_long() { BUFFER='echo MT_MAX'; \
+               while (( ${#BUFFER} < 1024 )); do BUFFER+=' '; done; CURSOR=1024; }; \
+             zle -N _mt_seed_long; \
+             bindkey -M metalterm-delete-e2e '^X^L' _mt_seed_long"
+                .to_owned(),
+        ),
+        input_dock: true,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn zsh for selection-delete controls");
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+
+    pty.write(b"echo USER_\x7f\r").unwrap();
+    let ordinary = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        ordinary.contains("USER_Z\r\n"),
+        "ordinary Backspace bypassed the user's binding:\n{ordinary:?}"
+    );
+
+    let mut selected = b"echo CUSTOM_ABC".to_vec();
+    selected.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    selected.extend_from_slice(b"13;14~\r");
+    pty.write(&selected).unwrap();
+    let selected_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        selected_output.contains("CUSTOM_AC\r\n") && !selected_output.contains("CUSTOM_AB\r\n"),
+        "the private edit did not bypass the user's Backspace in custom main:\n{selected_output:?}"
+    );
+
+    let mut undo = b"echo UNDO_ABC".to_vec();
+    undo.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    undo.extend_from_slice(b"11;12~\x1f\r");
+    pty.write(&undo).unwrap();
+    let undo_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        undo_output.contains("UNDO_ABC\r\n"),
+        "one Undo did not restore the complete selection edit:\n{undo_output:?}"
+    );
+
+    let mut kill_ring = b"echo KILL_AB\x18\x0b".to_vec();
+    kill_ring.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    kill_ring.extend_from_slice(b"11;12~\x19\r");
+    pty.write(&kill_ring).unwrap();
+    let kill_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        kill_output.contains("KILL_AKEEP\r\n"),
+        "selection deletion replaced the user's kill buffer:\n{kill_output:?}"
+    );
+
+    let mut prefix = b"XXecho PREFIX".to_vec();
+    prefix.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    prefix.extend_from_slice(b"0;2~\r");
+    pty.write(&prefix).unwrap();
+    let prefix_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        prefix_output.contains("PREFIX\r\n"),
+        "a selection touching the start of BUFFER was not removed:\n{prefix_output:?}"
+    );
+
+    let mut suffix = b"echo SUFFIXXX".to_vec();
+    suffix.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    suffix.extend_from_slice(b"11;13~\r");
+    pty.write(&suffix).unwrap();
+    let suffix_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        suffix_output.contains("SUFFIX\r\n"),
+        "a selection touching the end of BUFFER was not removed:\n{suffix_output:?}"
+    );
+
+    let mut cursor = b"echo CUR_ABCDE".to_vec();
+    cursor.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    cursor.extend_from_slice(b"10;13~X\r");
+    pty.write(&cursor).unwrap();
+    let cursor_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        cursor_output.contains("CUR_AXE\r\n"),
+        "the caret did not land at the first deleted character:\n{cursor_output:?}"
+    );
+
+    let mut whole = b"echo WHOLE_BAD".to_vec();
+    whole.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    whole.extend_from_slice(b"0;14~echo WHOLE_OK\r");
+    pty.write(&whole).unwrap();
+    let whole_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        whole_output.contains("WHOLE_OK\r\n") && !whole_output.contains("WHOLE_BAD\r\n"),
+        "deleting the complete BUFFER left old text behind:\n{whole_output:?}"
+    );
+
+    // Seed all 1024 characters in one ZLE transaction. Typing them individually would
+    // generate a quadratic stream of edit-line reports and make the test exercise PTY
+    // backpressure rather than the four-digit range boundary it is meant to isolate.
+    let mut longest = b"\x18\x0c".to_vec();
+    longest.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    longest.extend_from_slice(b"1000;1024~\r");
+    pty.write(&longest).unwrap();
+    let longest_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        longest_output.contains("MT_MAX\r\n"),
+        "the widget rejected its longest valid four-digit packet:\n{longest_output:?}"
+    );
+
+    let mut malformed = b"echo SAFE".to_vec();
+    malformed.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    malformed.extend_from_slice(b"0;x~\r");
+    pty.write(&malformed).unwrap();
+    let malformed_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        malformed_output.contains("SAFE\r\n"),
+        "a malformed private payload changed BUFFER:\n{malformed_output:?}"
+    );
+
+    for (tag, payload) in [
+        ("EMPTY_FIRST", ";1~"),
+        ("EMPTY_LAST", "0;~"),
+        ("EXTRA_FIELD", "0;1;2~"),
+        ("EMPTY_RANGE", "1;1~"),
+        ("REVERSED", "2;1~"),
+    ] {
+        let marker = format!("FIELDS_{tag}");
+        let mut invalid = format!("echo {marker}").into_bytes();
+        invalid.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+        invalid.extend_from_slice(payload.as_bytes());
+        invalid.push(b'\r');
+        pty.write(&invalid).unwrap();
+        let output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+        assert!(
+            output.contains(&format!("{marker}\r\n")),
+            "invalid range {payload:?} changed BUFFER:\n{output:?}"
+        );
+    }
+
+    let mut out_of_range = b"echo RANGE".to_vec();
+    out_of_range.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    out_of_range.extend_from_slice(b"0;999~\r");
+    pty.write(&out_of_range).unwrap();
+    let range_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        range_output.contains("RANGE\r\n"),
+        "an out-of-range private payload changed BUFFER:\n{range_output:?}"
+    );
+
+    let mut incomplete = b"echo WAIT".to_vec();
+    incomplete.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    pty.write(&incomplete).unwrap();
+    // Longer than zsh's default 400 ms escape-sequence disambiguation window: the
+    // private widget must have observed the truncated packet and returned before X.
+    std::thread::sleep(Duration::from_millis(600));
+    pty.write(b"X\r").unwrap();
+    let timeout_output = read_until(&pty, "WAITX\r\n", Duration::from_secs(10));
+    assert!(
+        timeout_output.contains("WAITX\r\n"),
+        "an incomplete payload swallowed later keyboard input:\n{timeout_output:?}"
+    );
+}
+
+#[test]
+fn private_selection_delete_runs_in_vi_insert_and_command_maps() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some("bindkey -v".to_owned()),
+        input_dock: true,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn vi-mode zsh for selection delete");
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+
+    let mut viins = b"echo VIINS_ABCDE".to_vec();
+    viins.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    viins.extend_from_slice(b"12;15~\r");
+    pty.write(&viins).unwrap();
+    let insert_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        insert_output.contains("VIINS_AE\r\n"),
+        "the viins binding did not own the selection edit:\n{insert_output:?}"
+    );
+
+    pty.write(b"echo VICMD_ABCDE\x1b").unwrap();
+    // Let ZLE resolve the standalone Escape and switch `main` from viins to vicmd before
+    // the private sequence arrives; otherwise the test would only exercise viins twice.
+    std::thread::sleep(Duration::from_millis(600));
+    let mut vicmd = crate::PROMPT_SELECTION_DELETE.to_vec();
+    vicmd.extend_from_slice(b"12;15~\r");
+    pty.write(&vicmd).unwrap();
+    let command_output = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+    assert!(
+        command_output.contains("VICMD_AE\r\n"),
+        "the vicmd binding did not own the selection edit:\n{command_output:?}"
+    );
+}
+
+#[test]
+fn private_selection_delete_is_not_installed_without_the_input_dock() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh; skipping");
+        return;
+    }
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some(
+            "bindkey -N metalterm-dockless-delete emacs; \
+             bindkey -A metalterm-dockless-delete main; \
+             _mt_user_private() { BUFFER+=X; }; zle -N _mt_user_private; \
+             bindkey -M metalterm-dockless-delete '^[[27;9;88~' _mt_user_private"
+                .to_owned(),
+        ),
+        input_dock: false,
+    };
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn dockless zsh for the private binding control");
+    let _ = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+
+    let mut input = b"echo DOCKLESS_".to_vec();
+    input.extend_from_slice(crate::PROMPT_SELECTION_DELETE);
+    input.push(b'\r');
+    pty.write(&input).unwrap();
+    let output = read_until(&pty, "DOCKLESS_X\r\n", Duration::from_secs(10));
+    assert!(
+        output.contains("DOCKLESS_X\r\n"),
+        "dockless integration replaced the user's private key binding:\n{output:?}"
+    );
+}
+
 #[test]
 fn zsh_reports_an_environment_activated_by_a_user_precmd_hook_without_one_prompt_delay() {
     let shell = std::ffi::OsStr::new("/bin/zsh");

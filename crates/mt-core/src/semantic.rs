@@ -48,6 +48,10 @@ pub enum PromptClickTransport {
 /// receives ordinary one-character widget invocations and remains the cursor authority.
 pub const PROMPT_CLICK_LEFT: &[u8] = b"\x1b[27;9;68~";
 pub const PROMPT_CLICK_RIGHT: &[u8] = b"\x1b[27;9;67~";
+/// Begins one terminal-owned selection deletion. The fixed sequence is followed in the
+/// same PTY write by `<first>;<end>~`, using half-open character offsets into ZLE's
+/// current `BUFFER`. It is intentionally absent from physical keyboards and terminfo.
+pub const PROMPT_SELECTION_DELETE: &[u8] = b"\x1b[27;9;88~";
 
 /// A validated move within the current live shell input.
 ///
