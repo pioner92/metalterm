@@ -910,6 +910,16 @@ impl Settings {
         }
         self.document.remove("motion", "new_line");
         self.document.remove("motion", "commit");
+        // `snap` was the original name for cursor motion's no-animation state. Keep old
+        // files working while presenting and persisting the clearer `off` name.
+        if self
+            .document
+            .get("motion", "cursor_motion")
+            .and_then(|raw| parse_value(raw, &Value::Text(String::new())))
+            .is_some_and(|value| value.as_text() == Some("snap"))
+        {
+            self.document.set("motion", "cursor_motion", "\"off\"");
+        }
         // The status bar used to expose three separate rows. Collapse their effective
         // state into one switch without letting a mixed legacy config unexpectedly turn
         // an animation back on: all three old parts must have been enabled for the new
@@ -1199,7 +1209,7 @@ pub fn control_of(field: Field) -> Control {
 }
 
 /// The named modes of a chip row. §4: never more than seven. Effect rows start with `off`;
-/// rows without a true off state, such as Cursor motion, name their quiet default first.
+/// rows without a true off state name their quiet default first.
 #[must_use]
 pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
@@ -1226,10 +1236,10 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("squeeze"),
         ],
         Field::StatusBarAnimation => vec![text("off"), text("on")],
-        // §5: this row does not start with `off` — a caret that does not move is `snap`,
-        // and that is the honest name for it.
+        // The first chip disables interpolation and cursor-only body/trail effects. It
+        // used to be called `snap`; migration keeps that spelling compatible in files.
         Field::CursorMotion => vec![
-            text("snap"),
+            text("off"),
             text("ease"),
             text("spring"),
             text("smear"),

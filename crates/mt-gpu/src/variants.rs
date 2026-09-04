@@ -8,7 +8,9 @@
 /// Parses a chip id, falling back to the row's default when the file holds something
 /// this build does not know. §7: an unknown value never becomes a different setting.
 macro_rules! variant {
-    ($name:ident, $default:ident, { $($chip:literal => $var:ident),+ $(,)? }) => {
+    ($name:ident, $default:ident, { $($chip:literal => $var:ident),+ $(,)? }
+        $(, aliases { $($alias:literal => $alias_var:ident),+ $(,)? })?
+    ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name {
             $($var),+
@@ -24,6 +26,7 @@ macro_rules! variant {
             #[must_use]
             pub fn parse(text: &str) -> Self {
                 match text {
+                    $($($alias => Self::$alias_var,)+)?
                     $($chip => Self::$var,)+
                     _ => Self::$default,
                 }
@@ -93,7 +96,7 @@ impl StatusCounters {
 }
 
 variant!(CursorMotion, Ease, {
-    "snap" => Snap,
+    "off" => Snap,
     "ease" => Ease,
     "spring" => Spring,
     "smear" => Smear,
@@ -107,6 +110,9 @@ variant!(CursorMotion, Ease, {
     // that produces them, so they live here.
     "warp" => Warp,
     "beam" => Beam,
+}, aliases {
+    // Compatibility for configs written before the no-animation chip was renamed.
+    "snap" => Snap,
 });
 
 // `Auto` is resolved per deletion before it reaches
@@ -412,9 +418,9 @@ mod tests {
         assert_eq!(FeedLift::parse("nonsense"), FeedLift::Smooth);
         assert_eq!(Keypress::parse("pop"), Keypress::Pop);
         assert_eq!(Keypress::parse(""), Keypress::Extrude);
-        // §5: this row has no `off`, so an unknown value must not invent one.
-        assert_eq!(CursorMotion::parse("off"), CursorMotion::Ease);
+        assert_eq!(CursorMotion::parse("off"), CursorMotion::Snap);
         assert_eq!(CursorMotion::parse("snap"), CursorMotion::Snap);
+        assert_eq!(CursorMotion::parse("nonsense"), CursorMotion::Ease);
     }
 
     /// §0.1's easings are real cubic-beziers, so they must pin their endpoints exactly

@@ -193,6 +193,34 @@ fn an_explicit_buffer_lift_wins_over_the_removed_new_line_key() {
 }
 
 #[test]
+fn legacy_cursor_snap_becomes_the_off_chip() {
+    let mut settings = Settings {
+        document: Document::parse("[motion]\ncursor_motion = \"snap\"\n"),
+        path: None,
+        stamp: None,
+        invalid: Vec::new(),
+    };
+
+    settings.migrate();
+    settings.revalidate();
+
+    assert_eq!(
+        settings.get(Field::CursorMotion),
+        Value::Text(String::from("off"))
+    );
+    assert_eq!(
+        choices(Field::CursorMotion)[0],
+        ("off", Value::Text(String::from("off")))
+    );
+    assert!(
+        settings
+            .document
+            .to_string()
+            .contains("cursor_motion = \"off\"")
+    );
+}
+
+#[test]
 fn buffer_lift_is_one_live_off_smooth_spring_row() {
     assert_eq!(Field::FeedLift.path(), ("motion", "feed_lift"));
     assert_eq!(Field::FeedLift.section(), Section::Motion);
