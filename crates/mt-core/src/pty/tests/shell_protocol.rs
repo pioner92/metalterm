@@ -220,6 +220,279 @@ fn the_pinned_input_comes_back_after_a_plugin_removes_the_zle_hooks() {
     );
 }
 
+/// A loaded `add-zle-hook-widget` is available even though `autoload +X` reports failure
+/// for an already-defined function. Mistaking that status for "unavailable" selects the
+/// direct-wrapper fallback around zsh's `azhw:*` dispatcher. If a deferred plugin then
+/// registers another hook, the dispatcher retains Metalterm's wrapper as one of its own
+/// hooks and the next repair closes a wrapper -> dispatcher -> wrapper recursion.
+#[test]
+fn a_preloaded_zle_hook_dispatcher_survives_a_deferred_hook_registration() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh shell; skipping");
+        return;
+    }
+    let home = scratch_dir("zsh-preloaded-zle-hook-dispatcher");
+    fs::write(
+        home.join(".zshrc"),
+        "autoload -Uz add-zle-hook-widget\n\
+         _mt_preloaded_line_init() { :; }\n\
+         _mt_preloaded_line_finish() { :; }\n\
+         _mt_preloaded_line_pre_redraw() { :; }\n\
+         add-zle-hook-widget line-init _mt_preloaded_line_init\n\
+         add-zle-hook-widget line-finish _mt_preloaded_line_finish\n\
+         add-zle-hook-widget line-pre-redraw _mt_preloaded_line_pre_redraw\n",
+    )
+    .unwrap();
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        // The generated wrapper evaluates this after `_metalterm_setup_line_editor`,
+        // modelling a deferred plugin without adding a plugin dependency to the test.
+        startup_command: Some(
+            "FUNCNEST=20; \
+             _mt_deferred_line_init() { :; }; \
+             _mt_deferred_line_finish() { :; }; \
+             _mt_deferred_line_pre_redraw() { :; }; \
+             add-zle-hook-widget line-init _mt_deferred_line_init; \
+             add-zle-hook-widget line-finish _mt_deferred_line_finish; \
+             add-zle-hook-widget line-pre-redraw _mt_deferred_line_pre_redraw; \
+             _metalterm_install_zle_hooks; _metalterm_install_zle_hooks; \
+             typeset -a _mt_line_init_hooks _mt_line_finish_hooks _mt_line_pre_redraw_hooks; \
+             zstyle -a zle-line-init widgets _mt_line_init_hooks; \
+             zstyle -a zle-line-finish widgets _mt_line_finish_hooks; \
+             zstyle -a zle-line-pre-redraw widgets _mt_line_pre_redraw_hooks; \
+             print -r -- \"MT_ZLE_INIT_HOOKS=${(j:,:)_mt_line_init_hooks}\"; \
+             print -r -- \"MT_ZLE_FINISH_HOOKS=${(j:,:)_mt_line_finish_hooks}\"; \
+             print -r -- \"MT_ZLE_REDRAW_HOOKS=${(j:,:)_mt_line_pre_redraw_hooks}\""
+                .to_owned(),
+        ),
+        input_dock: true,
+    };
+
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn the zle dispatcher repro");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+    let first_report = "\x1b]7784;buf;0;;\x07";
+    let out = read_until(&pty, first_report, Duration::from_secs(3));
+    drop(pty);
+    let _ = fs::remove_dir_all(home);
+
+    assert!(
+        !out.contains("maximum nested function level reached"),
+        "the deferred hook closed a recursive ZLE wrapper chain:\n{out:?}"
+    );
+    assert!(
+        out.contains(first_report),
+        "the preloaded dispatcher never reached the Input Dock's first buffer report:\n{out:?}"
+    );
+    for (marker, preloaded, deferred, report, wrapper) in [
+        (
+            "MT_ZLE_INIT_HOOKS=",
+            "_mt_preloaded_line_init",
+            "_mt_deferred_line_init",
+            "_metalterm_report_line_init",
+            "_metalterm_zle_line_init",
+        ),
+        (
+            "MT_ZLE_FINISH_HOOKS=",
+            "_mt_preloaded_line_finish",
+            "_mt_deferred_line_finish",
+            "_metalterm_report_done",
+            "_metalterm_zle_line_finish",
+        ),
+        (
+            "MT_ZLE_REDRAW_HOOKS=",
+            "_mt_preloaded_line_pre_redraw",
+            "_mt_deferred_line_pre_redraw",
+            "_metalterm_report_buffer",
+            "_metalterm_zle_line_pre_redraw",
+        ),
+    ] {
+        let hooks = out
+            .lines()
+            .find(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("the preloaded dispatcher did not expose {marker}"));
+        assert!(
+            hooks.contains(preloaded) && hooks.contains(deferred) && hooks.contains(report),
+            "the composed dispatcher dropped one of its owners: {hooks:?}"
+        );
+        for owner in [preloaded, deferred, report] {
+            assert_eq!(
+                hooks.matches(owner).count(),
+                1,
+                "the dispatcher registered {owner} more than once: {hooks:?}"
+            );
+        }
+        assert!(
+            !hooks.contains(wrapper),
+            "the direct fallback wrapper leaked into the dispatcher: {hooks:?}"
+        );
+    }
+}
+
+/// Loading the helper and creating its dispatcher are separate states. The loaded-but-unused
+/// state must take the helper path too, or the first plugin that uses it will preserve our
+/// direct fallback as a dispatcher hook.
+#[test]
+fn a_preloaded_zle_hook_helper_composes_when_its_dispatcher_does_not_exist_yet() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh shell; skipping");
+        return;
+    }
+    let home = scratch_dir("zsh-preloaded-zle-hook-helper");
+    fs::write(home.join(".zshrc"), "autoload -Uz +X add-zle-hook-widget\n").unwrap();
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some(
+            "FUNCNEST=20; _mt_deferred_line_init() { :; }; \
+             add-zle-hook-widget line-init _mt_deferred_line_init; \
+             typeset -a _mt_line_init_hooks; \
+             zstyle -a zle-line-init widgets _mt_line_init_hooks; \
+             print -r -- \"MT_UNUSED_HELPER_HOOKS=${(j:,:)_mt_line_init_hooks}\""
+                .to_owned(),
+        ),
+        input_dock: true,
+    };
+
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn the loaded helper repro");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+    let first_report = "\x1b]7784;buf;0;;\x07";
+    let out = read_until(&pty, first_report, Duration::from_secs(3));
+    drop(pty);
+    let _ = fs::remove_dir_all(home);
+
+    assert!(
+        !out.contains("maximum nested function level reached") && out.contains(first_report),
+        "the loaded helper did not compose with a deferred first user:\n{out:?}"
+    );
+    let hooks = out
+        .lines()
+        .find(|line| line.contains("MT_UNUSED_HELPER_HOOKS="))
+        .expect("the new dispatcher did not expose its hook list");
+    assert!(
+        hooks.contains("_mt_deferred_line_init")
+            && hooks.contains("_metalterm_report_line_init")
+            && !hooks.contains("_metalterm_zle_line_init"),
+        "the loaded helper selected the direct-wrapper path: {hooks:?}"
+    );
+}
+
+/// A real missing-`fpath` fallback can later become a normal dispatcher when a plugin
+/// restores the function path. Migration must remove Metalterm's wrapper, retain the user
+/// widget it called, and run that user widget exactly once.
+#[test]
+fn a_late_zle_hook_helper_cleanly_migrates_the_direct_fallback() {
+    let shell = std::ffi::OsStr::new("/bin/zsh");
+    if !Path::new(shell).exists() {
+        eprintln!("no /bin/zsh shell; skipping");
+        return;
+    }
+    let home = scratch_dir("zsh-late-zle-hook-helper");
+    fs::write(
+        home.join(".zshrc"),
+        "typeset -ga MT_SAVED_FPATH=(\"${fpath[@]}\")\n\
+         fpath=(/definitely/missing)\n\
+         typeset -gi MT_USER_INIT_CALLS=0\n\
+         _mt_user_line_init() { (( ++MT_USER_INIT_CALLS )); }\n\
+         _mt_user_line_finish() { :; }\n\
+         _mt_user_line_pre_redraw() { :; }\n\
+         zle -N zle-line-init _mt_user_line_init\n\
+         zle -N zle-line-finish _mt_user_line_finish\n\
+         zle -N zle-line-pre-redraw _mt_user_line_pre_redraw\n",
+    )
+    .unwrap();
+    let config = SpawnConfig {
+        shell: shell.to_os_string(),
+        startup_command: Some(
+            "fpath=(\"${MT_SAVED_FPATH[@]}\"); \
+             autoload -Uz +X add-zle-hook-widget; \
+             _mt_deferred_line_init() { :; }; \
+             _mt_deferred_line_finish() { :; }; \
+             _mt_deferred_line_pre_redraw() { :; }; \
+             add-zle-hook-widget line-init _mt_deferred_line_init; \
+             add-zle-hook-widget line-finish _mt_deferred_line_finish; \
+             add-zle-hook-widget line-pre-redraw _mt_deferred_line_pre_redraw; \
+             _mt_probe_migrated_hooks() { \
+               local -a init_hooks finish_hooks redraw_hooks; \
+               zstyle -a zle-line-init widgets init_hooks; \
+               zstyle -a zle-line-finish widgets finish_hooks; \
+               zstyle -a zle-line-pre-redraw widgets redraw_hooks; \
+               print -r -- \"MT_MIGRATED_INIT_HOOKS=${(j:,:)init_hooks}\"; \
+               print -r -- \"MT_MIGRATED_FINISH_HOOKS=${(j:,:)finish_hooks}\"; \
+               print -r -- \"MT_MIGRATED_REDRAW_HOOKS=${(j:,:)redraw_hooks}\"; \
+               _mt_after_line_init() { \
+                 print -r -- \"MT_USER_INIT_CALLS=$MT_USER_INIT_CALLS\"; \
+               }; \
+               add-zle-hook-widget line-init _mt_after_line_init; \
+               precmd_functions=(${precmd_functions:#_mt_probe_migrated_hooks}); \
+             }; \
+             precmd_functions+=(_mt_probe_migrated_hooks)"
+                .to_owned(),
+        ),
+        input_dock: true,
+    };
+
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+    let pty = Pty::spawn_shell_with_config(size(), default_theme(), None, &config, None)
+        .expect("could not spawn the fallback migration repro");
+    TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+    let out = read_until(&pty, "MT_USER_INIT_CALLS=1", Duration::from_secs(3));
+    drop(pty);
+    let _ = fs::remove_dir_all(home);
+
+    assert!(
+        !out.contains("maximum nested function level reached")
+            && out.contains("MT_USER_INIT_CALLS=1"),
+        "fallback migration recursed, dropped, or duplicated the user widget:\n{out:?}"
+    );
+    for (marker, user, deferred, report, wrapper) in [
+        (
+            "MT_MIGRATED_INIT_HOOKS=",
+            "_mt_user_line_init",
+            "_mt_deferred_line_init",
+            "_metalterm_report_line_init",
+            "_metalterm_zle_line_init",
+        ),
+        (
+            "MT_MIGRATED_FINISH_HOOKS=",
+            "_mt_user_line_finish",
+            "_mt_deferred_line_finish",
+            "_metalterm_report_done",
+            "_metalterm_zle_line_finish",
+        ),
+        (
+            "MT_MIGRATED_REDRAW_HOOKS=",
+            "_mt_user_line_pre_redraw",
+            "_mt_deferred_line_pre_redraw",
+            "_metalterm_report_buffer",
+            "_metalterm_zle_line_pre_redraw",
+        ),
+    ] {
+        let hooks = out
+            .lines()
+            .find(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("the migrated dispatcher did not expose {marker}"));
+        assert!(
+            hooks.contains(user)
+                && hooks.contains(deferred)
+                && hooks.contains(report)
+                && !hooks.contains(wrapper),
+            "fallback migration lost an owner or retained its wrapper: {hooks:?}"
+        );
+        for owner in [user, deferred, report] {
+            assert_eq!(
+                hooks.matches(owner).count(),
+                1,
+                "fallback migration registered {owner} more than once: {hooks:?}"
+            );
+        }
+    }
+}
+
 fn buffer_reports(raw: &str) -> Vec<(&str, &str, &str)> {
     raw.split("\x1b]7784;buf;")
         .skip(1)

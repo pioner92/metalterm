@@ -860,6 +860,33 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     REPLY="${widgets[zle-line-init]-}|${widgets[zle-line-finish]-}|${widgets[zle-line-pre-redraw]-}"
   }
 
+  # Move one of our direct fallback wrappers out of the way before handing the widget
+  # back to zsh's hook dispatcher. A helper loaded later preserves the widget it finds as
+  # a hook of its own; leaving our wrapper there would report twice, while wrapping an
+  # existing `azhw:*` dispatcher can close a dispatcher -> wrapper -> dispatcher cycle.
+  _metalterm_leave_zle_fallback() {
+    local hook=$1 wrapper=$2 previous=$3
+    if [[ ${widgets[zle-$hook]-} == user:$wrapper ]]; then
+      if [[ -n $previous ]] && (( $+functions[$previous] )); then
+        zle -N "zle-$hook" "$previous"
+      elif [[ -n $previous ]] && (( $+widgets[$previous] )); then
+        zle -A "$previous" "zle-$hook"
+      else
+        zle -D "zle-$hook" 2>/dev/null
+      fi
+    elif [[ ${widgets[zle-$hook]-} == user:azhw:zle-$hook \
+      && -n $previous && $previous != azhw:zle-$hook ]] \
+      && (( $+functions[$previous] || $+widgets[$previous] )); then
+      # A dispatcher created after the fallback preserved our wrapper, whose call to the
+      # previous widget is about to disappear with it. Register that widget directly so
+      # migration neither drops user behaviour nor keeps the wrapper alive.
+      add-zle-hook-widget "$hook" "$previous"
+    fi
+    # The dispatcher may already have preserved the fallback under either spelling.
+    add-zle-hook-widget -d "$hook" "$wrapper" 2>/dev/null
+    add-zle-hook-widget -d "$hook" "user:$wrapper" 2>/dev/null
+  }
+
   # Idempotent, because it runs again whenever something has taken a widget away.
   #
   # `source ~/.zshrc` in a live shell is common and does real damage: oh-my-zsh and prezto
@@ -877,8 +904,19 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     zmodload -i zsh/parameter 2>/dev/null
     # Installed after .metaltermrc, so either our history hook updates its private suffix
     # or an autosuggestion plugin updates POSTDISPLAY before the report snapshots it.
-    if autoload -Uz +X add-zle-hook-widget 2>/dev/null \
-      && (( $+functions[add-zle-hook-widget] )); then
+    # `autoload +X` reports whether this invocation loaded the function, not whether the
+    # function is callable: it returns 1 when a plugin already loaded it. Inspect the
+    # postcondition instead. An unresolved autoload trampoline is deliberately rejected
+    # so a config with a broken `fpath` still gets the direct fallback below.
+    autoload -Uz +X add-zle-hook-widget 2>/dev/null
+    if (( $+functions[add-zle-hook-widget] )) \
+      && [[ ${functions[add-zle-hook-widget]} != 'builtin autoload -X'* ]]; then
+      _metalterm_leave_zle_fallback \
+        line-init _metalterm_zle_line_init "${_metalterm_prev_line_init-}"
+      _metalterm_leave_zle_fallback \
+        line-finish _metalterm_zle_line_finish "${_metalterm_prev_line_finish-}"
+      _metalterm_leave_zle_fallback \
+        line-pre-redraw _metalterm_zle_line_pre_redraw "${_metalterm_prev_redraw-}"
       # Delete before adding. Re-installing a hook that is still registered would leave
       # two copies of it, and every keystroke would be reported twice.
       if (( _metalterm_owns_suggestion )); then
