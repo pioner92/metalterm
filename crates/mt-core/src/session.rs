@@ -480,6 +480,17 @@ impl Session {
     /// Returns true when the screen changed. The lock is held only long enough to move
     /// the bytes out — parsing happens outside it.
     pub fn pump(&mut self, now_ms: u32) -> Update {
+        self.pump_with_resize_boundary(now_ms, None)
+    }
+
+    /// A native editor resize can retain the old grid until its cursor query. The
+    /// callback reshapes the model before the answer and any following bytes. It
+    /// runs at most once; all Update events and the unread suffix stay in this pump.
+    pub fn pump_with_resize_boundary(
+        &mut self,
+        now_ms: u32,
+        mut resize: Option<&mut dyn FnMut(&mut Self)>,
+    ) -> Update {
         let was_exited = self.child_exited;
         // Reap a child that exited on its own, so it does not sit as a zombie until the
         // window closes — and keep what it said on the way out.
@@ -494,7 +505,10 @@ impl Session {
             self.child_status = Some(ChildExit::from_wait_status(status));
             self.child_exited = true;
         }
-        if !self.pending.load(Ordering::Acquire) {
+        // A query may be the child's last output until it receives our answer.
+        // Retry retained replies after writer backpressure even with no new PTY
+        // bytes; otherwise a cursor-query resize can leave both sides waiting.
+        if !self.pending.load(Ordering::Acquire) && self.term.state.reply.is_empty() {
             return self.exit_update(was_exited, now_ms);
         }
 
@@ -533,7 +547,24 @@ impl Session {
                 self.term.state.screen.begin_batch();
                 parsed = true;
             }
-            self.term.advance(&self.parse_buf, now_ms);
+            if resize.is_some() {
+                let (consumed, boundary) = self
+                    .term
+                    .advance_until_resize_boundary(&self.parse_buf, now_ms);
+                if let Some(boundary) = boundary {
+                    // Move only the Vec header, only at the resize edge. Neither the
+                    // reader queue nor the reusable allocation changes ownership.
+                    let bytes = std::mem::take(&mut self.parse_buf);
+                    resize.take().unwrap()(self);
+                    if boundary == crate::term::ResizeBoundary::CursorReport {
+                        self.term.refresh_cursor_report();
+                    }
+                    self.term.advance(&bytes[consumed..], now_ms);
+                    self.parse_buf = bytes;
+                }
+            } else {
+                self.term.advance(&self.parse_buf, now_ms);
+            }
             if started.elapsed() >= budget {
                 break;
             }

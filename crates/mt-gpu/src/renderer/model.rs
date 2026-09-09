@@ -86,8 +86,33 @@ impl Renderer {
         let mut semantic_event = None;
         let mut committed_blocks = Vec::new();
         let mut content_changed = false;
+        let resize_anchor = self.native_resize.map(|_| {
+            self.parked_primary
+                .map_or_else(|| self.view_anchor(), |parked| parked.anchor)
+        });
+        let mut native_reflow = None;
         if let Some(session) = &mut self.session {
-            let update = session.pump(self.clock.time_ms());
+            let update = if let Some(resize) = self.native_resize.filter(|r| r.awaiting_query) {
+                let mut apply = |session: &mut Session| {
+                    let before = super::session::describe_reflow(session);
+                    session.set_cell_size(resize.cell_px.0, resize.cell_px.1);
+                    session.resize_model(resize.size, resize.bounded, resize_anchor.unwrap());
+                    native_reflow = Some((
+                        before,
+                        super::session::describe_reflow(session),
+                        session.take_reflow_map(),
+                        session.semantic_revision(),
+                    ));
+                };
+                if now >= resize.deadline || !super::session::native_resize_prompt(session) {
+                    apply(session);
+                    session.pump(self.clock.time_ms())
+                } else {
+                    session.pump_with_resize_boundary(self.clock.time_ms(), Some(&mut apply))
+                }
+            } else {
+                session.pump(self.clock.time_ms())
+            };
             // The first line-editor report makes the startup prediction real. Flush the
             // bounded typeahead before any bring-up hook so real user bytes keep their
             // order, then change only lifecycle state: Pending and Active reserve the
@@ -182,6 +207,32 @@ impl Renderer {
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
             committed_blocks = update.committed_blocks;
+        }
+
+        if let Some((before, after, map, revision)) = native_reflow {
+            if let Some(resize) = &mut self.native_resize {
+                resize.paint_revision = revision;
+                resize.awaiting_query = false;
+            }
+            self.finish_session_reflow(before, after, map);
+            self.report_resize_geometry();
+            self.sync_scroll_to_view();
+            self.rewrapped = true;
+            self.arm_settle(self.live_resizing, before.cols != after.cols);
+            self.mark_dirty();
+        }
+        if let Some(resize) = self.native_resize
+            && let Some(session) = &self.session
+            && (now >= resize.deadline
+                || !super::session::native_resize_prompt(session)
+                || (!resize.awaiting_query
+                    && session.semantic_revision() != resize.paint_revision
+                    && session.cursor_visible()
+                    && session.semantic_phase() == SemanticPhase::Input))
+        {
+            self.native_resize = None;
+            // Coalesce intermediate AppKit sizes only after the preceding repaint.
+            self.flush_pty_resize();
         }
 
         // DECSET `?2026`, after the parser pump and before anything decides to draw: the

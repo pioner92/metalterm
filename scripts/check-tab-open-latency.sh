@@ -147,15 +147,6 @@ request_p90=$(percentile "$request_file" 90)
 attach_p50=$(percentile "$attach_file" 50)
 attach_p90=$(percentile "$attach_file" 90)
 
-if ! awk -v first="$first_p90" -v request="$request_p90" -v attach="$attach_p90" \
-    -v bf="$first_frame_budget_ms" -v br="$request_budget_ms" -v ba="$attach_budget_ms" \
-    'BEGIN { exit !(first <= bf && request <= br && attach <= ba) }'
-then
-    cat "$log" >&2
-    echo "tab-open latency exceeded its budget" >&2
-    exit 1
-fi
-
 if [ -n "$samples_path" ]; then
     mkdir -p "$(dirname -- "$samples_path")"
     printf 'tabs\tfirst_frame_p50_ms\tfirst_frame_p90_ms\trequest_p50_ms\trequest_p90_ms\tpty_attach_p50_ms\tpty_attach_p90_ms\n' \
@@ -163,6 +154,15 @@ if [ -n "$samples_path" ]; then
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$tabs" "$first_p50" "$first_p90" "$request_p50" "$request_p90" \
         "$attach_p50" "$attach_p90" >> "$samples_path"
+fi
+
+if ! awk -v first="$first_p90" -v request="$request_p90" -v attach="$attach_p90" \
+    -v bf="$first_frame_budget_ms" -v br="$request_budget_ms" -v ba="$attach_budget_ms" \
+    'BEGIN { exit !(first <= bf && request <= br && attach <= ba) }'
+then
+    cat "$log" >&2
+    echo "tab-open latency exceeded its budget" >&2
+    exit 1
 fi
 
 echo "1 passed, 0 failed, 0 skipped"

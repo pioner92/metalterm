@@ -1249,6 +1249,7 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
         "/bin/bash",
         "/usr/local/bin/fish",
         "/opt/homebrew/bin/bash",
+        "/opt/homebrew/bin/nu",
     ] {
         assert_eq!(
             with(integrated),
@@ -1259,7 +1260,7 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
     for bare in ["/bin/tcsh", "/bin/ksh", "/usr/bin/login", "/bin/sh"] {
         assert_eq!(
             with(bare),
-            "needs zsh, bash or fish",
+            "needs zsh, bash, fish or nu",
             "{bare} evaluates no METALTERM_STARTUP and the row said nothing"
         );
     }
@@ -1272,7 +1273,7 @@ fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
         row_notes(Field::ShellStartupCommand),
         vec![
             Field::ShellStartupCommand.sublabel(),
-            "needs zsh, bash or fish"
+            "needs zsh, bash, fish or nu"
         ]
     );
     // And only the rows that have something to hedge about do: `row_note` is the

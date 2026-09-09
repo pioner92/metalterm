@@ -1,6 +1,139 @@
 use super::*;
 
 #[test]
+fn a_resize_cursor_reply_retries_after_backpressure_without_new_output() {
+    let mut s = Session::spawn(size()).expect("could not spawn a session");
+    s.stopping.store(true, Ordering::Release);
+    s.queue.1.notify_all();
+    s.write_queue.1.notify_all();
+    s.reader.take().unwrap().join().unwrap();
+    s.writer.take().unwrap().join().unwrap();
+    s.stopping.store(false, Ordering::Release);
+    s.direct_write_enabled = false;
+    {
+        let mut queue = s.queue.0.lock().unwrap();
+        queue.bytes.clear();
+        queue.finished = false;
+    }
+    s.term = Term::new(80, 24);
+    s.term
+        .advance(b"\x1b]133;A;click_events=1\x07nu> \x1b]133;B\x07", 0);
+    s.write_queue
+        .0
+        .lock()
+        .unwrap()
+        .bytes
+        .resize(WRITE_QUEUE_CAP, b'x');
+    enqueue_child_output(&s, b"\x1b[6n");
+    let mut calls = 0;
+    s.pump_with_resize_boundary(
+        100,
+        Some(&mut |session| {
+            calls += 1;
+            session.resize_model(
+                WinSize {
+                    cols: 40,
+                    rows: 12,
+                    ..size()
+                },
+                false,
+                ViewAnchor::LiveBottom,
+            );
+        }),
+    );
+    assert_eq!(calls, 1);
+    assert!(
+        !s.has_pending(),
+        "the editor is waiting silently for the reply"
+    );
+    let expected = s.term.state.reply.clone();
+    assert!(
+        !expected.is_empty(),
+        "the full writer queue must retain the CPR"
+    );
+    s.write_queue.0.lock().unwrap().bytes.clear();
+    let update = s.pump(101);
+    assert!(!update.changed && update.committed_blocks.is_empty());
+    assert!(
+        s.term.state.reply.is_empty(),
+        "retained CPR was never retried"
+    );
+    assert_eq!(
+        s.write_queue
+            .0
+            .lock()
+            .unwrap()
+            .bytes
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        expected
+    );
+    s.pump(102);
+    assert_eq!(
+        s.write_queue.0.lock().unwrap().bytes.len(),
+        expected.len(),
+        "reply sent twice"
+    );
+}
+
+#[test]
+fn native_resize_pump_preserves_suffix_events_replies_and_buffer_capacity() {
+    let mut s = Session::spawn(size()).expect("could not spawn a session");
+    // Stop I/O workers so the synthetic queued packet has deterministic ordering.
+    // Drop still closes/reaps this fixture's shell. Rejected writes also let this
+    // test inspect the complete reply retained for backpressure.
+    s.stopping.store(true, Ordering::Release);
+    s.queue.1.notify_all();
+    s.write_queue.1.notify_all();
+    s.reader.take().unwrap().join().unwrap();
+    s.writer.take().unwrap().join().unwrap();
+    {
+        let mut queue = s.queue.0.lock().unwrap();
+        queue.bytes.clear();
+        queue.finished = false;
+    }
+    s.term = Term::new(80, 24);
+    s.term
+        .advance(b"\x1b]133;A;click_events=1\x07nu> \x1b]133;B\x07", 0);
+    let id = s.term.command_blocks().back().unwrap().id;
+    s.term.state.reply.extend_from_slice(b"\x1b[24;80R");
+    let allocation = s.parse_buf.as_ptr();
+    let capacity = s.parse_buf.capacity();
+    enqueue_child_output(&s, b"\x1b[24;1Hold\x1b[6n\x1b[2;1H\x1b]133;C\x07output\x1b]2;new title\x07\x07\x1b]133;D;0\x07\r\n\x1b]133;A\x07nu> \x1b]133;B\x07\x1b[6n");
+    let mut calls = 0;
+    let update = s.pump_with_resize_boundary(
+        100,
+        Some(&mut |session| {
+            calls += 1;
+            assert_eq!(session.cursor(), (3, 23));
+            session.resize_model(
+                WinSize {
+                    cols: 40,
+                    rows: 12,
+                    ..size()
+                },
+                false,
+                ViewAnchor::LiveBottom,
+            );
+        }),
+    );
+    assert_eq!(calls, 1, "the second CPR cannot apply a second resize");
+    assert!(update.changed && update.semantic_changed && update.title_changed && update.bell);
+    assert_eq!(update.committed_blocks, [id]);
+    assert_eq!(s.semantic_phase(), SemanticPhase::Input);
+    assert_eq!(s.term.command_blocks().len(), 2);
+    assert_eq!(line(&s, 1), "output");
+    assert_eq!(line(&s, 2), "nu>");
+    assert_eq!(s.term.state.reply, b"\x1b[24;80R\x1b[12;4R\x1b[3;5R");
+    assert_eq!(
+        (s.parse_buf.as_ptr(), s.parse_buf.capacity()),
+        (allocation, capacity)
+    );
+    assert!(!s.has_pending());
+}
+
+#[test]
 fn startup_prompt_boundary_scanner_survives_read_boundaries() {
     let mut matched = 0;
     assert!(!reaches_startup_prompt_boundary(

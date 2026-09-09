@@ -61,6 +61,9 @@ brew install --cask pioner92/tap/metalterm
 
 macOS 14+, Xcode command line tools (for `xcrun metal` and `lipo`), Rust 1.90+.
 
+For Nushell configuration, supported features, tests and known limitations, see
+[Nushell integration](docs/nushell-integration.md).
+
 Release bundles need both macOS Rust targets (one-time setup per toolchain):
 
 ```bash

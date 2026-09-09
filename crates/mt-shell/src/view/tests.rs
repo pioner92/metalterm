@@ -180,20 +180,20 @@ fn s082_mouse_layout_baseline_is_visible() {
     let renderer = std::mem::size_of::<Renderer>();
     let release_owed = std::mem::size_of::<ReleaseOwed>();
     let ivars = std::mem::size_of::<Ivars>();
+    println!("s082_size_Renderer={renderer}");
+    println!("s082_size_ReleaseOwed={release_owed}");
+    println!("s082_size_Ivars={ivars}");
     assert_eq!(
-        // Keep the exact renderer-owned state budget pinned.
+        // Integrated baseline plus 32 inline bytes for Nu resize synchronization.
         renderer,
-        10_008,
-        "Renderer layout changed from integrated parity baseline"
+        10_040,
+        "Renderer layout changed from integrated parity plus native-resize baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");
     assert!(
         ivars <= 10_840,
         "view ivars grew from integrated parity baseline"
     );
-    println!("s082_size_Renderer={renderer}");
-    println!("s082_size_ReleaseOwed={release_owed}");
-    println!("s082_size_Ivars={ivars}");
 }
 
 #[inline(always)]

@@ -106,10 +106,28 @@ handler_p99=$(percentile "$handler" p99)
 dirty_p99=$(percentile "$dirty" p99)
 commit_p99=$(percentile "$commit" p99)
 gpu_p99=$(percentile "$gpu" p99)
+display_hz=$(awk '/mt-shell: display link asking for up to / { hz = $(NF - 1) } END { print hz }' "$log")
 
 case "$valid:$direct:$queued:$fallback:$contended:$timed_out:$presentation_dropped:$invalid_presentation:$invalid_gpu:$missed_vsync:$commits_after_target:$redundant_frames:$overall_p50:$overall_p95:$overall_p99:$handler_p99:$dirty_p99:$commit_p99:$gpu_p99" in
     *[!0-9.:]*) cat "$log" >&2; echo "could not parse input-latency report" >&2; exit 1 ;;
 esac
+
+# Preserve the observation before any acceptance check, including wrong-display
+# and sample-integrity failures. The first twelve columns remain compatible.
+if [ -n "$samples_path" ]; then
+    mkdir -p "$(dirname -- "$samples_path")"
+    printf 'samples\tdirect\tcommits_after_target\tmissed_vsync\tredundant_frames\tp50_ms\tp95_ms\tp99_ms\thandler_p99_ms\tevent_to_dirty_p99_ms\tscheduled_to_commit_p99_ms\tcommit_to_gpu_p99_ms\tdisplay_hz\n' > "$samples_path"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$valid" "$direct" "$commits_after_target" "$missed_vsync" "$redundant_frames" \
+        "$overall_p50" "$overall_p95" "$overall_p99" "$handler_p99" "$dirty_p99" \
+        "$commit_p99" "$gpu_p99" "$display_hz" >> "$samples_path"
+fi
+
+if [ "$display_hz" != 60 ]; then
+    cat "$log" >&2
+    echo "input-latency requires a 60 Hz display; observed link request: ${display_hz:-unknown} Hz" >&2
+    exit 1
+fi
 
 if [ "$valid" -ne "$samples" ] || [ "$direct" -ne "$samples" ] \
     || [ "$queued" -ne 0 ] || [ "$fallback" -ne 0 ] || [ "$contended" -ne 0 ] \
@@ -133,16 +151,6 @@ then
     cat "$log" >&2
     echo "input-latency percentile exceeded its budget" >&2
     exit 1
-fi
-
-if [ -n "$samples_path" ]; then
-    mkdir -p "$(dirname -- "$samples_path")"
-    printf 'samples\tdirect\tcommits_after_target\tmissed_vsync\tredundant_frames\tp50_ms\tp95_ms\tp99_ms\thandler_p99_ms\tevent_to_dirty_p99_ms\tscheduled_to_commit_p99_ms\tcommit_to_gpu_p99_ms\n' > "$samples_path"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$valid" "$direct" "$commits_after_target" "$missed_vsync" "$redundant_frames" \
-        "$overall_p50" "$overall_p95" "$overall_p99" "$handler_p99" "$dirty_p99" \
-        "$commit_p99" "$gpu_p99" \
-        >> "$samples_path"
 fi
 
 printf '%s\n' "$result"

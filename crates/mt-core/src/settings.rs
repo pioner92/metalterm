@@ -657,29 +657,30 @@ impl Field {
     }
 }
 
-/// The shells this build generates an rc file for, and therefore the only ones that
-/// evaluate `METALTERM_STARTUP`.
+/// Shells with a startup-command route: generated rc files or Nu's native `--execute`.
 ///
 /// **Read from `pty.rs`, not held here** (`R9h-04`). It was a second copy until
 /// 2026-08-18 — `pty.rs` picked a `prepare_*` off the shell's leaf name at the fork and
 /// this file decided separately what the row *said* — and the copy that would have gone
 /// quietly wrong is this one: it would keep promising a shell runs the command after the
 /// fork path stopped generating that shell's rc file.
-pub const INTEGRATED_SHELLS: [&str; 3] = [
+pub const INTEGRATED_SHELLS: [&str; 4] = [
     crate::pty::Integration::ALL[0].leaf(),
     crate::pty::Integration::ALL[1].leaf(),
     crate::pty::Integration::ALL[2].leaf(),
+    crate::pty::Integration::ALL[3].leaf(),
 ];
 
 /// What `shell.startup_command`'s row says instead of its sub-label when the shell a
 /// session would start reads none of it. One constant, because [`row_note`] draws it and
 /// [`row_notes`] measures it, and two spellings would let the measured one drift.
-const STARTUP_NEEDS_INTEGRATION: &str = "needs zsh, bash or fish";
+const STARTUP_NEEDS_INTEGRATION: &str = "needs zsh, bash, fish or nu";
 
 /// Whether `shell.startup_command` does anything for `shell`.
 ///
-/// The value is handed to the shell **integration** through `METALTERM_STARTUP` and
-/// `eval`ed by the rc file this terminal generates. A shell it generates none for never
+/// Nu receives the value as one native `--execute` argument. Other supported shells
+/// receive it through `METALTERM_STARTUP`, evaluated by the generated rc file.
+/// A shell without either route never
 /// reads the variable, so the setting is silently inert for it — which is `R9e-04`, and
 /// why the row says so rather than pretending otherwise. The variable is still exported,
 /// so such a shell can opt in from its own config.

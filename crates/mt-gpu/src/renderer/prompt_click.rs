@@ -52,6 +52,12 @@ impl Renderer {
         device: [f64; 2],
         cell: Option<(u16, u16)>,
     ) -> Option<PromptClickCandidate> {
+        // The PTY and displayed model intentionally differ during a Nu resize.
+        // A click must wait for the new prompt geometry, including mouse-up for
+        // a press witnessed before the transition.
+        if self.native_resize.is_some() {
+            return None;
+        }
         if let Some(target) = self.dock_caret_boundary_at(device) {
             let session = self.session.as_ref()?;
             let line = session.edit_line()?;
@@ -306,6 +312,47 @@ fn append_decimal(out: &mut Vec<u8>, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_resize_rejects_clicks_until_the_editor_geometry_is_current() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let mut renderer = Renderer::new(ctx, 2.0).unwrap();
+        renderer.dock_startup = DockStartupState::Hidden;
+        renderer.resize(1200.0, 700.0, 2.0);
+        let size = renderer.win_size();
+        let mut session = Session::spawn(size).expect("could not spawn a session");
+        session.feed_bytes(b"\x1bc\x1b]133;A;click_events=1\x07nu> \x1b]133;B\x07echo");
+        session.pump(0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+        let candidate = renderer
+            .prompt_click_candidate_at([0.0; 2], Some((5, 0)))
+            .unwrap();
+        for awaiting_query in [true, false] {
+            renderer.native_resize = Some(super::super::session::NativeResize {
+                size,
+                cell_px: (8, 16),
+                bounded: false,
+                deadline: 1.0,
+                paint_revision: 0,
+                awaiting_query,
+            });
+            assert!(
+                renderer
+                    .prompt_click_candidate_at([0.0; 2], Some((5, 0)))
+                    .is_none()
+            );
+            assert!(!renderer.commit_prompt_click(candidate, [0.0; 2], Some((5, 0)), 0.5));
+        }
+        renderer.native_resize = None;
+        assert_eq!(
+            renderer.prompt_click_candidate_at([0.0; 2], Some((5, 0))),
+            Some(candidate)
+        );
+    }
 
     fn candidate(
         current: usize,

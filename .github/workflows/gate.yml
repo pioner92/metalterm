@@ -133,6 +133,11 @@ jobs:
             crates/mt-oracle
       - name: check Rust formatting
         run: cargo fmt --all -- --check
+      - name: check performance measurement regressions
+        run: |
+          python3 scripts/test-frame-pacing.py
+          python3 scripts/test-latency-gates.py
+          zsh scripts/benchmark-terminals.sh --self-test
       - name: gate — seam, model, app, oracle, cmd-latency, parser-performance
         # R1-19: the gate now exits 2 for PARTIAL, distinct from 0 (clean) and 1
         # (FAILED/INCOMPLETE) — before, a PARTIAL run exited 0, the same $? as green. This

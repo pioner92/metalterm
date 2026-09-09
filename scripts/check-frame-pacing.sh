@@ -96,7 +96,7 @@ while [ "$run" -le "$runs" ]; do
     reported_long_intervals=$(printf '%s\n' "$summary" | sed -E 's/.*steady[^0-9]*([0-9]+) long.*/\1/')
     long_intervals=$(awk -v floor="$ignore_long_before_seconds" '
         /mt-shell: long interval/ {
-            split($0, at, "t+")
+            split($0, at, "t[+]")
             split(at[2], seconds, "s")
             if ((seconds[1] + 0) >= floor) ++count
         }
@@ -134,6 +134,16 @@ while [ "$run" -le "$runs" ]; do
             exit 1
             ;;
     esac
+    # Retain every parsed observation before evaluating acceptance. A failing
+    # last run must not disappear from the machine-readable evidence.
+    if [ -n "$samples_path" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$run" "$display_ticks" "$steady_hz" "$reported_long_intervals" \
+            "$long_intervals" "$max_interval_ms" \
+            "$submitted_frames" "$skipped_frames" "$gpu_mean_ms" "$gpu_max_ms" \
+            "$cpu_ms" "$cpu_max_ms" "$instances" "$draw_calls" "$upload_peak_bytes" \
+            "$parse_ms" >> "$samples_path"
+    fi
     if [ "$long_intervals" -ne 0 ]; then
         cat "$log" >&2
         echo "frame-pacing run $run had $long_intervals long display intervals after ${ignore_long_before_seconds}s warm-up" >&2
@@ -171,14 +181,6 @@ while [ "$run" -le "$runs" ]; do
         fi
     fi
     printf '%s\n' "$cpu_ms" >> "$samples"
-    if [ -n "$samples_path" ]; then
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$run" "$display_ticks" "$steady_hz" "$reported_long_intervals" \
-            "$long_intervals" "$max_interval_ms" \
-            "$submitted_frames" "$skipped_frames" "$gpu_mean_ms" "$gpu_max_ms" \
-            "$cpu_ms" "$cpu_max_ms" "$instances" "$draw_calls" "$upload_peak_bytes" \
-            "$parse_ms" >> "$samples_path"
-    fi
     run=$((run + 1))
 done
 

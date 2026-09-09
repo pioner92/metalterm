@@ -133,6 +133,7 @@ impl Renderer {
             batches: 0,
             live_resizing: false,
             pty_resize_pending: true,
+            native_resize: None,
             settle: Settle::default(),
             settle_start: None,
             settle_ys_scratch: Vec::new(),

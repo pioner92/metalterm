@@ -167,6 +167,43 @@ impl PendingSession {
     }
 }
 
+/// Reedline asks for the cursor before repainting a new terminal size. Keep old
+/// coordinate-addressed bytes on their old grid until that query, and finish the
+/// repaint before issuing another SIGWINCH (one resize contains two queries).
+#[derive(Clone, Copy)]
+pub(super) struct NativeResize {
+    pub(super) size: WinSize,
+    pub(super) cell_px: (u16, u16),
+    pub(super) bounded: bool,
+    pub(super) deadline: f64,
+    pub(super) paint_revision: u64,
+    pub(super) awaiting_query: bool,
+}
+
+pub(super) fn describe_reflow(session: &Session) -> ReflowBase {
+    ReflowBase {
+        top_line: session.line_at_row(0),
+        cols: session.cols(),
+        rows: session.rows(),
+        alternate: session.is_alternate_screen(),
+        content_end: session.line_at_row(0)
+            + session.view_offset() as u64
+            + u64::from(feed_used_rows(session).saturating_sub(1)),
+    }
+}
+
+pub(super) fn native_resize_prompt(session: &Session) -> bool {
+    !session.child_exited
+        && !session.is_alternate_screen()
+        && matches!(
+            session.semantic_phase(),
+            SemanticPhase::Prompt | SemanticPhase::Input
+        )
+        && session.command_blocks().next_back().is_some_and(|block| {
+            block.prompt_click == mt_core::PromptClickTransport::ClickEventsAbsolute
+        })
+}
+
 impl Renderer {
     /// The Metal device and queue this terminal draws with.
     pub fn gpu(&self) -> &crate::gpu::Gpu {
@@ -437,20 +474,31 @@ impl Renderer {
         let Some(session) = &mut self.session else {
             return;
         };
-        let describe = |session: &Session| ReflowBase {
-            top_line: session.line_at_row(0),
-            cols: session.cols(),
-            rows: session.rows(),
-            alternate: session.is_alternate_screen(),
-            // `line_at_row(0) + view_offset` is live row 0 whatever the view is doing, and
-            // `feed_used_rows` is the live rows that hold anything — `O(1)`, the same
-            // counter the feed anchor reads. History is above the live screen by
-            // definition, so this is the last content line of the whole buffer.
-            content_end: session.line_at_row(0)
-                + session.view_offset() as u64
-                + u64::from(feed_used_rows(session).saturating_sub(1)),
-        };
-        let before = describe(session);
+        // Only Nu's native prompt uses Reedline's resize/CPR handshake. The
+        // capability check keeps process inspection off non-native prompts.
+        if self.native_resize.is_some() {
+            // Direct font/chrome callers can change pixels without changing the
+            // grid. Preserve their request for the flush after the native paint;
+            // its row/column comparison alone cannot recover that update.
+            self.pty_resize_pending = true;
+            return;
+        }
+        if (session.cols(), session.rows()) != (size.cols, size.rows)
+            && native_resize_prompt(session)
+            && session.foreground_process_name().as_deref() == Some("nu")
+        {
+            session.notify_resize(size);
+            self.native_resize = Some(NativeResize {
+                size,
+                cell_px,
+                bounded,
+                deadline: self.clock.now() + 1.0,
+                paint_revision: 0,
+                awaiting_query: true,
+            });
+            return;
+        }
+        let before = describe_reflow(session);
         // The cell metrics travel with every reshape, which is what makes `CSI 16 t` and
         // the pixel half of `CSI 14 t` / `?2048` answer real state: this is the only
         // function that runs for a window drag, a font-size change, the interface scale
@@ -460,29 +508,41 @@ impl Renderer {
         session.resize_model(size, bounded, anchor);
         if notify_child {
             session.notify_resize(size);
-            // `?2048`: the child asked to be told in band as well as by `SIGWINCH`, which
-            // carries no pixel geometry. Sent on the same edge the signal is — mouse-up
-            // for a primary drag, every grid for an alternate-screen TUI — so a program
-            // never sees a report for a size the pty does not have. `None` while no
-            // program has asked is the overwhelmingly common case and nothing goes out
-            // then: a shell at a prompt would print the report at the user.
-            let geometry = session.in_band_size();
-            if self.reported_in_band_size != Some(geometry) {
-                let mut out = std::mem::take(&mut self.mouse_scratch);
-                out.clear();
-                if session.in_band_size_report(&mut out) && session.write(&out) {
-                    self.reported_in_band_size = Some(geometry);
-                }
-                self.mouse_scratch = out;
-            }
         }
-        let after = describe(session);
+        let after = describe_reflow(session);
         // Claimed here and nowhere else, and before the early return below: it is
         // drain-once (`Term::take_reflow_map`), so a second reader would move the anchors
         // by a map of a different rewrap — and a map left parked would outlive the
         // transition it describes. The search does not compete for it; it is restarted
         // outright below.
         let map = session.take_reflow_map();
+        self.finish_session_reflow(before, after, map);
+        if notify_child {
+            self.report_resize_geometry();
+        }
+    }
+
+    /// The reported model has caught up with the PTY. Native CPR synchronization
+    /// calls this after its boundary; synchronous resizes call it after the ioctl.
+    pub(super) fn report_resize_geometry(&mut self) {
+        let Some(session) = &self.session else { return };
+        let geometry = session.in_band_size();
+        if self.reported_in_band_size != Some(geometry) {
+            let mut out = std::mem::take(&mut self.mouse_scratch);
+            out.clear();
+            if session.in_band_size_report(&mut out) && session.write(&out) {
+                self.reported_in_band_size = Some(geometry);
+            }
+            self.mouse_scratch = out;
+        }
+    }
+
+    pub(super) fn finish_session_reflow(
+        &mut self,
+        before: ReflowBase,
+        after: ReflowBase,
+        map: Option<mt_core::ReflowMap>,
+    ) {
         if before == after {
             return;
         }
@@ -518,6 +578,10 @@ impl Renderer {
     /// the foreground process must receive the final `TIOCSWINSZ` even when no later
     /// frame or size callback happens to arrive.
     pub(super) fn flush_pty_resize(&mut self) {
+        if self.native_resize.is_some() {
+            self.pty_resize_pending |= self.live_resizing;
+            return;
+        }
         let size = self.win_size();
         // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
         // than the column count moves, and each change here is an ioctl and a redraw.
@@ -556,6 +620,9 @@ impl Renderer {
             // notified there too; an alternate-screen child may already have received
             // each live grid, but its parked primary still needs this final full reflow.
             self.pty_resize_pending = live;
+            if self.native_resize.is_some() {
+                return;
+            }
             // The rewrap moved `view_offset` on its own. Before the settle:
             // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
             // shift this may have changed.
@@ -806,6 +873,7 @@ impl Renderer {
                 self.chrome_dirty = true;
                 self.native_suggestion = "";
                 self.startup_prompt_input_sent = false;
+                self.native_resize = None;
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());
                 // The child was born at `spawned_at`. Window restoration, a backing-scale
@@ -897,6 +965,11 @@ impl Renderer {
         }
     }
 
+    /// Queried only for file/image paste, never per frame or keystroke.
+    pub fn foreground_process_name(&self) -> Option<String> {
+        self.session.as_ref()?.foreground_process_name()
+    }
+
     /// The directory this pane's shell last reported through OSC 7, for a split to open
     /// in. `None` before the first report, and from a pane with no session at all.
     ///
@@ -942,6 +1015,7 @@ impl Renderer {
     /// Idempotent, and it has to be: a pane can be closed and its window closed after it.
     /// The second call takes `None` and does nothing at all.
     pub fn close_session(&mut self) {
+        self.native_resize = None;
         if let Some(session) = self.session.take() {
             session.close();
         }

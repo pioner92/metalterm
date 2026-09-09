@@ -428,7 +428,37 @@ mod dcs;
 #[path = "term/api.rs"]
 mod api;
 
+#[cfg(test)]
+mod native_resize_tests;
+
+/// Why parsing paused while a native editor's resize was outstanding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeBoundary {
+    CursorReport,
+    PromptExit,
+}
+
+impl Performer<'_> {
+    fn resize_boundary(&self) -> Option<ResizeBoundary> {
+        if self.0.reply.len() > self.1 && self.0.reply.last() == Some(&b'R') {
+            Some(ResizeBoundary::CursorReport)
+        } else if !matches!(
+            self.0.semantic.phase(),
+            SemanticPhase::Prompt | SemanticPhase::Input
+        ) || self.0.screen.mode() == ScreenMode::Alternate
+        {
+            Some(ResizeBoundary::PromptExit)
+        } else {
+            None
+        }
+    }
+}
+
 impl Perform for Performer<'_> {
+    fn terminated(&self) -> bool {
+        self.resize_boundary().is_some()
+    }
+
     /// Collects only. The write happens in [`TermState::flush_print_run`].
     ///
     /// The cap is memory, not correctness: a program emitting a megabyte of unbroken text

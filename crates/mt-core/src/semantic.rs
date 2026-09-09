@@ -280,16 +280,23 @@ impl SemanticTracker {
         // writes its A before fish's built-in renderer writes another A at the exact same
         // point. Treating the second marker as a new prompt loses `cl=line` on fish 4.0;
         // treating it as a capability refinement preserves the portable fallback, while
-        // fish 4.1+'s native click_events marker supersedes it. Once B has arrived, or the
-        // point changed, this is a genuinely new prompt and must still open a new block.
-        if self.phase == SemanticPhase::Prompt
+        // fish 4.1+'s native click_events marker supersedes it. Reedline also emits A/B
+        // on each keystroke. Before C/D, a repaint at the same origin is still the same
+        // command: preserve its ID and the history capacity. A fresh repaint may change
+        // prompt width or withdraw click support; its next B establishes the input start.
+        if matches!(self.phase, SemanticPhase::Prompt | SemanticPhase::Input)
             && let Some(current) = self.blocks.back_mut()
             && current.prompt_start == point
-            && current.input_start.is_none()
             && current.output_start.is_none()
             && current.finished_at.is_none()
         {
-            current.prompt_click = stronger_prompt_click(current.prompt_click, prompt_click);
+            if self.phase == SemanticPhase::Input {
+                current.input_start = None;
+                current.prompt_click = prompt_click;
+                self.phase = SemanticPhase::Prompt;
+            } else {
+                current.prompt_click = stronger_prompt_click(current.prompt_click, prompt_click);
+            }
             return;
         }
         // A new prompt is also a reliable boundary when a shell integration omits D
@@ -390,15 +397,61 @@ mod tests {
 
         tracker.marker(b'B', point(7, 5), 13, None);
         tracker.marker(b'A', at, 14, None);
-        assert_eq!(
-            tracker.blocks().len(),
-            2,
-            "an A after input started was folded into the previous prompt"
-        );
+        assert_eq!(tracker.blocks().len(), 1, "repaint created a fake command");
+        assert_eq!(tracker.phase(), SemanticPhase::Prompt);
+        assert_eq!(tracker.blocks().back().unwrap().input_start, None);
         assert_eq!(
             tracker.blocks().back().unwrap().prompt_click,
             PromptClickTransport::Disabled
         );
+    }
+
+    #[test]
+    fn prompt_repaints_preserve_history_id_and_capacity_until_execution() {
+        let mut tracker = SemanticTracker::default();
+        let at = point(2, 0);
+        tracker.marker(b'A', at, 1, None);
+        let id = tracker.blocks().back().unwrap().id;
+        let capacity = tracker.blocks.capacity();
+        for _ in 0..MAX_COMMAND_BLOCKS + 1 {
+            tracker.marker(b'B', point(2, 12), 2, None);
+            tracker.marker(b'A', at, 3, None);
+        }
+        tracker.marker(b'B', point(2, 3), 4, None);
+        assert_eq!(tracker.blocks().len(), 1);
+        assert_eq!(tracker.blocks.capacity(), capacity);
+        assert_eq!(tracker.blocks().back().unwrap().id, id);
+        assert_eq!(
+            tracker.blocks().back().unwrap().input_start,
+            Some(point(2, 3)),
+            "a narrower repainted prompt kept the old input boundary"
+        );
+        assert!(tracker.take_committed_blocks().is_empty());
+        tracker.marker(b'C', point(2, 8), 5, None);
+        assert_eq!(tracker.take_committed_blocks(), [id]);
+        tracker.marker(b'D', point(3, 0), 6, Some(0));
+        tracker.marker(b'A', at, 7, None);
+        assert_eq!(tracker.blocks().len(), 2);
+        assert_ne!(tracker.blocks().back().unwrap().id, id);
+        assert_eq!(tracker.blocks().front().unwrap().exit_code, Some(0));
+    }
+
+    #[test]
+    fn a_moved_prompt_or_output_without_d_still_starts_a_new_block() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(1, 0), 1, None);
+        tracker.marker(b'B', point(1, 2), 2, None);
+        tracker.marker(b'A', point(2, 0), 3, None);
+        assert_eq!(tracker.blocks().len(), 2);
+        tracker.marker(b'B', point(2, 2), 4, None);
+        tracker.marker(b'C', point(2, 5), 5, None);
+        tracker.marker(b'A', point(2, 0), 6, None);
+        assert_eq!(
+            tracker.blocks().len(),
+            3,
+            "missing D must not merge an executed command"
+        );
+        assert!(tracker.blocks().get(1).unwrap().is_complete());
     }
 
     /// A9, the OSC 133 half: the spec is the only witness available for `C`, `D` and block

@@ -34,7 +34,7 @@ impl Term {
     /// Feeds bytes from the pty.
     pub fn advance(&mut self, bytes: &[u8], now_ms: u32) {
         self.state.now_ms = now_ms;
-        let mut performer = Performer(&mut self.state);
+        let mut performer = Performer(&mut self.state, 0);
         self.parser.advance(&mut performer, bytes);
         // The run the stream ended on. Nothing outside `advance` may see text still
         // pending, and a batch boundary is not a sequence, so `Perform` never hears about
@@ -42,6 +42,46 @@ impl Term {
         self.state.flush_print_run();
         // Once per batch, not once per scrolled line — see `trim_objects`.
         self.trim_objects();
+    }
+
+    /// Advances a native line editor's outstanding redraw until it queries the
+    /// cursor or leaves its prompt. Used only while its host is synchronizing a
+    /// resize; ordinary parsing retains the uninterrupted fast path.
+    pub fn advance_until_resize_boundary(
+        &mut self,
+        bytes: &[u8],
+        now_ms: u32,
+    ) -> (usize, Option<ResizeBoundary>) {
+        self.state.now_ms = now_ms;
+        let reply_len = self.state.reply.len();
+        let mut performer = Performer(&mut self.state, reply_len);
+        let consumed = self.parser.advance_until_terminated(&mut performer, bytes);
+        let boundary = performer.resize_boundary();
+        self.state.flush_print_run();
+        self.trim_objects();
+        (consumed, boundary)
+    }
+
+    /// Regenerates the final CPR after the host has applied its pending resize.
+    /// Earlier replies retain their order and bytes.
+    pub fn refresh_cursor_report(&mut self) {
+        if self.state.reply.last() != Some(&b'R') {
+            return;
+        }
+        let Some(start) = self.state.reply.iter().rposition(|&b| b == 0x1b) else {
+            return;
+        };
+        let private = self.state.reply.get(start + 2) == Some(&b'?');
+        self.state.reply.truncate(start);
+        self.state
+            .reply
+            .extend_from_slice(if private { b"\x1b[?" } else { b"\x1b[" });
+        push_num(&mut self.state.reply, self.state.row + 1);
+        self.state.reply.push(b';');
+        push_num(&mut self.state.reply, self.state.col + 1);
+        self.state
+            .reply
+            .extend_from_slice(if private { b";1R" } else { b"R" });
     }
 
     /// Reshapes the terminal, rewrapping the whole buffer.

@@ -1100,6 +1100,141 @@ fn the_separator_is_not_written_before_the_first_word() {
     assert_eq!(out, "/tmp/a.txt");
 }
 
+#[test]
+fn file_quoting_uses_the_current_process_and_fails_closed_when_unknown() {
+    for (name, expected) in [
+        (Some("nu"), ShellQuoting::Nushell),
+        (Some("-nu"), ShellQuoting::Nushell),
+        (Some("zsh"), ShellQuoting::BashZsh),
+        (Some("bash"), ShellQuoting::BashZsh),
+        (Some("fish"), ShellQuoting::Fish),
+        (Some("dash"), ShellQuoting::Portable),
+        (Some("sh"), ShellQuoting::Portable),
+        (Some("ssh"), ShellQuoting::Portable),
+        (Some("tmux"), ShellQuoting::Portable),
+        (None, ShellQuoting::Portable),
+    ] {
+        assert_eq!(ShellQuoting::for_process(name), expected);
+    }
+    for path in [
+        "/tmp/it's",
+        "/tmp/a\nb",
+        "/tmp/a\x1bb",
+        "/tmp/!history",
+        "/tmp/trailing\\",
+        "/tmp/doubled\\\\slash",
+    ] {
+        let mut out = String::from("previous");
+        assert!(!ShellQuoting::Portable.push_word(&mut out, path));
+        assert_eq!(out, "previous", "refusal must not append even a separator");
+    }
+}
+
+fn path_roundtrip(name: &str, quoting: ShellQuoting, paths: &[&str]) {
+    let candidates: &[&str] = match name {
+        "zsh" => &["/bin/zsh"],
+        "bash" => &["/bin/bash"],
+        "fish" => &["/opt/homebrew/bin/fish", "/usr/local/bin/fish"],
+        "nu" => &["/opt/homebrew/bin/nu", "/usr/local/bin/nu"],
+        _ => unreachable!(),
+    };
+    let Some(shell) = candidates.iter().find(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("no {name}; skipping");
+        return;
+    };
+    let mut words = String::new();
+    for path in paths {
+        assert!(quoting.push_word(&mut words, path));
+    }
+    assert!(!words.bytes().any(|b| b < 0x20 || b == 0x7f));
+    // External printf tests argv boundaries and exact bytes, including newlines.
+    // Any expression evaluated from a name adds output or fails the invocation.
+    let command = format!("/usr/bin/printf '%s\\0' {words}");
+    let mut process = std::process::Command::new(shell);
+    match name {
+        "nu" => {
+            process.args(["--no-config-file", "--no-history"]);
+        }
+        "fish" => {
+            process.arg("--no-config");
+        }
+        "zsh" => {
+            process.arg("-f");
+        }
+        _ => {}
+    }
+    let output = process
+        .args(["-c", &command])
+        .env_remove("BASH_ENV")
+        .output()
+        .unwrap();
+    let expected: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+    assert!(
+        output.status.success(),
+        "{shell}: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, expected, "{shell} {quoting:?}: {words}");
+}
+
+#[test]
+fn file_paths_roundtrip_through_real_shells_without_evaluation() {
+    let paths = [
+        "/tmp/plain.txt",
+        "/tmp/a b.txt",
+        "/tmp/it's\"quoted\"",
+        "/tmp/a\\b",
+        "/tmp/trailing\\",
+        "/tmp/doubled\\\\slash",
+        "/tmp/(print MT_UNEXPECTED)",
+        "/tmp/a\n(print MT_UNEXPECTED).txt",
+        "/tmp/$HOME $(printf MT_UNEXPECTED) `printf MT_UNEXPECTED`",
+        "/tmp/a;printf MT_UNEXPECTED|b&c",
+        "/tmp/a[1]*?{x}#~!",
+        "/tmp/a\r\n\t\x01\x1b\x7fb",
+        "/tmp/Привет 世界 🦀 e\u{301}",
+    ];
+    for (shell, quoting) in [
+        ("zsh", ShellQuoting::BashZsh),
+        ("bash", ShellQuoting::BashZsh),
+        ("fish", ShellQuoting::Fish),
+        ("nu", ShellQuoting::Nushell),
+    ] {
+        path_roundtrip(shell, quoting, &paths);
+    }
+}
+
+#[test]
+fn portable_paths_are_literal_including_in_nushell() {
+    let paths = [
+        "/tmp/a b",
+        "/tmp/(print BAD)",
+        "/tmp/$HOME",
+        "/tmp/`printf BAD`",
+        "/tmp/a\\b",
+        "/tmp/a\\ b\\$c\\(d)",
+    ];
+    for shell in ["zsh", "bash", "fish", "nu"] {
+        path_roundtrip(shell, ShellQuoting::Portable, &paths);
+    }
+}
+
+#[test]
+fn shell_path_encoders_only_allocate_in_the_destination_buffer() {
+    let mut out = String::with_capacity(1024);
+    let (allocations, bytes) = s070f_measure_allocations(|| {
+        for name in ["nu", "fish", "zsh", "bash", "ssh"] {
+            out.clear();
+            let quoting = ShellQuoting::for_process(Some(name));
+            assert!(quoting.push_word(&mut out, "/tmp/папка space/$(print BAD).txt"));
+            if quoting != ShellQuoting::Portable {
+                assert!(quoting.push_word(&mut out, "/tmp/quote'\"\n\x1b.png"));
+            }
+        }
+    });
+    assert_eq!((allocations, bytes), (0, 0));
+}
+
 // S070F freezes this descriptor reader and measurement entry point before the
 // production event model exists. Both baseline and candidate therefore exercise
 // `encode_with_keyboard`, the exact helper called by `TerminalView::on_key`.

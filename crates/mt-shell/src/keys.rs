@@ -874,6 +874,92 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 /// set, less the whitespace controls — those cannot reach this branch, see below.
 const SHELL_UNSAFE: &[u8] = b"\\ ()[]{}<>\"'`!#$&;|*?";
 
+/// The editor receiving a file paste, sampled only when paths are inserted. In
+/// particular, a Nu launched inside zsh must not inherit zsh's quoting rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellQuoting {
+    BashZsh,
+    Fish,
+    Nushell,
+    /// No local shell identity (for example ssh or tmux). Only the literal syntax
+    /// shared by our supported shells is safe without knowing the remote editor.
+    Portable,
+}
+
+impl ShellQuoting {
+    pub fn for_process(name: Option<&str>) -> Self {
+        match name.map(|name| name.trim_start_matches('-')) {
+            Some("nu") => Self::Nushell,
+            Some("fish") => Self::Fish,
+            Some("zsh" | "bash") => Self::BashZsh,
+            _ => Self::Portable,
+        }
+    }
+
+    /// Appends one literal word for insertion at an unquoted argument boundary,
+    /// or leaves `out` untouched when no safe spelling is known. No control bytes
+    /// reach the editor to submit a command or trigger completion on paste.
+    pub fn push_word(self, out: &mut String, path: &str) -> bool {
+        if self == Self::Portable
+            && (path.contains(['\'', '!'])
+                // Fish interprets \\ and \' even inside single quotes. A final
+                // backslash escapes our closing quote; a pair loses one slash.
+                || path.ends_with('\\')
+                || path.contains("\\\\")
+                || path.bytes().any(is_control_byte))
+        {
+            return false;
+        }
+        if self == Self::BashZsh {
+            push_word(out, path, true);
+            return true;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.reserve(path.len() + 8);
+        match self {
+            Self::Nushell => {
+                // Plain double quotes, never $'…': in Nu the latter evaluates
+                // parenthesized expressions. Bare-word backslashes do not escape.
+                use std::fmt::Write as _;
+                out.push('"');
+                for ch in path.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '"' => out.push_str("\\\""),
+                        c if c.is_ascii() && is_control_byte(c as u8) => {
+                            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+            Self::Fish => {
+                use std::fmt::Write as _;
+                for ch in path.chars() {
+                    if ch.is_ascii() && is_control_byte(ch as u8) {
+                        let _ = write!(out, "\\x{:02x}", ch as u32);
+                    } else {
+                        if ch.is_ascii() && SHELL_UNSAFE.contains(&(ch as u8)) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                }
+            }
+            Self::Portable => {
+                out.push('\'');
+                out.push_str(path);
+                out.push('\'');
+            }
+            Self::BashZsh => unreachable!(),
+        }
+        true
+    }
+}
+
 /// Appends `text` to `out` as one word, separated from anything already there by a single
 /// space, escaped for a shell when `escape` asks for it.
 ///

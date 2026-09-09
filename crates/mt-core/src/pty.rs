@@ -163,6 +163,7 @@ impl Pty {
         // (`~/.bashrc`); the wrapper sources the user's own back. Built before the fork
         // with everything else — after it, allocating is not legal.
         let rcflag = CString::new("--rcfile").expect("static flag has no NUL");
+        let execute_flag = c"--execute";
         let rcpath = exec
             .rcfile
             .as_ref()
@@ -174,7 +175,15 @@ impl Pty {
                 path.as_ptr(),
                 std::ptr::null(),
             ],
-            None => vec![exec.argv0.as_ptr(), std::ptr::null()],
+            None => match &exec.initial_command {
+                Some(command) => vec![
+                    exec.argv0.as_ptr(),
+                    execute_flag.as_ptr(),
+                    command.as_ptr(),
+                    std::ptr::null(),
+                ],
+                None => vec![exec.argv0.as_ptr(), std::ptr::null()],
+            },
         };
         let mut envp: Vec<*const libc::c_char> = exec.env.iter().map(|v| v.as_ptr()).collect();
         envp.push(std::ptr::null());
@@ -571,9 +580,11 @@ struct ShellExec {
     path: CString,
     argv0: CString,
     env: Vec<CString>,
-    /// bash only: the file `ENV` will point at. Kept separate because it also decides
-    /// whether `--posix` goes on the command line.
+    /// bash only: the generated file passed through `--rcfile`.
     rcfile: Option<PathBuf>,
+    /// Nu's native startup hook runs after its config/login files, before Reedline.
+    /// Kept as one argv value; never quoted, typed or written to an rc file.
+    initial_command: Option<CString>,
     theme_file: Option<PathBuf>,
     expects_edit_line: bool,
     feed_bottom_anchor: bool,
@@ -676,7 +687,8 @@ impl ShellInputPlan {
 /// The value is handed to the *shell integration* through `METALTERM_STARTUP` and
 /// `eval`ed by the rc file this terminal generates for the shell — zsh's wrapper
 /// ([`zsh_interactive_wrapper`]), bash's `ENV` file ([`prepare_bash_integration`]) and
-/// fish's second vendor snippet ([`prepare_fish_integration`]). It is **not** typed into
+/// fish's second vendor snippet ([`prepare_fish_integration`]). Nu instead receives one
+/// `--execute` argument, evaluated after config and login files. It is **not** typed into
 /// the pty: that route exists as `MT_INPUT` under a comment reading *"Bring-up only"*, and
 /// it races shell init, echoes what it types, and lands in the user's history.
 ///
@@ -688,7 +700,7 @@ impl ShellInputPlan {
 /// means a startup command can never split a block or leave a half-open one.
 ///
 /// **What it costs a shell with no integration: everything.** A `shell.command` naming
-/// something other than zsh, bash or fish gets no generated rc file, so nothing evaluates
+/// something other than zsh, bash, fish or nu gets no startup route, so nothing evaluates
 /// `METALTERM_STARTUP` and the setting does nothing for that shell. The variable is still
 /// exported, so such a shell *can* opt in from its own config. That limit is real and is
 /// the price of not typing into the pty; it is recorded in `R9b-03`'s row.
@@ -891,8 +903,20 @@ impl ShellExec {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell name contains NUL"))?;
 
         // `R9h-04`: `Integration::leaf`, not a literal. The list that decides what
-        // `shell.startup_command`'s row promises is the same one these three read.
+        // `shell.startup_command`'s row promises is the same one the spawn routes read.
         let integration = integration_for_shell(shell);
+        let initial_command = if integration == Some(Integration::Nushell) {
+            config
+                .startup_command
+                .as_deref()
+                .map(CString::new)
+                .transpose()
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "startup command contains NUL")
+                })?
+        } else {
+            None
+        };
         let zsh_integration = (integration == Some(Integration::Zsh))
             .then(|| prepare_zsh_integration(trace.is_some()))
             .transpose()?;
@@ -1062,7 +1086,9 @@ impl ShellExec {
         // `shell.startup_command`, handed to the shell integration rather than typed into
         // the pty. See `SpawnConfig::startup_command`'s documentation for why, and for
         // what it costs a shell that has no integration at all.
-        if let Some(startup) = &config.startup_command {
+        if let Some(startup) = &config.startup_command
+            && integration != Some(Integration::Nushell)
+        {
             push_env(&mut env, "METALTERM_STARTUP", startup.as_bytes())?;
         }
 
@@ -1076,6 +1102,7 @@ impl ShellExec {
             argv0,
             env,
             rcfile: bash_rcfile,
+            initial_command,
             theme_file,
             expects_edit_line: zsh_reports,
             feed_bottom_anchor,
@@ -1280,7 +1307,7 @@ fn integration_dir(shell: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The shells this build generates an rc file for — **the one list**, beside the code that
+/// Shells with startup integration (rc files or native execution) — one list beside the code that
 /// acts on it (`R9h-04`).
 ///
 /// It was two lists until 2026-08-18: this file picked a `prepare_*` off the shell's leaf
@@ -1297,11 +1324,12 @@ pub enum Integration {
     Zsh,
     Bash,
     Fish,
+    Nushell,
 }
 
 impl Integration {
     /// Every shell with an integration.
-    pub const ALL: [Self; 3] = [Self::Zsh, Self::Bash, Self::Fish];
+    pub const ALL: [Self; 4] = [Self::Zsh, Self::Bash, Self::Fish, Self::Nushell];
 
     /// The leaf name of the executable, which is what the fork dispatches on.
     #[must_use]
@@ -1310,6 +1338,7 @@ impl Integration {
             Self::Zsh => "zsh",
             Self::Bash => "bash",
             Self::Fish => "fish",
+            Self::Nushell => "nu",
         }
     }
 

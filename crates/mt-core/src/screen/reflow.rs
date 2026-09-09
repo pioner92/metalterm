@@ -170,8 +170,15 @@ impl Screen {
         self.birth = next_birth;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
-        self.batch_id = 0;
+        // Marks were reset to zero. Keep the current generation distinct even
+        // when parsing resumes inside the same batch after a cursor-query resize.
+        self.batch_id = 1;
         self.batch_rewrites.clear();
+        // Deletion candidates index the old cell allocation. A resize can now
+        // occur at a native editor's query inside a parser batch; neither those
+        // indices nor already-finalized animation coordinates survive reflow.
+        self.deletion_candidates.clear();
+        self.deletions.clear();
         self.cols = cols;
         self.rows = rows;
         // The row table describes a grid of the old height and has just been replaced by one
@@ -448,8 +455,10 @@ impl Screen {
             self.history.pop_front();
         }
 
-        self.batch_id = 0;
+        self.batch_id = 1;
         self.batch_rewrites.clear();
+        self.deletion_candidates.clear();
+        self.deletions.clear();
         self.dirty = vec![true; usize::from(rows)];
         self.refresh_last_content_row();
 

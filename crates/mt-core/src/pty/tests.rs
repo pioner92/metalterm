@@ -8,14 +8,10 @@ use std::time::{Duration, Instant};
 ///
 /// Comparing `settings::INTEGRATED_SHELLS` against `Integration::ALL` would only prove
 /// that a copy still matches its copy. What can actually rot is the *other* seam: the
-/// row promises a shell evaluates `METALTERM_STARTUP`, and what makes that true is the
-/// rc file this file generates for it. So the assertion runs both ways — every shell on
-/// the list is one the row promises, **and** the file the fork would write for it
-/// really does `eval` the variable. Delete the `eval` from any of the three wrappers
-/// and this reddens; add a fourth variant and it will not compile until it has a leaf
-/// name and a route.
+/// row promises a startup command, and the spawn must supply an rc hook or native
+/// argument. Every variant needs both a leaf name and a concrete execution route.
 #[test]
-fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
+fn every_shell_the_row_promises_has_a_startup_execution_route() {
     for kind in Integration::ALL {
         assert!(
             crate::settings::shell_runs_startup_command(kind.leaf()),
@@ -29,6 +25,27 @@ fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
             kind.leaf()
         );
         let generated = match kind {
+            Integration::Nushell => {
+                let config = SpawnConfig {
+                    shell: "/opt/homebrew/bin/nu".into(),
+                    startup_command: Some("$env.MT_TEST = 'literal'".into()),
+                    input_dock: true,
+                };
+                let exec = ShellExec::for_shell(&config, default_theme(), None).unwrap();
+                assert_eq!(
+                    exec.initial_command.as_deref(),
+                    Some(c"$env.MT_TEST = 'literal'")
+                );
+                assert!(exec.rcfile.is_none());
+                assert!(!exec.expects_edit_line);
+                assert!(
+                    !exec
+                        .env
+                        .iter()
+                        .any(|e| e.as_bytes().starts_with(b"METALTERM_STARTUP="))
+                );
+                continue;
+            }
             Integration::Zsh => zsh_interactive_wrapper(false),
             Integration::Bash => {
                 let env_file = prepare_bash_integration().expect("bash integration");
@@ -52,7 +69,7 @@ fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
 
     // And the row promises nothing it cannot keep. `sh` is the one worth naming: it is
     // what an empty `$SHELL` falls back to at the fork, and it gets no rc file.
-    for bare in ["/bin/tcsh", "/bin/ksh", "/bin/sh", "nu", "", "   "] {
+    for bare in ["/bin/tcsh", "/bin/ksh", "/bin/sh", "", "   "] {
         assert!(
             !crate::settings::shell_runs_startup_command(bare),
             "the row promised `{bare}` would run the startup command"
@@ -71,6 +88,27 @@ fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
     {
         assert_eq!(*promised, kind.leaf());
     }
+}
+
+#[test]
+fn nushell_startup_argv_is_optional_literal_and_rejects_nul_before_fork() {
+    let mut config = SpawnConfig {
+        shell: "/opt/homebrew/bin/nu".into(),
+        startup_command: None,
+        input_dock: false,
+    };
+    let exec = ShellExec::for_shell(&config, default_theme(), None).unwrap();
+    assert!(exec.initial_command.is_none());
+    assert_eq!(exec.argv0.as_c_str(), c"-nu");
+    let command = "$env.TEST = 'a b';\nprint \"$literal (text)\"";
+    config.startup_command = Some(command.into());
+    let exec = ShellExec::for_shell(&config, default_theme(), None).unwrap();
+    assert_eq!(exec.initial_command.unwrap().as_bytes(), command.as_bytes());
+    config.startup_command = Some("print before\0print after".into());
+    assert!(
+        matches!(ShellExec::for_shell(&config, default_theme(), None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+    );
 }
 
 /// The default dock mode loads the user's configuration and takes only its prompt away.
@@ -151,6 +189,8 @@ fn input_surface_plan_separates_shell_capability_from_layout_preference() {
         (Some(Integration::Bash), true, false, true),
         (Some(Integration::Fish), false, false, false),
         (Some(Integration::Fish), true, false, true),
+        (Some(Integration::Nushell), false, false, false),
+        (Some(Integration::Nushell), true, false, true),
         (None, false, false, false),
         (None, true, false, true),
     ];

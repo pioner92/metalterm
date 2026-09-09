@@ -1201,15 +1201,22 @@ impl TerminalView {
     /// copied in Finder and the same file dragged in therefore behave identically, which
     /// is the point.
     fn insert_from_pasteboard(&self, pasteboard: &NSPasteboard) -> bool {
-        let Some(found) = pasteboard::prompt_paste(pasteboard) else {
+        let Some(found) = pasteboard::prompt_paste(pasteboard, || {
+            keys::ShellQuoting::for_process(
+                self.ivars()
+                    .renderer
+                    .borrow()
+                    .foreground_process_name()
+                    .as_deref(),
+            )
+        }) else {
             return false;
         };
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();
         let bytes = match found {
-            // As if typed, never bracketed: under bracketed paste a shell takes the run as
-            // literal text, and having it read the escaping as characters is the one thing
-            // the escaping exists to prevent.
+            // Encoded words contain no controls. The shell parses their literal
+            // argument syntax when the user submits the completed command.
             PromptPaste::Words(words) => words.into_bytes(),
             PromptPaste::Text(text) => keys::encode_paste(&text, renderer.bracketed_paste()),
             // The clipboard held a picture and the disk would not take it. Staying quiet

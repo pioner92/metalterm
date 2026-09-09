@@ -1705,6 +1705,7 @@ pub struct Renderer {
     /// reflow lands the fix is to ask the shell once, at the end.
     live_resizing: bool,
     pty_resize_pending: bool,
+    native_resize: Option<session::NativeResize>,
     /// The settle. The layout the last rewrap moved away from, and when it started.
     ///
     /// Held here rather than in the model because a write during the 420 ms rebuilds its

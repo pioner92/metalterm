@@ -27,14 +27,13 @@ use crate::keys;
 pub enum PromptPaste {
     /// Filesystem paths, already escaped as shell words.
     ///
-    /// Goes to the pty **as if typed** — never wrapped in bracketed-paste markers. Under
-    /// bracketed paste a shell takes the run as literal text, and the escaping this spent
-    /// its work on is exactly what that would make pointless.
+    /// Contains only printable text. The editor receives shell argument syntax;
+    /// the user still decides when to submit the command.
     Words(String),
     /// Plain text, exactly as it sits on the pasteboard. The caller's ordinary paste
     /// handling applies, bracketing and line-ending normalisation included.
     Text(String),
-    /// There was an image and `$TMPDIR` would not take it.
+    /// An image could not be saved, or a path cannot be quoted safely for this shell.
     ///
     /// Kept apart from "nothing to paste" so the caller can say so. Collapsing the two
     /// into `None` is what made a full or read-only temp directory look exactly like an
@@ -82,9 +81,17 @@ pub(crate) fn can_prompt_paste(pasteboard: &NSPasteboard) -> bool {
 /// The order between 2 and 3 is deliberate and load-bearing. Copying formatted text out of
 /// a word processor puts *both* a string and a rendered image on the pasteboard; ranking
 /// the image first would turn an ordinary `⌘V` into a file written to disk.
-pub fn prompt_paste(pasteboard: &NSPasteboard) -> Option<PromptPaste> {
-    if let Some(words) = file_text(pasteboard, true) {
-        return Some(PromptPaste::Words(words));
+pub fn prompt_paste(
+    pasteboard: &NSPasteboard,
+    shell: impl FnOnce() -> keys::ShellQuoting,
+) -> Option<PromptPaste> {
+    // Text-only paste never queries the process. Several files share one lookup.
+    let shell = std::cell::LazyCell::new(shell);
+    let mut append = |out: &mut String, path: &str| shell.push_word(out, path);
+    match file_text(pasteboard, &mut append) {
+        Ok(Some(words)) => return Some(PromptPaste::Words(words)),
+        Err(()) => return Some(PromptPaste::Unwritable),
+        Ok(None) => {}
     }
     // SAFETY: AppKit initializes this process-wide constant.
     let text = pasteboard.stringForType(unsafe { NSPasteboardTypeString });
@@ -95,14 +102,16 @@ pub fn prompt_paste(pasteboard: &NSPasteboard) -> Option<PromptPaste> {
         // link — which is what the *other* menu item, "Copy Image Address", is for. That
         // item leaves no picture behind, so honouring the difference is enough to make
         // both mean what they say.
-        Some(address) if is_bare_url(&address) => Some(match image_paste(pasteboard) {
-            Some(PromptPaste::Words(word)) => PromptPaste::Words(word),
-            // The picture could not be written, but the address it came with still says
-            // something — better than a beep and nothing.
-            _ => PromptPaste::Text(address),
-        }),
+        Some(address) if is_bare_url(&address) => {
+            Some(match image_paste(pasteboard, &mut append) {
+                Some(PromptPaste::Words(word)) => PromptPaste::Words(word),
+                // The picture could not be written, but the address it came with still says
+                // something — better than a beep and nothing.
+                _ => PromptPaste::Text(address),
+            })
+        }
         Some(text) => Some(PromptPaste::Text(text)),
-        None => image_paste(pasteboard),
+        None => image_paste(pasteboard, &mut append),
     }
 }
 
@@ -126,10 +135,12 @@ fn is_bare_url(text: &str) -> bool {
 
 /// Every file on the pasteboard, in one crossing.
 ///
-/// `escape` picks who the words are for: the shell, which needs a space in a name spelled
-/// so it stays one argument, or a panel's text field, which has no shell in it and would
-/// only be made to search for the backslashes.
-fn file_text(pasteboard: &NSPasteboard, escape: bool) -> Option<String> {
+/// `append` encodes a path for the receiving shell or inserts it verbatim in a
+/// panel. A refusal discards the entire list, including any preceding paths.
+fn file_text(
+    pasteboard: &NSPasteboard,
+    mut append: impl FnMut(&mut String, &str) -> bool,
+) -> Result<Option<String>, ()> {
     let classes = NSArray::from_slice(&[NSURL::class()]);
     let yes = NSNumber::new_bool(true);
     // Without this option `NSURL` also accepts a web address, and `path` on one yields the
@@ -142,7 +153,11 @@ fn file_text(pasteboard: &NSPasteboard, escape: bool) -> Option<String> {
         &[&yes as &AnyObject],
     );
     // SAFETY: the class array holds classes and the options are the documented keys.
-    let objects = unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&files_only)) }?;
+    let Some(objects) =
+        (unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&files_only)) })
+    else {
+        return Ok(None);
+    };
 
     let mut words = String::new();
     for object in objects.iter() {
@@ -150,9 +165,11 @@ fn file_text(pasteboard: &NSPasteboard, escape: bool) -> Option<String> {
             continue;
         };
         let Some(path) = url.path() else { continue };
-        keys::push_word(&mut words, &path.to_string(), escape);
+        if !append(&mut words, &path.to_string()) {
+            return Err(());
+        }
     }
-    (!words.is_empty()).then_some(words)
+    Ok((!words.is_empty()).then_some(words))
 }
 
 /// Writes image bytes to `$TMPDIR` and returns the real path.
@@ -199,19 +216,24 @@ fn image_file_in(pasteboard: &NSPasteboard, dir: &std::path::Path) -> Materialis
 /// A lossy conversion is the wrong answer here: it substitutes replacement characters and
 /// hands back the name of a file that does not exist, which is worse than saying nothing —
 /// the caller can beep, but it cannot un-paste a broken path.
-fn word_for(path: &std::path::Path) -> Option<String> {
+fn word_for(
+    path: &std::path::Path,
+    append: &mut impl FnMut(&mut String, &str) -> bool,
+) -> Option<String> {
     let text = path.to_str()?;
     let mut word = String::new();
-    keys::push_word(&mut word, text, true);
-    Some(word)
+    append(&mut word, text).then_some(word)
 }
 
 /// The materialised image as something [`prompt_paste`] can return.
-fn image_paste(pasteboard: &NSPasteboard) -> Option<PromptPaste> {
+fn image_paste(
+    pasteboard: &NSPasteboard,
+    append: &mut impl FnMut(&mut String, &str) -> bool,
+) -> Option<PromptPaste> {
     match image_file(pasteboard) {
         Materialised::Absent => None,
         Materialised::Unwritable => Some(PromptPaste::Unwritable),
-        Materialised::Written(path) => match word_for(&path) {
+        Materialised::Written(path) => match word_for(&path, append) {
             Some(word) => Some(PromptPaste::Words(word)),
             // Nothing will ever point at this file, so take it back rather than leave it
             // in the temp directory forever.
@@ -234,7 +256,10 @@ fn image_paste(pasteboard: &NSPasteboard) -> Option<PromptPaste> {
 /// that did not exist until the drop, and writing one to answer a search box would be a
 /// side effect nobody asked for.
 pub fn panel_paste(pasteboard: &NSPasteboard) -> Option<String> {
-    if let Some(paths) = file_text(pasteboard, false) {
+    if let Ok(Some(paths)) = file_text(pasteboard, |out, path| {
+        keys::push_word(out, path, false);
+        true
+    }) {
         return Some(paths);
     }
     // SAFETY: AppKit initializes this process-wide constant.
@@ -293,6 +318,10 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn prompt_paste(pb: &objc2_app_kit::NSPasteboard) -> Option<super::PromptPaste> {
+        super::prompt_paste(pb, || crate::keys::ShellQuoting::BashZsh)
+    }
+
     use super::*;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
@@ -409,6 +438,86 @@ mod tests {
         assert_eq!(
             prompt_paste(&pb),
             Some(PromptPaste::Words("/Users/test/document.txt".into()))
+        );
+    }
+
+    #[test]
+    fn nushell_files_use_one_lazy_shell_query_and_text_uses_none() {
+        let pb = scratch();
+        write(&pb, &[item(string_type(), "unchanged text")]);
+        assert_eq!(
+            super::prompt_paste(&pb, || panic!("text queried shell")),
+            Some(PromptPaste::Text("unchanged text".into()))
+        );
+        pb.clearContents();
+        write(
+            &pb,
+            &[
+                item(file_url_type(), "file:///tmp/a%20b.txt"),
+                item(file_url_type(), "file:///tmp/a%0A(print%20BAD).txt"),
+            ],
+        );
+        let queries = std::cell::Cell::new(0);
+        let result = super::prompt_paste(&pb, || {
+            queries.set(queries.get() + 1);
+            keys::ShellQuoting::Nushell
+        });
+        assert_eq!(queries.get(), 1);
+        assert_eq!(
+            result,
+            Some(PromptPaste::Words(
+                "\"/tmp/a b.txt\" \"/tmp/a\\u{a}(print BAD).txt\"".into()
+            ))
+        );
+        assert_eq!(
+            panel_paste(&pb),
+            Some("/tmp/a b.txt /tmp/a\n(print BAD).txt".into())
+        );
+    }
+
+    #[test]
+    fn an_unknown_shell_refuses_the_entire_file_list_if_one_path_is_unsafe() {
+        let pb = scratch();
+        write(
+            &pb,
+            &[
+                item(file_url_type(), "file:///tmp/first.txt"),
+                item(file_url_type(), "file:///tmp/it%27s.txt"),
+            ],
+        );
+        assert_eq!(
+            super::prompt_paste(&pb, || keys::ShellQuoting::Portable),
+            Some(PromptPaste::Unwritable)
+        );
+    }
+
+    #[test]
+    fn images_use_the_same_shell_encoder_and_failed_encoding_removes_the_file() {
+        let pb = scratch();
+        let pixels = b"\x89PNG\r\n\x1a\npixels";
+        write(&pb, &[data_item(png_type(), pixels)]);
+        let mut saved = None;
+        let pasted = image_paste(&pb, &mut |out, path| {
+            saved = Some(std::path::PathBuf::from(path));
+            keys::ShellQuoting::Nushell.push_word(out, path)
+        });
+        let path = saved.unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(bytes, pixels);
+        let mut expected = String::new();
+        keys::ShellQuoting::Nushell.push_word(&mut expected, path.to_str().unwrap());
+        assert_eq!(pasted, Some(PromptPaste::Words(expected)));
+
+        let mut refused = None;
+        let pasted = image_paste(&pb, &mut |_, path| {
+            refused = Some(std::path::PathBuf::from(path));
+            false
+        });
+        assert_eq!(pasted, Some(PromptPaste::Unwritable));
+        assert!(
+            !refused.unwrap().exists(),
+            "failed paste must not orphan the image"
         );
     }
 
@@ -634,7 +743,11 @@ mod tests {
 
     #[test]
     fn a_path_that_is_valid_utf8_becomes_an_escaped_word() {
-        let word = word_for(std::path::Path::new("/tmp/my file.png")).expect("a word");
+        let word = word_for(
+            std::path::Path::new("/tmp/my file.png"),
+            &mut |out, path| keys::ShellQuoting::BashZsh.push_word(out, path),
+        )
+        .expect("a word");
         assert_eq!(word, "/tmp/my\\ file.png");
     }
 
@@ -645,7 +758,12 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
 
         let raw = std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe.png");
-        assert_eq!(word_for(std::path::Path::new(raw)), None);
+        assert_eq!(
+            word_for(std::path::Path::new(raw), &mut |out, path| {
+                keys::ShellQuoting::BashZsh.push_word(out, path)
+            }),
+            None
+        );
     }
 
     /// The property the filesystem tests rest on: a panic skips their cleanup, so the one

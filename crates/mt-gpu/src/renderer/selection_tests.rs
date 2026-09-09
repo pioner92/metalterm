@@ -43,6 +43,96 @@ fn renderer_with_history(lines: usize) -> Option<Renderer> {
     Some(renderer)
 }
 
+#[test]
+fn native_resize_retains_same_grid_cell_metric_changes() {
+    let Some(mut renderer) = renderer_with_history(10) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    renderer.sync_chrome();
+    renderer.resize(20.0, 20.0, 2.0);
+    let size = renderer.win_size();
+    let cell_px = (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16);
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .set_cell_size(cell_px.0, cell_px.1);
+    renderer.native_resize = Some(super::session::NativeResize {
+        size,
+        cell_px,
+        bounded: false,
+        deadline: 1.0,
+        paint_revision: 0,
+        awaiting_query: false,
+    });
+    // A font/scale update can leave the row/column count unchanged. Its direct
+    // resize request must survive the pending native repaint nonetheless.
+    renderer.set_font_size(15.0);
+    assert_eq!(
+        (renderer.layout.cols, renderer.layout.rows),
+        (size.cols, size.rows)
+    );
+    assert_ne!(
+        (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16),
+        cell_px
+    );
+    renderer.poll_session(1.1);
+    assert!(renderer.native_resize.is_none());
+    assert_eq!(
+        renderer.session.as_ref().unwrap().cell_size(),
+        (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16)
+    );
+}
+
+#[test]
+fn native_resize_timeout_coalesces_geometry_preserves_selection_and_closes() {
+    let Some(mut renderer) = renderer_with_history(100) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    renderer.selection_anchor = Some(point(1, 0));
+    renderer.selection_head = Some(point(2, 9));
+    let selected = renderer.selected_text();
+    let original = renderer.win_size();
+    renderer.native_resize = Some(super::session::NativeResize {
+        size: WinSize {
+            cols: original.cols / 2,
+            rows: original.rows / 2,
+            ..original
+        },
+        cell_px: (8, 16),
+        bounded: false,
+        deadline: 1.0,
+        paint_revision: 0,
+        awaiting_query: true,
+    });
+    // AppKit can replace its desired size several times before the editor replies.
+    renderer.resize(700.0, 500.0, 2.0);
+    renderer.resize(1000.0, 600.0, 2.0);
+    assert_eq!(renderer.session.as_ref().unwrap().cols(), original.cols);
+    assert!(renderer.native_resize.is_some());
+    // A silent or exited editor cannot keep the model waiting indefinitely.
+    renderer.poll_session(1.1);
+    assert!(renderer.native_resize.is_none());
+    let session = renderer.session.as_ref().unwrap();
+    assert_eq!(
+        (session.cols(), session.rows()),
+        (renderer.layout.cols, renderer.layout.rows)
+    );
+    assert_eq!(renderer.selected_text(), selected);
+    renderer.native_resize = Some(super::session::NativeResize {
+        size: original,
+        cell_px: (8, 16),
+        bounded: false,
+        deadline: 2.0,
+        paint_revision: 0,
+        awaiting_query: false,
+    });
+    renderer.close_session();
+    assert!(renderer.native_resize.is_none());
+}
+
 /// `⌘A` names the retained model rather than the viewport: the oldest surviving history
 /// line through the last live row that still contains content (or the cursor).
 #[test]

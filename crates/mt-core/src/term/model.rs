@@ -942,7 +942,7 @@ pub(super) fn xtgettcap_value(name: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub(super) struct Performer<'a>(pub(super) &'a mut TermState);
+pub(super) struct Performer<'a>(pub(super) &'a mut TermState, pub(super) usize);
 
 /// How many parameters a CSI final takes when it is one of the fixed-arity control
 /// functions [`Performer::csi_dispatch`] implements in its standard (no-intermediate) form —

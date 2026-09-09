@@ -45,6 +45,10 @@ name = "prompt_click_e2e"
 harness = false
 
 [[test]]
+name = "nushell_e2e"
+harness = false
+
+[[test]]
 name = "tab_title"
 harness = false
 

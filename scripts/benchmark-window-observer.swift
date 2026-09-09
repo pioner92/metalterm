@@ -4,6 +4,25 @@ import Foundation
 
 private let minimumWindowExtent = 64.0
 
+// WindowServer samples visibility somewhere inside each query. A negative query
+// therefore proves absence at its START at the latest, not at its return time.
+// Keep a conservative bracket even when the query itself stalls.
+private struct WindowTiming {
+  var lastAbsent: UInt64
+
+  mutating func observe(visible: Bool, started: UInt64, ended: UInt64)
+    -> (midpoint: UInt64, uncertainty: UInt64)?
+  {
+    precondition(started >= lastAbsent && ended >= started)
+    if !visible {
+      lastAbsent = started
+      return nil
+    }
+    let uncertainty = (ended - lastAbsent) / 2
+    return (lastAbsent + uncertainty, uncertainty)
+  }
+}
+
 private struct PasteboardSnapshot: Codable, Equatable {
   let items: [[String: Data]]
 }
@@ -124,6 +143,15 @@ private func restorePasteboard(from path: String) {
 }
 
 private func selfTest() {
+  var timing = WindowTiming(lastAbsent: 1_000)
+  precondition(timing.observe(visible: false, started: 1_100, ended: 1_400) == nil)
+  let delayed = timing.observe(visible: true, started: 1_500, ended: 1_900)!
+  precondition(delayed.midpoint == 1_500 && delayed.uncertainty == 400)
+  // The first query may already see the window; absence is then only known at
+  // the launch request. Do not invent a later negative observation.
+  var immediate = WindowTiming(lastAbsent: 1_000)
+  let first = immediate.observe(visible: true, started: 1_200, ended: 1_600)!
+  precondition(first.midpoint == 1_300 && first.uncertainty == 300)
   let normal = CGRect(x: 10, y: 20, width: 900, height: 600)
   precondition(isCandidateWindow(ownerPID: 42, wantedPID: 42, layer: 0, alpha: 1, bounds: normal))
   precondition(!isCandidateWindow(ownerPID: 41, wantedPID: 42, layer: 0, alpha: 1, bounds: normal))
@@ -233,7 +261,7 @@ workspace.openApplication(at: appURL, configuration: configuration) { applicatio
 
 let deadline = started + UInt64(timeoutMilliseconds) * 1_000_000
 var launchedPID: pid_t?
-var lastAbsent = started
+private var timing = WindowTiming(lastAbsent: started)
 var probes = 0
 
 while DispatchTime.now().uptimeNanoseconds < deadline {
@@ -275,10 +303,11 @@ while DispatchTime.now().uptimeNanoseconds < deadline {
   }
 
   if let pid = launchedPID {
+    let probeStarted = DispatchTime.now().uptimeNanoseconds
     let visible = hasOnscreenWindow(pid: pid)
     let probeEnded = DispatchTime.now().uptimeNanoseconds
     probes += 1
-    if visible {
+    if let observed = timing.observe(visible: visible, started: probeStarted, ended: probeEnded) {
       let foreign = foreignApplications(
         bundleIdentifier: bundleIdentifier,
         canonicalURL: canonicalAppURL
@@ -290,23 +319,19 @@ while DispatchTime.now().uptimeNanoseconds < deadline {
             + describe(foreign)
         )
       }
-      let lower = lastAbsent
       let upper = probeEnded
-      let midpoint = lower + (upper - lower) / 2
-      let uncertainty = (upper - lower) / 2
       print(
         String(
           format: "%d\t%.3f\t%.3f\t%.3f\t%d",
           pid,
           milliseconds(upper - started),
-          milliseconds(midpoint - started),
-          milliseconds(uncertainty),
+          milliseconds(observed.midpoint - started),
+          milliseconds(observed.uncertainty),
           probes
         )
       )
       exit(0)
     }
-    lastAbsent = max(lastAbsent, probeEnded)
     if kill(pid, 0) != 0 && errno == ESRCH {
       fail("application process \(pid) exited before presenting a window")
     }

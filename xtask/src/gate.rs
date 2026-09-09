@@ -101,7 +101,7 @@ fn classify(reason: &str) -> Cap {
     let has = |n: &str| r.contains(n);
     if has("metal device") || has("no renderer") || has("timestamp counter") || has("no tic") {
         Cap::Gpu
-    } else if has("fish") || has("no bash") || has("not zsh") {
+    } else if has("fish") || has("no bash") || has("not zsh") || has("nushell") || r == "no nu" {
         Cap::OtherShell
     } else if has("font") || has("emoji") || has("cjk") || has("combining acute") {
         Cap::Fonts
@@ -191,7 +191,7 @@ const STEPS: &[Step] = &[
         what: "background AppKit windows, panes, selectors, close sheets and restoration",
         needs: &[Cap::Gpu, Cap::Shell],
         cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --test tab_title \
-              --test close_confirmation --test window_restoration --no-fail-fast -- --nocapture",
+              --test close_confirmation --test window_restoration --test nushell_e2e --no-fail-fast -- --nocapture",
     },
     Step {
         // A unit test can pin drawable ownership and pool depth, but only a visible,
@@ -800,6 +800,16 @@ mod tests {
         assert_eq!(out.len(), 2, "two messages on one line must count as two");
         assert_eq!(out[0].0, Cap::Shell);
         assert_eq!(out[1].0, Cap::OtherShell);
+        for message in [
+            "no nushell; skipping",
+            "no nu; skipping",
+            "nushell 0.109 predates native click_events; skipping",
+        ] {
+            out.clear();
+            skips_in(message, &mut out);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].0, Cap::OtherShell, "{message}");
+        }
     }
 
     /// A line with no skip in it must not produce one — the other half of the control.
