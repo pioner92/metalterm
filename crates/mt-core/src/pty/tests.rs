@@ -142,16 +142,49 @@ fn ordinary_zsh_wrappers_pay_no_runtime_cost_for_profiler_markers() {
 }
 
 #[test]
-fn only_dockless_zsh_retires_the_existing_feed_anchor() {
-    assert!(!feed_bottom_anchor_for(Some(Integration::Zsh), false));
-    assert!(feed_bottom_anchor_for(Some(Integration::Zsh), true));
-    assert!(feed_bottom_anchor_for(Some(Integration::Bash), false));
-    assert!(feed_bottom_anchor_for(Some(Integration::Fish), false));
-    assert!(feed_bottom_anchor_for(None, false));
+fn input_surface_plan_separates_shell_capability_from_layout_preference() {
+    let cases = [
+        // integration, requested, custom dock, bottom anchor
+        (Some(Integration::Zsh), false, false, false),
+        (Some(Integration::Zsh), true, true, true),
+        (Some(Integration::Bash), false, false, false),
+        (Some(Integration::Bash), true, false, true),
+        (Some(Integration::Fish), false, false, false),
+        (Some(Integration::Fish), true, false, true),
+        (None, false, false, false),
+        (None, true, false, true),
+    ];
+
+    for (integration, requested, custom_dock, bottom_anchor) in cases {
+        assert_eq!(
+            ShellInputPlan::new(integration, requested),
+            ShellInputPlan {
+                custom_dock,
+                feed_bottom_anchor: bottom_anchor,
+            },
+            "integration={integration:?}, input_dock={requested}"
+        );
+    }
 }
 
 #[test]
 fn input_dock_prediction_uses_the_same_shell_leaf_as_spawn() {
+    assert_eq!(
+        integration_for_shell(OsStr::new("/bin/zsh")),
+        Some(Integration::Zsh)
+    );
+    assert_eq!(
+        integration_for_shell(OsStr::new("/opt/homebrew/bin/bash")),
+        Some(Integration::Bash)
+    );
+    assert_eq!(
+        integration_for_shell(OsStr::new("/opt/homebrew/bin/fish")),
+        Some(Integration::Fish)
+    );
+    assert_eq!(
+        integration_for_shell(OsStr::new("/tmp/metalterm-zsh-launcher")),
+        None
+    );
     assert!(input_dock_expected("zsh", true));
     assert!(input_dock_expected(" /opt/homebrew/bin/zsh ", true));
     assert!(!input_dock_expected("/bin/zsh", false));

@@ -32,9 +32,11 @@ pub struct Pty {
     expects_edit_line: bool,
     /// Whether a sparse primary screen sits against the bottom chrome.
     ///
-    /// This is deliberately separate from `expects_edit_line`: bash and fish do not
-    /// report their line editor, but retaining their existing feed geometry is unrelated
-    /// to whether dockless zsh asked for a plain top-to-bottom terminal grid.
+    /// This is deliberately separate from `expects_edit_line`: shell recognition decides
+    /// whether Metalterm can draw the custom dock, while the user's raw `input_dock`
+    /// choice decides whether ordinary terminal content stays bottom-anchored. A custom
+    /// launcher can therefore report no edit line and still release the anchor when the
+    /// setting is off.
     feed_bottom_anchor: bool,
 }
 
@@ -613,16 +615,39 @@ pub fn input_dock_expected(shell_command: &str, enabled: bool) -> bool {
 }
 
 fn input_dock_expected_for_shell(shell: &OsStr, enabled: bool) -> bool {
+    ShellInputPlan::new(integration_for_shell(shell), enabled).custom_dock
+}
+
+fn integration_for_shell(shell: &OsStr) -> Option<Integration> {
     let leaf = shell
         .as_bytes()
         .rsplit(|&byte| byte == b'/')
         .next()
         .unwrap_or(b"sh");
-    enabled
-        && std::str::from_utf8(leaf)
-            .ok()
-            .and_then(Integration::for_shell)
-            == Some(Integration::Zsh)
+    std::str::from_utf8(leaf)
+        .ok()
+        .and_then(Integration::for_shell)
+}
+
+/// The two independent input-surface decisions made once for each child.
+///
+/// Shell integration is a capability: only recognized zsh can report the live editor that
+/// Metalterm replaces with custom chrome. Feed placement is a preference: explicit
+/// `input_dock = false` means ordinary top-to-bottom terminal layout even when the shell is
+/// bash, fish, or a launcher whose basename cannot be recognized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellInputPlan {
+    custom_dock: bool,
+    feed_bottom_anchor: bool,
+}
+
+impl ShellInputPlan {
+    fn new(integration: Option<Integration>, input_dock: bool) -> Self {
+        Self {
+            custom_dock: input_dock && integration == Some(Integration::Zsh),
+            feed_bottom_anchor: input_dock,
+        }
+    }
 }
 
 /// The program [`Pty::spawn_in`] execs: `shell.command` from the settings file when it
@@ -867,19 +892,18 @@ impl ShellExec {
 
         // `R9h-04`: `Integration::leaf`, not a literal. The list that decides what
         // `shell.startup_command`'s row promises is the same one these three read.
-        let integration = std::str::from_utf8(name)
-            .ok()
-            .and_then(Integration::for_shell);
+        let integration = integration_for_shell(shell);
         let zsh_integration = (integration == Some(Integration::Zsh))
             .then(|| prepare_zsh_integration(trace.is_some()))
             .transpose()?;
-        // Recorded before the fork, like everything else here.
-        let input_dock = input_dock_expected_for_shell(shell, config.input_dock);
+        // Recorded before the fork, like everything else here. This is the same plan the
+        // renderer predicts before a PTY exists; only this path also carries its layout
+        // half into the eventual Session.
+        let input_plan = ShellInputPlan::new(integration, config.input_dock);
+        let input_dock = input_plan.custom_dock;
         debug_assert_eq!(input_dock, zsh_integration.is_some() && config.input_dock);
         let zsh_reports = input_dock;
-        // `shell.input_dock` changes zsh only. Bash, fish and unsupported shells retain
-        // the bottom-anchor policy they had before the setting existed.
-        let feed_bottom_anchor = feed_bottom_anchor_for(integration, input_dock);
+        let feed_bottom_anchor = input_plan.feed_bottom_anchor;
         // bash and fish each get their integration by a route the shell already offers,
         // rather than by editing anything of the user's: bash through an rcfile that
         // sources theirs first, fish through the vendor `conf.d` it reads from
@@ -1298,13 +1322,6 @@ impl Integration {
         let leaf = shell.trim().rsplit('/').next().unwrap_or_default();
         Self::ALL.into_iter().find(|kind| kind.leaf() == leaf)
     }
-}
-
-/// Only dockless zsh opts into the ordinary top-to-bottom feed. Other shells keep the
-/// geometry they had before `shell.input_dock` existed, independently of whether they can
-/// report an edit line.
-fn feed_bottom_anchor_for(integration: Option<Integration>, input_dock: bool) -> bool {
-    integration != Some(Integration::Zsh) || input_dock
 }
 
 struct ZshIntegration {

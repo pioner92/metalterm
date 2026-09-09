@@ -770,9 +770,15 @@ fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
 
 #[test]
 fn sparse_feed_obeys_the_spawned_sessions_anchor_policy() {
-    assert!(feed_anchor_enabled(mt_core::ScreenMode::Primary, true));
-    assert!(!feed_anchor_enabled(mt_core::ScreenMode::Primary, false));
-    assert!(!feed_anchor_enabled(mt_core::ScreenMode::Alternate, true));
+    for mode in [mt_core::ScreenMode::Primary, mt_core::ScreenMode::Alternate] {
+        for bottom_anchor in [false, true] {
+            assert_eq!(
+                feed_anchor_enabled(mode, bottom_anchor),
+                mode == mt_core::ScreenMode::Primary && bottom_anchor,
+                "mode={mode:?}, bottom_anchor={bottom_anchor}"
+            );
+        }
+    }
 }
 
 /// OMP is a raw-input TUI on the primary screen, so it reclaims the dock without taking

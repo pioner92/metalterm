@@ -1,13 +1,15 @@
 //! `shell.input_dock` chooses whether zsh or Metalterm owns the live input surface.
 //!
 //! One test in its own binary because `XDG_CONFIG_HOME`, `ZDOTDIR` and the Powerlevel10k
-//! escape hatch are process-wide. Both modes run against the same controlled zsh config,
-//! so seeing a different prompt is evidence of the setting rather than of the machine.
+//! escape hatch are process-wide. Direct-zsh modes run against the same controlled config,
+//! and an unknown launcher proves layout remains controlled by the setting rather than by
+//! shell-name detection.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use mt_core::{Pty, ShellSettings, WinSize, default_theme, set_shell_settings};
+use mt_core::{Pty, Session, ShellSettings, WinSize, default_theme, set_shell_settings};
 
 const SIZE: WinSize = WinSize {
     rows: 24,
@@ -16,7 +18,7 @@ const SIZE: WinSize = WinSize {
     height_px: 480,
 };
 
-fn write_settings(config: &Path, input_dock: Option<bool>) {
+fn write_settings(config: &Path, shell: &Path, input_dock: Option<bool>) {
     let dir = config.join("metalterm");
     std::fs::create_dir_all(&dir).expect("could not create the config directory");
     let input_dock = input_dock
@@ -25,8 +27,9 @@ fn write_settings(config: &Path, input_dock: Option<bool>) {
     std::fs::write(
         dir.join("settings.toml"),
         format!(
-            "[shell]\ncommand = \"/bin/zsh\"\n{input_dock}\
-             startup_command = \"METALTERM_INPUT_DOCK=0\"\n"
+            "[shell]\ncommand = \"{}\"\n{input_dock}\
+             startup_command = \"METALTERM_INPUT_DOCK=0\"\n",
+            shell.display()
         ),
     )
     .expect("could not write settings.toml");
@@ -89,7 +92,7 @@ fn observe_docked_session(label: &str) -> String {
 }
 
 #[test]
-fn input_dock_off_restores_the_users_prompt_and_line_editor() {
+fn input_dock_off_restores_ordinary_input_for_zsh_and_custom_launchers() {
     if !Path::new("/bin/zsh").exists() {
         eprintln!("no /bin/zsh shell; skipping");
         return;
@@ -137,10 +140,11 @@ fn input_dock_off_restores_the_users_prompt_and_line_editor() {
     // Missing means enabled, not merely at the settings-model layer: drive a real zsh
     // first so the shipped/default path is held to the same PTY contract as an explicit
     // `true` below.
-    write_settings(&config, None);
+    let zsh = Path::new("/bin/zsh");
+    write_settings(&config, zsh, None);
     let default_docked = observe_docked_session("default");
 
-    write_settings(&config, Some(false));
+    write_settings(&config, zsh, Some(false));
     let plain = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn plain zsh");
     assert!(
         !plain.expects_edit_line(),
@@ -173,6 +177,10 @@ fn input_dock_off_restores_the_users_prompt_and_line_editor() {
         "the dockless session still installed line-editor reporting: {said:?}"
     );
     assert!(
+        said.contains("\u{1b}]133;A"),
+        "disabling the custom dock removed zsh's independent semantic integration: {said:?}"
+    );
+    assert!(
         said.contains("STYLE=fg=user-command AUTO=fg=user-suggestion"),
         "dockless mode overwrote the user's shell colours: {said:?}"
     );
@@ -181,7 +189,43 @@ fn input_dock_off_restores_the_users_prompt_and_line_editor() {
         "dockless mode replaced the user's ls function: {said:?}"
     );
 
-    write_settings(&config, Some(true));
+    // A launcher can ultimately exec zsh without advertising that in its basename. The
+    // custom dock remains unavailable, but an explicit Off still means ordinary terminal
+    // placement rather than the sparse feed's bottom anchor. Explicit On is the negative
+    // control: unknown shells keep the established bottom-anchored layout by default.
+    let launcher = root.join("metalterm-zsh-launcher");
+    std::fs::write(&launcher, "#!/bin/sh\nexec /bin/zsh -il\n")
+        .expect("could not write the zsh launcher");
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+        .expect("could not make the zsh launcher executable");
+
+    write_settings(&config, &launcher, Some(false));
+    let launcher_off = Session::spawn_in(SIZE, default_theme(), None)
+        .expect("could not spawn dockless launcher session");
+    assert!(
+        !launcher_off.expects_edit_line(),
+        "an unknown launcher unexpectedly enabled the custom input dock"
+    );
+    assert!(
+        !launcher_off.feed_bottom_anchor(),
+        "Input Dock Off left an unknown launcher anchored at the bottom"
+    );
+    drop(launcher_off);
+
+    write_settings(&config, &launcher, Some(true));
+    let launcher_on = Session::spawn_in(SIZE, default_theme(), None)
+        .expect("could not spawn docked launcher session");
+    assert!(
+        !launcher_on.expects_edit_line(),
+        "an unknown launcher unexpectedly enabled zsh integration"
+    );
+    assert!(
+        launcher_on.feed_bottom_anchor(),
+        "Input Dock On changed the established layout for an unknown launcher"
+    );
+    drop(launcher_on);
+
+    write_settings(&config, zsh, Some(true));
     let explicit_docked = observe_docked_session("explicit true");
     assert_eq!(
         default_docked.contains("\u{1b}]7784;"),

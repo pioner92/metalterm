@@ -440,7 +440,13 @@ fn a_buffer_taller_than_the_viewport_never_anchors_negative() {
 #[test]
 fn anchoring_disabled_never_moves_the_feed() {
     let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
-    assert_eq!(layout.feed_anchor_shift(1, false), 0.0);
+    for used_rows in [0, 1, layout.rows - 1, layout.rows, layout.rows + 50] {
+        assert_eq!(
+            layout.feed_anchor_shift(used_rows, false),
+            0.0,
+            "disabled anchor moved a feed with {used_rows} used rows"
+        );
+    }
 }
 
 #[test]

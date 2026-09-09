@@ -706,11 +706,11 @@ fn visible_feed_used_rows(session: &Session) -> u16 {
 
 /// Whether a sparse screen belongs on Metalterm's dock or at a plain terminal's top.
 ///
-/// A dock-reporting zsh keeps §5's bottom anchor. A shell started with
-/// `shell.input_dock = false` owns the ordinary terminal grid, so its first prompt starts
-/// at row zero and subsequent output grows downward. Other shells retain their existing
-/// policy; edit-line reporting is a capability, not an anchor preference. The alternate
-/// screen always owns its complete grid and is never sparse-anchored.
+/// A session started with `shell.input_dock = true` keeps §5's bottom anchor. With
+/// `shell.input_dock = false`, ordinary terminal content starts at row zero and subsequent
+/// output grows downward, even when a custom launcher's basename hides the real shell.
+/// Edit-line reporting remains a separate zsh capability. The alternate screen always owns
+/// its complete grid and is never sparse-anchored.
 fn feed_anchor_enabled(screen_mode: mt_core::ScreenMode, feed_bottom_anchor: bool) -> bool {
     screen_mode == mt_core::ScreenMode::Primary && feed_bottom_anchor
 }
