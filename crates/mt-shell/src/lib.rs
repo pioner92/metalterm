@@ -8,6 +8,7 @@ pub mod agent_bridge;
 pub mod app;
 mod close;
 pub mod diag;
+mod keyboard_layout;
 pub mod keys;
 pub mod menu;
 pub mod pasteboard;

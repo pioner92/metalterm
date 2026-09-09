@@ -12,11 +12,14 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, NSObject, Sel};
-use objc2::{MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSWorkspace};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
+use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSResponder, NSWorkspace,
+};
 use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 
+use crate::keys;
 use crate::view::{guard, guard_with};
 
 define_class!(
@@ -171,6 +174,204 @@ fn open_web_url(address: &str) {
         return;
     };
     NSWorkspace::sharedWorkspace().openURL(&url);
+}
+
+fn fallback_menu_character(
+    key_code: u16,
+    chars: &str,
+    command: bool,
+    layout_uses_ascii_letters: bool,
+) -> Option<char> {
+    if !command {
+        return None;
+    }
+    let normalized = keys::shortcut_ascii_for_layout(key_code, chars, layout_uses_ascii_letters)?;
+    let mut raw = chars.chars();
+    if let (Some(character), None) = (raw.next(), raw.next())
+        && character.to_ascii_lowercase() == normalized
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn key_equivalent_modifiers(flags: NSEventModifierFlags) -> NSEventModifierFlags {
+    flags.intersection(
+        NSEventModifierFlags::Command
+            | NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Control,
+    )
+}
+
+fn menu_item_for_key_equivalent(
+    menu: &NSMenu,
+    character: char,
+    modifiers: NSEventModifierFlags,
+) -> Option<Retained<NSMenuItem>> {
+    // `update` performs the same automatic target validation AppKit performs before a
+    // normal menu shortcut. In particular, it keeps New Tab disabled when the settings
+    // window is the only window left instead of letting this fallback bypass validation.
+    menu.update();
+    for item in menu.itemArray().iter() {
+        if let Some(submenu) = item.submenu()
+            && let Some(found) = menu_item_for_key_equivalent(&submenu, character, modifiers)
+        {
+            return Some(found);
+        }
+        if item
+            .keyEquivalent()
+            .to_string()
+            .eq_ignore_ascii_case(&character.to_string())
+            && key_equivalent_modifiers(item.keyEquivalentModifierMask()) == modifiers
+        {
+            return Some(item.clone());
+        }
+    }
+    None
+}
+
+/// Finds and validates the exact responder-chain target for an untargeted menu item.
+///
+/// `NSMenu::update` starts automatic validation at the application's key window. That is
+/// normally right, but it is not the chain that received this event during activation
+/// transitions (and an offscreen AppKit harness intentionally has no key window at all).
+/// Resolve from `responder` instead, then apply AppKit's documented validation precedence
+/// before dispatching anything.
+enum ResponderTarget {
+    Enabled(Retained<NSResponder>),
+    Disabled,
+    Absent,
+}
+
+fn validated_responder_target(
+    responder: &NSResponder,
+    action: Sel,
+    item: &NSMenuItem,
+) -> ResponderTarget {
+    let mut candidate = Some(responder.retain());
+    while let Some(target) = candidate {
+        if target.respondsToSelector(action) {
+            let enabled = unsafe {
+                if target.respondsToSelector(sel!(validateMenuItem:)) {
+                    let answer: Bool = msg_send![&*target, validateMenuItem: item];
+                    answer.as_bool()
+                } else if target.respondsToSelector(sel!(validateUserInterfaceItem:)) {
+                    let answer: Bool = msg_send![&*target, validateUserInterfaceItem: item];
+                    answer.as_bool()
+                } else {
+                    true
+                }
+            };
+            return if enabled {
+                ResponderTarget::Enabled(target)
+            } else {
+                ResponderTarget::Disabled
+            };
+        }
+        candidate = unsafe { target.nextResponder() };
+    }
+    ResponderTarget::Absent
+}
+
+fn application_owns_untargeted_action(action: Sel) -> bool {
+    action == sel!(hide:) || action == sel!(hideOtherApplications:) || action == sel!(terminate:)
+}
+
+/// Dispatches a menu key equivalent by its normalized keyboard identity when the active
+/// layout did not produce the menu's ASCII key equivalent.
+///
+/// Synthesizing a second `NSEvent` is deliberately avoided. AppKit consults the physical
+/// key and current input source again inside `NSMenu::performKeyEquivalent:`, so a copied
+/// event whose `characters` say `n` but whose key code still produces Russian `т` does not
+/// activate New Window. Looking up the real `NSMenuItem` retains its single source of truth
+/// for modifiers, action, target and validation, then sends exactly that action.
+///
+/// Returning `true` even when no menu item matched is intentional: once normalization
+/// changed the key, offering the original scalar to AppKit could make a different
+/// punctuation item fire (Russian grave -> `]`).
+pub(crate) fn perform_layout_independent_key_equivalent(
+    event: &NSEvent,
+    responder: &NSResponder,
+    layout_uses_ascii_letters: bool,
+) -> bool {
+    let flags = event.modifierFlags();
+    let chars = event
+        .charactersIgnoringModifiers()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let Some(character) = fallback_menu_character(
+        event.keyCode(),
+        &chars,
+        flags.contains(NSEventModifierFlags::Command),
+        layout_uses_ascii_letters,
+    ) else {
+        return false;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return true;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(menu) = app.mainMenu() else {
+        return true;
+    };
+    let Some(item) =
+        menu_item_for_key_equivalent(&menu, character, key_equivalent_modifiers(flags))
+    else {
+        return true;
+    };
+    let Some(action) = item.action() else {
+        return true;
+    };
+    // SAFETY: `action` and its optional explicit target come from the built NSMenuItem.
+    // Untargeted items are resolved and validated from the view that received the event,
+    // preserving its exact pane/settings chain instead of depending on key-window state.
+    unsafe {
+        if let Some(target) = item.target() {
+            if item.isEnabled() {
+                app.sendAction_to_from(action, Some(&target), Some(&item));
+            }
+        } else {
+            match validated_responder_target(responder, action, &item) {
+                ResponderTarget::Enabled(target) => {
+                    // Dispatch on the exact target we just validated. `NSApplication`'s
+                    // nil/key-window resolution is deliberately out of this path; during
+                    // activation it may name a different chain than the event receiver.
+                    target.tryToPerform_with(action, Some(&item));
+                }
+                ResponderTarget::Disabled => {}
+                ResponderTarget::Absent if application_owns_untargeted_action(action) => {
+                    // NSWindow.nextResponder is nil: application-owned untargeted actions
+                    // such as Hide and Quit are resolved only by NSApplication. Restricting
+                    // this fallback to that closed set prevents a pane action from ever
+                    // being retargeted to a different key window.
+                    if let Some(target) = app.targetForAction_to_from(action, None, Some(&item)) {
+                        let validates_menu: bool =
+                            msg_send![&*target, respondsToSelector: sel!(validateMenuItem:)];
+                        let validates_ui: bool = msg_send![
+                            &*target,
+                            respondsToSelector: sel!(validateUserInterfaceItem:)
+                        ];
+                        let enabled = if validates_menu {
+                            let answer: Bool = msg_send![&*target, validateMenuItem: &*item];
+                            answer.as_bool()
+                        } else if validates_ui {
+                            let answer: Bool =
+                                msg_send![&*target, validateUserInterfaceItem: &*item];
+                            answer.as_bool()
+                        } else {
+                            true
+                        };
+                        if enabled {
+                            app.sendAction_to_from(action, Some(&target), Some(&item));
+                        }
+                    }
+                }
+                ResponderTarget::Absent => {}
+            }
+        }
+    }
+    true
 }
 
 pub struct Item {
@@ -1018,6 +1219,53 @@ pub fn dock_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_fallback_only_rewrites_layout_changed_command_keys() {
+        for (key_code, russian, expected) in [
+            (keys::vk::N, "т", 'n'),
+            (keys::vk::T, "е", 't'),
+            (keys::vk::W, "ц", 'w'),
+            (keys::vk::Q, "Й", 'q'),
+            (keys::vk::H, "р", 'h'),
+            (keys::vk::M, "ь", 'm'),
+            (keys::vk::G, "п", 'g'),
+            (keys::vk::COMMA, "б", ','),
+        ] {
+            assert_eq!(
+                fallback_menu_character(key_code, russian, true, false),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            fallback_menu_character(keys::vk::GRAVE, "]", true, false),
+            Some('`')
+        );
+
+        assert_eq!(fallback_menu_character(keys::vk::N, "n", true, true), None);
+        assert_eq!(fallback_menu_character(keys::vk::N, "N", true, true), None);
+        assert_eq!(fallback_menu_character(keys::vk::Y, "f", true, true), None);
+        assert_eq!(
+            fallback_menu_character(keys::vk::N, "т", false, false),
+            None
+        );
+
+        assert_eq!(
+            fallback_menu_character(keys::vk::MINUS, "[", true, true),
+            None,
+            "Dvorak punctuation is already the logical menu key"
+        );
+    }
+
+    #[test]
+    fn global_target_fallback_is_limited_to_native_application_actions() {
+        for action in [sel!(hide:), sel!(hideOtherApplications:), sel!(terminate:)] {
+            assert!(application_owns_untargeted_action(action));
+        }
+        for action in [sel!(performClose:), sel!(splitRight:), sel!(copy:)] {
+            assert!(!application_owns_untargeted_action(action));
+        }
+    }
 
     /// Every item in the bar, submenus included.
     ///

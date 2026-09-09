@@ -43,6 +43,7 @@ use objc2_foundation::{MainThreadMarker, NSNotFound, NSPoint, NSRange, NSSize, N
 
 use common::{Fixture, live_shells, pump};
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext};
+use mt_shell::keys;
 use mt_shell::menu;
 use mt_shell::view::{GuardFailure, drain_guard_failures, guard_failures};
 use mt_shell::{ResizeSnapshot, TerminalView};
@@ -541,6 +542,19 @@ fn send_chord(
             "no key code known for {chars:?} — extend key_code_for"
         ));
     };
+    send_physical_chord(mtm, fixture, code, chars, mask)
+}
+
+/// Like `send_chord`, but keeps the physical ANSI key independent from the characters
+/// produced by the active layout. That distinction is the contract under test for a
+/// Russian (or other non-Latin) layout and cannot be represented by `key_code_for(chars)`.
+fn send_physical_chord(
+    mtm: MainThreadMarker,
+    fixture: &Fixture,
+    key_code: u16,
+    chars: &str,
+    mask: NSEventModifierFlags,
+) -> Result<String, String> {
     let text = NSString::from_str(chars);
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
@@ -552,7 +566,7 @@ fn send_chord(
         &text,
         &text,
         false,
-        code,
+        key_code,
     );
     let Some(event) = event else {
         return Err("NSEvent::keyEventWithType… returned nil".to_owned());
@@ -567,6 +581,44 @@ fn send_chord(
         return Ok("claimed by a view".to_owned());
     }
     Ok("claimed by nobody — falls through to AppKit".to_owned())
+}
+
+fn key_event_for_window(
+    window: &NSWindow,
+    key_code: u16,
+    chars: &str,
+    mask: NSEventModifierFlags,
+) -> Result<Retained<NSEvent>, String> {
+    let text = NSString::from_str(chars);
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        mask,
+        0.0,
+        window.windowNumber(),
+        None,
+        &text,
+        &text,
+        false,
+        key_code,
+    )
+    .ok_or_else(|| "NSEvent::keyEventWithType… returned nil".to_owned())
+}
+
+fn send_first_responder_key_down(
+    window: &NSWindow,
+    key_code: u16,
+    chars: &str,
+    mask: NSEventModifierFlags,
+) -> Result<(), String> {
+    let event = key_event_for_window(window, key_code, chars, mask)?;
+    let responder = window
+        .firstResponder()
+        .ok_or_else(|| "window has no first responder".to_owned())?;
+    unsafe {
+        let _: () = objc2::msg_send![&*responder, keyDown: &*event];
+    }
+    Ok(())
 }
 
 fn send_text_key_event(
@@ -647,6 +699,252 @@ fn keyboard_repeat_scenario(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report:
             outcome
         },
     );
+}
+
+/// The two user-visible Ghostty parity examples through their real AppKit/PTY effects,
+/// not only through the pure key classifier: Russian `⌘K` must erase history and Russian
+/// `⌃C` must reach the foreground process as byte 0x03.
+fn layout_independent_shortcut_scenarios(
+    mtm: MainThreadMarker,
+    ctx: &Rc<GpuContext>,
+    report: &mut Report,
+) {
+    report.run("Russian-layout Cmd+K clears screen and scrollback", || {
+        let fixture = Fixture::new(mtm, ctx, "russian-clear-buffer");
+        let outcome = (|| {
+            fill_shell_buffer(&fixture.pane)?;
+            // `fill_shell_buffer` returns once enough history exists, while its producer
+            // may still be writing. Queue a marker behind it and wait for completion;
+            // otherwise legitimate late output can refill the just-cleared buffer.
+            const READY: &str = "MT-RUSSIAN-CLEAR-READY";
+            insert_text(&fixture.pane, "printf 'MT-RUSSIAN-%s\\n' CLEAR-READY\r");
+            if !wait_until(4.0, || fixture.pane.buffer_occurrences_for_test(READY) == 1) {
+                return Err(
+                    "the scrollback producer never reached its completion marker".to_owned(),
+                );
+            }
+            let before = fixture.pane.resize_snapshot();
+            let claimed = send_physical_chord(
+                mtm,
+                &fixture,
+                keys::vk::K,
+                "л",
+                NSEventModifierFlags::Command,
+            )?;
+            pump(0.2);
+            let after = fixture.pane.resize_snapshot();
+            let old_lines = fixture.pane.buffer_occurrences_for_test("resize-buffer-");
+            let marker = fixture.pane.buffer_occurrences_for_test(READY);
+            if after.scrollback == 0 && old_lines == 0 && marker == 0 {
+                Ok(format!(
+                    "{claimed}; scrollback {} → 0 and old screen content disappeared",
+                    before.scrollback
+                ))
+            } else {
+                Err(format!(
+                    "{claimed}; scrollback {} → {}, old-line occurrences {}, marker occurrences {}",
+                    before.scrollback, after.scrollback, old_lines, marker
+                ))
+            }
+        })();
+        fixture.close();
+        outcome
+    });
+
+    report.run("Russian-layout Ctrl+C interrupts the foreground process", || {
+        let fixture = Fixture::new(mtm, ctx, "russian-control-c");
+        let outcome = (|| {
+            const FAILURE: &str = "MT-RUSSIAN-CTRL-C-FAILED";
+            const RECOVERED: &str = "MT-RUSSIAN-CTRL-C-RECOVERED";
+            insert_text(
+                &fixture.pane,
+                "printf 'MT-RUSSIAN-%s\\n' CTRL-C-START; sleep 30; \
+                 printf 'MT-RUSSIAN-%s\\n' CTRL-C-FAILED\r",
+            );
+            if !wait_until(3.0, || {
+                fixture
+                    .pane
+                    .buffer_occurrences_for_test("MT-RUSSIAN-CTRL-C-START")
+                    == 1
+            }) {
+                return Err("the foreground sleep never started".to_owned());
+            }
+            let text = NSString::from_str("с");
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::ZERO,
+                NSEventModifierFlags::Control,
+                0.0,
+                fixture.window.windowNumber(),
+                None,
+                &text,
+                &text,
+                false,
+                keys::vk::C,
+            )
+            .ok_or_else(|| "NSEvent returned nil for Russian Ctrl+C".to_owned())?;
+            // A test application with the `Prohibited` activation policy has no NSApp
+            // key window. Address the same AppKit callback to the fixture pane directly;
+            // the Agent-bridge smoke test separately covers NSApplication.sendEvent.
+            unsafe {
+                let _: () = objc2::msg_send![&*fixture.pane, keyDown: &*event];
+            }
+            pump(0.25);
+            insert_text(
+                &fixture.pane,
+                "printf 'MT-RUSSIAN-%s\\n' CTRL-C-RECOVERED\r",
+            );
+            let recovered = wait_until(4.0, || {
+                fixture.pane.buffer_occurrences_for_test(RECOVERED) == 1
+            });
+            let failed = fixture.pane.buffer_occurrences_for_test(FAILURE);
+            if recovered && failed == 0 {
+                Ok("foreground sleep stopped and the shell accepted the next command".to_owned())
+            } else {
+                Err(format!(
+                    "recovered marker={recovered}, command-after-sleep marker occurrences={failed}"
+                ))
+            }
+        })();
+        fixture.close();
+        outcome
+    });
+
+    report.run(
+        "Russian menu fallback acts only on the focused split pane",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "russian-focused-split");
+            let outcome = (|| {
+                let _: () = unsafe {
+                    objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()]
+                };
+                pump(ACTION_PUMP);
+                let panes = fixture.panes();
+                let [left, right] = panes.as_slice() else {
+                    return Err(format!("split produced {} panes, expected 2", panes.len()));
+                };
+                if !wait_until(2.0, || right.resize_snapshot().display_ticks > 0) {
+                    return Err("the new right pane never started its display link".to_owned());
+                }
+
+                insert_text(left, "printf 'MT-LEFT-SURVIVES\\n'\r");
+                insert_text(right, "printf 'MT-RIGHT-CLEARS\\n'\r");
+                if !wait_until(3.0, || {
+                    left.buffer_occurrences_for_test("MT-LEFT-SURVIVES") > 0
+                        && right.buffer_occurrences_for_test("MT-RIGHT-CLEARS") > 0
+                }) {
+                    return Err(format!(
+                        "the split markers did not arrive: left={}, right={}",
+                        left.buffer_occurrences_for_test("MT-LEFT-SURVIVES"),
+                        right.buffer_occurrences_for_test("MT-RIGHT-CLEARS")
+                    ));
+                }
+                fixture.window.makeFirstResponder(Some(right));
+
+                let cleared = send_physical_chord(
+                    mtm,
+                    &fixture,
+                    keys::vk::K,
+                    "л",
+                    NSEventModifierFlags::Command,
+                )?;
+                pump(ACTION_PUMP);
+                if left.buffer_occurrences_for_test("MT-LEFT-SURVIVES") == 0
+                    || right.buffer_occurrences_for_test("MT-RIGHT-CLEARS") != 0
+                {
+                    return Err(format!(
+                        "{cleared}; clear landed on wrong pane: left={}, right={}",
+                        left.buffer_occurrences_for_test("MT-LEFT-SURVIVES"),
+                        right.buffer_occurrences_for_test("MT-RIGHT-CLEARS")
+                    ));
+                }
+
+                Ok(format!(
+                    "{cleared}; right pane cleared and left pane content survived"
+                ))
+            })();
+            fixture.close();
+            outcome
+        },
+    );
+
+    report.run("background split declines Russian Cmd+W", || {
+        menu::install(mtm, &NSApplication::sharedApplication(mtm));
+        let fixture = Fixture::new(mtm, ctx, "russian-focused-close");
+        let outcome = (|| {
+            let _: () = unsafe {
+                objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()]
+            };
+            pump(ACTION_PUMP);
+            let panes = fixture.panes();
+            let [left, right] = panes.as_slice() else {
+                return Err(format!("split produced {} panes, expected 2", panes.len()));
+            };
+            if !fixture.window.makeFirstResponder(Some(right))
+                || !responder_is(&fixture.window, right)
+            {
+                return Err("right pane did not become first responder".to_owned());
+            }
+            let event = key_event_for_window(
+                &fixture.window,
+                keys::vk::W,
+                "ц",
+                NSEventModifierFlags::Command,
+            )?;
+            let background_claimed = left.performKeyEquivalent(&event);
+            pump(ACTION_PUMP);
+            let panes_after_background = fixture.panes();
+            if background_claimed
+                || panes_after_background.len() != 2
+                || !panes_after_background
+                    .iter()
+                    .any(|pane| std::ptr::eq(&**pane, &**left))
+                || !panes_after_background
+                    .iter()
+                    .any(|pane| std::ptr::eq(&**pane, &**right))
+            {
+                return Err(format!(
+                    "background={background_claimed}; pane count after background dispatch={}",
+                    panes_after_background.len()
+                ));
+            }
+
+            let focused = send_physical_chord(
+                mtm,
+                &fixture,
+                keys::vk::W,
+                "ц",
+                NSEventModifierFlags::Command,
+            )?;
+            let closed = wait_until(2.0, || fixture.panes().len() == 1);
+            let panes_after_focused = fixture.panes();
+            if closed
+                && panes_after_focused
+                    .iter()
+                    .any(|pane| std::ptr::eq(&**pane, &**left))
+                && !panes_after_focused
+                    .iter()
+                    .any(|pane| std::ptr::eq(&**pane, &**right))
+            {
+                Ok(format!(
+                    "background pane declined; {focused}; only the focused right pane closed"
+                ))
+            } else {
+                Err(format!(
+                    "{focused}; focused close left {} panes, left-present={}, right-present={}",
+                    panes_after_focused.len(),
+                    panes_after_focused
+                        .iter()
+                        .any(|pane| std::ptr::eq(&**pane, &**left)),
+                    panes_after_focused
+                        .iter()
+                        .any(|pane| std::ptr::eq(&**pane, &**right))
+                ))
+            }
+        })();
+        fixture.close();
+        outcome
+    });
 }
 
 // ---------------------------------------------------------------- scenarios
@@ -1554,6 +1852,208 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
 
 /// New Window, twice, then closed. Separate from tabs because the grouping rules differ.
 fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
+    report.run(
+        "Russian-layout Cmd+comma opens Settings and Cmd+W closes it",
+        || {
+            let app = NSApplication::sharedApplication(mtm);
+            let fixture = Fixture::new(mtm, ctx, "russian-settings-window");
+            let existing: Vec<_> = app
+                .windows()
+                .iter()
+                .map(|window| window.windowNumber())
+                .collect();
+            let opened = send_physical_chord(
+                mtm,
+                &fixture,
+                keys::vk::COMMA,
+                "б",
+                NSEventModifierFlags::Command,
+            )?;
+            pump(0.2);
+            let settings = app
+                .windows()
+                .iter()
+                .find(|window| {
+                    window.isVisible()
+                        && !existing.contains(&window.windowNumber())
+                        && common::panes(window).is_empty()
+                })
+                .map(|window| window.retain());
+            let Some(settings) = settings else {
+                fixture.close();
+                return Err(format!("{opened}; no settings window appeared"));
+            };
+
+            let text = NSString::from_str("ц");
+            let close = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::ZERO,
+                NSEventModifierFlags::Command,
+                0.0,
+                settings.windowNumber(),
+                None,
+                &text,
+                &text,
+                false,
+                keys::vk::W,
+            )
+            .ok_or_else(|| "NSEvent returned nil for Russian Cmd+W".to_owned())?;
+            let closed_by = if app
+                .mainMenu()
+                .is_some_and(|menu| menu.performKeyEquivalent(&close))
+            {
+                "menu bar"
+            } else if settings.performKeyEquivalent(&close) {
+                "settings responder"
+            } else {
+                "nobody"
+            };
+            pump(0.2);
+            let closed = !settings.isVisible();
+            if !closed {
+                settings.close();
+            }
+            fixture.close();
+            if closed {
+                Ok(format!("{opened}; Cmd+W reached the {closed_by}"))
+            } else {
+                Err(format!("Russian Cmd+W was claimed by {closed_by} but Settings stayed open"))
+            }
+        },
+    );
+
+    report.run(
+        "Russian editing shortcuts reach the focused Settings row",
+        || {
+            let app = NSApplication::sharedApplication(mtm);
+            let fixture = Fixture::new(mtm, ctx, "russian-settings-editing");
+            let existing: Vec<_> = app
+                .windows()
+                .iter()
+                .map(|window| window.windowNumber())
+                .collect();
+            send_physical_chord(
+                mtm,
+                &fixture,
+                keys::vk::COMMA,
+                "б",
+                NSEventModifierFlags::Command,
+            )?;
+            pump(ACTION_PUMP);
+            let settings = app
+                .windows()
+                .iter()
+                .find(|window| {
+                    window.isVisible()
+                        && !existing.contains(&window.windowNumber())
+                        && common::panes(window).is_empty()
+                })
+                .map(|window| window.retain())
+                .ok_or_else(|| "no settings window appeared".to_owned())?;
+
+            let outcome = (|| {
+                // Shell tab, Shell command row: a real Control::Text field in the actual
+                // settings document, not a standalone RowView probe.
+                if !mt_shell::settings_ui::focus_row_for_test(2, 0) {
+                    return Err("could not focus the Shell command settings row".to_owned());
+                }
+                let before = mt_shell::settings_ui::row_draft_for_test(0)
+                    .ok_or_else(|| "focused row exposed no draft".to_owned())?;
+
+                let select_all = key_event_for_window(
+                    &settings,
+                    keys::vk::A,
+                    "ф",
+                    NSEventModifierFlags::Command,
+                )?;
+                if !settings.performKeyEquivalent(&select_all) {
+                    return Err("Russian Cmd+A was not claimed by Settings".to_owned());
+                }
+                send_first_responder_key_down(
+                    &settings,
+                    keys::vk::Q,
+                    "q",
+                    NSEventModifierFlags::empty(),
+                )?;
+                let replaced = mt_shell::settings_ui::row_draft_for_test(0);
+                if replaced.as_deref() != Some("q") {
+                    return Err(format!("Cmd+A did not select the draft: {replaced:?}"));
+                }
+
+                let undo = key_event_for_window(
+                    &settings,
+                    keys::vk::Z,
+                    "я",
+                    NSEventModifierFlags::Command,
+                )?;
+                if !settings.performKeyEquivalent(&undo) {
+                    return Err("Russian Cmd+Z was not claimed by Settings".to_owned());
+                }
+                let restored = mt_shell::settings_ui::row_draft_for_test(0);
+                if restored.as_deref() != Some(before.as_str()) {
+                    return Err(format!(
+                        "Cmd+Z restored {restored:?}, expected the original draft {before:?}"
+                    ));
+                }
+
+                // Escape cancels instead of committing, preserving the user's settings.
+                send_first_responder_key_down(
+                    &settings,
+                    keys::vk::ESCAPE,
+                    "\u{1b}",
+                    NSEventModifierFlags::empty(),
+                )?;
+                Ok(
+                    "Cmd+A replaced the draft and Cmd+Z restored it through NSWindow routing"
+                        .to_owned(),
+                )
+            })();
+            settings.close();
+            fixture.close();
+            pump(ACTION_PUMP);
+            outcome
+        },
+    );
+
+    report.run(
+        "Russian-layout Cmd+N reaches the built New Window menu item",
+        || {
+            let app = NSApplication::sharedApplication(mtm);
+            let fixture = Fixture::new(mtm, ctx, "russian-new-window");
+            let existing: Vec<_> = app
+                .windows()
+                .iter()
+                .filter(|window| window.isVisible())
+                .map(|window| window.windowNumber())
+                .collect();
+            let claimed = send_physical_chord(
+                mtm,
+                &fixture,
+                keys::vk::N,
+                "т",
+                NSEventModifierFlags::Command,
+            )?;
+            let created = app
+                .windows()
+                .iter()
+                .find(|window| window.isVisible() && !existing.contains(&window.windowNumber()))
+                .map(|window| window.retain());
+            let result = if let Some(window) = created {
+                let has_pane = !common::panes(&window).is_empty();
+                window.close();
+                if has_pane {
+                    Ok(format!("{claimed}; new window has a terminal pane"))
+                } else {
+                    Err("normalized menu action made a window without a terminal pane".to_owned())
+                }
+            } else {
+                Err(format!("{claimed}; no new visible window appeared"))
+            };
+            fixture.close();
+            result
+        },
+    );
+
     report.run(
         "new window reconciles resize and input before async session adoption",
         || {
@@ -2626,6 +3126,15 @@ fn main() {
     }
     let mtm = MainThreadMarker::new().expect("main thread");
     install_panic_recorder();
+    // This executable is one process and therefore needs one deterministic store. Never
+    // read or write the developer's real settings, and keep close-routing scenarios out
+    // of an offscreen confirmation sheet; close-policy behavior has its own tests.
+    let mut settings = mt_core::settings::Settings::default();
+    settings.set(
+        mt_core::settings::Field::WindowConfirmClose,
+        &mt_core::settings::Value::Text(String::from("never")),
+    );
+    mt_gpu::settings_store::replace_for_tests(settings);
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     let ctx = GpuContext::new(DRAWABLE_FORMAT).expect("no Metal device");
@@ -2635,6 +3144,7 @@ fn main() {
     // scenarios that close whole tab groups go last so a cascade cannot reach a window an
     // earlier scenario still expects.
     keyboard_repeat_scenario(mtm, &ctx, &mut report);
+    layout_independent_shortcut_scenarios(mtm, &ctx, &mut report);
     geometry_scenarios(mtm, &ctx, &mut report);
     split_scenarios(mtm, &ctx, &mut report);
     chord_sweep(mtm, &ctx, &mut report);

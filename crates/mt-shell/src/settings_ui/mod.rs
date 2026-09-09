@@ -522,6 +522,12 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
             Some(&NSString::from_str("NSWindowWillCloseNotification")),
             Some(&window),
         );
+        center.addObserver_selector_name_object(
+            &root,
+            sel!(keyboardInputSourceChanged:),
+            Some(objc2_app_kit::NSTextInputContextKeyboardSelectionDidChangeNotification),
+            None,
+        );
     }
 
     WINDOW.with_borrow_mut(|slot| *slot = Some(window));
@@ -574,6 +580,28 @@ pub(crate) fn with_root(f: impl FnOnce(&chrome::RootView)) {
     {
         f(root);
     }
+}
+
+/// AppKit integration-test hook: select one real settings tab/row and give it focus.
+#[doc(hidden)]
+pub fn focus_row_for_test(tab: usize, row: usize) -> bool {
+    WINDOW.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|window| window.contentView())
+            .and_then(|view| view.downcast::<chrome::RootView>().ok())
+            .is_some_and(|root| root.focus_row_for_test(tab, row))
+    })
+}
+
+/// AppKit integration-test hook paired with [`focus_row_for_test`].
+#[doc(hidden)]
+pub fn row_draft_for_test(row: usize) -> Option<String> {
+    WINDOW.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|window| window.contentView())
+            .and_then(|view| view.downcast::<chrome::RootView>().ok())
+            .and_then(|root| root.row_draft_for_test(row))
+    })
 }
 
 #[cfg(test)]

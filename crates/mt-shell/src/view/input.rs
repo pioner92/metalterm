@@ -588,6 +588,9 @@ impl TerminalView {
             // window. Keep the historical policy for that transient state; the input
             // source notification (and `viewDidMoveToWindow`) resolves it afterwards.
             .is_none_or(|source| is_us_input_source_id(&source.to_string()));
+        let ascii_shortcut_layout = MainThreadMarker::new()
+            .map(crate::keyboard_layout::uses_ascii_letters)
+            .unwrap_or(true);
         let settings = mt_gpu::settings_store::shared();
         let settings = settings.borrow();
         let left =
@@ -595,6 +598,7 @@ impl TerminalView {
         let right =
             mt_core::settings::MacosOptionMode::parse(&settings.get(mt_core::Field::RightOption));
         let iv = self.ivars();
+        iv.ascii_shortcut_layout.set(ascii_shortcut_layout);
         iv.left_option_mode
             .set(effective_option_mode(left, us_layout));
         iv.right_option_mode
@@ -759,16 +763,13 @@ impl TerminalView {
             .map(|s| s.to_string())
             .unwrap_or_default();
         let key_code = event.keyCode();
+        let layout_uses_ascii_letters = self.ivars().ascii_shortcut_layout.get();
+        let shortcut = keys::shortcut_ascii_for_layout(key_code, &chars, layout_uses_ascii_letters);
 
         // `⌘K` clears the screen and the scrollback, the way every terminal binds it.
         // Straight through rather than via the palette: §6.3's second-`⏎` guards a row
         // that can be landed on by accident, and a chord is not an accident.
-        if mods.command
-            && !mods.control
-            && !mods.option
-            && !mods.shift
-            && chars.eq_ignore_ascii_case("k")
-        {
+        if mods.command && !mods.control && !mods.option && !mods.shift && shortcut == Some('k') {
             self.ivars()
                 .renderer
                 .borrow_mut()
@@ -779,7 +780,9 @@ impl TerminalView {
         // `⌘+`/`⌘=`, `⌘-` and `⌘0` grow, shrink and reset the grid font — every browser's
         // and terminal's binding. Not a palette action: nothing else in this app reaches
         // font size, so there is no toggle here to guard.
-        if let Some(chord) = font_size_chord(&chars, mods) {
+        if let Some(chord) =
+            font_size_chord_for_layout(key_code, &chars, mods, layout_uses_ascii_letters)
+        {
             self.apply_font_size_chord(chord);
             return;
         }
@@ -794,9 +797,9 @@ impl TerminalView {
         // The design gives `⌘K` to the palette. Here it clears, because
         // that is the binding people arrive with, and the palette takes `⌘⇧P`.
         if mods.command && !mods.control && !mods.option {
-            let kind = if mods.shift && chars.eq_ignore_ascii_case("p") {
+            let kind = if mods.shift && shortcut == Some('p') {
                 Some(mt_gpu::OverlayKind::Palette)
-            } else if !mods.shift && chars.eq_ignore_ascii_case("f") {
+            } else if !mods.shift && shortcut == Some('f') {
                 // `⌘F` — the find panel. Same toggle path as the other two, so a second
                 // press closes it.
                 Some(mt_gpu::OverlayKind::Find)
@@ -820,7 +823,7 @@ impl TerminalView {
             && !mods.control
             && !mods.option
             && !mods.shift
-            && chars.eq_ignore_ascii_case("v")
+            && shortcut == Some('v')
             && self.paste_into_overlay()
         {
             return;
@@ -838,15 +841,15 @@ impl TerminalView {
         // terminal buffer, so the open overlay above gets first refusal; otherwise ⌘A in
         // the find field would unexpectedly select the session behind it.
         if mods.command && !mods.control && !mods.option && !mods.shift {
-            if chars.eq_ignore_ascii_case("a") {
+            if shortcut == Some('a') {
                 self.select_all_buffer();
                 return;
             }
-            if chars.eq_ignore_ascii_case("j") {
+            if shortcut == Some('j') {
                 self.scroll_to_selection();
                 return;
             }
-            if chars.eq_ignore_ascii_case("e") {
+            if shortcut == Some('e') {
                 self.search_selection();
                 return;
             }
@@ -854,14 +857,14 @@ impl TerminalView {
 
         // ⌘G / ⇧⌘G walk the matches. Handled before the palette check below so the
         // shifted form is not read as a plain ⌘G with a stray modifier.
-        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("g") {
+        if mods.command && !mods.control && !mods.option && shortcut == Some('g') {
             self.step_match(if mods.shift { -1 } else { 1 });
             return;
         }
 
         // iTerm2's pair: `⌘D` opens on the right and `⌘⇧D` opens below. The order is the
         // same on both axes, so session creation and view-tree ownership stay on one path.
-        if let Some(axis) = split_chord(&chars, mods) {
+        if let Some(axis) = split_chord(key_code, &chars, mods) {
             self.split_terminal(axis, SplitSide::After);
             return;
         }
@@ -872,14 +875,14 @@ impl TerminalView {
         // its key equivalent; the claim in `performKeyEquivalent:` went with this arm, so
         // the menu item is what runs. Measured through `NSApp.sendEvent:`: one press, one
         // tab.
-        if mods.command && mods.shift && !mods.control && !mods.option && chars == "]" {
+        if mods.command && mods.shift && !mods.control && !mods.option && shortcut == Some(']') {
             if let Some(window) = self.window() {
                 window.selectNextTab(None);
             }
             return;
         }
 
-        if mods.command && mods.shift && !mods.control && !mods.option && chars == "[" {
+        if mods.command && mods.shift && !mods.control && !mods.option && shortcut == Some('[') {
             if let Some(window) = self.window() {
                 window.selectPreviousTab(None);
             }
@@ -888,7 +891,7 @@ impl TerminalView {
 
         // `⌘1`…`⌘9`, the tab by position. Above `tab_step` rather than below it only
         // because they are the same family; the two cannot both match.
-        if let Some(target) = goto_tab(&chars, mods) {
+        if let Some(target) = goto_tab(key_code, &chars, mods) {
             self.select_tab(target);
             return;
         }
@@ -914,9 +917,9 @@ impl TerminalView {
             && !mods.control
             && !mods.option
             && !mods.shift
-            && (chars == "]" || chars == "[")
+            && matches!(shortcut, Some(']' | '['))
         {
-            self.focus_pane(if chars == "]" { 1 } else { -1 });
+            self.focus_pane(if shortcut == Some(']') { 1 } else { -1 });
             return;
         }
 
@@ -995,14 +998,16 @@ impl TerminalView {
 
         // The binding and the palette's `copy selection` are the same call — the palette
         // is a second way to reach an action, never a second implementation of it.
-        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("c") {
-            self.copy_selection();
-            return;
-        }
-
-        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("v") {
-            self.paste_clipboard();
-            return;
+        match clipboard_chord(shortcut, mods) {
+            Some(ClipboardChord::Copy) => {
+                self.copy_selection();
+                return;
+            }
+            Some(ClipboardChord::Paste) => {
+                self.paste_clipboard();
+                return;
+            }
+            None => {}
         }
 
         if mods.command
@@ -1127,14 +1132,17 @@ impl TerminalView {
         } else {
             chars.as_str()
         };
-        let Some(bytes) = keys::encode_with_keyboard(
+        let Some(bytes) = keys::encode_with_keyboard_layout(
             key_code,
             encoded_chars,
             terminal_mods,
             application_cursor,
             application_keypad,
             newline_mode,
-            keyboard,
+            keys::KeyboardContext {
+                protocol: keyboard,
+                layout_uses_ascii_letters,
+            },
         ) else {
             return;
         };

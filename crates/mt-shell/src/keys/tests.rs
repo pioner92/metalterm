@@ -291,6 +291,152 @@ fn control_letters_map_to_c0() {
 }
 
 #[test]
+fn shortcut_ascii_preserves_logical_ascii_and_falls_back_for_non_ascii() {
+    assert_eq!(shortcut_ascii(vk::K, "л"), Some('k'), "Russian Cmd-K");
+    assert_eq!(shortcut_ascii(vk::C, "с"), Some('c'), "Russian Ctrl-C");
+    assert_eq!(shortcut_ascii(vk::BRACKET_LEFT, "х"), Some('['));
+    assert_eq!(shortcut_ascii(vk::BRACKET_RIGHT, "ъ"), Some(']'));
+
+    // ASCII layout text wins over the physical ANSI position. This preserves Dvorak,
+    // Colemak, and other Roman layouts instead of silently turning them into QWERTY.
+    assert_eq!(shortcut_ascii(vk::K, "t"), Some('t'));
+    assert_eq!(shortcut_ascii(vk::C, "J"), Some('j'));
+    assert_eq!(shortcut_ascii(vk::Q, "'"), Some('\''));
+    assert_eq!(shortcut_ascii(vk::SLASH, "z"), Some('z'));
+
+    // Without layout-wide context ASCII punctuation remains logical. That is what keeps
+    // Dvorak's Minus -> `[` and Equal -> `]` shortcuts intact.
+    assert_eq!(shortcut_ascii(vk::MINUS, "["), Some('['));
+    assert_eq!(shortcut_ascii(vk::EQUAL, "]"), Some(']'));
+    assert_eq!(shortcut_ascii(vk::GRAVE, "]"), Some(']'));
+
+    // Once AppKit classifies the whole layout, the same ambiguous scalar is physical on
+    // Russian and logical on Dvorak.
+    assert_eq!(shortcut_ascii_for_layout(vk::GRAVE, "]", false), Some('`'));
+    assert_eq!(shortcut_ascii_for_layout(vk::MINUS, "[", true), Some('['));
+    assert_eq!(shortcut_ascii_for_layout(vk::EQUAL, "]", true), Some(']'));
+
+    assert_eq!(shortcut_ascii(vk::RETURN, "\r"), Some('\r'));
+    assert_eq!(shortcut_ascii(vk::RETURN, "λ"), None);
+    assert_eq!(shortcut_ascii(0x0A, "x"), Some('x'));
+    assert_eq!(shortcut_ascii(0x0A, "λ"), None);
+}
+
+#[test]
+fn every_russian_control_letter_keeps_its_terminal_c0_meaning() {
+    let russian: &[(u16, &str, u8)] = &[
+        (vk::A, "ф", 0x01),
+        (vk::B, "и", 0x02),
+        (vk::C, "с", 0x03),
+        (vk::D, "в", 0x04),
+        (vk::E, "у", 0x05),
+        (vk::F, "а", 0x06),
+        (vk::G, "п", 0x07),
+        (vk::H, "р", 0x08),
+        (vk::I, "ш", 0x09),
+        (vk::J, "о", 0x0a),
+        (vk::K, "л", 0x0b),
+        (vk::L, "д", 0x0c),
+        (vk::M, "ь", 0x0d),
+        (vk::N, "т", 0x0e),
+        (vk::O, "щ", 0x0f),
+        (vk::P, "з", 0x10),
+        (vk::Q, "й", 0x11),
+        (vk::R, "к", 0x12),
+        (vk::S, "ы", 0x13),
+        (vk::T, "е", 0x14),
+        (vk::U, "г", 0x15),
+        (vk::V, "м", 0x16),
+        (vk::W, "ц", 0x17),
+        (vk::X, "ч", 0x18),
+        (vk::Y, "н", 0x19),
+        (vk::Z, "я", 0x1a),
+    ];
+    for &(key_code, chars, expected) in russian {
+        assert_eq!(
+            encode(key_code, chars, ctrl()).as_deref(),
+            Some(&[expected][..]),
+            "physical key {key_code:#04x} / {chars}"
+        );
+    }
+
+    assert_eq!(
+        encode(vk::C, "", ctrl()).unwrap(),
+        &[0x03],
+        "a missing translated character still has a physical Ctrl-C"
+    );
+
+    // A Roman remapping remains logical: physical S produces O on Dvorak.
+    assert_eq!(encode(vk::S, "o", ctrl()).unwrap(), &[0x0f]);
+
+    let option_control = modified(false, true, true, false);
+    assert_eq!(encode(vk::C, "с", option_control).unwrap(), &[0x1b, 0x03]);
+}
+
+#[test]
+fn every_ansi_writing_key_has_one_stable_physical_identity() {
+    let ansi: &[(u16, char)] = &[
+        (vk::A, 'a'),
+        (vk::B, 'b'),
+        (vk::C, 'c'),
+        (vk::D, 'd'),
+        (vk::E, 'e'),
+        (vk::F, 'f'),
+        (vk::G, 'g'),
+        (vk::H, 'h'),
+        (vk::I, 'i'),
+        (vk::J, 'j'),
+        (vk::K, 'k'),
+        (vk::L, 'l'),
+        (vk::M, 'm'),
+        (vk::N, 'n'),
+        (vk::O, 'o'),
+        (vk::P, 'p'),
+        (vk::Q, 'q'),
+        (vk::R, 'r'),
+        (vk::S, 's'),
+        (vk::T, 't'),
+        (vk::U, 'u'),
+        (vk::V, 'v'),
+        (vk::W, 'w'),
+        (vk::X, 'x'),
+        (vk::Y, 'y'),
+        (vk::Z, 'z'),
+        (vk::DIGIT_0, '0'),
+        (vk::DIGIT_1, '1'),
+        (vk::DIGIT_2, '2'),
+        (vk::DIGIT_3, '3'),
+        (vk::DIGIT_4, '4'),
+        (vk::DIGIT_5, '5'),
+        (vk::DIGIT_6, '6'),
+        (vk::DIGIT_7, '7'),
+        (vk::DIGIT_8, '8'),
+        (vk::DIGIT_9, '9'),
+        (vk::EQUAL, '='),
+        (vk::MINUS, '-'),
+        (vk::BRACKET_LEFT, '['),
+        (vk::BRACKET_RIGHT, ']'),
+        (vk::BACKSLASH, '\\'),
+        (vk::SEMICOLON, ';'),
+        (vk::QUOTE, '\''),
+        (vk::COMMA, ','),
+        (vk::PERIOD, '.'),
+        (vk::SLASH, '/'),
+        (vk::GRAVE, '`'),
+    ];
+    let mut seen = [false; 128];
+    for &(key_code, expected) in ansi {
+        assert!(
+            !seen[key_code as usize],
+            "duplicate ANSI key code {key_code:#04x}"
+        );
+        seen[key_code as usize] = true;
+        assert_eq!(shortcut_ascii(key_code, "λ"), Some(expected));
+        assert_eq!(shortcut_ascii(key_code, ""), Some(expected));
+    }
+}
+
+#[test]
 fn control_punctuation_maps_correctly() {
     assert_eq!(
         encode(0, " ", ctrl()).unwrap(),
@@ -302,6 +448,45 @@ fn control_punctuation_maps_correctly() {
     assert_eq!(encode(0, "2", ctrl()).unwrap(), &[0x00]);
     assert_eq!(encode(0, "6", ctrl()).unwrap(), &[0x1e]);
     assert_eq!(encode(0, "?", ctrl()).unwrap(), &[0x7f]);
+
+    // The Russian ANSI punctuation positions remain the terminal controls printed on the
+    // US keycaps, even where that layout emits Cyrillic or a different ASCII punctuation.
+    assert_eq!(encode(vk::BRACKET_LEFT, "х", ctrl()).unwrap(), &[0x1b]);
+    assert_eq!(encode(vk::BACKSLASH, "ё", ctrl()).unwrap(), &[0x1c]);
+    assert_eq!(encode(vk::BRACKET_RIGHT, "ъ", ctrl()).unwrap(), &[0x1d]);
+    let none = KeyboardProtocol::default();
+    assert_eq!(
+        encode_with_keyboard_layout(
+            vk::SLASH,
+            ".",
+            ctrl(),
+            false,
+            false,
+            false,
+            KeyboardContext {
+                protocol: none,
+                layout_uses_ascii_letters: false,
+            },
+        )
+        .unwrap(),
+        &[0x1f]
+    );
+    assert_eq!(
+        encode_with_keyboard_layout(
+            vk::GRAVE,
+            "]",
+            ctrl(),
+            false,
+            false,
+            false,
+            KeyboardContext {
+                protocol: none,
+                layout_uses_ascii_letters: false,
+            },
+        )
+        .unwrap(),
+        b"`"
+    );
 }
 
 #[test]
@@ -340,6 +525,11 @@ fn command_combinations_are_not_ours_to_send() {
         ..Default::default()
     };
     assert_eq!(encode(0, "c", cmd), None, "cmd-c must not reach the shell");
+    assert_eq!(
+        encode(vk::C, "с", cmd),
+        None,
+        "Russian cmd-c is still an application shortcut, not PTY input"
+    );
     assert_eq!(encode(vk::RETURN, "\r", cmd), None);
     assert!(!is_command_editing_shortcut(0, cmd));
 }
@@ -507,6 +697,11 @@ fn kitty_disambiguation_moves_only_the_keys_that_were_ambiguous() {
     // A control combination is a key with a modifier, not a C0 byte.
     assert_eq!(kitty_encode(0, "a", ctrl(), d), b"\x1b[97;5u");
     assert_eq!(
+        kitty_encode(vk::C, "с", ctrl(), d),
+        b"\x1b[1089;5u",
+        "a requested keyboard protocol outranks the legacy Russian Ctrl-C fallback"
+    );
+    assert_eq!(
         kitty_encode(0, "b", modified(false, true, false, false), d),
         b"\x1b[98;3u"
     );
@@ -612,6 +807,11 @@ fn kitty_associated_text_rides_after_the_modifiers() {
 fn kitty_leaves_composed_input_alone() {
     let flags = kitty::DISAMBIGUATE | kitty::REPORT_ALL_AS_ESCAPE;
     assert_eq!(kitty_encode(0, "日本", plain(), flags), "日本".as_bytes());
+    assert_eq!(
+        encode(vk::C, "日本", ctrl()).unwrap(),
+        "日本".as_bytes(),
+        "multi-scalar text is not reinterpreted as one physical Control key"
+    );
 }
 
 fn other_keys(level: u8) -> KeyboardProtocol {
@@ -664,9 +864,72 @@ fn modify_other_keys_reports_a_modified_key_as_csi_27() {
 fn modify_other_keys_level_one_leaves_the_well_known_control_keys_alone() {
     assert_eq!(other_keys_encode(0, "c", ctrl(), 1), &[0x03]);
     assert_eq!(other_keys_encode(0, "d", ctrl(), 1), &[0x04]);
+    assert_eq!(other_keys_encode(vk::C, "с", ctrl(), 1), &[0x03]);
+    assert_eq!(other_keys_encode(vk::D, "в", ctrl(), 1), &[0x04]);
+    let ctrl_shift = modified(true, false, true, false);
+    assert_eq!(
+        other_keys_encode(vk::C, "C", ctrl_shift, 1),
+        b"\x1b[27;6;67~"
+    );
+    assert_eq!(
+        other_keys_encode(vk::C, "С", ctrl_shift, 1),
+        b"\x1b[27;6;1057~"
+    );
+    assert_eq!(
+        other_keys_encode(vk::D, "D", ctrl_shift, 1),
+        b"\x1b[27;6;68~"
+    );
+    assert_eq!(
+        other_keys_encode(vk::D, "В", ctrl_shift, 1),
+        b"\x1b[27;6;1042~"
+    );
     assert_eq!(other_keys_encode(0, "a", ctrl(), 1), b"\x1b[27;5;97~");
     assert_eq!(other_keys_encode(0, "c", ctrl(), 2), b"\x1b[27;5;99~");
     assert_eq!(other_keys_encode(0, "d", ctrl(), 2), b"\x1b[27;5;100~");
+    assert_eq!(
+        other_keys_encode(vk::C, "с", ctrl(), 2),
+        b"\x1b[27;5;1089~",
+        "level 2 reports the layout key rather than forcing legacy ETX"
+    );
+}
+
+#[test]
+fn legacy_control_punctuation_uses_the_layout_classification() {
+    let none = KeyboardProtocol::default();
+    assert_eq!(
+        encode_with_keyboard_layout(
+            vk::MINUS,
+            "[",
+            ctrl(),
+            false,
+            false,
+            false,
+            KeyboardContext {
+                protocol: none,
+                layout_uses_ascii_letters: true,
+            },
+        )
+        .unwrap(),
+        &[0x1b],
+        "Dvorak Ctrl-[ follows the logical bracket"
+    );
+    assert_eq!(
+        encode_with_keyboard_layout(
+            vk::GRAVE,
+            "]",
+            ctrl(),
+            false,
+            false,
+            false,
+            KeyboardContext {
+                protocol: none,
+                layout_uses_ascii_letters: false,
+            },
+        )
+        .unwrap(),
+        b"`",
+        "Russian Ctrl on the physical grave key must not impersonate Ctrl-]"
+    );
 }
 
 /// The two protocols are one decision, so a terminal holding both must not run both.

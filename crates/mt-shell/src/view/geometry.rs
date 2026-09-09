@@ -69,7 +69,15 @@ pub(super) fn reduce_motion() -> bool {
 /// Editing keys come from the key code, because that is the only thing that is the same
 /// on every layout; a character comes from `characters`, not
 /// `charactersIgnoringModifiers`, so a shifted letter arrives shifted.
+#[cfg(test)]
 pub(crate) fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
+    overlay_key_of_layout(event, true)
+}
+
+pub(crate) fn overlay_key_of_layout(
+    event: &NSEvent,
+    layout_uses_ascii_letters: bool,
+) -> Option<mt_gpu::Key> {
     use mt_gpu::Key;
     let key = match event.keyCode() {
         keys::vk::UP => Key::Up,
@@ -93,11 +101,12 @@ pub(crate) fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
             // find field could never hold a capital, which is exactly what the `Aa`
             // switch exists to distinguish.
             if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
-                let c = event
-                    .charactersIgnoringModifiers()?
-                    .to_string()
-                    .chars()
-                    .next()?;
+                let chars = event.charactersIgnoringModifiers()?.to_string();
+                let c = keys::shortcut_ascii_for_layout(
+                    event.keyCode(),
+                    &chars,
+                    layout_uses_ascii_letters,
+                )?;
                 return Some(Key::Char(c.to_ascii_lowercase()));
             }
             let c = event.characters()?.to_string().chars().next()?;
@@ -618,8 +627,12 @@ impl SplitAxis {
 }
 
 /// iTerm2's split pair: `⌘D` beside the pane, `⌘⇧D` below it.
-pub(super) fn split_chord(chars: &str, mods: Modifiers) -> Option<SplitAxis> {
-    if !mods.command || mods.control || mods.option || !chars.eq_ignore_ascii_case("d") {
+pub(super) fn split_chord(key_code: u16, chars: &str, mods: Modifiers) -> Option<SplitAxis> {
+    if !mods.command
+        || mods.control
+        || mods.option
+        || keys::shortcut_ascii(key_code, chars) != Some('d')
+    {
         return None;
     }
     Some(if mods.shift {
@@ -926,12 +939,31 @@ pub(super) enum FocusDirection {
 /// `MainThreadMarker` and the harness runs on worker threads, so left inside the ObjC
 /// method this could never be tested, and the next chord added would forget the check the
 /// same way this one did.
+#[cfg(test)]
 pub(super) fn claims_pane_chord(
     key_code: u16,
     mods: Modifiers,
     chars: &str,
     plain_command: bool,
     overlay_has_focus: bool,
+) -> bool {
+    claims_pane_chord_for_layout(
+        key_code,
+        mods,
+        chars,
+        plain_command,
+        overlay_has_focus,
+        true,
+    )
+}
+
+pub(super) fn claims_pane_chord_for_layout(
+    key_code: u16,
+    mods: Modifiers,
+    chars: &str,
+    plain_command: bool,
+    overlay_has_focus: bool,
+    layout_uses_ascii_letters: bool,
 ) -> bool {
     if keys::is_command_editing_shortcut(key_code, mods) {
         return true;
@@ -945,15 +977,14 @@ pub(super) fn claims_pane_chord(
     if matches!(key_code, keys::vk::UP | keys::vk::DOWN) {
         return true;
     }
-    // Unshifted only. `⌘⇧F` was claimed here too and then matched nothing in `on_key`, so
-    // it fell through to the legacy search field — a second input surface reachable by a
-    // chord nothing documented.
-    !mods.shift
-        && ["a", "e", "f", "j"]
-            .iter()
-            .any(|chord| chars.eq_ignore_ascii_case(chord))
-        || chars.eq_ignore_ascii_case("c")
-        || chars.eq_ignore_ascii_case("v")
+    let shortcut = keys::shortcut_ascii_for_layout(key_code, chars, layout_uses_ascii_letters);
+    // These are unshifted only. Their shifted neighbours have no action; claiming one
+    // would swallow the chord before AppKit can continue routing it. `⌘G` is the exception
+    // because `⌘⇧G` is the paired previous-match action.
+    let unshifted = !mods.shift && matches!(shortcut, Some('a' | 'e' | 'f' | 'j' | 'k'));
+    unshifted
+        || clipboard_chord(shortcut, mods).is_some()
+        || shortcut == Some('g')
         // No `⌘T`: this claim is what returns `handled` to AppKit, so keeping it after
         // `on_key`'s arm went would swallow the chord and leave the menu's New Tab
         // unreachable. `⌘K` is claimed for the opposite reason — without it AppKit hands
@@ -962,27 +993,79 @@ pub(super) fn claims_pane_chord(
         // item owns the chord), and the claim outlived it — silently eating the keystroke
         // on every layout where the physical comma key's unshifted character is actually
         // `","`, which was most of them.
-        || chars.eq_ignore_ascii_case("k")
         // The three font-size chords. Claimed as of `R9f-01`, and the claim is what keeps
         // the View menu's new items *badges*: AppKit offers a key equivalent to the view
         // tree before the menu, so the focused pane still runs `font_size_chord` and the
         // item only ever fires from a click. Without this the menu would quietly become
         // the live path for a chord that has worked from `keyDown:` all along.
-        || !mods.shift && matches!(chars, "=" | "-" | "0")
+        || !mods.shift && matches!(shortcut, Some('=' | '-' | '0'))
         // `⌘+` is `"="` with shift held — `charactersIgnoringModifiers` reports the base
         // character — so the shifted form has to be claimed too or `⌘+` alone falls
         // through to the menu.
-        || mods.shift && chars == "="
+        || mods.shift && shortcut == Some('=')
         // `⌘⇧R` resets the visible settings section, and only means anything while that
         // screen is up.
-        || mods.shift && chars.eq_ignore_ascii_case("r") && overlay_has_focus
+        || mods.shift && shortcut == Some('r') && overlay_has_focus
         || mods.shift
-            && (chars.eq_ignore_ascii_case("p")
-                || chars.eq_ignore_ascii_case("d")
-                || chars == "["
-                || chars == "]")
-        || !mods.shift && (chars == "[" || chars == "]")
-        || !mods.shift && chars.eq_ignore_ascii_case("d")
+            && matches!(shortcut, Some('p' | 'd' | '[' | ']'))
+        || !mods.shift && matches!(shortcut, Some('[' | ']'))
+        || !mods.shift && shortcut == Some('d')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipboardChord {
+    Copy,
+    Paste,
+}
+
+/// The exact clipboard bindings shared by ownership and execution.
+/// Shifted neighbours are intentionally unbound; classifying and executing them through
+/// one predicate prevents a pane from declining `Cmd+Shift+C/V` and later acting on it.
+pub(super) fn clipboard_chord(shortcut: Option<char>, mods: Modifiers) -> Option<ClipboardChord> {
+    if !mods.command || mods.control || mods.option || mods.shift {
+        return None;
+    }
+    match shortcut {
+        Some('c') => Some(ClipboardChord::Copy),
+        Some('v') => Some(ClipboardChord::Paste),
+        _ => None,
+    }
+}
+
+/// Whether `performKeyEquivalent:` consumes an event before AppKit offers it to a menu.
+/// Pane-local actions require the focused pane; tab actions are window-wide and may be
+/// claimed by any pane because every pane gives the same answer.
+#[cfg(test)]
+pub(super) fn handles_key_equivalent(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    is_key_pane: bool,
+    overlay_has_focus: bool,
+) -> bool {
+    handles_key_equivalent_for_layout(key_code, chars, mods, is_key_pane, overlay_has_focus, true)
+}
+
+pub(super) fn handles_key_equivalent_for_layout(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    is_key_pane: bool,
+    overlay_has_focus: bool,
+    layout_uses_ascii_letters: bool,
+) -> bool {
+    let plain_command = mods.command && !mods.control && !mods.option;
+    claims_pane_chord_for_layout(
+        key_code,
+        mods,
+        chars,
+        plain_command,
+        overlay_has_focus,
+        layout_uses_ascii_letters,
+    ) && is_key_pane
+        || focus_direction(key_code, mods).is_some() && is_key_pane
+        || tab_step(key_code, mods).is_some()
+        || goto_tab(key_code, chars, mods).is_some()
 }
 
 pub(super) fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDirection> {
@@ -1059,14 +1142,28 @@ pub(super) enum FontSizeChord {
 /// whether or not it is held (`⌘]`/`⌘⇧]` above read the same way), so `⌘+` arrives as
 /// plain `"="` with `mods.shift` set, and excluding shift here would just make the chord
 /// everyone types by habit fail silently.
-pub(super) fn font_size_chord(chars: &str, mods: Modifiers) -> Option<FontSizeChord> {
+#[cfg(test)]
+pub(super) fn font_size_chord(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+) -> Option<FontSizeChord> {
+    font_size_chord_for_layout(key_code, chars, mods, true)
+}
+
+pub(super) fn font_size_chord_for_layout(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    layout_uses_ascii_letters: bool,
+) -> Option<FontSizeChord> {
     if !mods.command || mods.control || mods.option {
         return None;
     }
-    match chars {
-        "=" => Some(FontSizeChord::Grow),
-        "-" => Some(FontSizeChord::Shrink),
-        "0" => Some(FontSizeChord::Reset),
+    match keys::shortcut_ascii_for_layout(key_code, chars, layout_uses_ascii_letters) {
+        Some('=') => Some(FontSizeChord::Grow),
+        Some('-') => Some(FontSizeChord::Shrink),
+        Some('0') => Some(FontSizeChord::Reset),
         _ => None,
     }
 }
@@ -1108,22 +1205,19 @@ pub(super) enum TabTarget {
 /// returns `None` for any Command combination outside the four editing keys, so `⌘4`
 /// reached the shell as nothing at all before this.
 ///
-/// Read from `charactersIgnoringModifiers` rather than the key code, so the number row and
-/// the numeric keypad both work and no layout has to be enumerated. Any other modifier
-/// makes it a different chord — `⇧⌘1` is not this, and `⌥⌘1` is not either.
-pub(super) fn goto_tab(chars: &str, mods: Modifiers) -> Option<TabTarget> {
+/// ASCII layout text remains authoritative, so the number row and numeric keypad both
+/// work. A non-Roman layout falls back to the physical ANSI digit, like the letter
+/// shortcuts. Any other modifier makes it a different chord — `⇧⌘1` is not this, and
+/// `⌥⌘1` is not either.
+pub(super) fn goto_tab(key_code: u16, chars: &str, mods: Modifiers) -> Option<TabTarget> {
     if !mods.command || mods.control || mods.option || mods.shift {
         return None;
     }
-    let mut digits = chars.chars();
-    let (Some(digit), None) = (digits.next(), digits.next()) else {
-        return None;
-    };
-    match digit {
-        '9' => Some(TabTarget::Last),
+    match keys::shortcut_ascii(key_code, chars) {
+        Some('9') => Some(TabTarget::Last),
         // `⌘0` is the font-size reset and is checked well before this; it is excluded
         // here too so the two can never depend on the order they are tested in.
-        '1'..='8' => Some(TabTarget::Index(digit as usize - '1' as usize)),
+        Some(digit @ '1'..='8') => Some(TabTarget::Index(digit as usize - '1' as usize)),
         _ => None,
     }
 }
@@ -1597,6 +1691,44 @@ pub(super) fn even_dividers(split: &NSSplitView) {
 #[cfg(test)]
 mod prompt_click_tests {
     use super::*;
+
+    fn key_event(key_code: u16, chars: &str, flags: NSEventModifierFlags) -> Retained<NSEvent> {
+        let chars = NSString::from_str(chars);
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            0,
+            None,
+            &chars,
+            &chars,
+            false,
+            key_code,
+        )
+        .expect("AppKit refused a synthetic key event")
+    }
+
+    #[test]
+    fn overlay_key_translation_separates_shortcuts_from_typed_text() {
+        let russian_k = key_event(keys::vk::K, "л", NSEventModifierFlags::Command);
+        assert_eq!(overlay_key_of(&russian_k), Some(mt_gpu::Key::Char('k')));
+
+        let typed_russian_k = key_event(keys::vk::K, "л", NSEventModifierFlags::empty());
+        assert_eq!(
+            overlay_key_of(&typed_russian_k),
+            Some(mt_gpu::Key::Char('л'))
+        );
+
+        let dvorak_t = key_event(keys::vk::K, "t", NSEventModifierFlags::Command);
+        assert_eq!(overlay_key_of(&dvorak_t), Some(mt_gpu::Key::Char('t')));
+
+        let russian_grave = key_event(keys::vk::GRAVE, "]", NSEventModifierFlags::Command);
+        assert_eq!(
+            overlay_key_of_layout(&russian_grave, false),
+            Some(mt_gpu::Key::Char('`'))
+        );
+    }
 
     #[test]
     fn only_a_first_unmodified_click_arms_cursor_movement() {

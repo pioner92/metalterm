@@ -31,7 +31,16 @@ use super::{
     TEXT_W, TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W, draw_text, read, sc,
     text_width, write,
 };
+use crate::keys;
 use crate::view::guard;
+
+fn edit_key_character(key_code: u16, chars: &str, command: bool) -> Option<char> {
+    if command && !keys::is_editing_key(key_code) {
+        keys::shortcut_ascii(key_code, chars)
+    } else {
+        chars.chars().next()
+    }
+}
 
 /// What a press carries that a text box needs and no other control does (`R9h-05`).
 ///
@@ -318,6 +327,22 @@ define_class!(
             }
         }
 
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            guard("row performKeyEquivalent:", || {
+                let command = event
+                    .modifierFlags()
+                    .contains(objc2_app_kit::NSEventModifierFlags::Command);
+                if command && self.edit_key(event) {
+                    return true;
+                }
+                // This row is one leaf in RootView's standard NSView traversal. A row
+                // that is not editing must decline so the walk can reach the focused row
+                // instead of dispatching a menu action from the first row in the document.
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            })
+        }
+
         // No `scrollWheel:` here: the list this row opens is drawn by `RootView`'s
         // overlay (`chrome::PickerOverlayView`), a sibling of the scroll view rather
         // than content inside this row, so a wheel event over the list never reaches
@@ -349,6 +374,10 @@ impl RowView {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this
+    }
+
+    pub(crate) fn draft_for_test(&self) -> String {
+        self.ivars().draft.borrow().text().to_owned()
     }
 
     /// The setting behind this row, if there is one.
@@ -1243,7 +1272,8 @@ impl RowView {
             .charactersIgnoringModifiers()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let Some(first) = chars.chars().next() else {
+        let first = edit_key_character(event.keyCode(), &chars, command);
+        let Some(first) = first else {
             return false;
         };
         if command {
@@ -2028,5 +2058,37 @@ impl RowView {
         };
         write(field, &value);
         self.changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_edit_commands_follow_shortcut_identity_but_typed_text_does_not() {
+        for (key_code, russian, expected) in [
+            (keys::vk::A, "ф", 'a'),
+            (keys::vk::V, "м", 'v'),
+            (keys::vk::Z, "я", 'z'),
+        ] {
+            assert_eq!(edit_key_character(key_code, russian, true), Some(expected));
+            assert_eq!(
+                edit_key_character(key_code, russian, false),
+                russian.chars().next()
+            );
+        }
+
+        assert_eq!(
+            edit_key_character(keys::vk::S, "o", true),
+            Some('o'),
+            "Dvorak remains logical in a settings field"
+        );
+        assert_eq!(edit_key_character(keys::vk::A, "日本", false), Some('日'));
+        assert_eq!(
+            edit_key_character(keys::vk::LEFT, "\u{f702}", true),
+            Some('\u{f702}'),
+            "Command-arrow remains a settings-field caret command"
+        );
     }
 }

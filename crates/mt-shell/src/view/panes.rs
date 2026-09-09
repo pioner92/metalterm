@@ -1012,7 +1012,8 @@ impl TerminalView {
     /// Delivers one key to the open panel. Returns whether it was consumed; `false` means
     /// §6.2's unhandled chord, which closed the panel and now belongs to the session.
     pub(super) fn on_overlay_key(&self, event: &NSEvent) -> bool {
-        let Some(key) = overlay_key_of(event) else {
+        let Some(key) = overlay_key_of_layout(event, self.ivars().ascii_shortcut_layout.get())
+        else {
             return false;
         };
         let mods = overlay_mods_of(event);

@@ -71,7 +71,56 @@ pub fn is_editing_key(key_code: u16) -> bool {
 }
 
 pub mod vk {
+    // ANSI writing keys. AppKit's numeric key code identifies the physical key and
+    // therefore stays stable while the active input source changes. These names follow
+    // the W3C/Ghostty physical-key model; their values are the macOS virtual key codes.
+    pub const A: u16 = 0x00;
+    pub const S: u16 = 0x01;
+    pub const D: u16 = 0x02;
+    pub const F: u16 = 0x03;
+    pub const H: u16 = 0x04;
+    pub const G: u16 = 0x05;
+    pub const Z: u16 = 0x06;
+    pub const X: u16 = 0x07;
+    pub const C: u16 = 0x08;
+    pub const V: u16 = 0x09;
+    pub const B: u16 = 0x0B;
+    pub const Q: u16 = 0x0C;
+    pub const W: u16 = 0x0D;
+    pub const E: u16 = 0x0E;
+    pub const R: u16 = 0x0F;
+    pub const Y: u16 = 0x10;
+    pub const T: u16 = 0x11;
+    pub const DIGIT_1: u16 = 0x12;
+    pub const DIGIT_2: u16 = 0x13;
+    pub const DIGIT_3: u16 = 0x14;
+    pub const DIGIT_4: u16 = 0x15;
+    pub const DIGIT_6: u16 = 0x16;
+    pub const DIGIT_5: u16 = 0x17;
+    pub const EQUAL: u16 = 0x18;
+    pub const DIGIT_9: u16 = 0x19;
+    pub const DIGIT_7: u16 = 0x1A;
+    pub const MINUS: u16 = 0x1B;
+    pub const DIGIT_8: u16 = 0x1C;
+    pub const DIGIT_0: u16 = 0x1D;
+    pub const BRACKET_RIGHT: u16 = 0x1E;
+    pub const O: u16 = 0x1F;
+    pub const U: u16 = 0x20;
+    pub const BRACKET_LEFT: u16 = 0x21;
+    pub const I: u16 = 0x22;
+    pub const P: u16 = 0x23;
     pub const RETURN: u16 = 0x24;
+    pub const L: u16 = 0x25;
+    pub const J: u16 = 0x26;
+    pub const QUOTE: u16 = 0x27;
+    pub const K: u16 = 0x28;
+    pub const SEMICOLON: u16 = 0x29;
+    pub const BACKSLASH: u16 = 0x2A;
+    pub const COMMA: u16 = 0x2B;
+    pub const SLASH: u16 = 0x2C;
+    pub const N: u16 = 0x2D;
+    pub const M: u16 = 0x2E;
+    pub const PERIOD: u16 = 0x2F;
     pub const KEYPAD_ENTER: u16 = 0x4C;
     pub const KEYPAD_DECIMAL: u16 = 0x41;
     pub const KEYPAD_MULTIPLY: u16 = 0x43;
@@ -128,11 +177,96 @@ pub mod vk {
     // next letter (´ ˆ ¨ ˜ `) rather than standing for themselves. Named here because
     // that makes them the compatibility carve-out in automatic US mode — see
     // `view::legacy_us_dead_key`.
-    pub const E: u16 = 0x0E;
-    pub const I: u16 = 0x22;
-    pub const U: u16 = 0x20;
-    pub const N: u16 = 0x2D;
     pub const GRAVE: u16 = 0x32;
+}
+
+/// The ASCII identity used by a shortcut or legacy Control combination.
+///
+/// Any single ASCII character is authoritative so Latin layouts such as Dvorak and
+/// Colemak keep their logical shortcuts, including punctuation. Non-ASCII and missing
+/// text falls back to the physical ANSI identity, keeping `Cmd-K` and `Ctrl-C` reachable
+/// after switching to Russian, Ukrainian, Arabic, and similar input sources.
+///
+/// This helper must never be used for ordinary text: its physical fallback deliberately
+/// changes the character the active layout produced.
+pub fn shortcut_ascii(key_code: u16, chars: &str) -> Option<char> {
+    let mut characters = chars.chars();
+    if let (Some(character), None) = (characters.next(), characters.next())
+        && character.is_ascii()
+    {
+        return Some(character.to_ascii_lowercase());
+    }
+
+    physical_ansi_ascii(key_code)
+}
+
+/// Shortcut identity when the caller knows whether the active layout has ASCII letters.
+///
+/// This resolves the ambiguity an `NSEvent` cannot: Dvorak punctuation is logical, while
+/// an ASCII punctuation scalar produced by a non-Latin layout is still the physical key.
+pub fn shortcut_ascii_for_layout(
+    key_code: u16,
+    chars: &str,
+    layout_uses_ascii_letters: bool,
+) -> Option<char> {
+    if layout_uses_ascii_letters || physical_ansi_ascii(key_code).is_none() {
+        shortcut_ascii(key_code, chars)
+    } else {
+        physical_ansi_ascii(key_code).or_else(|| shortcut_ascii(key_code, chars))
+    }
+}
+
+fn physical_ansi_ascii(key_code: u16) -> Option<char> {
+    Some(match key_code {
+        vk::A => 'a',
+        vk::B => 'b',
+        vk::C => 'c',
+        vk::D => 'd',
+        vk::E => 'e',
+        vk::F => 'f',
+        vk::G => 'g',
+        vk::H => 'h',
+        vk::I => 'i',
+        vk::J => 'j',
+        vk::K => 'k',
+        vk::L => 'l',
+        vk::M => 'm',
+        vk::N => 'n',
+        vk::O => 'o',
+        vk::P => 'p',
+        vk::Q => 'q',
+        vk::R => 'r',
+        vk::S => 's',
+        vk::T => 't',
+        vk::U => 'u',
+        vk::V => 'v',
+        vk::W => 'w',
+        vk::X => 'x',
+        vk::Y => 'y',
+        vk::Z => 'z',
+        vk::DIGIT_0 => '0',
+        vk::DIGIT_1 => '1',
+        vk::DIGIT_2 => '2',
+        vk::DIGIT_3 => '3',
+        vk::DIGIT_4 => '4',
+        vk::DIGIT_5 => '5',
+        vk::DIGIT_6 => '6',
+        vk::DIGIT_7 => '7',
+        vk::DIGIT_8 => '8',
+        vk::DIGIT_9 => '9',
+        vk::EQUAL => '=',
+        vk::MINUS => '-',
+        vk::BRACKET_LEFT => '[',
+        vk::BRACKET_RIGHT => ']',
+        vk::BACKSLASH => '\\',
+        vk::SEMICOLON => ';',
+        vk::QUOTE => '\'',
+        vk::COMMA => ',',
+        vk::PERIOD => '.',
+        vk::SLASH => '/',
+        vk::GRAVE => '`',
+        _ => return None,
+    })
 }
 
 /// The kitty keyboard protocol's flag bits, on the encoding side of the seam.
@@ -164,6 +298,14 @@ pub struct KeyboardProtocol {
     /// xterm's `modifyOtherKeys` level: 0 off, 1 all but the well-known keys, 2 every
     /// modified key.
     pub modify_other_keys: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardContext {
+    /// Negotiated terminal keyboard protocol state.
+    pub protocol: KeyboardProtocol,
+    /// Cached AppKit layout classification used only by legacy Control fallback.
+    pub layout_uses_ascii_letters: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -257,6 +399,33 @@ pub fn encode_with_keyboard(
     newline_mode: bool,
     keyboard: KeyboardProtocol,
 ) -> Option<Vec<u8>> {
+    encode_with_keyboard_layout(
+        key_code,
+        chars,
+        mods,
+        application_cursor,
+        application_keypad,
+        newline_mode,
+        KeyboardContext {
+            protocol: keyboard,
+            layout_uses_ascii_letters: true,
+        },
+    )
+}
+
+/// [`encode_with_keyboard`] with the active layout classification supplied by AppKit.
+/// The extra bit matters only for the ambiguous ASCII punctuation positions described by
+/// [`shortcut_ascii_for_layout`]; ordinary text and negotiated keyboard protocols retain
+/// their layout-produced codepoint.
+pub fn encode_with_keyboard_layout(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    application_cursor: bool,
+    application_keypad: bool,
+    newline_mode: bool,
+    keyboard: KeyboardContext,
+) -> Option<Vec<u8>> {
     if let Some(sequence) = command_editing_sequence(key_code, mods) {
         return Some(sequence);
     }
@@ -264,7 +433,7 @@ pub fn encode_with_keyboard(
         return None;
     }
 
-    if let Some(sequence) = keyboard_protocol_sequence(key_code, chars, mods, keyboard) {
+    if let Some(sequence) = keyboard_protocol_sequence(key_code, chars, mods, keyboard.protocol) {
         return Some(sequence);
     }
 
@@ -276,6 +445,32 @@ pub fn encode_with_keyboard(
         newline_mode,
     ) {
         return Some(sequence);
+    }
+
+    // Ghostty's non-Roman-layout fallback: AppKit reports Cyrillic (or similar) for
+    // `Ctrl-C`, but terminal programs universally expect ETX from the physical/logical C
+    // key. The layout-aware helper also makes punctuation physical for non-Roman layouts,
+    // preventing an ASCII scalar from the wrong key from impersonating `Ctrl-[`/`]`/`/`.
+    // Multi-scalar text is left to the existing loop: it is composed text, not one key.
+    let mut characters = chars.chars();
+    let one_character = characters.next().is_some() && characters.next().is_none();
+    if mods.control
+        && !mods.shift
+        && (chars.is_empty() || one_character)
+        && let Some(character) =
+            shortcut_ascii_for_layout(key_code, chars, keyboard.layout_uses_ascii_letters)
+    {
+        let mut out = Vec::with_capacity(1 + usize::from(mods.option));
+        if mods.option {
+            out.push(0x1b);
+        }
+        if let Some(control) = control_byte(character) {
+            out.push(control);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(character.encode_utf8(&mut buf).as_bytes());
+        }
+        return Some(out);
     }
 
     let mut out = Vec::new();
@@ -424,7 +619,7 @@ fn modify_other_keys_sequence(
     if characters.next().is_some() {
         return None;
     }
-    if level < 2 && matches!(character, 'c' | 'd') {
+    if level < 2 && !mods.shift && matches!(shortcut_ascii(key_code, chars), Some('c' | 'd')) {
         return None;
     }
     let modifier = xterm_modifier(mods)?;

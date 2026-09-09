@@ -180,6 +180,7 @@ impl TerminalView {
             // sync immediately below resolves the actual input source and settings.
             left_option_mode: Cell::new(EffectiveOptionMode::LegacyUs),
             right_option_mode: Cell::new(EffectiveOptionMode::LegacyUs),
+            ascii_shortcut_layout: Cell::new(true),
             last_title: RefCell::new(None),
             link_cursor: Cell::new(false),
             maximized: RefCell::new(None),

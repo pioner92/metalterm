@@ -443,6 +443,10 @@ pub struct Ivars {
     /// reads these cells only; layout and settings lookups happen on change callbacks.
     left_option_mode: Cell<EffectiveOptionMode>,
     right_option_mode: Cell<EffectiveOptionMode>,
+    /// Whether the current input source has a Latin/ASCII letter layer. This disambiguates
+    /// Dvorak's logical punctuation from ASCII punctuation emitted by a non-Latin layout.
+    /// Sampled beside the Option policy on input-source changes, never per ordinary key.
+    ascii_shortcut_layout: Cell<bool>,
     /// The title this pane last handed to `setTitle:`, so an unchanged one costs a string
     /// compare instead of an AppKit call. `None` while another pane holds the keyboard:
     /// the window is then wearing *its* title, and a cache kept across that would skip the
@@ -1555,43 +1559,31 @@ define_class!(
                 command: flags.contains(NSEventModifierFlags::Command),
             };
             let key_code = event.keyCode();
-            let plain_command = mods.command
-                && !flags.intersects(
-                    NSEventModifierFlags::Control | NSEventModifierFlags::Option,
-                );
             let chars = event
                 .charactersIgnoringModifiers()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
-            let pane_chord = claims_pane_chord(
+            let layout_uses_ascii_letters = self.ivars().ascii_shortcut_layout.get();
+            let handled = handles_key_equivalent_for_layout(
                 key_code,
-                mods,
                 &chars,
-                plain_command,
+                mods,
+                self.is_key_pane(),
                 self.ivars().renderer.borrow().overlay_has_focus(),
+                layout_uses_ascii_letters,
             );
-            let handled = pane_chord && self.is_key_pane()
-                // `⌘⌥` and an arrow, outside `plain_command` because Option is what makes
-                // the chord. Claimed at all so no menu the system adds to the Window menu
-                // can take it first.
-                || focus_direction(key_code, mods).is_some() && self.is_key_pane()
-                // `⌃⇥`/`⌃⇧⇥`, outside `plain_command` because Control is what makes these.
-                // Claimed so AppKit's own Show Next Tab item — which it adds to the menu
-                // set by `setWindowsMenu:` with this very chord — cannot take it first.
-                // Not pane-gated: every pane in a window answers this identically, so the
-                // leftmost one claiming it is the right answer as well.
-                || tab_step(key_code, mods).is_some()
-                // `⌘1`…`⌘9`. Not pane-gated for `tab_step`'s reason — a tab is a window,
-                // and which pane in it asked is not part of the question. Claimed rather
-                // than left to fall through to `keyDown:` so that nothing AppKit adds to
-                // the Window menu can take a digit first.
-                || goto_tab(&chars, mods).is_some();
             if handled {
                 guard("performKeyEquivalent:on_key", || {
                     self.on_key(event, self.option_mode_for_event(event));
                 });
+                return true;
             }
-            handled
+            self.is_key_pane()
+                && crate::menu::perform_layout_independent_key_equivalent(
+                    event,
+                    self,
+                    layout_uses_ascii_letters,
+                )
             })
         }
 

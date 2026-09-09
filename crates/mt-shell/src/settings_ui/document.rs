@@ -190,6 +190,10 @@ impl SettingsDocument {
             .set(tab.groups.iter().filter(|g| self.group_applies(g)).count());
     }
 
+    pub(crate) fn row_for_test(&self, index: usize) -> Option<Retained<RowView>> {
+        self.ivars().rows.borrow().get(index).cloned()
+    }
+
     /// Whether a group belongs on screen at all.
     ///
     /// `SURFACE`'s two knobs reach the material substrate, which only twenty-one of the

@@ -34,6 +34,9 @@ pub struct RootIvars {
     document: RefCell<Option<Retained<SettingsDocument>>>,
     sidebar: RefCell<Option<Retained<SidebarView>>>,
     palette: RefCell<Palette>,
+    /// Cached input-source classification. Refreshes on the same AppKit notification as
+    /// TerminalView, so Settings shortcuts do no Carbon translation work per key event.
+    ascii_shortcut_layout: Cell<bool>,
     /// `Control::Picker`'s search list (`R9g-02`), created on first use. A sibling of the
     /// scroll view, not a subview of the row that opened it: it floats over the document
     /// instead of displacing it, which the first cut got wrong.
@@ -77,6 +80,34 @@ define_class!(
             guard("root keyDown:", || self.on_key(event));
         }
 
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            guard("root performKeyEquivalent:", || {
+                // Preserve NSView's child traversal first. The focused RowView owns
+                // editing chords; skipping `super` made every row handler unreachable.
+                let handled: bool = unsafe {
+                    msg_send![super(self), performKeyEquivalent: event]
+                };
+                handled
+                    || crate::menu::perform_layout_independent_key_equivalent(
+                        event,
+                        self,
+                        self.ivars().ascii_shortcut_layout.get(),
+                    )
+            })
+        }
+
+        #[unsafe(method(keyboardInputSourceChanged:))]
+        fn keyboard_input_source_changed(&self, _note: &NSNotification) {
+            guard("settings keyboardInputSourceChanged:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    self.ivars()
+                        .ascii_shortcut_layout
+                        .set(crate::keyboard_layout::uses_ascii_letters(mtm));
+                }
+            });
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
             guard("settings windowWillClose:", || {
@@ -95,6 +126,7 @@ impl RootView {
             document: RefCell::new(None),
             sidebar: RefCell::new(None),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+            ascii_shortcut_layout: Cell::new(crate::keyboard_layout::uses_ascii_letters(mtm)),
             picker: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -137,6 +169,30 @@ impl RootView {
         *this.ivars().sidebar.borrow_mut() = Some(sidebar);
         this.setNeedsLayout(true);
         this
+    }
+
+    pub(crate) fn focus_row_for_test(&self, tab: usize, row: usize) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(document) = self.ivars().document.borrow().clone() else {
+            return false;
+        };
+        document.show(mtm, tab);
+        let Some(row) = document.row_for_test(row) else {
+            return false;
+        };
+        self.window()
+            .is_some_and(|window| window.makeFirstResponder(Some(&row)))
+    }
+
+    pub(crate) fn row_draft_for_test(&self, row: usize) -> Option<String> {
+        self.ivars()
+            .document
+            .borrow()
+            .as_ref()?
+            .row_for_test(row)
+            .map(|row| row.draft_for_test())
     }
 
     /// A theme change repaints the whole tree, because every colour in it moved.
@@ -265,15 +321,12 @@ impl RootView {
     }
 
     fn on_key(&self, event: &NSEvent) {
-        let key = crate::view::overlay_key_of(event);
+        let key =
+            crate::view::overlay_key_of_layout(event, self.ivars().ascii_shortcut_layout.get());
         let mods = crate::view::overlay_mods_of(event);
-        // §9: `⌘⇧R` resets the visible section — except that it does not, and has not for
-        // as long as this window has existed. Measured 2026-08-20 with the window key on
-        // the Appearance tab: the file comes back byte-identical. `⌘`-chords go through
-        // `performKeyEquivalent:`, and this window implements it nowhere — `TerminalView`
-        // has one (`view.rs:1089`), `RootView` does not — so nothing below runs. The
-        // footer no longer advertises it (see `FOOTER_NOTE`); the branch stays because it
-        // is correct and one `performKeyEquivalent:` away from being reachable.
+        // §9: `⌘⇧R` reset remains intentionally undiscoverable until it has its own
+        // confirmation contract. The layout-independent `performKeyEquivalent:` above
+        // dispatches menu items only; it does not activate this dormant branch.
         if mods.command && mods.shift && key == Some(mt_gpu::Key::Char('r')) {
             // Every setting on the tab, whichever `Section` each belongs to — the design's
             // tabs and `mt-core`'s sections are not the same partition any more. Handed

@@ -248,9 +248,10 @@ fn shift_command_d_selects_the_horizontal_axis() {
         command: true,
         ..Default::default()
     };
-    assert_eq!(split_chord("d", command), Some(SplitAxis::Vertical));
+    assert_eq!(split_chord(0, "d", command), Some(SplitAxis::Vertical));
     assert_eq!(
         split_chord(
+            0,
             "d",
             Modifiers {
                 shift: true,
@@ -259,9 +260,10 @@ fn shift_command_d_selects_the_horizontal_axis() {
         ),
         Some(SplitAxis::Horizontal)
     );
-    assert_eq!(split_chord("d", Modifiers::default()), None);
+    assert_eq!(split_chord(0, "d", Modifiers::default()), None);
     assert_eq!(
         split_chord(
+            0,
             "d",
             Modifiers {
                 option: true,
@@ -270,6 +272,214 @@ fn shift_command_d_selects_the_horizontal_axis() {
         ),
         None
     );
+}
+
+#[test]
+fn command_shortcuts_survive_a_russian_input_source_without_forcing_dvorak_to_qwerty() {
+    let command = Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    let command_shift = Modifiers {
+        shift: true,
+        ..command
+    };
+
+    for (key_code, russian) in [
+        (vk::A, "ф"),
+        (vk::C, "с"),
+        (vk::D, "в"),
+        (vk::E, "у"),
+        (vk::F, "а"),
+        (vk::G, "п"),
+        (vk::J, "о"),
+        (vk::K, "л"),
+        (vk::V, "м"),
+    ] {
+        assert!(
+            claims_pane_chord(key_code, command, russian, true, false),
+            "physical shortcut {key_code:#04x} was lost on Russian input"
+        );
+    }
+    assert!(claims_pane_chord(vk::P, command_shift, "з", true, false));
+    assert!(claims_pane_chord(vk::D, command_shift, "в", true, false));
+    assert!(claims_pane_chord(vk::R, command_shift, "К", true, true));
+    assert!(claims_pane_chord(
+        vk::BRACKET_LEFT,
+        command,
+        "х",
+        true,
+        false
+    ));
+    assert!(claims_pane_chord(
+        vk::BRACKET_RIGHT,
+        command_shift,
+        "Ъ",
+        true,
+        false
+    ));
+    assert_eq!(split_chord(vk::D, "в", command), Some(SplitAxis::Vertical));
+    assert_eq!(
+        font_size_chord(vk::EQUAL, "§", command),
+        Some(FontSizeChord::Grow)
+    );
+    assert_eq!(
+        font_size_chord(vk::MINUS, "—", command),
+        Some(FontSizeChord::Shrink)
+    );
+    assert_eq!(
+        font_size_chord(vk::DIGIT_0, "°", command),
+        Some(FontSizeChord::Reset)
+    );
+    for (key_code, target) in [
+        (vk::DIGIT_1, TabTarget::Index(0)),
+        (vk::DIGIT_4, TabTarget::Index(3)),
+        (vk::DIGIT_8, TabTarget::Index(7)),
+        (vk::DIGIT_9, TabTarget::Last),
+    ] {
+        assert_eq!(goto_tab(key_code, "λ", command), Some(target));
+    }
+
+    // ASCII text is the logical-layout authority: physical K producing Dvorak T is not
+    // reinterpreted as Cmd-K.
+    assert!(!claims_pane_chord(vk::K, command, "t", true, false));
+    assert!(
+        claims_pane_chord(vk::Y, command, "f", true, false),
+        "Dvorak's logical F remains Cmd-F"
+    );
+
+    // Russian maps the physical ANSI grave key to `]`. It must not impersonate the
+    // punctuation shortcut on the actual bracket key (Ghostty #11523).
+    assert!(!claims_pane_chord_for_layout(
+        vk::GRAVE,
+        command,
+        "]",
+        true,
+        false,
+        false,
+    ));
+
+    // Dvorak punctuation is logical even though these are the physical Minus/Equal keys.
+    assert!(claims_pane_chord_for_layout(
+        vk::MINUS,
+        command,
+        "[",
+        true,
+        false,
+        true,
+    ));
+    assert!(claims_pane_chord_for_layout(
+        vk::EQUAL,
+        command,
+        "]",
+        true,
+        false,
+        true,
+    ));
+    assert_eq!(font_size_chord(vk::MINUS, "[", command), None);
+    assert_eq!(font_size_chord(vk::EQUAL, "]", command), None);
+
+    // Menu-owned commands must fall through the pane on the same Russian layout.
+    for (key_code, russian) in [
+        (vk::Q, "й"),
+        (vk::W, "ц"),
+        (vk::T, "е"),
+        (vk::N, "т"),
+        (vk::H, "р"),
+        (vk::M, "ь"),
+        (vk::COMMA, "б"),
+    ] {
+        assert!(!claims_pane_chord(key_code, command, russian, true, false));
+    }
+
+    for (key_code, russian) in [(vk::C, "С"), (vk::K, "Л"), (vk::V, "М")] {
+        assert!(
+            !claims_pane_chord(key_code, command_shift, russian, true, false),
+            "unbound shifted shortcut {key_code:#04x} must not be swallowed"
+        );
+    }
+}
+
+#[test]
+fn key_equivalent_ownership_stays_pane_local_or_window_wide_as_intended() {
+    let command = Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    let option_command = Modifiers {
+        option: true,
+        ..command
+    };
+    let control = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+
+    assert!(handles_key_equivalent(vk::K, "л", command, true, false));
+    assert!(
+        !handles_key_equivalent(vk::K, "л", command, false, false),
+        "a background split must not clear the focused pane"
+    );
+    assert!(handles_key_equivalent(
+        vk::LEFT,
+        "",
+        option_command,
+        true,
+        false
+    ));
+    assert!(!handles_key_equivalent(
+        vk::LEFT,
+        "",
+        option_command,
+        false,
+        false
+    ));
+
+    assert!(
+        handles_key_equivalent(vk::DIGIT_1, "1", command, false, false),
+        "tab selection is window-wide"
+    );
+    assert!(
+        handles_key_equivalent(vk::TAB, "\t", control, false, false),
+        "tab stepping is window-wide"
+    );
+
+    assert!(
+        !handles_key_equivalent(vk::Q, "й", command, true, false),
+        "Cmd-Q must reach the application menu"
+    );
+    assert!(!handles_key_equivalent_for_layout(
+        vk::GRAVE,
+        "]",
+        command,
+        true,
+        false,
+        false,
+    ));
+}
+
+#[test]
+fn clipboard_claim_and_execution_share_the_exact_modifier_contract() {
+    let command = Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        clipboard_chord(Some('c'), command),
+        Some(ClipboardChord::Copy)
+    );
+    assert_eq!(
+        clipboard_chord(Some('v'), command),
+        Some(ClipboardChord::Paste)
+    );
+    let shifted = Modifiers {
+        shift: true,
+        ..command
+    };
+    assert_eq!(clipboard_chord(Some('c'), shifted), None);
+    assert_eq!(clipboard_chord(Some('v'), shifted), None);
+    assert!(!claims_pane_chord(0, shifted, "c", true, false));
+    assert!(!claims_pane_chord(0, shifted, "v", true, false));
 }
 
 /// `⌘⇧↩` maximizes; nearby Return chords do not.
@@ -317,21 +527,22 @@ fn font_size_chord_reads_plus_minus_and_zero() {
         command: true,
         ..Default::default()
     };
-    assert_eq!(font_size_chord("=", cmd), Some(FontSizeChord::Grow));
+    assert_eq!(font_size_chord(0, "=", cmd), Some(FontSizeChord::Grow));
     assert_eq!(
-        font_size_chord("=", Modifiers { shift: true, ..cmd }),
+        font_size_chord(0, "=", Modifiers { shift: true, ..cmd }),
         Some(FontSizeChord::Grow),
         "⌘+ arrives as ⌘= with shift set, same base character"
     );
-    assert_eq!(font_size_chord("-", cmd), Some(FontSizeChord::Shrink));
-    assert_eq!(font_size_chord("0", cmd), Some(FontSizeChord::Reset));
+    assert_eq!(font_size_chord(0, "-", cmd), Some(FontSizeChord::Shrink));
+    assert_eq!(font_size_chord(0, "0", cmd), Some(FontSizeChord::Reset));
     assert_eq!(
-        font_size_chord("=", Modifiers::default()),
+        font_size_chord(0, "=", Modifiers::default()),
         None,
         "no ⌘ at all"
     );
     assert_eq!(
         font_size_chord(
+            0,
             "=",
             Modifiers {
                 option: true,
@@ -341,7 +552,7 @@ fn font_size_chord_reads_plus_minus_and_zero() {
         None,
         "⌥ makes it a different chord"
     );
-    assert_eq!(font_size_chord("a", cmd), None);
+    assert_eq!(font_size_chord(0, "a", cmd), None);
 }
 
 /// **The row's own failure mode, as a test.** `R9f-01` added four chord families to a
@@ -376,6 +587,7 @@ fn every_remaining_chord_that_worked_before_this_row_is_still_claimed() {
         (0, "[", cmd_shift, false),         // ⌘⇧[  previous tab
         (0, "]", cmd_shift, false),         // ⌘⇧]  next tab
         (0, "p", cmd_shift, false),         // ⌘⇧P  command palette
+        (0, "g", cmd_shift, false),         // ⌘⇧G  previous match
         (0, "d", cmd_shift, false),         // ⌘⇧D  split down
         (0, "r", cmd_shift, true),          // ⌘⇧R  reset the settings section on screen
         (vk::UP, "", cmd, false),           // ⌘↑   previous command block
@@ -420,7 +632,7 @@ fn every_remaining_chord_that_worked_before_this_row_is_still_claimed() {
         "⌃⇧⇥"
     );
     for chord in ["=", "-", "0"] {
-        assert!(font_size_chord(chord, cmd).is_some(), "⌘{chord}");
+        assert!(font_size_chord(0, chord, cmd).is_some(), "⌘{chord}");
     }
     assert!(is_maximize_chord(vk::RETURN, cmd_shift));
 }
@@ -466,9 +678,9 @@ fn the_new_chords_shadow_none_of_the_old_ones() {
         ..Modifiers::default()
     };
     for digit in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
-        assert!(goto_tab(digit, cmd).is_some(), "⌘{digit} is a tab");
+        assert!(goto_tab(0, digit, cmd).is_some(), "⌘{digit} is a tab");
         assert_eq!(
-            font_size_chord(digit, cmd),
+            font_size_chord(0, digit, cmd),
             None,
             "⌘{digit} is not the font size"
         );
@@ -479,7 +691,11 @@ fn the_new_chords_shadow_none_of_the_old_ones() {
     }
     // And the reverse: the font-size keys are not tabs.
     for chord in ["=", "-", "0"] {
-        assert_eq!(goto_tab(chord, cmd), None, "⌘{chord} stays the font size");
+        assert_eq!(
+            goto_tab(0, chord, cmd),
+            None,
+            "⌘{chord} stays the font size"
+        );
     }
 }
 
@@ -681,10 +897,10 @@ fn command_and_a_digit_picks_the_tab_by_position() {
         ..Modifiers::default()
     };
     for (digit, index) in [("1", 0), ("2", 1), ("5", 4), ("8", 7)] {
-        assert_eq!(goto_tab(digit, cmd), Some(TabTarget::Index(index)));
+        assert_eq!(goto_tab(0, digit, cmd), Some(TabTarget::Index(index)));
     }
     assert_eq!(
-        goto_tab("9", cmd),
+        goto_tab(0, "9", cmd),
         Some(TabTarget::Last),
         "⌘9 is the last tab"
     );
@@ -698,12 +914,16 @@ fn the_tab_digits_do_not_reach_for_the_font_reset_or_another_modifier() {
         command: true,
         ..Modifiers::default()
     };
-    assert_eq!(goto_tab("0", cmd), None, "⌘0 resets the font size");
-    assert_eq!(goto_tab("=", cmd), None);
-    assert_eq!(goto_tab("", cmd), None);
-    assert_eq!(goto_tab("12", cmd), None, "one digit, not a string of them");
+    assert_eq!(goto_tab(0, "0", cmd), None, "⌘0 resets the font size");
+    assert_eq!(goto_tab(0, "=", cmd), None);
+    assert_eq!(goto_tab(0, "", cmd), None);
     assert_eq!(
-        goto_tab("1", Modifiers::default()),
+        goto_tab(0, "12", cmd),
+        None,
+        "one digit, not a string of them"
+    );
+    assert_eq!(
+        goto_tab(0, "1", Modifiers::default()),
         None,
         "a bare 1 is the child's"
     );
@@ -725,7 +945,7 @@ fn the_tab_digits_do_not_reach_for_the_font_reset_or_another_modifier() {
         },
     ] {
         assert_eq!(
-            goto_tab("1", extra),
+            goto_tab(0, "1", extra),
             None,
             "an extra modifier is another chord"
         );
