@@ -59,10 +59,17 @@ def _regular(path: Path, label: str, *, nonempty: bool = False) -> None:
 
 
 def _inside(path: Path, root: Path, label: str) -> None:
+    if root.is_symlink():
+        raise VerifyError(f"{label} escaped its fresh cache root: {path}")
     try:
-        path.relative_to(root)
+        relative = path.relative_to(root)
     except ValueError as exc:
         raise VerifyError(f"{label} escaped its fresh cache root: {path}") from exc
+    current = root
+    for part in relative.parts:
+        current /= part
+        if part == ".." or current.is_symlink():
+            raise VerifyError(f"{label} escaped its fresh cache root: {path}")
 
 
 def _run(
@@ -88,8 +95,10 @@ def _identity(path: Path, expected: str, label: str) -> None:
 
 
 def _prepare_source(work_dir: Path) -> tuple[Path, Path, Path]:
-    if not work_dir.is_absolute() or not work_dir.is_dir():
-        raise VerifyError("verification work directory must be an existing absolute directory")
+    if not work_dir.is_absolute() or not work_dir.is_dir() or work_dir.is_symlink():
+        raise VerifyError(
+            "verification work directory must be an existing absolute non-symlink directory"
+        )
     if any(work_dir.iterdir()):
         raise VerifyError("verification work directory must be fresh and empty")
     source = work_dir / "source"
@@ -133,6 +142,16 @@ def _parse_runner_link(
             raise VerifyError(f"Zig build-runner link command changed at {token}")
     if "-arch" in link:
         raise VerifyError("Zig build-runner unexpectedly supplied a native architecture")
+    # This is a pinned stock runner, not a general-purpose linker wrapper. Validate
+    # the whole diagnosed argv before indexing operands or forwarding anything to ld.
+    if (
+        len(link) != 16
+        or link[3:5] != ["-platform_version", "macos"]
+        or link[7] != "-syslibroot"
+        or link[9:12] != ["-e", "_main", "-o"]
+        or link[14] != "-lSystem"
+    ):
+        raise VerifyError("Zig build-runner link command shape changed")
     platform_index = link.index("-platform_version")
     sysroot_index = link.index("-syslibroot")
     output_index = link.index("-o")
@@ -158,6 +177,8 @@ def _parse_runner_link(
     _inside(runner, cache, "Zig build runner")
     _inside(runner_object, cache, "Zig build-runner object")
     _inside(archives[0], global_cache, "Zig compiler runtime archive")
+    if runner.name != "build" or runner_object != runner.with_name("build_zcu.o"):
+        raise VerifyError("Zig build-runner output/object shape changed")
     _regular(runner_object, "Zig build-runner object", nonempty=True)
     _regular(archives[0], "Zig compiler runtime archive", nonempty=True)
 

@@ -74,6 +74,9 @@ const BEL: char = '\u{7}';
 /// The other half of that protocol: the grid keeps ownership of the line.
 const HANDOFF: &str = "\u{1b}]7784;off\u{7}";
 
+const READING_KEYS: &str = "\u{1b}[?2004h";
+const RESET_REPORT: &str = "\u{1b}]777;mt-test-reset\u{7}";
+
 /// Long enough for anything the shell does here, short enough to fail inside a test run.
 /// Every wait is a needle, so this is a ceiling rather than a delay: a loaded machine takes
 /// longer and still passes, which a fixed window cannot offer.
@@ -149,10 +152,14 @@ impl Shell {
 
     /// Reads until `needle` shows up after `mark`, or `timeout` passes.
     fn wait_for(&mut self, mark: usize, needle: &str, timeout: Duration) -> bool {
+        self.wait_until(mark, timeout, |output| output.contains(needle))
+    }
+
+    fn wait_until(&mut self, mark: usize, timeout: Duration, ready: impl Fn(&str) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 4096];
         loop {
-            if self.since(mark).contains(needle) {
+            if ready(self.since(mark)) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -160,7 +167,7 @@ impl Shell {
             }
             if Pty::wait_readable(self.pty.raw_fd(), 50).unwrap_or(false) {
                 match self.pty.read(&mut buf) {
-                    Ok(0) | Err(_) => return self.since(mark).contains(needle),
+                    Ok(0) | Err(_) => return ready(self.since(mark)),
                     Ok(n) => self.seen.push_str(&String::from_utf8_lossy(&buf[..n])),
                 }
             }
@@ -168,9 +175,11 @@ impl Shell {
     }
 
     /// Waits until a new prompt both reports an empty buffer and starts reading keys.
-    fn wait_for_empty_prompt(&mut self, mark: usize) -> bool {
-        self.wait_for(mark, "\u{1b}[?2004h", PATIENCE)
-            && self.since(mark).contains(&format!("{REPORT}0;;{BEL}"))
+    fn wait_for_empty_prompt(&mut self, mark: usize, timeout: Duration) -> bool {
+        let empty = format!("{REPORT}0;;{BEL}");
+        self.wait_until(mark, timeout, |output| {
+            output.contains(READING_KEYS) && output.contains(&empty)
+        })
     }
 
     /// Leaves the line editor holding an empty buffer, from any state.
@@ -182,9 +191,14 @@ impl Shell {
         let mark = self.mark();
         self.send(b"\x18\x12");
         assert!(
-            self.wait_for_empty_prompt(mark),
+            self.wait_for_empty_prompt(mark, PATIENCE),
             "the line editor never came back to an empty buffer; the pty said {:?}",
             self.since(mark)
+        );
+        assert_eq!(
+            self.since(mark).matches(RESET_REPORT).count(),
+            1,
+            "one reset sequence must dispatch the reset widget exactly once"
         );
     }
 
@@ -211,7 +225,7 @@ impl Shell {
         let mark = self.mark();
         self.send(format!("{command}\r").as_bytes());
         assert!(
-            self.wait_for_empty_prompt(mark),
+            self.wait_for_empty_prompt(mark, PATIENCE),
             "the shell never reached a new prompt after {command:?}; the pty said {:?}",
             self.since(mark)
         );
@@ -233,7 +247,10 @@ impl Shell {
 const ENV_LINE: &str =
     "print -r -- \"MT-ENV=zsh=${ZSH_VERSION} widget=${widgets[bracketed-paste]:-builtin}\"\n";
 
-const RESET_WIDGET: &str = "_metalterm_test_reset_line() { zle .send-break }\n\
+const RESET_WIDGET: &str = "_metalterm_test_reset_line() {\n\
+                           print -rn -- $'\\e]777;mt-test-reset\\a'\n\
+                           zle .send-break\n\
+                           }\n\
                            zle -N _metalterm_test_reset_line\n\
                            bindkey '^X^R' _metalterm_test_reset_line\n";
 
@@ -243,6 +260,43 @@ fn zdotdir(root: &Path, name: &str, rc: &str) -> PathBuf {
     std::fs::write(dir.join(".zshrc"), format!("{rc}{ENV_LINE}{RESET_WIDGET}"))
         .expect("could not write .zshrc");
     dir
+}
+
+/// Exercise the actual wait predicate without sleeps or dependence on PTY chunk sizes.
+/// This stays inside the one test that owns the process-wide shell environment.
+fn assert_prompt_handshake(shell: &mut Shell) {
+    let saved = std::mem::take(&mut shell.seen);
+    let empty = format!("{REPORT}0;;{BEL}");
+    let complete = format!("{empty}{READING_KEYS}");
+    for (output, mark, expected) in [
+        (String::new(), 0, false),
+        (empty.clone(), 0, false),
+        (READING_KEYS.to_string(), 0, false),
+        (format!("{READING_KEYS}{REPORT}0;;"), 0, false),
+        (format!("{READING_KEYS}{REPORT}1;x;{BEL}"), 0, false),
+        (complete.clone(), complete.len(), false),
+        (format!("{empty}{READING_KEYS}"), empty.len(), false),
+        (format!("{READING_KEYS}{empty}"), READING_KEYS.len(), false),
+        (complete.clone(), 0, true),
+        (format!("{READING_KEYS}{empty}"), 0, true),
+    ] {
+        shell.seen = output;
+        assert_eq!(
+            shell.wait_for_empty_prompt(mark, Duration::ZERO),
+            expected,
+            "prompt readiness must require both complete reports after the mark: {:?}",
+            shell.since(mark)
+        );
+    }
+    // A PTY read may end anywhere inside either escape sequence. An incomplete prefix
+    // is not ready; appending the remaining bytes must make the same waiter ready.
+    for split in 0..complete.len() {
+        shell.seen = complete[..split].to_string();
+        assert!(!shell.wait_for_empty_prompt(0, Duration::ZERO));
+        shell.seen.push_str(&complete[split..]);
+        assert!(shell.wait_for_empty_prompt(0, Duration::ZERO));
+    }
+    shell.seen = saved;
 }
 
 /// Binds the widget oh-my-zsh binds for everyone.
@@ -324,6 +378,7 @@ fn a_paste_reports_the_edit_line_before_the_next_keystroke() {
     // ---- the control: the builtin widget, which reports through `line-pre-redraw` --------
     let stock = zdotdir(&root, "stock", "# nothing: the builtin paste widget\n");
     let mut shell = Shell::start(&stock);
+    assert_prompt_handshake(&mut shell);
     let mark = paste_mid_line(&mut shell);
     assert!(
         shell.wait_for(mark, &expected, PATIENCE),

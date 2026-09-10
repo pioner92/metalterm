@@ -1688,7 +1688,27 @@ fn only_one_printable_character_counts_as_a_keystroke() {
 /// to the dock. The gate here is the exact mirror of decay's.
 #[test]
 fn a_program_echoing_a_keystroke_gets_the_keypress_entrance() {
+    // Start from settings that disable the effect through either its variant or duration.
+    // Removing the fixture reset below must fail the real keypress assertions, even on
+    // a machine whose own configuration enables the effect.
+    let mut disabled = mt_core::settings::Settings::default();
+    disabled.set(
+        mt_core::Field::Keypress,
+        &mt_core::Value::Text("off".into()),
+    );
+    disabled.set(mt_core::Field::Duration, &mt_core::Value::Int(0));
+    crate::settings_store::replace_for_tests(disabled);
+    let previous = crate::settings_store::shared();
     crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    assert_eq!(
+        previous.borrow().get(mt_core::Field::Keypress),
+        mt_core::Value::Text("off".into()),
+        "test setup must replace the store without mutating its previous owner's settings"
+    );
+    assert_eq!(
+        previous.borrow().get(mt_core::Field::Duration),
+        mt_core::Value::Int(0)
+    );
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;
