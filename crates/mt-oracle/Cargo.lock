@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "mt-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "libc",
  "unicode-width",
