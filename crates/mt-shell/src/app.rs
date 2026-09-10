@@ -382,7 +382,13 @@ thread_local! {
     /// The pane whose ⌘-hover link is lit. There is one pointer, so there is at most one
     /// underline anywhere in the process — and the pane that lit it is not always the pane
     /// that sees ⌘ come back up, because `flagsChanged:` reaches only the keyboard's pane.
-    static HOVER_PANE: RefCell<Option<Retained<TerminalView>>> = const { RefCell::new(None) };
+    ///
+    /// The window identity is load-bearing for native tabs. Every tab is a retained
+    /// `NSWindow` whose 20 Hz model pump keeps running while hidden. A hidden tab observes
+    /// that it is not key and asks to clear *its* hover; without the owner window that
+    /// request clears the selected tab's hover instead, producing a 20 Hz underline/cursor
+    /// flicker.
+    static HOVER_PANE: RefCell<Option<HoverOwner>> = const { RefCell::new(None) };
 
     /// Set by `applicationDidFinishLaunching:` before launch policy is evaluated. The
     /// provider may arrive earlier, but it does not read this cell; `Cell` is sufficient
@@ -719,7 +725,10 @@ pub(crate) fn unregister_view(view: &TerminalView) {
     // A pane taken out of its window must not stay retained here by a hover nobody can
     // see any more.
     HOVER_PANE.with_borrow_mut(|slot| {
-        if slot.as_deref().is_some_and(|lit| std::ptr::eq(lit, view)) {
+        if slot
+            .as_ref()
+            .is_some_and(|owner| std::ptr::eq(&*owner.pane, view))
+        {
             slot.take();
         }
     });
@@ -730,24 +739,80 @@ pub(crate) fn agent_views() -> Vec<Retained<TerminalView>> {
     LIVE_VIEWS.with_borrow(Clone::clone)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoverOwnerKey {
+    window: usize,
+    pane: usize,
+}
+
+struct HoverOwner {
+    key: HoverOwnerKey,
+    pane: Retained<TerminalView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverOwnerUpdate {
+    Keep,
+    Set(Option<HoverOwnerKey>),
+}
+
+/// Pure ownership policy behind [`claim_link_hover`].
+///
+/// A positive claim follows the one process-wide pointer and may replace an owner in any
+/// window. A clear is narrower: it may release only an owner in the caller's own window.
+/// That distinction lets a real key/modifier transition put its hover out without giving
+/// an unselected native tab's maintenance pump authority over the selected tab.
+fn hover_owner_update(
+    current: Option<HoverOwnerKey>,
+    caller_window: usize,
+    next_pane: Option<usize>,
+) -> HoverOwnerUpdate {
+    let next = next_pane.map(|pane| HoverOwnerKey {
+        window: caller_window,
+        pane,
+    });
+    match (current, next) {
+        (old, new) if old == new => HoverOwnerUpdate::Keep,
+        (Some(owner), None) if owner.window != caller_window => HoverOwnerUpdate::Keep,
+        (_, new) => HoverOwnerUpdate::Set(new),
+    }
+}
+
 /// Records the pane that now owns the ⌘-hover, and hands back the pane that owned it
 /// before when that was a different one and still has an underline to put out.
 ///
 /// The old pane is handed back rather than cleared here, for `broadcast_settings`'
 /// reason: clearing reaches into a renderer and into AppKit's cursor, and none of that
 /// may run while this cell is borrowed.
-pub(crate) fn claim_link_hover(pane: Option<&TerminalView>) -> Option<Retained<TerminalView>> {
+///
+/// `window` scopes a negative claim. This is intentionally the caller's window rather
+/// than one recovered from `pane`: on a clear there is no pane, and that missing identity
+/// was what let a hidden native tab clear another tab's live hover.
+pub(crate) fn claim_link_hover(
+    window: &NSWindow,
+    pane: Option<&TerminalView>,
+) -> Option<Retained<TerminalView>> {
     HOVER_PANE.with_borrow_mut(|slot| {
-        let unchanged = match (slot.as_deref(), pane) {
-            (Some(lit), Some(next)) => std::ptr::eq(lit, next),
-            (None, None) => true,
-            _ => false,
-        };
-        if unchanged {
+        // Preserve the ordinary no-Command pump path: no pointer identity work and no
+        // retain traffic while there is neither a live owner nor a new positive claim.
+        if slot.is_none() && pane.is_none() {
             return None;
         }
-        let previous = slot.take();
-        *slot = pane.map(TerminalView::retain);
+        let caller_window = std::ptr::from_ref(window).addr();
+        let next_pane = pane.map(|pane| std::ptr::from_ref(pane).addr());
+        let update = hover_owner_update(
+            slot.as_ref().map(|owner| owner.key),
+            caller_window,
+            next_pane,
+        );
+        let HoverOwnerUpdate::Set(next) = update else {
+            return None;
+        };
+        let previous = slot.take().map(|owner| owner.pane);
+        *slot = next.zip(pane).map(|(key, pane)| HoverOwner {
+            key,
+            pane: pane.retain(),
+        });
         previous
     })
 }
@@ -1816,10 +1881,11 @@ fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPLE_PRESS_AND_HOLD_ENABLED, AppDelegate, INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule,
-        LAUNCH_CONTEXT, LaunchContext, RESTORATION_ENABLED, RESTORATION_FINISHED,
-        initial_window_schedule, restoration_identifier, restoration_session_allowed,
-        restoration_slot, terminal_keyboard_defaults,
+        APPLE_PRESS_AND_HOLD_ENABLED, AppDelegate, HoverOwnerKey, HoverOwnerUpdate,
+        INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule, LAUNCH_CONTEXT, LaunchContext,
+        RESTORATION_ENABLED, RESTORATION_FINISHED, hover_owner_update, initial_window_schedule,
+        restoration_identifier, restoration_session_allowed, restoration_slot,
+        terminal_keyboard_defaults,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1828,6 +1894,92 @@ mod tests {
     use objc2::{AnyThread, ClassType, ProtocolType, msg_send, sel};
     use objc2_app_kit::{NSWindow, NSWindowRestoration};
     use objc2_foundation::{NSError, NSKeyedArchiver, NSString, NSUserDefaults};
+
+    fn hover_key(window: usize, pane: usize) -> HoverOwnerKey {
+        HoverOwnerKey { window, pane }
+    }
+
+    #[test]
+    fn hover_owner_transition_matrix_preserves_single_pointer_ownership() {
+        let first = hover_key(1, 10);
+        let sibling = hover_key(1, 11);
+        let other_window = hover_key(2, 20);
+        let cases = [
+            (
+                "first positive claim",
+                None,
+                1,
+                Some(10),
+                HoverOwnerUpdate::Set(Some(first)),
+            ),
+            (
+                "repeated claim by the owner",
+                Some(first),
+                1,
+                Some(10),
+                HoverOwnerUpdate::Keep,
+            ),
+            (
+                "pointer moves to a sibling split",
+                Some(first),
+                1,
+                Some(11),
+                HoverOwnerUpdate::Set(Some(sibling)),
+            ),
+            (
+                "pointer moves to another window",
+                Some(first),
+                2,
+                Some(20),
+                HoverOwnerUpdate::Set(Some(other_window)),
+            ),
+            (
+                "owning window clears its hover",
+                Some(first),
+                1,
+                None,
+                HoverOwnerUpdate::Set(None),
+            ),
+            (
+                "foreign window cannot clear the owner",
+                Some(first),
+                2,
+                None,
+                HoverOwnerUpdate::Keep,
+            ),
+            (
+                "empty registry ignores redundant clear",
+                None,
+                1,
+                None,
+                HoverOwnerUpdate::Keep,
+            ),
+        ];
+
+        for (name, current, caller_window, next_pane, expected) in cases {
+            assert_eq!(
+                hover_owner_update(current, caller_window, next_pane),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_native_tab_pump_cannot_clear_selected_tabs_hover() {
+        let selected = hover_key(1, 10);
+
+        assert_eq!(
+            hover_owner_update(Some(selected), 2, None),
+            HoverOwnerUpdate::Keep,
+            "the hidden tab's 20 Hz pump has no authority over another window"
+        );
+        assert_eq!(
+            hover_owner_update(Some(selected), 1, None),
+            HoverOwnerUpdate::Set(None),
+            "the selected tab must still clear immediately when Command is released"
+        );
+    }
 
     #[test]
     fn terminal_keyboard_defaults_disable_press_and_hold_without_persisting_it() {

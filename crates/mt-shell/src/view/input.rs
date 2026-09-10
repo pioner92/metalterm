@@ -1,6 +1,7 @@
 use super::*;
 
 const DEFAULT_LATENCY_AUTORUN_INTERVAL_SECONDS: f64 = 0.060;
+type LinkHoverTarget = Option<(Retained<TerminalView>, Option<(u16, u16)>)>;
 
 pub(super) fn latency_autorun_delay_seconds(value: Option<&str>) -> f64 {
     value
@@ -406,8 +407,11 @@ impl TerminalView {
         // Defensive at the operation boundary, not only at the callers. The Settings
         // button keeps mouse-move delivery alive for inactive windows, and a stale event
         // must clear the old underline rather than re-arm it behind another application.
-        let armed =
-            armed && window.isKeyWindow() && !self.ivars().renderer.borrow().overlay_has_focus();
+        let armed = link_hover_operation_armed(
+            armed,
+            window.isKeyWindow(),
+            self.ivars().renderer.borrow().overlay_has_focus(),
+        );
         let target = armed
             .then(|| {
                 let in_window =
@@ -425,36 +429,46 @@ impl TerminalView {
                 Some((pane, cell))
             })
             .flatten();
-        // One pointer, one underline. The pane that lit it is not always the pane that
-        // sees ⌘ released, so the registry hands back whichever one still has a light on.
-        if let Some(stale) = crate::app::claim_link_hover(target.as_ref().map(|(pane, _)| &**pane))
-        {
-            stale.clear_link_hover();
-        }
-        let Some((pane, cell)) = target else { return };
-        let over_link = pane
-            .ivars()
-            .renderer
-            .borrow_mut()
-            .set_link_hover(cell, current_time());
-        pane.set_link_cursor(over_link);
+        self.commit_link_hover_target(&window, target);
     }
 
     /// The mouse-reporting path already resolved this pane's cell from its sole backing
     /// scale sample. Reusing it keeps 1016 from asking AppKit a second time when ⌘ is held.
     pub(super) fn sync_link_hover_cell(&self, armed: bool, cell: Option<(u16, u16)>) {
+        let Some(window) = self.window() else { return };
+        // The Settings button keeps mouse movement enabled for inactive windows. Match
+        // `sync_link_hover`'s operation-boundary guard so that a stale program-mouse event
+        // cannot claim the process-wide hover from a selected native tab.
+        let armed = link_hover_operation_armed(
+            armed,
+            window.isKeyWindow(),
+            self.ivars().renderer.borrow().overlay_has_focus(),
+        );
         let target = armed.then(|| (self.retain(), cell));
-        if let Some(stale) = crate::app::claim_link_hover(target.as_ref().map(|(pane, _)| &**pane))
+        self.commit_link_hover_target(&window, target);
+    }
+
+    /// Commits an already-authorized pointer sample to the renderer and the process-wide
+    /// owner registry. Both production coordinate paths meet here after their focus and
+    /// overlay guard, so ownership and visual state cannot drift into separate policies.
+    fn commit_link_hover_target(&self, window: &NSWindow, target: LinkHoverTarget) -> bool {
+        // One pointer, one underline. The pane that lit it is not always the pane that
+        // sees ⌘ released, so the registry hands back whichever one still has a light on.
+        if let Some(stale) =
+            crate::app::claim_link_hover(window, target.as_ref().map(|(pane, _)| &**pane))
         {
             stale.clear_link_hover();
         }
-        let Some((pane, cell)) = target else { return };
+        let Some((pane, cell)) = target else {
+            return false;
+        };
         let over_link = pane
             .ivars()
             .renderer
             .borrow_mut()
             .set_link_hover(cell, current_time());
         pane.set_link_cursor(over_link);
+        over_link
     }
 
     /// Puts this pane's hover out, wherever the pointer has gone.
@@ -464,6 +478,29 @@ impl TerminalView {
             .borrow_mut()
             .set_link_hover(None, current_time());
         self.set_link_cursor(false);
+    }
+
+    /// Exercises the native-tab race through the post-guard production hover core.
+    ///
+    /// The custom AppKit harness uses `Prohibited` activation so its offscreen windows can
+    /// never become key. The guard itself therefore has a complete pure truth-table test;
+    /// this probe starts immediately after that guard, resolves a real renderer link,
+    /// runs the hidden tab's exact 20 Hz maintenance call, then clears through the owning
+    /// window. The three results are: acquired, survived the foreign pump, cleared by owner.
+    #[doc(hidden)]
+    pub fn native_tab_link_hover_probe_for_test(
+        &self,
+        hidden: &TerminalView,
+        cell: (u16, u16),
+    ) -> [bool; 3] {
+        let Some(window) = self.window() else {
+            return [false; 3];
+        };
+        let acquired = self.commit_link_hover_target(&window, Some((self.retain(), Some(cell))));
+        hidden.sync_mouse_moved_events();
+        let survived = self.ivars().link_cursor.get();
+        self.commit_link_hover_target(&window, None);
+        [acquired, survived, !self.ivars().link_cursor.get()]
     }
 
     /// The pointing-hand cursor, set only when it changes.

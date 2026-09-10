@@ -26,8 +26,8 @@ use objc2_app_kit::{
     NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSRunLoop,
-    NSSize, NSString,
+    MainThreadMarker, NSDate, NSNotFound, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSRunLoop, NSSize, NSString,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -133,6 +133,18 @@ fn post_window_state_changed(window: &NSWindow) {
             &NSString::from_str("NSWindowDidChangeOcclusionStateNotification"),
             Some(window.as_ref()),
         );
+    }
+}
+
+/// Sends committed text only to this test process's terminal input client.
+fn insert_text(pane: &TerminalView, text: &str) {
+    let text = NSString::from_str(text);
+    unsafe {
+        let _: () = msg_send![
+            pane,
+            insertText: &*text,
+            replacementRange: NSRange::new(NSNotFound as usize, 0)
+        ];
     }
 }
 
@@ -294,6 +306,44 @@ fn main() {
             first_restored.drawable_pixels
         ),
     );
+
+    // The website-only flicker was a native-tab ownership race: both retained windows
+    // keep their 20 Hz model pump, and the hidden one's `sync_mouse_moved_events` used to
+    // clear the selected window's process-wide hover. Put a real URL at a deterministic
+    // grid cell, then enter the same post-guard renderer/registry core as both production
+    // pointer paths. The activation guard has its own exhaustive truth-table test because
+    // Prohibited offscreen fixtures intentionally cannot become key windows.
+    const HOVER_URL: &str = "https://example.dev/x";
+    insert_text(
+        &pane_one,
+        "printf '\\033[2J\\033[Hsee https://example.dev/x'\r",
+    );
+    pump_until(3.0, || pane_one.buffer_occurrences_for_test(HOVER_URL) > 0);
+    let first_hover = pane_one.native_tab_link_hover_probe_for_test(&pane_two, (6, 0));
+    expect(
+        "a real link hover survives the hidden native tab's model pump and still clears",
+        first_hover == [true, true, true],
+        format!("acquired/survived/cleared={first_hover:?}"),
+    );
+
+    let switched_to_second = send_command_digit(&one, "2", 19);
+    post_window_state_changed(&one);
+    post_window_state_changed(&two);
+    insert_text(
+        &pane_two,
+        "printf '\\033[2J\\033[Hsee https://example.dev/x'\r",
+    );
+    pump_until(3.0, || pane_two.buffer_occurrences_for_test(HOVER_URL) > 0);
+    let second_hover = pane_two.native_tab_link_hover_probe_for_test(&pane_one, (6, 0));
+    expect(
+        "the same hover invariants hold after native-tab selection changes",
+        switched_to_second && is_selected(&one, &two) && second_hover == [true, true, true],
+        format!(
+            "switched={switched_to_second}, selected={}, acquired/survived/cleared={second_hover:?}",
+            is_selected(&one, &two),
+        ),
+    );
+
     let _ = send_command_digit(&one, "2", 19);
     post_window_state_changed(&one);
     post_window_state_changed(&two);

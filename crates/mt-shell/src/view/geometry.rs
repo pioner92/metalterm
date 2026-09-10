@@ -180,6 +180,17 @@ pub(super) fn link_interaction_armed(flags: NSEventModifierFlags, window_key: bo
     window_key && link_hover_armed(flags)
 }
 
+/// Revalidates a hover claim where it mutates renderer and process-wide ownership state.
+/// Event producers may be stale by the time they arrive, so both coordinate paths share
+/// this final focus/overlay gate instead of trusting their callers.
+pub(super) fn link_hover_operation_armed(
+    event_armed: bool,
+    window_key: bool,
+    overlay_focused: bool,
+) -> bool {
+    event_armed && window_key && !overlay_focused
+}
+
 /// Half-open on the far edges, the way `NSMouseInRect` is: two panes share a boundary, and
 /// a point on it has to belong to exactly one of them.
 pub(super) fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
