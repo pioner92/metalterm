@@ -683,6 +683,17 @@ fn read_until_with_term(
     needle: &str,
     timeout: Duration,
 ) -> String {
+    read_until_term_matches(pty, term, timeout, |_, output| {
+        String::from_utf8_lossy(output).contains(needle)
+    })
+}
+
+fn read_until_term_matches(
+    pty: &Pty,
+    term: &mut crate::Term,
+    timeout: Duration,
+    ready: impl Fn(&crate::Term, &[u8]) -> bool,
+) -> String {
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -703,7 +714,7 @@ fn read_until_with_term(
                     term.state.reply = reply;
                     term.state.reply.clear();
                 }
-                if String::from_utf8_lossy(&out).contains(needle) {
+                if ready(term, &out) {
                     break;
                 }
             }
@@ -711,6 +722,56 @@ fn read_until_with_term(
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Editor redraws can interleave highlighting and cursor movement with the input.
+/// Match the current row immediately before the cursor, not an earlier raw redraw.
+fn cursor_follows_text(term: &crate::Term, expected: &str) -> bool {
+    let Some(line) = term.absolute_line(term.cursor_line()) else {
+        return false;
+    };
+    let mut painted = Vec::new();
+    line.write_chars(0, term.cursor().0, &mut painted);
+    painted.ends_with(&expected.chars().collect::<Vec<_>>())
+}
+
+#[test]
+fn painted_input_wait_accepts_fragmented_highlighting() {
+    const INPUT: &str = "echo MT_AC | str reverse";
+    let redraw = b"$ \x1b[1;36mecho\x1b[0m \x1b[32mMT_AC\x1b[0m \x1b[1;35m|\x1b[0m \x1b[1;36mstr reverse\x1b[0m";
+    assert!(!String::from_utf8_lossy(redraw).contains(INPUT));
+    for chunk_size in [1, 2, 7, redraw.len()] {
+        let mut term = crate::Term::new(80, 24);
+        for chunk in redraw.chunks(chunk_size) {
+            term.advance(chunk, 0);
+        }
+        assert!(cursor_follows_text(&term, INPUT), "chunk size {chunk_size}");
+        assert!(!cursor_follows_text(&term, "echo MT_ABC | str reverse"));
+        // Right-prompt painting temporarily moves away from the input. Only the
+        // restored editor cursor supplies the geometry used for the click.
+        term.advance(b"\x1b7\x1b[1;58Hright prompt", 0);
+        assert!(!cursor_follows_text(&term, INPUT));
+        term.advance(b"\x1b8", 0);
+        assert!(cursor_follows_text(&term, INPUT));
+    }
+}
+
+#[test]
+fn painted_input_wait_rejects_stale_text_and_wrong_cursor_positions() {
+    let mut term = crate::Term::new(80, 24);
+    term.advance(b"$ echo MT_AC | str reverse", 0);
+    assert!(cursor_follows_text(&term, "echo MT_AC | str reverse"));
+    term.advance(b"\x1b[D", 0);
+    assert!(!cursor_follows_text(&term, "echo MT_AC | str reverse"));
+    term.advance(b"\r\x1b[2K$ echo MT_AC | str revers", 0);
+    assert!(!cursor_follows_text(&term, "echo MT_AC | str reverse"));
+    term.advance(b"e\r\n$ ", 0);
+    assert!(!cursor_follows_text(&term, "echo MT_AC | str reverse"));
+    // Per-key readiness must distinguish a painted trailing space too.
+    term.advance(b"echo", 0);
+    assert!(!cursor_follows_text(&term, "echo "));
+    term.advance(b" ", 0);
+    assert!(cursor_follows_text(&term, "echo "));
 }
 
 /// Passes against the machine's real `/bin/bash`, which on macOS is 3.2.57.
@@ -859,6 +920,15 @@ fn fish_native_click_event_moves_the_real_reader_cursor() {
 
 #[test]
 fn nushell_native_click_event_moves_the_real_editor_cursor() {
+    nushell_native_prompt_click(false);
+}
+
+#[test]
+fn nushell_native_click_event_after_individual_key_redraws() {
+    nushell_native_prompt_click(true);
+}
+
+fn nushell_native_prompt_click(individual_keys: bool) {
     let Some(shell) = ["/opt/homebrew/bin/nu", "/usr/local/bin/nu"]
         .into_iter()
         .find(|candidate| Path::new(candidate).exists())
@@ -910,12 +980,26 @@ fn nushell_native_click_event_moves_the_real_editor_cursor() {
     );
     const INPUT: &str = "echo MT_AC | str reverse";
     const SUFFIX: &str = " | str reverse";
-    pty.write(INPUT.as_bytes()).unwrap();
-    let typed = read_until_with_term(&pty, &mut term, INPUT, Duration::from_secs(10));
-    assert!(
-        typed.contains(INPUT),
-        "nushell never painted the input: {typed:?}"
-    );
+    // Both bulk input and per-key redraws must reach the same live grid. Searching
+    // raw PTY output for INPUT times out when Reedline highlights its tokens.
+    let prefixes: Vec<_> = if individual_keys {
+        (1..=INPUT.len()).collect()
+    } else {
+        vec![INPUT.len()]
+    };
+    let mut written = 0;
+    for end in prefixes {
+        pty.write(&INPUT.as_bytes()[written..end]).unwrap();
+        let expected = &INPUT[..end];
+        let typed = read_until_term_matches(&pty, &mut term, Duration::from_secs(10), |term, _| {
+            cursor_follows_text(term, expected)
+        });
+        assert!(
+            cursor_follows_text(&term, expected),
+            "nushell never painted {expected:?} before its editor cursor: {typed:?}"
+        );
+        written = end;
+    }
 
     let (cursor_col, cursor_row) = term.cursor();
     let clicked_col = cursor_col
