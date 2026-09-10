@@ -1688,6 +1688,7 @@ fn only_one_printable_character_counts_as_a_keystroke() {
 /// to the dock. The gate here is the exact mirror of decay's.
 #[test]
 fn a_program_echoing_a_keystroke_gets_the_keypress_entrance() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
         return;

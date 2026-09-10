@@ -3,11 +3,11 @@
 #
 # `libghostty-vt-sys` 0.2.1 pins ghostty `a887df42`, whose `build.zig` calls `requireZig`
 # with **exactly** 0.15.2 — Homebrew's 0.16.0 is rejected outright. Zig 0.15.2 in turn
-# cannot parse the Tahoe SDK's `.tbd` files, so with the SDK `xcrun` reports on macOS 26 it
-# links *nothing*: `zig build-exe` on an empty `main` prints eight undefined symbols, exits
-# 1, and still leaves a **0-byte file at mode 755 that runs and exits 0**. A build step
-# testing for the artefact's existence therefore sees success. That is why `--verify` below
-# checks the linked **size**, and why nothing here trusts an exit code alone.
+# cannot safely link a native build runner when the live macOS host is newer than that SDK.
+# Depending on ambient cache state, the old direct `build-exe` probe produced either a real
+# binary or a **0-byte file at mode 755 that ran and exited 0**. `--verify` therefore uses a
+# fresh stock build runner, accepts only the diagnosed host/SDK link shape, relinks that one
+# runner with Apple's linker at Zig's own SDK version, and requires nonzero output.
 #
 # Two sessions have now reconstructed this by hand (R2, and R1e which wrote this file). The
 # point of the script is that there is not a third.
@@ -34,6 +34,12 @@ SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk
 ROOT="${MT_ORACLE_TOOLCHAIN_DIR:-$HOME/.local/share/mt-oracle}"
 ZIG_DIR="$ROOT/zig-$ZIG_VERSION"
 SHIM_DIR="$ROOT/shim"
+case "$0" in
+    */*) SCRIPT_DIR=${0%/*} ;;
+    *) SCRIPT_DIR=. ;;
+esac
+SCRIPT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR" && pwd)
+VERIFY_HELPER="$SCRIPT_DIR/ghostty-sdk-safe-verify.py"
 
 # What a caller prepends to PATH. Order matters twice over: the shim must precede
 # /usr/bin so `xcrun` resolves to ours, and this whole prefix must precede Homebrew so
@@ -48,7 +54,8 @@ missing() {
 }
 
 have_toolchain() {
-    [ -x "$ZIG_DIR/zig" ] && [ -x "$SHIM_DIR/xcrun" ] && [ -d "$SDK" ]
+    [ -x "$ZIG_DIR/zig" ] && [ -d "$ZIG_DIR/lib" ] && [ -x "$SHIM_DIR/xcrun" ] &&
+        [ -f "$VERIFY_HELPER" ] && [ ! -L "$VERIFY_HELPER" ] && [ -d "$SDK" ]
 }
 
 install_shim() {
@@ -97,24 +104,19 @@ provision() {
     verify
 }
 
-# The positive control for the shim itself. METHOD §6: a check that can only say "yes" is
-# not a check — this one runs a real link and reads the byte count, because the unshimmed
-# failure mode is a 0-byte executable that exits 0.
+# The positive control for the SDK-safe host seam. It uses fresh local/global caches, checks
+# the stock runner source and emitted object/link identities, relinks only that runner at
+# Zig's own SDK version, executes it unchanged, and requires nonzero linked output.
 verify() {
     have_toolchain || { missing "not installed at $ROOT"; exit 1; }
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    echo 'pub fn main() void {}' >"$tmp/main.zig"
-    ( cd "$tmp" && PATH="$(path_prefix):$PATH" zig build-exe main.zig >/dev/null 2>&1 ) || true
-    if [ -f "$tmp/main" ]; then size=$(wc -c <"$tmp/main"); else size=0; fi
-    size=$(printf '%s' "$size" | tr -d ' ')
-    # R2 measured 1 198 824 bytes. Anything under ~1 MB means the link produced the empty
-    # stub, whatever the exit code said.
-    if [ "$size" -lt 1000000 ]; then
-        echo "FATAL: shim did not take — zig build-exe linked $size bytes, expected ~1.2 MB" >&2
-        exit 1
-    fi
-    echo "zig $ZIG_VERSION + MacOSX15.4 shim verified: zig build-exe linked $size bytes"
+    tmp=$(rtk proxy /usr/bin/mktemp -d "${TMPDIR:-/private/tmp}/mt-oracle-sdk-safe.XXXXXX")
+    trap 'rtk proxy /bin/rm -rf "$tmp"' EXIT
+    PATH="$(path_prefix):$PATH" rtk proxy /usr/bin/env PYTHONDONTWRITEBYTECODE=1 \
+        python3 "$VERIFY_HELPER" \
+        --zig "$ZIG_DIR/zig" \
+        --zig-lib "$ZIG_DIR/lib" \
+        --sdk "$SDK" \
+        --work-dir "$tmp"
 }
 
 # The gate's `oracle` step. Deliberately one step rather than two: a separate

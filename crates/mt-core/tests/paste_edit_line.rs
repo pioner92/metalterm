@@ -167,31 +167,24 @@ impl Shell {
         }
     }
 
+    /// Waits until a new prompt both reports an empty buffer and starts reading keys.
+    fn wait_for_empty_prompt(&mut self, mark: usize) -> bool {
+        self.wait_for(mark, "\u{1b}[?2004h", PATIENCE)
+            && self.since(mark).contains(&format!("{REPORT}0;;{BEL}"))
+    }
+
     /// Leaves the line editor holding an empty buffer, from any state.
     ///
-    /// `^C` rather than `^U`: `kill-whole-line` clears the line the caret is on, which after
-    /// a multi-line paste is one of several, and the report is deduped so clearing a line
-    /// that is already empty writes nothing to wait for. Aborting the line goes through
-    /// `line-finish` and `line-init`, and both write an empty-buffer report unconditionally.
-    ///
-    /// More than one, because zle can owe a key. `bracketed-paste-magic` ends in
-    /// `zle .read-command`, and after a paste under a numeric argument the first key that
-    /// arrives is consumed in there rather than acted on — measured: `⎋3`, paste, `←`, `^C`
-    /// leaves the shell silent, and the *second* `^C` returns the prompt. That is zle's key
-    /// accounting, not this harness being flaky, so the loop asks again rather than waiting
-    /// longer.
+    /// The complete bound sequence survives `bracketed-paste-magic`'s pending
+    /// `.read-command`: that widget requeues it for the ordinary ZLE loop, which dispatches
+    /// the test-only reset widget exactly once.
     fn reset_line(&mut self) {
-        let first = self.mark();
-        for _ in 0..4 {
-            let mark = self.mark();
-            self.send(b"\x03");
-            if self.wait_for(mark, &format!("{REPORT}0;;"), Duration::from_secs(2)) {
-                return;
-            }
-        }
-        panic!(
+        let mark = self.mark();
+        self.send(b"\x18\x12");
+        assert!(
+            self.wait_for_empty_prompt(mark),
             "the line editor never came back to an empty buffer; the pty said {:?}",
-            self.since(first)
+            self.since(mark)
         );
     }
 
@@ -218,7 +211,7 @@ impl Shell {
         let mark = self.mark();
         self.send(format!("{command}\r").as_bytes());
         assert!(
-            self.wait_for(mark, &format!("{REPORT}0;;"), PATIENCE),
+            self.wait_for_empty_prompt(mark),
             "the shell never reached a new prompt after {command:?}; the pty said {:?}",
             self.since(mark)
         );
@@ -240,10 +233,15 @@ impl Shell {
 const ENV_LINE: &str =
     "print -r -- \"MT-ENV=zsh=${ZSH_VERSION} widget=${widgets[bracketed-paste]:-builtin}\"\n";
 
+const RESET_WIDGET: &str = "_metalterm_test_reset_line() { zle .send-break }\n\
+                           zle -N _metalterm_test_reset_line\n\
+                           bindkey '^X^R' _metalterm_test_reset_line\n";
+
 fn zdotdir(root: &Path, name: &str, rc: &str) -> PathBuf {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).expect("could not create the ZDOTDIR");
-    std::fs::write(dir.join(".zshrc"), format!("{rc}{ENV_LINE}")).expect("could not write .zshrc");
+    std::fs::write(dir.join(".zshrc"), format!("{rc}{ENV_LINE}{RESET_WIDGET}"))
+        .expect("could not write .zshrc");
     dir
 }
 
