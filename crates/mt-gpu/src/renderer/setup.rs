@@ -559,11 +559,18 @@ impl Renderer {
             .borrow()
             .get(mt_core::Field::Scrollback)
             .as_int();
+        let theme_key = self.settings.borrow().get(mt_core::Field::Theme);
+        let custom_ansi = theme_key
+            .as_text()
+            .and_then(crate::settings_store::custom_ansi_by_key);
         let Some(session) = &mut self.session else {
             return;
         };
         session.set_shell_theme(theme);
         session.set_theme(theme);
+        if let Some(ansi) = custom_ansi {
+            session.set_ansi_palette(ansi);
+        }
         // At session start the cell size is already measured but no reshape has run, so
         // a `CSI 16 t` before the first resize would answer zero without this.
         session.set_cell_size(cell_px.0, cell_px.1);
@@ -599,7 +606,17 @@ impl Renderer {
                 // it. A settings file naming a palette this build does not have should
                 // fall back to the shipped default, not to whichever card happens to be
                 // top-left.
-                self.set_theme(mt_core::theme::by_key(key).unwrap_or_else(mt_core::default_theme));
+                let (theme, custom_ansi) = crate::settings_store::resolved_theme(key)
+                    .unwrap_or_else(|| (mt_core::default_theme(), None));
+                self.set_theme(theme);
+                if let Some(session) = &mut self.session {
+                    // This cannot be conditional on `custom_ansi`: a template created
+                    // from the current built-in palette may have identical semantic
+                    // colours but a different ANSI-16 table. `set_theme` then takes its
+                    // equality fast path, so returning to the built-in must explicitly
+                    // restore its ANSI table instead of leaking the custom one.
+                    session.set_ansi_palette(custom_ansi.unwrap_or_else(|| theme.ansi()));
+                }
             }
             // The material's two knobs. Both are set together: clamping one against
             // a stale copy of the other is how a slider drag silently resets its

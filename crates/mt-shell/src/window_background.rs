@@ -390,7 +390,7 @@ fn background_inputs() -> BackgroundInputs {
     let theme = settings
         .get(mt_core::Field::Theme)
         .as_text()
-        .and_then(mt_core::theme::by_key)
+        .and_then(mt_gpu::settings_store::theme_by_key)
         .unwrap_or_else(mt_core::default_theme);
     BackgroundInputs {
         blur_radius,

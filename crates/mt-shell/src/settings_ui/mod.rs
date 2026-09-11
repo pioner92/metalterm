@@ -148,14 +148,15 @@ pub(crate) const PICKER_VISIBLE_ROWS: usize = 8;
 /// Between the search box and the list under it.
 pub(crate) const PICKER_GAP: f64 = 4.0;
 /// §2's theme grid. Height lives in `cards.rs`, next to the drawing it has to match.
-/// Which half of the palette grid the settings screen is showing.
+/// Which part of the palette grid the settings screen is showing.
 ///
 /// Thirty-five cards in one grid was the layout when there were eight material surfaces.
 /// With twenty-one it is a wall, and the design answers it with a segmented control above
-/// the grid rather than with a scrollbar: `Material 21` / `Classic 14`.
+/// the grid rather than with a scrollbar: built-in Material and Classic palettes, plus
+/// an opt-in Custom catalogue.
 ///
 /// **This is view state, not a setting.** It is deliberately not a `Field`: nothing about
-/// which half of a picker you last looked at belongs in `settings.toml`, and a `Field`
+/// which tab of a picker you last looked at belongs in `settings.toml`, and a `Field`
 /// would put it through the store, the TOML round-trip and every consumer that walks the
 /// enum. It resets on each open to whichever tab holds the active theme, which is also the
 /// only sensible starting tab.
@@ -163,10 +164,12 @@ pub(crate) const PICKER_GAP: f64 = 4.0;
 pub(crate) enum PaletteTab {
     Material,
     Classic,
+    Custom,
 }
 
 impl PaletteTab {
-    /// The tab a theme lives on.
+    /// The built-in tab a built-in theme lives on. Custom selection is keyed separately
+    /// because `Theme` intentionally remains a compact, string-free `Copy` value.
     pub(crate) fn of(theme: &mt_core::Theme) -> Self {
         if theme.material.is_some() {
             Self::Material
@@ -176,6 +179,8 @@ impl PaletteTab {
     }
 
     pub(crate) const fn holds(self, theme: &mt_core::Theme) -> bool {
+        // Custom cards come from their own catalogue rather than `THEMES`, so Custom
+        // deliberately holds no built-in entry.
         matches!(
             (self, theme.material.is_some()),
             (Self::Material, true) | (Self::Classic, false)
@@ -198,8 +203,16 @@ thread_local! {
 /// the wrong tab.
 pub(crate) fn palette_tab() -> PaletteTab {
     PALETTE_TAB.with(|cell| {
-        cell.get()
-            .unwrap_or_else(|| PaletteTab::of(&current_theme()))
+        cell.get().unwrap_or_else(|| {
+            if read(Field::Theme)
+                .as_text()
+                .is_some_and(|key| key.starts_with(mt_core::custom_theme::KEY_PREFIX))
+            {
+                PaletteTab::Custom
+            } else {
+                PaletteTab::of(&current_theme())
+            }
+        })
     })
 }
 
@@ -418,11 +431,7 @@ pub(crate) fn note(field: Field) -> &'static str {
 pub(crate) fn current_theme() -> mt_core::Theme {
     let key = read(Field::Theme);
     let key = key.as_text().unwrap_or_default().to_string();
-    mt_core::THEMES
-        .iter()
-        .find(|theme| theme.key == key)
-        .copied()
-        .unwrap_or_else(mt_core::default_theme)
+    mt_gpu::settings_store::theme_by_key(&key).unwrap_or_else(mt_core::default_theme)
 }
 
 /// §2's frame, in the design's own units. Ships at 1120×780, not §2's 1180×800.
@@ -617,6 +626,26 @@ mod tests {
         assert_eq!(columns_for(328.0), 1, "one cell plus its gap is still one");
         assert_eq!(columns_for(656.0), 2);
         assert_eq!(columns_for(984.0), 3);
+    }
+
+    #[test]
+    fn a_persisted_custom_key_opens_custom_without_loading_the_catalogue() {
+        let mut settings = mt_core::settings::Settings::default();
+        assert!(settings.set(
+            Field::Theme,
+            &Value::Text("custom:missing-but-valid".to_string())
+        ));
+        mt_gpu::settings_store::replace_for_tests(settings);
+        reset_palette_tab();
+
+        assert_eq!(palette_tab(), PaletteTab::Custom);
+        assert!(
+            mt_gpu::settings_store::custom_themes().is_none(),
+            "choosing the initial tab initialized the lazy custom catalogue"
+        );
+
+        reset_palette_tab();
+        mt_gpu::settings_store::replace_for_tests(mt_core::settings::Settings::default());
     }
 
     /// The sidebar and the content padding come off before the grid sees the width.

@@ -1276,6 +1276,10 @@ impl Session {
         self.term.set_theme(theme);
     }
 
+    pub fn set_ansi_palette(&mut self, ansi: [u32; 16]) {
+        self.term.set_ansi_palette(ansi);
+    }
+
     /// Bounds the scrollback. Reaches the parked primary too.
     pub fn set_history_limit(&mut self, lines: usize) {
         self.term.set_history_limit(lines);

@@ -103,13 +103,14 @@ pub struct Tab {
 /// test and does not fail to draw — the grid is sized from `THEMES.len()` and simply grew.
 /// The only thing that was wrong was the sentence above it.
 pub(crate) const PALETTE_NOTE_MATERIAL: &str = "21 surfaces \u{00b7} grain and sheen are live";
-pub(crate) const PALETTE_NOTE_CLASSIC: &str =
-    "15 flat palettes \u{00b7} ~/.config/metalterm/themes";
+pub(crate) const PALETTE_NOTE_CLASSIC: &str = "15 flat palettes \u{00b7} built in";
+pub(crate) const PALETTE_NOTE_CUSTOM: &str = "lazy user themes \u{00b7} Ghostty and Kitty import";
 
 pub(crate) fn palette_note() -> &'static str {
     match super::palette_tab() {
         super::PaletteTab::Material => PALETTE_NOTE_MATERIAL,
         super::PaletteTab::Classic => PALETTE_NOTE_CLASSIC,
+        super::PaletteTab::Custom => PALETTE_NOTE_CUSTOM,
     }
 }
 
@@ -601,14 +602,14 @@ mod tests {
     /// fail to compile, does not fail a test, and does not fail to draw — the grid is
     /// sized from `THEMES.len()` and simply grew. The only thing that was wrong was the
     /// one sentence above the grid telling the user how many cards there are.
-    /// The two tabs partition `THEMES`: every palette is on exactly one, and between
-    /// them they hold all of it.
+    /// The two built-in tabs partition `THEMES`: every built-in palette is on exactly
+    /// one, and between them they hold all of it. Custom themes use a separate catalogue.
     ///
     /// The grid draws one tab at a time and `frame_of` indexes the *filtered* list, so a
     /// palette that fell through both filters would simply never be reachable — no panic,
     /// no missing card in a count, just a theme the picker cannot select.
     #[test]
-    fn the_two_tabs_partition_the_palettes() {
+    fn the_two_builtin_tabs_partition_the_builtin_palettes() {
         use super::super::PaletteTab;
         let mut seen = 0;
         for theme in &mt_core::theme::THEMES {
@@ -637,7 +638,7 @@ mod tests {
         );
         assert_eq!(
             PALETTE_NOTE_CLASSIC,
-            format!("{classic} flat palettes \u{00b7} ~/.config/metalterm/themes"),
+            format!("{classic} flat palettes \u{00b7} built in"),
             "the Classic tab's note no longer counts the flat palettes"
         );
         // And the group carries no note of its own, so nothing can go stale beside them.

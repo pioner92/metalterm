@@ -5,6 +5,7 @@
 //! will plug into.
 
 pub mod completion;
+pub mod custom_theme;
 pub mod editline;
 pub mod gitstatus;
 pub mod inline;
@@ -24,6 +25,7 @@ pub mod theme;
 pub mod width;
 
 pub use completion::inline_suffix;
+pub use custom_theme::{CustomTheme, ThemeFormat};
 pub use editline::EditLine;
 pub use gitstatus::{GitStatus, GitStatusWatcher};
 pub use inline::{

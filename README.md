@@ -32,6 +32,21 @@ renderer. It is a view onto `~/.config/metalterm/settings.toml`, which is the so
 truth and is re-read when an editor writes it. Plan:
 [`docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`](docs/superpowers/plans/2026-08-10-command-palette-and-settings.md).
 
+### Custom themes
+
+Settings → Themes → Custom loads flat user themes from
+`~/.config/metalterm/themes` (or `$XDG_CONFIG_HOME/metalterm/themes`). The tab can import
+Ghostty `palette = N=#RRGGBB` and Kitty `colorN #RRGGBB` files. Importing creates a
+normalized `.theme` copy, preserves supplied ANSI-16 values, and never overwrites an
+existing file. **Create from Current** creates a complete editable template from the
+selected theme, and **Open Folder** reveals the directory. Click the already-selected
+Custom tab to reload files after editing.
+
+Custom themes are opt-in and lazy: Metalterm does not scan, watch, or poll this directory.
+With a built-in theme selected, normal startup and rendering perform no custom-theme file
+I/O or allocations. A persisted `custom:<filename>` selection opens that one known file at
+startup; a directory scan occurs only when the Custom tab is opened or reloaded.
+
 `⌘D` splits the focused pane to the right and `⌘⇧D` splits it downward. Both axes use
 the same nested pane tree, so focus, resizing, equalization, maximization, and closing
 continue to work in mixed layouts.

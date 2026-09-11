@@ -231,6 +231,12 @@ impl Term {
         self.state.retint_default_foreground(theme.fg);
     }
 
+    /// Replaces the ANSI-16 table supplied by an imported user theme. Kept separate from
+    /// `Theme` so built-in palettes retain their compact Copy representation.
+    pub fn set_ansi_palette(&mut self, ansi: [u32; 16]) {
+        self.state.ansi = ansi;
+    }
+
     #[must_use]
     pub fn theme(&self) -> &Theme {
         &self.state.theme

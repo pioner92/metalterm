@@ -105,6 +105,35 @@ fn osc_4_sets_a_palette_entry() {
     );
 }
 
+#[test]
+fn an_imported_ansi_palette_is_used_without_changing_theme_storage() {
+    let mut t = term(20, 5);
+    let stored_theme = t.state.theme;
+    let mut ansi = t.state.ansi;
+    for (index, colour) in ansi.iter_mut().enumerate() {
+        *colour = pack(index as u8, 0x40 + index as u8, 0x80 + index as u8);
+    }
+    t.set_ansi_palette(ansi);
+    assert_eq!(t.state.theme, stored_theme);
+    for (index, expected) in ansi.into_iter().enumerate() {
+        feed(&mut t, &format!("\x1b[38;5;{index}mX"));
+        assert_eq!(
+            t.cell(index as u16, 0).unwrap().fg,
+            expected,
+            "ANSI slot {index}"
+        );
+    }
+    feed(&mut t, "\x1b[36mX");
+    assert_eq!(t.cell(16, 0).unwrap().fg, ansi[6], "named cyan slot");
+
+    t.set_theme(stored_theme);
+    assert_eq!(
+        t.state.ansi,
+        stored_theme.ansi(),
+        "reapplying the same built-in theme leaked custom ANSI"
+    );
+}
+
 /// `\e[31m` and `\e[38;5;1m` name the same ANSI slot two different ways — an
 /// `OSC 4` customization has to reach both, or a program that happens to use the
 /// extended form draws the old colour forever.

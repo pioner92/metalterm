@@ -1,4 +1,4 @@
-//! §2's theme grid — twenty-two cards, each its name, its five swatches and its note.
+//! §2's theme grid — built-in and lazy custom cards, each with a name and five swatches.
 //!
 //! The row that broke the Metal screen: one row several hundred points tall, which a cull
 //! could only take or leave whole, so it vanished the moment its top scrolled out of view.
@@ -9,14 +9,17 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSBezierPath, NSEvent, NSFont, NSGraphicsContext, NSImage, NSView};
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+use objc2_app_kit::{
+    NSBezierPath, NSEvent, NSFont, NSGraphicsContext, NSImage, NSModalResponseOK, NSOpenPanel,
+    NSView, NSWorkspace,
+};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 use mt_core::THEMES;
 use mt_core::settings::{Field, Value};
 
 use super::palette::{Palette, fonts};
-use super::{CARD_GAP, CARD_W, read, sc, write};
+use super::{CARD_GAP, CARD_W, MIN_HIT, read, sc, write};
 use crate::view::guard;
 
 /// Card padding: 8 pt top and bottom, 9 pt left and right.
@@ -38,7 +41,7 @@ const CHIP_W: f64 = 8.0;
 const CHIP_H: f64 = 12.0;
 const CHIP_GAP: f64 = 2.0;
 
-/// The segmented control above the grid: a track with two pills in it.
+/// The segmented control above the grid: a track with three pills in it.
 const TAB_PAD: f64 = 3.0;
 const TAB_PILL_H: f64 = 22.0;
 const TAB_PILL_PAD_X: f64 = 12.0;
@@ -56,6 +59,14 @@ const GRID_INSET: f64 = 2.0;
 /// number so the strip sits evenly between them. 12 pt is the design's own
 /// `flex-direction:column;gap:12px` around the heading block and the grid.
 const TAB_GAP: f64 = 12.0;
+const CUSTOM_ACTION_H: f64 = 52.0;
+const ACTION_BUTTON_H: f64 = MIN_HIT;
+const ACTION_BUTTON_GAP: f64 = 8.0;
+const CUSTOM_ACTIONS: [(CustomAction, &str, f64); 3] = [
+    (CustomAction::Create, "Create from Current", 148.0),
+    (CustomAction::Import, "Import Theme…", 116.0),
+    (CustomAction::OpenFolder, "Open Folder", 98.0),
+];
 
 /// What the document advances by after the `THEMES` eyebrow, instead of the 30 pt
 /// `SECTION_HEAD_H` every other group gets.
@@ -71,6 +82,19 @@ pub struct CardsIvars {
     previews: RefCell<Option<PreviewCache>>,
     preview_job: RefCell<Option<PreviewJob>>,
     preview_poll_scheduled: Cell<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum CardRef {
+    BuiltIn(usize),
+    Custom(usize),
+}
+
+#[derive(Clone, Copy)]
+enum CustomAction {
+    Create,
+    Import,
+    OpenFolder,
 }
 
 /// Everything that changes the pixels or the point size of a material preview.
@@ -155,13 +179,18 @@ define_class!(
 
 impl CardsView {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let load_custom = super::palette_tab() == super::PaletteTab::Custom;
         let this = Self::alloc(mtm).set_ivars(CardsIvars {
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
             previews: RefCell::new(None),
             preview_job: RefCell::new(None),
             preview_poll_scheduled: Cell::new(false),
         });
-        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        if load_custom {
+            this.reload_custom();
+        }
+        this
     }
 
     pub(crate) fn retheme(&self) {
@@ -199,25 +228,36 @@ impl CardsView {
     ///
     /// An index into this list is a *card* position; an index into `THEMES` is a theme.
     /// Everything below that positions a card walks this, and `pick` maps back through it.
-    fn visible() -> Vec<usize> {
+    fn visible(&self) -> Vec<CardRef> {
         let tab = super::palette_tab();
+        if tab == super::PaletteTab::Custom {
+            return mt_gpu::settings_store::custom_themes()
+                .map(|themes| (0..themes.len()).map(CardRef::Custom).collect())
+                .unwrap_or_default();
+        }
         THEMES
             .iter()
             .enumerate()
-            .filter(|(_, t)| tab.holds(t))
-            .map(|(i, _)| i)
+            .filter(|(_, theme)| tab.holds(theme))
+            .map(|(index, _)| CardRef::BuiltIn(index))
             .collect()
     }
 
     /// How tall the control and grid are together at a width. The document needs it to
     /// lay out around them.
     #[must_use]
-    pub(crate) fn height_for(width: f64) -> f64 {
+    pub(crate) fn height_for(&self, width: f64) -> f64 {
         let columns = Self::columns_for(width);
-        let rows = Self::visible().len().div_ceil(columns);
+        let rows = self.visible().len().div_ceil(columns);
+        let custom = if super::palette_tab() == super::PaletteTab::Custom {
+            sc(CUSTOM_ACTION_H) + sc(TAB_GAP)
+        } else {
+            0.0
+        };
         sc(GRID_INSET)
             + sc(TAB_H)
             + sc(TAB_GAP)
+            + custom
             + rows as f64 * sc(CARD_H)
             + (rows.saturating_sub(1)) as f64 * sc(CARD_GAP)
             + sc(GRID_INSET)
@@ -235,17 +275,25 @@ impl CardsView {
         NSRect::new(
             NSPoint::new(
                 sc(GRID_INSET) + column as f64 * (cell + sc(CARD_GAP)),
-                sc(GRID_INSET) + sc(TAB_H) + sc(TAB_GAP) + row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
+                sc(GRID_INSET)
+                    + sc(TAB_H)
+                    + sc(TAB_GAP)
+                    + if super::palette_tab() == super::PaletteTab::Custom {
+                        sc(CUSTOM_ACTION_H) + sc(TAB_GAP)
+                    } else {
+                        0.0
+                    }
+                    + row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
             ),
             NSSize::new(cell, sc(CARD_H)),
         )
     }
 
-    /// The two pills, left to right: the tab, its name, its count, and its box.
+    /// The three pills, left to right: the tab, its name, its optional count, and its box.
     ///
     /// Sized from the text rather than fixed, because "Material" and "Classic" are not the
     /// same length and a fixed pill would centre one of them in dead space.
-    fn tab_frames(&self) -> [(super::PaletteTab, &'static str, String, NSRect); 2] {
+    fn tab_frames(&self) -> [(super::PaletteTab, &'static str, String, NSRect); 3] {
         let palette = self.ivars().palette.borrow();
         let name_font = fonts::medium(fonts::LABEL_PT);
         let count_font = fonts::body(fonts::SUBLABEL_PT);
@@ -253,20 +301,29 @@ impl CardsView {
             (
                 super::PaletteTab::Material,
                 "Material",
-                THEMES.iter().filter(|t| t.material.is_some()).count(),
+                Some(THEMES.iter().filter(|t| t.material.is_some()).count()),
             ),
             (
                 super::PaletteTab::Classic,
                 "Classic",
-                THEMES.iter().filter(|t| t.material.is_none()).count(),
+                Some(THEMES.iter().filter(|t| t.material.is_none()).count()),
+            ),
+            (
+                super::PaletteTab::Custom,
+                "Custom",
+                mt_gpu::settings_store::custom_themes().map(|themes| themes.len()),
             ),
         ];
         let mut x = sc(GRID_INSET) + sc(TAB_PAD);
         counts.map(|(tab, name, count)| {
-            let count = count.to_string();
+            let count = count.map_or_else(String::new, |count| count.to_string());
+            let count_width = if count.is_empty() {
+                0.0
+            } else {
+                sc(6.0) + super::text_width(&count, &count_font, &palette.fg)
+            };
             let width = super::text_width(name, &name_font, &palette.fg)
-                + sc(6.0)
-                + super::text_width(&count, &count_font, &palette.fg)
+                + count_width
                 + 2.0 * sc(TAB_PILL_PAD_X);
             let rect = NSRect::new(
                 NSPoint::new(x, sc(GRID_INSET) + sc(TAB_PAD)),
@@ -285,12 +342,12 @@ impl CardsView {
         let frames = self.tab_frames();
         let showing = super::palette_tab();
 
-        // The track: one rounded well the two pills sit in, so the selected one reads as
+        // The track: one rounded well the three pills sit in, so the selected one reads as
         // raised out of a group rather than as a lone button.
         let track = NSRect::new(
             NSPoint::new(sc(GRID_INSET), sc(GRID_INSET)),
             NSSize::new(
-                frames[1].3.origin.x + frames[1].3.size.width + sc(TAB_PAD) - sc(GRID_INSET),
+                frames[2].3.origin.x + frames[2].3.size.width + sc(TAB_PAD) - sc(GRID_INSET),
                 sc(TAB_H),
             ),
         );
@@ -369,17 +426,37 @@ impl CardsView {
         let active = active.as_text().unwrap_or_default().to_string();
 
         self.draw_tabs();
+        if super::palette_tab() == super::PaletteTab::Custom {
+            self.draw_custom_actions();
+        }
 
         let name_font = fonts::medium(fonts::LABEL_PT);
         let note_font = fonts::body(fonts::SUBLABEL_PT);
+        let custom = mt_gpu::settings_store::custom_themes();
 
-        for (slot, index) in Self::visible().into_iter().enumerate() {
-            let theme = &THEMES[index];
+        for (slot, card) in self.visible().into_iter().enumerate() {
+            let (key, name, note, theme) = match card {
+                CardRef::BuiltIn(index) => {
+                    let theme = THEMES[index];
+                    (theme.key, theme.name, theme.note, theme)
+                }
+                CardRef::Custom(index) => {
+                    let Some(custom) = custom.as_ref().and_then(|themes| themes.get(index)) else {
+                        continue;
+                    };
+                    (
+                        custom.key.as_str(),
+                        custom.name.as_str(),
+                        custom.note.as_str(),
+                        custom.theme,
+                    )
+                }
+            };
             let rect = Self::frame_of(slot, width);
             if !rects_intersect(rect, dirty) {
                 continue;
             }
-            let selected = theme.key == active;
+            let selected = key == active;
             let palette = self.ivars().palette.borrow();
 
             // **The card is flat now, and the surface is a chip on the name row.**
@@ -417,7 +494,7 @@ impl CardsView {
 
             // The name, ellipsised at the swatch rather than run under it.
             super::draw_text_ellipsised(
-                theme.name,
+                name,
                 NSRect::new(
                     NSPoint::new(rect.origin.x + pad_x, rect.origin.y + pad_y),
                     NSSize::new(
@@ -464,7 +541,7 @@ impl CardsView {
             }
 
             super::draw_text_ellipsised(
-                theme.note,
+                note,
                 NSRect::new(
                     NSPoint::new(
                         rect.origin.x + pad_x,
@@ -479,6 +556,77 @@ impl CardsView {
                 &palette.tier(0.38),
             );
         }
+    }
+
+    fn action_frames(&self) -> [(CustomAction, &'static str, NSRect); 3] {
+        let natural = CUSTOM_ACTIONS.map(|(_, _, width)| sc(width));
+        let gap = sc(ACTION_BUTTON_GAP);
+        let available = (self.bounds().size.width - 2.0 * sc(GRID_INSET) - 2.0 * gap).max(3.0);
+        let widths = fit_action_widths(natural, available);
+        let mut x = sc(GRID_INSET);
+        let y = sc(GRID_INSET) + sc(TAB_H) + sc(TAB_GAP);
+        std::array::from_fn(|index| {
+            let (action, label, _) = CUSTOM_ACTIONS[index];
+            let rect = NSRect::new(
+                NSPoint::new(x, y),
+                NSSize::new(widths[index], sc(ACTION_BUTTON_H)),
+            );
+            x += widths[index] + gap;
+            (action, label, rect)
+        })
+    }
+
+    fn draw_custom_actions(&self) {
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::medium(fonts::SUBLABEL_PT);
+        for (_, label, rect) in self.action_frames() {
+            palette.bg_up.setFill();
+            let path =
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, sc(6.0), sc(6.0));
+            path.fill();
+            palette.line2.setStroke();
+            path.setLineWidth(1.0);
+            path.stroke();
+            let width = super::text_width(label, &font, &palette.fg);
+            let ink = palette.tier(0.82);
+            let text_y = rect.origin.y + (rect.size.height - sc(fonts::SUBLABEL_PT) * 1.2) / 2.0;
+            if width + 2.0 * sc(6.0) <= rect.size.width {
+                super::draw_text(
+                    label,
+                    NSPoint::new(rect.origin.x + (rect.size.width - width) / 2.0, text_y),
+                    &font,
+                    &ink,
+                );
+            } else {
+                super::draw_text_ellipsised(
+                    label,
+                    NSRect::new(
+                        NSPoint::new(rect.origin.x + sc(6.0), text_y),
+                        NSSize::new((rect.size.width - 2.0 * sc(6.0)).max(1.0), sc(14.0)),
+                    ),
+                    &font,
+                    &ink,
+                );
+            }
+        }
+        let message = mt_gpu::settings_store::custom_status().unwrap_or_else(|| {
+            "Ghostty and Kitty files · loaded only when Custom is opened".to_string()
+        });
+        super::draw_text_ellipsised(
+            &message,
+            NSRect::new(
+                NSPoint::new(
+                    sc(GRID_INSET),
+                    sc(GRID_INSET) + sc(TAB_H) + sc(TAB_GAP) + sc(ACTION_BUTTON_H) + sc(7.0),
+                ),
+                NSSize::new(
+                    (self.bounds().size.width - 2.0 * sc(GRID_INSET)).max(1.0),
+                    sc(14.0),
+                ),
+            ),
+            &fonts::body(fonts::SUBLABEL_PT),
+            &palette.tier(0.38),
+        );
     }
 
     /// Paints one card with its cached material, clipped to the card's rounded rect.
@@ -613,8 +761,8 @@ impl CardsView {
         *self.ivars().previews.borrow_mut() = Some(PreviewCache { key, images });
 
         let width = self.bounds().size.width;
-        for (slot, index) in Self::visible().into_iter().enumerate() {
-            if THEMES[index].material.is_some() {
+        for (slot, card) in self.visible().into_iter().enumerate() {
+            if matches!(card, CardRef::BuiltIn(index) if THEMES[index].material.is_some()) {
                 self.setNeedsDisplayInRect(Self::frame_of(slot, width));
             }
         }
@@ -633,25 +781,174 @@ impl CardsView {
         for (tab, _, _, rect) in &self.tab_frames() {
             if inside(*rect) {
                 if super::palette_tab() != *tab {
+                    let reload = *tab == super::PaletteTab::Custom;
+                    if reload {
+                        self.reload_custom();
+                    }
                     super::set_palette_tab(*tab);
                     // The grid changed height, so the document has to re-lay-out around
                     // it — `setNeedsDisplay` alone would redraw the cards into the old box.
+                    super::rebuild_open_window();
+                } else if *tab == super::PaletteTab::Custom {
+                    self.reload_custom();
                     super::rebuild_open_window();
                 }
                 return;
             }
         }
 
+        if super::palette_tab() == super::PaletteTab::Custom {
+            for (action, _, rect) in self.action_frames() {
+                if inside(rect) {
+                    self.run_custom_action(action);
+                    return;
+                }
+            }
+        }
+
         let width = self.bounds().size.width;
-        for (slot, index) in Self::visible().into_iter().enumerate() {
+        let custom = mt_gpu::settings_store::custom_themes();
+        for (slot, card) in self.visible().into_iter().enumerate() {
             if inside(Self::frame_of(slot, width)) {
-                write(Field::Theme, &Value::Text(THEMES[index].key.to_string()));
+                let key = match card {
+                    CardRef::BuiltIn(index) => THEMES[index].key.to_string(),
+                    CardRef::Custom(index) => {
+                        let Some(theme) = custom.as_ref().and_then(|themes| themes.get(index))
+                        else {
+                            return;
+                        };
+                        theme.key.clone()
+                    }
+                };
+                write(Field::Theme, &Value::Text(key));
                 // The whole window changes colour, not just this card.
                 super::repaint_open_window();
                 return;
             }
         }
     }
+
+    fn reload_custom(&self) {
+        match mt_gpu::settings_store::reload_custom_themes() {
+            Ok((themes, rejected)) => {
+                let message = if themes.is_empty() && rejected == 0 {
+                    "No custom themes yet — create one or import Ghostty / Kitty".to_string()
+                } else if rejected > 0 {
+                    format!(
+                        "Loaded {} custom theme(s); skipped {rejected} invalid, duplicate, or excess file(s)",
+                        themes.len()
+                    )
+                } else {
+                    format!("Loaded {} custom theme(s)", themes.len())
+                };
+                mt_gpu::settings_store::set_custom_status(message);
+                if read(Field::Theme)
+                    .as_text()
+                    .is_some_and(|key| key.starts_with(mt_core::custom_theme::KEY_PREFIX))
+                {
+                    // Reloading an edited, currently selected file must update terminals
+                    // even though the persisted key itself did not change.
+                    crate::app::broadcast_settings();
+                }
+            }
+            Err(error) => {
+                mt_gpu::settings_store::set_custom_status(format!(
+                    "Could not load themes: {error}"
+                ));
+            }
+        }
+    }
+
+    fn run_custom_action(&self, action: CustomAction) {
+        let Some(directory) = mt_core::custom_theme::themes_dir() else {
+            mt_gpu::settings_store::set_custom_status(
+                "HOME or XDG_CONFIG_HOME is not available".to_string(),
+            );
+            self.setNeedsDisplay(true);
+            return;
+        };
+        let result = match action {
+            CustomAction::Create => {
+                let theme = super::current_theme();
+                let ansi = read(Field::Theme)
+                    .as_text()
+                    .and_then(mt_gpu::settings_store::custom_ansi_by_key)
+                    .unwrap_or_else(|| theme.ansi());
+                mt_core::custom_theme::create_template(&directory, theme, ansi).map(|path| {
+                    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                    if open_path(&path) {
+                        format!("Created {filename}")
+                    } else {
+                        format!("Created {filename}; open it from the themes folder")
+                    }
+                })
+            }
+            CustomAction::Import => self.import_theme(&directory),
+            CustomAction::OpenFolder => std::fs::create_dir_all(&directory).and_then(|()| {
+                open_path(&directory)
+                    .then(|| "Opened the custom themes folder".to_string())
+                    .ok_or_else(|| std::io::Error::other("macOS could not open the themes folder"))
+            }),
+        };
+        match result {
+            Ok(message) => match mt_gpu::settings_store::reload_custom_themes() {
+                Ok(_) => mt_gpu::settings_store::set_custom_status(message),
+                Err(error) => mt_gpu::settings_store::set_custom_status(format!(
+                    "{message}; reloading themes failed: {error}"
+                )),
+            },
+            Err(error) => {
+                mt_gpu::settings_store::set_custom_status(format!("Theme action failed: {error}"));
+            }
+        }
+        super::rebuild_open_window();
+    }
+
+    fn import_theme(&self, directory: &std::path::Path) -> std::io::Result<String> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Err(std::io::Error::other(
+                "theme picker requires the main thread",
+            ));
+        };
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setPrompt(Some(&NSString::from_str("Import")));
+        panel.setMessage(Some(&NSString::from_str(
+            "Choose a Ghostty or Kitty colour theme",
+        )));
+        if panel.runModal() != NSModalResponseOK {
+            return Ok("Import cancelled".to_string());
+        }
+        let source = panel
+            .URLs()
+            .firstObject()
+            .and_then(|url| url.path())
+            .map(|path| std::path::PathBuf::from(path.to_string()))
+            .ok_or_else(|| std::io::Error::other("the selected file has no local path"))?;
+        let path = mt_core::custom_theme::import_file(&source, directory)?;
+        Ok(format!(
+            "Imported {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    }
+}
+
+fn open_path(path: &std::path::Path) -> bool {
+    let path = NSString::from_str(&path.to_string_lossy());
+    let url = NSURL::fileURLWithPath(&path);
+    NSWorkspace::sharedWorkspace().openURL(&url)
+}
+
+fn fit_action_widths(natural: [f64; 3], available: f64) -> [f64; 3] {
+    let total = natural.iter().sum::<f64>();
+    let scale = if total > available {
+        available / total
+    } else {
+        1.0
+    };
+    natural.map(|width| width * scale)
 }
 
 fn render_preview_pixels(key: PreviewKey) -> Vec<Vec<u8>> {
@@ -711,5 +1008,17 @@ mod tests {
             card,
             NSRect::new(NSPoint::new(10.0, 81.0), NSSize::new(100.0, 10.0))
         ));
+    }
+
+    #[test]
+    fn custom_actions_fit_without_overlap_at_narrow_widths() {
+        assert!(ACTION_BUTTON_H >= MIN_HIT);
+        let natural = [148.0, 116.0, 98.0];
+        assert_eq!(fit_action_widths(natural, 500.0), natural);
+
+        let fitted = fit_action_widths(natural, 240.0);
+        assert!((fitted.iter().sum::<f64>() - 240.0).abs() < f64::EPSILON);
+        assert!(fitted.into_iter().all(|width| width > 0.0));
+        assert!((fitted[0] / fitted[1] - natural[0] / natural[1]).abs() < 1e-12);
     }
 }

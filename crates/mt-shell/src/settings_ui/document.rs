@@ -316,7 +316,7 @@ impl SettingsDocument {
             if group.cards
                 && let Some(cards) = self.ivars().cards.borrow().as_ref()
             {
-                let height = CardsView::height_for(width);
+                let height = cards.height_for(width);
                 cards.setFrame(NSRect::new(
                     NSPoint::new(0.0, y),
                     NSSize::new(width, height),
