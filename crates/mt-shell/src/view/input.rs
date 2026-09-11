@@ -1561,6 +1561,35 @@ impl TerminalView {
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
     }
 
+    /// Replaces a presentation clock whose layer-to-display binding may be stale.
+    ///
+    /// `CAMetalDisplayLink` chooses its display when it is initialized and has no API for
+    /// changing that binding. A window can move to another display, and all displays can
+    /// disappear while macOS sleeps them. Reusing the old object after either boundary can
+    /// leave the model pump alive while presentation receives no more callbacks.
+    pub(super) fn rebind_display_link(&self) {
+        let iv = self.ivars();
+        let Some(link) = iv.link.borrow_mut().take() else {
+            return;
+        };
+
+        let now = current_time();
+        // The next update uses this same Core Animation clock. Without resetting the
+        // boundary, an hour of display sleep is reported as one hour-long frame even
+        // though no display existed on which a frame could have been late.
+        iv.last_timestamp.set(now);
+        iv.renderer.borrow_mut().pacer.wake_once(now);
+        #[cfg(debug_assertions)]
+        iv.display_link_rebinds
+            .set(iv.display_link_rebinds.get() + 1);
+        // Keep the layer continuously registered: add the replacement before invalidating
+        // the old source. There is no run-loop turn between these calls, so only the new
+        // link can request a drawable. Removing the sole link first makes a later link on
+        // the same CAMetalLayer intermittently silent after repeated rebinds.
+        self.start_display_link();
+        link.invalidate();
+    }
+
     /// Asks the link for the rate of the display the window is actually on.
     ///
     /// Re-applied whenever the window changes screen: a laptop docked to a 60 Hz panel
@@ -1697,9 +1726,13 @@ impl TerminalView {
 
     pub(super) fn observe_window(&self) {
         let center = NSNotificationCenter::defaultCenter();
+        let workspace = NSWorkspace::sharedWorkspace();
         // `viewDidMoveToWindow` can fire more than once. Selector registrations stack,
         // so clear the previous window's notifications before observing the new one.
-        unsafe { center.removeObserver(self.as_ref()) };
+        unsafe {
+            center.removeObserver(self.as_ref());
+            workspace.notificationCenter().removeObserver(self.as_ref());
+        };
         self.stop_observing_content_layout();
         let Some(window) = self.window() else { return };
         let key = NSString::from_str("contentLayoutRect");
@@ -1717,7 +1750,6 @@ impl TerminalView {
             "NSWindowDidBecomeKeyNotification",
             "NSWindowDidResignKeyNotification",
             "NSWindowDidChangeOcclusionStateNotification",
-            "NSWindowDidChangeScreenNotification",
             "NSWindowWillCloseNotification",
         ];
         for name in names {
@@ -1737,10 +1769,27 @@ impl TerminalView {
         unsafe {
             center.addObserver_selector_name_object(
                 self.as_ref(),
+                sel!(windowScreenChanged:),
+                Some(NSWindowDidChangeScreenNotification),
+                Some(&window),
+            );
+            center.addObserver_selector_name_object(
+                self.as_ref(),
                 sel!(keyboardInputSourceChanged:),
                 Some(NSTextInputContextKeyboardSelectionDidChangeNotification),
                 None,
             );
+            // Apple delivers screen sleep/wake through NSWorkspace's dedicated centre,
+            // not NSNotificationCenter.default. Recreate the layer-bound display link on
+            // wake even when the window stayed on the same physical panel.
+            workspace
+                .notificationCenter()
+                .addObserver_selector_name_object(
+                    self.as_ref(),
+                    sel!(screensDidWake:),
+                    Some(NSWorkspaceScreensDidWakeNotification),
+                    None,
+                );
         }
         self.sync_option_policy();
         self.sync_window_state();
@@ -1788,7 +1837,12 @@ impl TerminalView {
         if let Some(link) = iv.link.borrow_mut().take() {
             link.invalidate();
         }
-        unsafe { NSNotificationCenter::defaultCenter().removeObserver(self.as_ref()) };
+        unsafe {
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver(self.as_ref());
+            NSNotificationCenter::defaultCenter().removeObserver(self.as_ref());
+        };
         iv.renderer.borrow_mut().close_session();
     }
 

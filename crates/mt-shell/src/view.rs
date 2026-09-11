@@ -15,7 +15,8 @@ use objc2_app_kit::{
     NSEventPhase, NSEventType, NSMenu, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSplitView,
     NSTextInputClient, NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowDidChangeScreenNotification, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_core_graphics::{
     CGColor, CGColorSpace, CGEventSource, CGEventSourceStateID, kCGColorSpaceSRGB,
@@ -319,6 +320,14 @@ pub struct Ivars {
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,
     link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+    /// Debug-only observer accounting. Production panes pay no storage or branch for the
+    /// lifecycle assertions that use these counters.
+    #[cfg(debug_assertions)]
+    display_link_rebinds: Cell<u64>,
+    #[cfg(debug_assertions)]
+    screen_change_notifications: Cell<u64>,
+    #[cfg(debug_assertions)]
+    screen_wake_notifications: Cell<u64>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
     link_down_for_resize: Cell<bool>,
@@ -1704,8 +1713,29 @@ define_class!(
         fn window_state_changed(&self, _note: &NSNotification) {
             guard("windowStateChanged:", || {
                 self.sync_window_state();
-                // A move between displays can change the panel's rate.
-                self.sync_frame_rate_range();
+            });
+        }
+
+        #[unsafe(method(windowScreenChanged:))]
+        fn window_screen_changed(&self, _note: &NSNotification) {
+            guard("windowScreenChanged:", || {
+                #[cfg(debug_assertions)]
+                self.ivars().screen_change_notifications.set(
+                    self.ivars().screen_change_notifications.get() + 1,
+                );
+                self.sync_window_state();
+                self.rebind_display_link();
+            });
+        }
+
+        #[unsafe(method(screensDidWake:))]
+        fn screens_did_wake(&self, _note: &NSNotification) {
+            guard("screensDidWake:", || {
+                #[cfg(debug_assertions)]
+                self.ivars()
+                    .screen_wake_notifications
+                    .set(self.ivars().screen_wake_notifications.get() + 1);
+                self.rebind_display_link();
             });
         }
 

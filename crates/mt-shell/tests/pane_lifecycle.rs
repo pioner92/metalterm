@@ -30,11 +30,13 @@ use objc2::{MainThreadOnly, Message, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
     NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPasteboardTypeFileURL, NSSplitView,
-    NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSView, NSWindow, NSWindowButton, NSWindowDidChangeScreenNotification, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+    MainThreadMarker, NSDate, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSRunLoop,
+    NSSize, NSString,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -43,6 +45,10 @@ use mt_shell::view::guard_failures;
 
 fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+}
+
+fn exactly_one_delivery(before: u64, after: u64) -> bool {
+    !cfg!(debug_assertions) || after == before + 1
 }
 
 /// Every `TerminalView` under `view`, however deeply the splits nest. `split_terminal`
@@ -211,6 +217,8 @@ fn main() {
 
     let renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("no renderer");
     let first = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
+    first.start_display_link();
+    let before_window_link = first.display_link_lifecycle_for_test();
     mt_shell::window_background::install(&window, &first, mtm);
     window.makeFirstResponder(Some(&first));
     // On screen, off screen: the layer has to be real, or `resize_drawable` never gets
@@ -223,6 +231,9 @@ fn main() {
     first.start_clock();
     first.start_display_link();
     pump(0.6);
+    let before_redundant_start = first.display_link_lifecycle_for_test();
+    first.start_display_link();
+    let after_redundant_start = first.display_link_lifecycle_for_test();
 
     let mut problems: Vec<String> = Vec::new();
     let mut expect = |what: &str, ok: bool, detail: String| {
@@ -239,6 +250,133 @@ fn main() {
             "{} panes, {} guard failures",
             panes(&window).len(),
             guard_failures()
+        ),
+    );
+    expect(
+        "a display link cannot bind before the view has a window",
+        before_window_link.0.is_none(),
+        format!("pre-window lifecycle {before_window_link:?}"),
+    );
+    expect(
+        "starting an already-running display link is idempotent",
+        after_redundant_start == before_redundant_start,
+        format!("{before_redundant_start:?} -> {after_redundant_start:?}"),
+    );
+
+    // `viewDidMoveToWindow` may register the same view repeatedly during pane surgery.
+    // Deliberately replay that path twice; one notification must still mean one rebind.
+    first.refresh_window_observers_for_test();
+    first.refresh_window_observers_for_test();
+    first.force_active_for_test();
+    let before_wrong_center = first.display_link_lifecycle_for_test();
+    unsafe {
+        NSNotificationCenter::defaultCenter()
+            .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+    }
+    let after_wrong_center = first.display_link_lifecycle_for_test();
+    expect(
+        "screen wake is observed only on NSWorkspace's notification center",
+        after_wrong_center == before_wrong_center,
+        format!("{before_wrong_center:?} -> {after_wrong_center:?}"),
+    );
+
+    let before_wake = first.resize_snapshot();
+    let before_wake_lifecycle = first.display_link_lifecycle_for_test();
+    first.set_display_timestamp_for_test(1.0);
+    let workspace = NSWorkspace::sharedWorkspace();
+    unsafe {
+        workspace
+            .notificationCenter()
+            .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+    }
+    let wake_timestamp = first.display_timestamp_for_test();
+    pump(0.2);
+    let after_wake = first.resize_snapshot();
+    let after_wake_lifecycle = first.display_link_lifecycle_for_test();
+    expect(
+        "one screen wake performs one rebind, one frame, and resumes the clock",
+        before_wake_lifecycle.0.is_some()
+            && after_wake_lifecycle.0.is_some()
+            && exactly_one_delivery(before_wake_lifecycle.1, after_wake_lifecycle.1)
+            && exactly_one_delivery(before_wake_lifecycle.3, after_wake_lifecycle.3)
+            && wake_timestamp > 1.0
+            && after_wake.display_ticks > before_wake.display_ticks
+            && after_wake.submitted_frames > before_wake.submitted_frames,
+        format!(
+            "lifecycle {:?} -> {:?}, timestamp 1 -> {wake_timestamp}, ticks {} -> {}, \
+             frames {} -> {}",
+            before_wake_lifecycle,
+            after_wake_lifecycle,
+            before_wake.display_ticks,
+            after_wake.display_ticks,
+            before_wake.submitted_frames,
+            after_wake.submitted_frames
+        ),
+    );
+
+    let before_screen = first.resize_snapshot();
+    let before_screen_lifecycle = first.display_link_lifecycle_for_test();
+    unsafe {
+        NSNotificationCenter::defaultCenter().postNotificationName_object(
+            NSWindowDidChangeScreenNotification,
+            Some(window.as_ref()),
+        );
+    }
+    pump(0.2);
+    let after_screen = first.resize_snapshot();
+    let after_screen_lifecycle = first.display_link_lifecycle_for_test();
+    expect(
+        "a window screen change performs one rebind and resumes the clock",
+        before_screen_lifecycle.0.is_some()
+            && after_screen_lifecycle.0.is_some()
+            && exactly_one_delivery(before_screen_lifecycle.1, after_screen_lifecycle.1)
+            && exactly_one_delivery(before_screen_lifecycle.2, after_screen_lifecycle.2)
+            && after_screen.display_ticks > before_screen.display_ticks,
+        format!(
+            "lifecycle {:?} -> {:?}, ticks {} -> {}",
+            before_screen_lifecycle,
+            after_screen_lifecycle,
+            before_screen.display_ticks,
+            after_screen.display_ticks
+        ),
+    );
+
+    // Live resize deliberately owns presentation and removes the asynchronous link. A
+    // display transition inside that interval must not create a competing clock; the
+    // paired end callback binds one clock to whichever display is current by then.
+    let before_live_resize = first.resize_snapshot();
+    let before_live_resize_lifecycle = first.display_link_lifecycle_for_test();
+    let _: () = unsafe { msg_send![&*first, viewWillStartLiveResize] };
+    let during_live_resize = first.display_link_lifecycle_for_test();
+    unsafe {
+        workspace
+            .notificationCenter()
+            .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+        NSNotificationCenter::defaultCenter().postNotificationName_object(
+            NSWindowDidChangeScreenNotification,
+            Some(window.as_ref()),
+        );
+    }
+    let after_live_resize_notifications = first.display_link_lifecycle_for_test();
+    let _: () = unsafe { msg_send![&*first, viewDidEndLiveResize] };
+    pump(0.2);
+    let after_live_resize = first.resize_snapshot();
+    let after_live_resize_lifecycle = first.display_link_lifecycle_for_test();
+    expect(
+        "display transitions respect live-resize clock ownership",
+        before_live_resize_lifecycle.0.is_some()
+            && during_live_resize.0.is_none()
+            && after_live_resize_notifications.0.is_none()
+            && after_live_resize_notifications.1 == before_live_resize_lifecycle.1
+            && exactly_one_delivery(during_live_resize.2, after_live_resize_notifications.2)
+            && exactly_one_delivery(during_live_resize.3, after_live_resize_notifications.3)
+            && after_live_resize_lifecycle.0.is_some()
+            && after_live_resize.display_ticks > before_live_resize.display_ticks,
+        format!(
+            "lifecycle {before_live_resize_lifecycle:?} -> {during_live_resize:?} -> \
+             {after_live_resize_notifications:?} -> {after_live_resize_lifecycle:?}, \
+             ticks {} -> {}",
+            before_live_resize.display_ticks, after_live_resize.display_ticks
         ),
     );
 
@@ -767,12 +905,63 @@ fn main() {
         format!("{accepting} of {} panes registered", panes(&window).len()),
     );
 
+    // Every pane owns its own layer and presentation clock. A split repeatedly moves the
+    // original pane through AppKit's hierarchy and constructs two more; all three must
+    // still own exactly one workspace observer after that surgery.
+    let panes_before_wake = panes(&window);
+    let lifecycle_before_wake: Vec<_> = panes_before_wake
+        .iter()
+        .map(|pane| pane.display_link_lifecycle_for_test())
+        .collect();
+    let ticks_before_wake: Vec<_> = panes_before_wake
+        .iter()
+        .map(|pane| pane.resize_snapshot().display_ticks)
+        .collect();
+    unsafe {
+        workspace
+            .notificationCenter()
+            .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+    }
+    pump(0.6);
+    let panes_after_wake = panes(&window);
+    let lifecycle_after_wake: Vec<_> = panes_after_wake
+        .iter()
+        .map(|pane| pane.display_link_lifecycle_for_test())
+        .collect();
+    let ticks_after_wake: Vec<_> = panes_after_wake
+        .iter()
+        .map(|pane| pane.resize_snapshot().display_ticks)
+        .collect();
+    let every_split_pane_rebound_once = lifecycle_before_wake
+        .iter()
+        .zip(&lifecycle_after_wake)
+        .zip(ticks_before_wake.iter().zip(&ticks_after_wake))
+        .all(|((before, after), (ticks_before, ticks_after))| {
+            before.0.is_some()
+                && after.0.is_some()
+                && exactly_one_delivery(before.1, after.1)
+                && exactly_one_delivery(before.3, after.3)
+                && ticks_after > ticks_before
+        });
+    expect(
+        "every pane retains exactly one wake observer after nested splits",
+        panes_before_wake.len() == 3
+            && panes_after_wake.len() == 3
+            && every_split_pane_rebound_once,
+        format!(
+            "lifecycle {lifecycle_before_wake:?} -> {lifecycle_after_wake:?}, \
+             ticks {ticks_before_wake:?} -> {ticks_after_wake:?}"
+        ),
+    );
+
     // ⌘W on a pane that is not the whole window: the tree collapses back the other way,
     // which is the geometry change that used to stretch the surviving pane's last frame.
     let before = guard_failures();
-    if let Some(pane) = panes(&window).last() {
-        let _: () = unsafe { msg_send![&**pane, performClose: std::ptr::null::<AnyObject>()] };
-    }
+    let closing_pane = panes(&window)
+        .last()
+        .cloned()
+        .expect("nested split has no pane to close");
+    let _: () = unsafe { msg_send![&*closing_pane, performClose: std::ptr::null::<AnyObject>()] };
     pump(0.6);
     expect(
         "closing a pane leaves the boundary clean",
@@ -783,6 +972,45 @@ fn main() {
         "closing a pane left two",
         panes(&window).len() == 2,
         format!("{} panes (want 2)", panes(&window).len()),
+    );
+
+    let closed_before_wake = closing_pane.display_link_lifecycle_for_test();
+    let survivors_before_wake = panes(&window);
+    let survivor_lifecycle_before: Vec<_> = survivors_before_wake
+        .iter()
+        .map(|pane| pane.display_link_lifecycle_for_test())
+        .collect();
+    unsafe {
+        workspace
+            .notificationCenter()
+            .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+    }
+    pump(0.2);
+    let closed_after_wake = closing_pane.display_link_lifecycle_for_test();
+    let survivor_lifecycle_after: Vec<_> = panes(&window)
+        .iter()
+        .map(|pane| pane.display_link_lifecycle_for_test())
+        .collect();
+    let survivors_rebound_once = survivor_lifecycle_before
+        .iter()
+        .zip(&survivor_lifecycle_after)
+        .all(|(before, after)| {
+            before.0.is_some()
+                && after.0.is_some()
+                && exactly_one_delivery(before.1, after.1)
+                && exactly_one_delivery(before.3, after.3)
+        });
+    expect(
+        "closing a pane removes its wake observer but preserves the survivors",
+        closed_before_wake.0.is_none()
+            && closed_after_wake == closed_before_wake
+            && survivors_before_wake.len() == 2
+            && survivor_lifecycle_after.len() == 2
+            && survivors_rebound_once,
+        format!(
+            "closed {closed_before_wake:?} -> {closed_after_wake:?}, survivors \
+             {survivor_lifecycle_before:?} -> {survivor_lifecycle_after:?}"
+        ),
     );
 
     if problems.is_empty() {

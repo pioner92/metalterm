@@ -113,6 +113,12 @@ impl TerminalView {
             drawable_suspended: Cell::new(false),
             layer_bg: Cell::new(None),
             link: RefCell::new(None),
+            #[cfg(debug_assertions)]
+            display_link_rebinds: Cell::new(0),
+            #[cfg(debug_assertions)]
+            screen_change_notifications: Cell::new(0),
+            #[cfg(debug_assertions)]
+            screen_wake_notifications: Cell::new(0),
             link_down_for_resize: Cell::new(false),
             ticks: Cell::new(0),
             submitted: Cell::new(0),
@@ -206,6 +212,48 @@ impl TerminalView {
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.pacer.set_occluded(false);
         renderer.pacer.set_key(true);
+    }
+
+    /// Identifies the current presentation clock and its observer deliveries.
+    #[doc(hidden)]
+    pub fn display_link_lifecycle_for_test(&self) -> (Option<usize>, u64, u64, u64) {
+        let iv = self.ivars();
+        let identity = iv
+            .link
+            .borrow()
+            .as_ref()
+            .map(|link| Retained::as_ptr(link) as usize);
+        #[cfg(debug_assertions)]
+        {
+            return (
+                identity,
+                iv.display_link_rebinds.get(),
+                iv.screen_change_notifications.get(),
+                iv.screen_wake_notifications.get(),
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            (identity, 0, 0, 0)
+        }
+    }
+
+    /// Re-runs the shipped registration path to prove selector observers do not stack.
+    #[doc(hidden)]
+    pub fn refresh_window_observers_for_test(&self) {
+        self.observe_window();
+    }
+
+    /// Exposes the display-clock boundary used to classify long frame intervals.
+    #[doc(hidden)]
+    pub fn display_timestamp_for_test(&self) -> f64 {
+        self.ivars().last_timestamp.get()
+    }
+
+    /// Plants a stale display-clock boundary to model time spent with every screen asleep.
+    #[doc(hidden)]
+    pub fn set_display_timestamp_for_test(&self, timestamp: f64) {
+        self.ivars().last_timestamp.set(timestamp);
     }
 
     /// Captures the view, layer, renderer and PTY geometry without retaining a borrow.

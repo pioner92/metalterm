@@ -24,6 +24,7 @@ use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+    NSWorkspace, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSDate, NSNotFound, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRange,
@@ -36,6 +37,10 @@ use mt_shell::view::guard_failures;
 
 fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+}
+
+fn exactly_one_delivery(before: u64, after: u64) -> bool {
+    !cfg!(debug_assertions) || after == before + 1
 }
 
 /// Pumps until `done` or `limit` seconds have gone by. The shell has to start, load the
@@ -252,6 +257,59 @@ fn main() {
         format!(
             "selected {:?}, hidden {:?}",
             first_selected.drawable_pixels, second_hidden.drawable_pixels
+        ),
+    );
+
+    // Hidden native tabs keep their PTY/model pump but deliberately release their large
+    // drawable. Wake recovery must replace both clocks without allocating or presenting a
+    // full-size surface for the hidden member.
+    pane_one.force_active_for_test();
+    pane_two.force_active_for_test();
+    let first_before_wake = pane_one.resize_snapshot();
+    let second_before_wake = pane_two.resize_snapshot();
+    let first_lifecycle_before = pane_one.display_link_lifecycle_for_test();
+    let second_lifecycle_before = pane_two.display_link_lifecycle_for_test();
+    let workspace = NSWorkspace::sharedWorkspace();
+    unsafe {
+        workspace
+            .notificationCenter()
+            .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
+    }
+    pump(0.2);
+    let first_after_wake = pane_one.resize_snapshot();
+    let second_after_wake = pane_two.resize_snapshot();
+    let first_lifecycle_after = pane_one.display_link_lifecycle_for_test();
+    let second_lifecycle_after = pane_two.display_link_lifecycle_for_test();
+    let rebound_once = |before: (Option<usize>, u64, u64, u64),
+                        after: (Option<usize>, u64, u64, u64)| {
+        before.0.is_some()
+            && after.0.is_some()
+            && exactly_one_delivery(before.1, after.1)
+            && exactly_one_delivery(before.3, after.3)
+    };
+    expect(
+        "display wake preserves hidden-tab drawable residency",
+        rebound_once(first_lifecycle_before, first_lifecycle_after)
+            && rebound_once(second_lifecycle_before, second_lifecycle_after)
+            && first_after_wake.display_ticks > first_before_wake.display_ticks
+            && second_after_wake.display_ticks > second_before_wake.display_ticks
+            && first_after_wake.submitted_frames > first_before_wake.submitted_frames
+            && second_after_wake.submitted_frames == second_before_wake.submitted_frames
+            && first_after_wake.drawable_pixels == first_before_wake.drawable_pixels
+            && second_after_wake.drawable_pixels == [1.0, 1.0],
+        format!(
+            "selected {:?}/{:?} frames {}->{}, hidden {:?}/{:?} frames {}->{}, \
+             drawables {:?}/{:?}",
+            first_lifecycle_before,
+            first_lifecycle_after,
+            first_before_wake.submitted_frames,
+            first_after_wake.submitted_frames,
+            second_lifecycle_before,
+            second_lifecycle_after,
+            second_before_wake.submitted_frames,
+            second_after_wake.submitted_frames,
+            first_after_wake.drawable_pixels,
+            second_after_wake.drawable_pixels
         ),
     );
     let claimed = send_command_digit(&one, "2", 19);
