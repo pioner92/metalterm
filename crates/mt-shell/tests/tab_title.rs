@@ -249,20 +249,25 @@ fn main() {
     );
     let first_selected = pane_one.resize_snapshot();
     let second_hidden = pane_two.resize_snapshot();
+    let initial_link_pause = (
+        pane_one.display_link_paused_for_test(),
+        pane_two.display_link_paused_for_test(),
+    );
     expect(
-        "only the selected tab keeps a full-size Metal drawable",
+        "only the selected tab keeps a running full-size Metal drawable",
         first_selected.drawable_pixels[0] > 1.0
             && first_selected.drawable_pixels[1] > 1.0
-            && second_hidden.drawable_pixels == [1.0, 1.0],
+            && second_hidden.drawable_pixels == [1.0, 1.0]
+            && initial_link_pause == (Some(false), Some(true)),
         format!(
-            "selected {:?}, hidden {:?}",
-            first_selected.drawable_pixels, second_hidden.drawable_pixels
+            "selected {:?}, hidden {:?}, paused {:?}",
+            first_selected.drawable_pixels, second_hidden.drawable_pixels, initial_link_pause
         ),
     );
 
     // Hidden native tabs keep their PTY/model pump but deliberately release their large
-    // drawable. Wake recovery must replace both clocks without allocating or presenting a
-    // full-size surface for the hidden member.
+    // drawable and pause their presentation clock. Wake recovery must replace both clocks
+    // without starting, allocating or presenting a full-size surface for the hidden member.
     pane_one.force_active_for_test();
     pane_two.force_active_for_test();
     let first_before_wake = pane_one.resize_snapshot();
@@ -280,6 +285,10 @@ fn main() {
     let second_after_wake = pane_two.resize_snapshot();
     let first_lifecycle_after = pane_one.display_link_lifecycle_for_test();
     let second_lifecycle_after = pane_two.display_link_lifecycle_for_test();
+    let pause_after_wake = (
+        pane_one.display_link_paused_for_test(),
+        pane_two.display_link_paused_for_test(),
+    );
     let rebound_once = |before: (Option<usize>, u64, u64, u64),
                         after: (Option<usize>, u64, u64, u64)| {
         before.0.is_some()
@@ -292,14 +301,15 @@ fn main() {
         rebound_once(first_lifecycle_before, first_lifecycle_after)
             && rebound_once(second_lifecycle_before, second_lifecycle_after)
             && first_after_wake.display_ticks > first_before_wake.display_ticks
-            && second_after_wake.display_ticks > second_before_wake.display_ticks
+            && second_after_wake.display_ticks == second_before_wake.display_ticks
             && first_after_wake.submitted_frames > first_before_wake.submitted_frames
             && second_after_wake.submitted_frames == second_before_wake.submitted_frames
             && first_after_wake.drawable_pixels == first_before_wake.drawable_pixels
-            && second_after_wake.drawable_pixels == [1.0, 1.0],
+            && second_after_wake.drawable_pixels == [1.0, 1.0]
+            && pause_after_wake == (Some(false), Some(true)),
         format!(
             "selected {:?}/{:?} frames {}->{}, hidden {:?}/{:?} frames {}->{}, \
-             drawables {:?}/{:?}",
+             ticks {}->{}, drawables {:?}/{:?}, paused {:?}",
             first_lifecycle_before,
             first_lifecycle_after,
             first_before_wake.submitted_frames,
@@ -308,8 +318,11 @@ fn main() {
             second_lifecycle_after,
             second_before_wake.submitted_frames,
             second_after_wake.submitted_frames,
+            second_before_wake.display_ticks,
+            second_after_wake.display_ticks,
             first_after_wake.drawable_pixels,
-            second_after_wake.drawable_pixels
+            second_after_wake.drawable_pixels,
+            pause_after_wake
         ),
     );
     let claimed = send_command_digit(&one, "2", 19);
@@ -334,18 +347,63 @@ fn main() {
     );
     let first_hidden = pane_one.resize_snapshot();
     let second_selected = pane_two.resize_snapshot();
+    let pause_after_switch = (
+        pane_one.display_link_paused_for_test(),
+        pane_two.display_link_paused_for_test(),
+    );
     expect(
-        "switching tabs transfers drawable residency without resizing either PTY",
+        "switching tabs transfers drawable residency and the one running clock",
         first_hidden.drawable_pixels == [1.0, 1.0]
             && second_selected.drawable_pixels == first_selected.drawable_pixels
             && first_hidden.session_grid == first_selected.session_grid
-            && second_selected.session_grid == second_hidden.session_grid,
+            && second_selected.session_grid == second_hidden.session_grid
+            && pause_after_switch == (Some(true), Some(false)),
         format!(
-            "first drawable {:?}, second drawable {:?}, grids {:?}/{:?}",
+            "first drawable {:?}, second drawable {:?}, grids {:?}/{:?}, paused {:?}",
             first_hidden.drawable_pixels,
             second_selected.drawable_pixels,
             first_hidden.session_grid,
-            second_selected.session_grid
+            second_selected.session_grid,
+            pause_after_switch
+        ),
+    );
+    let first_hidden_ticks = first_hidden.display_ticks;
+    let second_selected_ticks = second_selected.display_ticks;
+    pump(0.2);
+    let first_still_hidden = pane_one.resize_snapshot();
+    let second_still_selected = pane_two.resize_snapshot();
+    expect(
+        "a hidden tab emits no display ticks while the selected tab keeps rendering",
+        first_still_hidden.display_ticks == first_hidden_ticks
+            && second_still_selected.display_ticks > second_selected_ticks,
+        format!(
+            "hidden ticks {}->{}, selected ticks {}->{}",
+            first_hidden_ticks,
+            first_still_hidden.display_ticks,
+            second_selected_ticks,
+            second_still_selected.display_ticks
+        ),
+    );
+    const HIDDEN_MODEL_MARKER: &str = "hidden-model-still-pumps";
+    insert_text(
+        &pane_one,
+        "printf '\\033[2J\\033[Hhidden-model-still-pumps'\r",
+    );
+    pump_until(3.0, || {
+        pane_one.buffer_occurrences_for_test(HIDDEN_MODEL_MARKER) > 0
+    });
+    let first_after_hidden_output = pane_one.resize_snapshot();
+    expect(
+        "a paused hidden tab still consumes PTY output without presentation ticks",
+        pane_one.buffer_occurrences_for_test(HIDDEN_MODEL_MARKER) > 0
+            && first_after_hidden_output.display_ticks == first_still_hidden.display_ticks
+            && pane_one.display_link_paused_for_test() == Some(true),
+        format!(
+            "marker={}, ticks {}->{}, paused {:?}",
+            pane_one.buffer_occurrences_for_test(HIDDEN_MODEL_MARKER),
+            first_still_hidden.display_ticks,
+            first_after_hidden_output.display_ticks,
+            pane_one.display_link_paused_for_test()
         ),
     );
     let switched_back = send_command_digit(&two, "1", 18);
@@ -353,15 +411,24 @@ fn main() {
     post_window_state_changed(&two);
     pump(0.2);
     let first_restored = pane_one.resize_snapshot();
+    let pause_after_restore = (
+        pane_one.display_link_paused_for_test(),
+        pane_two.display_link_paused_for_test(),
+    );
     expect(
-        "a suspended tab restores its exact drawable size when selected again",
+        "a suspended tab restores its exact drawable and display clock when selected again",
         switched_back
             && is_selected(&two, &one)
-            && first_restored.drawable_pixels == first_selected.drawable_pixels,
+            && first_restored.drawable_pixels == first_selected.drawable_pixels
+            && first_restored.display_ticks > first_after_hidden_output.display_ticks
+            && pause_after_restore == (Some(false), Some(true)),
         format!(
-            "claimed={switched_back}, first selected={}, drawable {:?}",
+            "claimed={switched_back}, first selected={}, drawable {:?}, ticks {}->{}, paused {:?}",
             is_selected(&two, &one),
-            first_restored.drawable_pixels
+            first_restored.drawable_pixels,
+            first_after_hidden_output.display_ticks,
+            first_restored.display_ticks,
+            pause_after_restore
         ),
     );
 
@@ -525,13 +592,17 @@ fn main() {
         pump(0.2);
     }
     expect(
-        "the unselected member of the second group also suspends its drawable",
+        "the unselected member of the second group also suspends its drawable and clock",
         pane_three.resize_snapshot().drawable_pixels[0] > 1.0
-            && pane_four.resize_snapshot().drawable_pixels == [1.0, 1.0],
+            && pane_four.resize_snapshot().drawable_pixels == [1.0, 1.0]
+            && pane_three.display_link_paused_for_test() == Some(false)
+            && pane_four.display_link_paused_for_test() == Some(true),
         format!(
-            "selected {:?}, hidden {:?}",
+            "selected {:?}, hidden {:?}, paused {:?}/{:?}",
             pane_three.resize_snapshot().drawable_pixels,
-            pane_four.resize_snapshot().drawable_pixels
+            pane_four.resize_snapshot().drawable_pixels,
+            pane_three.display_link_paused_for_test(),
+            pane_four.display_link_paused_for_test()
         ),
     );
 
@@ -546,9 +617,14 @@ fn main() {
         post_window_state_changed(&four);
         pump(0.5);
         expect(
-            "moving a hidden tab to its own window restores its full-size drawable",
-            pane_four.resize_snapshot().drawable_pixels == first_selected.drawable_pixels,
-            format!("detached {:?}", pane_four.resize_snapshot().drawable_pixels),
+            "moving a hidden tab to its own window restores its drawable and clock",
+            pane_four.resize_snapshot().drawable_pixels == first_selected.drawable_pixels
+                && pane_four.display_link_paused_for_test() == Some(false),
+            format!(
+                "detached {:?}, paused {:?}",
+                pane_four.resize_snapshot().drawable_pixels,
+                pane_four.display_link_paused_for_test()
+            ),
         );
         two.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
         four.makeKeyAndOrderFront(None);
@@ -558,9 +634,16 @@ fn main() {
     }
     let regrouped = mt_shell::tabmenu::context_menu_titles(&four);
     expect(
-        "regrouping two already-installed tabs really makes a new group",
-        four.tabGroup().map(|g| g.windows().len()) == Some(2),
-        format!("{:?} windows", four.tabGroup().map(|g| g.windows().len())),
+        "regrouping two installed tabs selects one clock and pauses the other",
+        four.tabGroup().map(|g| g.windows().len()) == Some(2)
+            && pane_four.display_link_paused_for_test() == Some(false)
+            && pane_two.display_link_paused_for_test() == Some(true),
+        format!(
+            "{:?} windows, paused hidden {:?}, selected {:?}",
+            four.tabGroup().map(|g| g.windows().len()),
+            pane_two.display_link_paused_for_test(),
+            pane_four.display_link_paused_for_test()
+        ),
     );
     expect(
         "and that new group's menu gets the item too",

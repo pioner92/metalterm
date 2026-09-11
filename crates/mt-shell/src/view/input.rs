@@ -3,6 +3,75 @@ use super::*;
 const DEFAULT_LATENCY_AUTORUN_INTERVAL_SECONDS: f64 = 0.060;
 type LinkHoverTarget = Option<(Retained<TerminalView>, Option<(u16, u16)>)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LatencyAutorunEvent {
+    characters: &'static str,
+    key_code: u16,
+    deletion: bool,
+}
+
+const EDITING_COMMANDS: &[&[u8]] = &[b"git st", b"cargo cl", b"docker co"];
+
+fn latency_autorun_editing() -> bool {
+    *LATENCY_AUTORUN_EDITING.get_or_init(|| {
+        std::env::var("MT_INPUT_LATENCY_AUTORUN_PATTERN").is_ok_and(|value| value == "editing")
+    })
+}
+
+/// The exact interactive regression workload: several command prefixes which produce a
+/// deterministic native suggestion, each followed by enough physical Backspaces to empty
+/// the line. The index arithmetic keeps the opt-in driver allocation-free.
+fn latency_autorun_event(mut index: usize, editing: bool) -> LatencyAutorunEvent {
+    if !editing {
+        return LatencyAutorunEvent {
+            characters: "x",
+            key_code: 7,
+            deletion: false,
+        };
+    }
+
+    let cycle = EDITING_COMMANDS
+        .iter()
+        .map(|command| command.len() * 2)
+        .sum::<usize>();
+    index %= cycle;
+    for command in EDITING_COMMANDS {
+        if index < command.len() {
+            let (characters, key_code) = match command[index] {
+                b'a' => ("a", 0),
+                b'c' => ("c", 8),
+                b'd' => ("d", 2),
+                b'e' => ("e", 14),
+                b'g' => ("g", 5),
+                b'i' => ("i", 34),
+                b'k' => ("k", 40),
+                b'l' => ("l", 37),
+                b'o' => ("o", 31),
+                b'r' => ("r", 15),
+                b's' => ("s", 1),
+                b't' => ("t", 17),
+                b' ' => (" ", 49),
+                byte => unreachable!("editing workload contains unsupported byte {byte}"),
+            };
+            return LatencyAutorunEvent {
+                characters,
+                key_code,
+                deletion: false,
+            };
+        }
+        index -= command.len();
+        if index < command.len() {
+            return LatencyAutorunEvent {
+                characters: "\x7f",
+                key_code: keys::vk::DELETE,
+                deletion: true,
+            };
+        }
+        index -= command.len();
+    }
+    unreachable!("editing workload cycle is non-empty")
+}
+
 pub(super) fn latency_autorun_delay_seconds(value: Option<&str>) -> f64 {
     value
         .and_then(|value| value.parse::<f64>().ok())
@@ -1556,6 +1625,13 @@ impl TerminalView {
         // MacBook's ProMotion panel even when its range requested 120. The Metal-specific
         // link follows the layer's display and supplies the drawable without a competing
         // synchronous nextDrawable call on the main thread.
+        //
+        // A native tab can already be unselected when its link is first installed (or
+        // reinstalled after a display wake). Pause before registering the source: a
+        // CAMetalDisplayLink prepares its update's drawable before the delegate callback,
+        // so the callback's `drawable_suspended` guard is too late to keep a hidden layer
+        // from waiting for a drawable on this main run loop.
+        link.setPaused(iv.drawable_suspended.get());
         *iv.link.borrow_mut() = Some(link.clone());
         self.sync_frame_rate_range();
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
@@ -1651,6 +1727,22 @@ impl TerminalView {
         if !self.ivars().renderer.borrow().shell_reached_prompt() {
             return;
         }
+        if latency_autorun_editing() {
+            let Some(window) = self.window() else { return };
+            let Some(group) = window.tabGroup() else {
+                return;
+            };
+            // The task-manager regression is meaningful only after its first tab is hidden
+            // and this second prompt owns input. This also prevents a fast first shell from
+            // stealing the process-global latency driver before the second tab is created.
+            if group.windows().len() < 2
+                || !group
+                    .selectedWindow()
+                    .is_some_and(|selected| std::ptr::eq(&*selected, &*window))
+            {
+                return;
+            }
+        }
         let posted = LATENCY_AUTORUN_POSTED.with(Cell::get);
         if posted >= keys || self.ivars().latency_autorun_armed.replace(true) {
             return;
@@ -1677,12 +1769,23 @@ impl TerminalView {
         if posted >= keys {
             return;
         }
+        if latency_autorun_editing()
+            && self
+                .ivars()
+                .renderer
+                .borrow()
+                .input_dock_has_suggestion_for_test()
+        {
+            LATENCY_AUTORUN_SUGGESTIONS_SEEN
+                .set(LATENCY_AUTORUN_SUGGESTIONS_SEEN.get().saturating_add(1));
+        }
         let host_now = current_time();
         let Some(window) = self.window() else { return };
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let text = NSString::from_str("x");
+        let probe_event = latency_autorun_event(posted, latency_autorun_editing());
+        let text = NSString::from_str(probe_event.characters);
         let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             NSEventType::KeyDown,
             NSPoint::ZERO,
@@ -1693,7 +1796,7 @@ impl TerminalView {
             &text,
             &text,
             false,
-            7,
+            probe_event.key_code,
         ) else {
             return;
         };
@@ -1702,6 +1805,9 @@ impl TerminalView {
         // the probe an artificial 1-2 display intervals before `keyDown:`.
         NSApplication::sharedApplication(mtm).sendEvent(&event);
         LATENCY_AUTORUN_POSTED.set(posted + 1);
+        if probe_event.deletion {
+            LATENCY_AUTORUN_DELETIONS.set(LATENCY_AUTORUN_DELETIONS.get().saturating_add(1));
+        }
         if posted + 1 < keys
             && !mt_core::latency::report_complete()
             && !self.ivars().latency_autorun_armed.replace(true)
@@ -1854,7 +1960,7 @@ impl TerminalView {
             self.clear_text_input_repeat();
         }
         let iv = self.ivars();
-        self.sync_drawable_residency(&window);
+        let drawable_ready = self.sync_drawable_residency(&window);
         let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
         let now = current_time();
         let mut renderer = iv.renderer.borrow_mut();
@@ -1866,6 +1972,12 @@ impl TerminalView {
         renderer.pacer.wake_once(now);
         renderer.report_focus(window.isKeyWindow() && owns_caret, now);
         drop(renderer);
+        // A selected tab is resumed only after its full-size drawable and one owed frame
+        // are ready. Hiding took the inverse order inside `sync_drawable_residency`, so no
+        // callback can acquire a hidden tab's drawable between the two transitions.
+        if drawable_ready {
+            self.set_display_link_paused(false);
+        }
         // `⌘⇥` away holds ⌘ down across the switch, so no `flagsChanged:` ever arrives to
         // take the pointer stream back down. Resigning key is the edge that does.
         self.sync_mouse_moved_events();
@@ -2174,6 +2286,14 @@ impl TerminalView {
             submitted as f64 / elapsed,
             ticks.saturating_sub(submitted),
         );
+        if latency_autorun_editing() {
+            println!(
+                "input-latency: editing pattern events={} deletions={} suggestions_seen={}",
+                LATENCY_AUTORUN_POSTED.get(),
+                LATENCY_AUTORUN_DELETIONS.get(),
+                LATENCY_AUTORUN_SUGGESTIONS_SEEN.get(),
+            );
+        }
         {
             let r = iv.renderer.borrow();
             println!("{}", r.hud.summary());
@@ -2234,6 +2354,48 @@ mod repeat_tests {
 
     fn key(key_code: u16) -> RepeatKey {
         RepeatKey::new(OWNER, key_code, NSEventModifierFlags::empty())
+    }
+
+    #[test]
+    fn latency_editing_workload_types_suggestible_commands_then_deletes_them() {
+        let cycle_len = EDITING_COMMANDS
+            .iter()
+            .map(|command| command.len() * 2)
+            .sum::<usize>();
+        let mut rendered = String::new();
+        let mut suggestions = Vec::new();
+        let mut deletions = 0usize;
+
+        for index in 0..cycle_len {
+            let event = latency_autorun_event(index, true);
+            if event.deletion {
+                rendered.pop().expect("Backspace has a character to delete");
+                deletions += 1;
+            } else {
+                rendered.push_str(event.characters);
+            }
+            if mt_core::inline_suffix(&rendered, rendered.chars().count()).is_some() {
+                suggestions.push(rendered.clone());
+            }
+        }
+
+        assert!(rendered.is_empty());
+        assert_eq!(deletions, EDITING_COMMANDS.iter().map(|c| c.len()).sum());
+        assert_eq!(suggestions, ["git st", "cargo cl", "docker co"]);
+        assert_eq!(
+            latency_autorun_event(cycle_len, true),
+            latency_autorun_event(0, true),
+            "the editing workload must cycle without growing state"
+        );
+        assert_eq!(
+            latency_autorun_event(123, false),
+            LatencyAutorunEvent {
+                characters: "x",
+                key_code: 7,
+                deletion: false,
+            },
+            "the established single-key latency gate changed"
+        );
     }
 
     fn committed(state: &mut TextInputState, key: RepeatKey, text: &str) {

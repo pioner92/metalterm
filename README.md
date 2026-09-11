@@ -213,6 +213,19 @@ or `MT_SETTINGS_WINDOW` — and the app's stdout goes to the system log rather t
 to the shell, so run the binary directly when you want to read the frame report or
 reach either of those two.
 
+The native-tab input regression has its own production-only gate. It runs the locally
+installed `tm` task-manager in the first tab, opens a second tab, repeatedly types and
+deletes several command prefixes through real `NSEvent`s, verifies that suggestions were
+drawn, and requires the hidden tab's display clock to stay at zero:
+
+```bash
+scripts/check-task-manager-input-latency.sh
+```
+
+Set `MT_TASK_MANAGER_BINARY` only when `tm` is installed under another name. The gate moves
+its isolated window to the fastest screen and requires 120 Hz by default; override
+`MT_TASK_MANAGER_EXPECTED_SCREEN_HZ` only when intentionally testing different hardware.
+
 ## Cutting a release
 
 Six commands, in order. Each one refuses rather than guesses, so a step that prints

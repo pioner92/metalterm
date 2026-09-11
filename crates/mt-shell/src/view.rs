@@ -144,10 +144,13 @@ thread_local! {
     /// thread only, and an opt-in diagnostic must not permanently enlarge every pane.
     static KEY_EVENT_TIMESTAMP: Cell<Option<f64>> = const { Cell::new(None) };
     static LATENCY_AUTORUN_POSTED: Cell<usize> = const { Cell::new(0) };
+    static LATENCY_AUTORUN_DELETIONS: Cell<usize> = const { Cell::new(0) };
+    static LATENCY_AUTORUN_SUGGESTIONS_SEEN: Cell<usize> = const { Cell::new(0) };
 }
 
 static LATENCY_AUTORUN_KEYS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 static LATENCY_AUTORUN_DELAY_SECONDS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+static LATENCY_AUTORUN_EDITING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.

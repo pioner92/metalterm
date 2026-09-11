@@ -6,5 +6,6 @@
 
 ## Fixed
 
+- Kept typing responsive when other native tabs are hidden by suspending their display clocks.
 - Restored terminal rendering after macOS wakes sleeping displays or moves a window between displays.
 - Kept Command-hover file and folder links stable when another native tab was hidden.

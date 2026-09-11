@@ -17,6 +17,20 @@ fn a_stale_display_timestamp_does_not_teleport_an_animation() {
     assert!((dt - 1.0 / 120.0).abs() < 1e-9);
 }
 
+#[test]
+fn a_selected_tab_waits_for_real_geometry_before_restoring_its_drawable() {
+    use DrawableResidencyAction::{KeepResident, Restore, StaySuspended, Suspend};
+
+    assert_eq!(drawable_residency_action(true, false, true), Suspend);
+    assert_eq!(drawable_residency_action(true, false, false), Suspend);
+    assert_eq!(drawable_residency_action(true, true, true), StaySuspended);
+    assert_eq!(drawable_residency_action(true, true, false), StaySuspended);
+    assert_eq!(drawable_residency_action(false, true, false), StaySuspended);
+    assert_eq!(drawable_residency_action(false, true, true), Restore);
+    assert_eq!(drawable_residency_action(false, false, true), KeepResident);
+    assert_eq!(drawable_residency_action(false, false, false), KeepResident);
+}
+
 /// A swallowed panic that logs only its callback name is a bug report with the
 /// evidence removed.
 #[test]

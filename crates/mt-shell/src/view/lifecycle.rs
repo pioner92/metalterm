@@ -1,5 +1,39 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrawableResidencyAction {
+    KeepResident,
+    Suspend,
+    StaySuspended,
+    Restore,
+}
+
+/// Decides the native-tab drawable transition without touching AppKit.
+///
+/// In particular, a selected tab whose layout is temporarily empty must remain
+/// suspended. Clearing that state before a full-size drawable exists lets its display
+/// link start acquiring the old 1x1 surface, and a later resize has no transition left
+/// to repair.
+pub(super) fn drawable_residency_action(
+    unselected: bool,
+    suspended: bool,
+    drawable_valid: bool,
+) -> DrawableResidencyAction {
+    if unselected {
+        if suspended {
+            DrawableResidencyAction::StaySuspended
+        } else {
+            DrawableResidencyAction::Suspend
+        }
+    } else if !suspended {
+        DrawableResidencyAction::KeepResident
+    } else if drawable_valid {
+        DrawableResidencyAction::Restore
+    } else {
+        DrawableResidencyAction::StaySuspended
+    }
+}
+
 impl TerminalView {
     /// Submits the first drawable immediately after the window is visible.
     ///
@@ -236,6 +270,16 @@ impl TerminalView {
         {
             (identity, 0, 0, 0)
         }
+    }
+
+    /// Reports whether the current presentation clock is paused.
+    #[doc(hidden)]
+    pub fn display_link_paused_for_test(&self) -> Option<bool> {
+        self.ivars()
+            .link
+            .borrow()
+            .as_ref()
+            .map(|link| link.isPaused())
     }
 
     /// Re-runs the shipped registration path to prove selector observers do not stack.
@@ -626,6 +670,14 @@ impl TerminalView {
             return;
         }
 
+        // A tab can be selected while AppKit is still handing it a zero-sized layout.
+        // `sync_window_state` then deliberately leaves its clock paused. The first real
+        // resize is the guaranteed recovery edge: restore residency now, keep the clock
+        // paused through the renderer resize below, and resume it only at the end.
+        let drawable_ready = window
+            .as_ref()
+            .is_some_and(|window| self.sync_drawable_residency(window));
+
         // One CATransaction with actions disabled, so the drawable resize does not get
         // an implicit animation.
         CATransaction::begin();
@@ -681,6 +733,9 @@ impl TerminalView {
             iv.layer.setPresentsWithTransaction(false);
             self.start_display_link();
         }
+        if drawable_ready {
+            self.set_display_link_paused(false);
+        }
     }
 
     /// Keeps only the selected member of a native tab group GPU-resident.
@@ -690,31 +745,63 @@ impl TerminalView {
     /// though only its terminal model and PTY need to remain live. Shrinking the backing
     /// store does not resize or reflow the renderer; selecting the tab restores the real
     /// pixel size before the pacer is woken by `sync_window_state`.
-    pub(super) fn sync_drawable_residency(&self, window: &NSWindow) {
+    /// Returns `true` only when the layer is full-sized and its clock may be resumed.
+    pub(super) fn sync_drawable_residency(&self, window: &NSWindow) -> bool {
         let unselected = window
             .tabGroup()
             .and_then(|group| group.selectedWindow())
             .is_some_and(|selected| !std::ptr::eq(&*selected, window));
         let iv = self.ivars();
-        if iv.drawable_suspended.replace(unselected) == unselected {
-            return;
-        }
-
         let scale = window.backingScaleFactor();
         let bounds = self.bounds().size;
-        let size = if unselected {
-            NSSize::new(1.0, 1.0)
-        } else {
-            NSSize::new(bounds.width * scale, bounds.height * scale)
-        };
-        if size.width < 1.0 || size.height < 1.0 {
-            return;
+        let full_size = NSSize::new(bounds.width * scale, bounds.height * scale);
+        let action = drawable_residency_action(
+            unselected,
+            iv.drawable_suspended.get(),
+            full_size.width >= 1.0 && full_size.height >= 1.0,
+        );
+
+        // Stop the source before changing the hidden layer. CAMetalDisplayLink acquires
+        // the drawable carried by its update before calling our delegate, so returning
+        // early from `on_frame` cannot prevent that acquisition from blocking this main
+        // run loop. `setPaused:` preserves the link's display binding and avoids the
+        // invalidate/recreate hazards exercised by screen-wake and live-resize tests.
+        if unselected {
+            self.set_display_link_paused(true);
         }
+        let size = match action {
+            DrawableResidencyAction::KeepResident => return true,
+            DrawableResidencyAction::StaySuspended => return false,
+            DrawableResidencyAction::Suspend => {
+                iv.drawable_suspended.set(true);
+                NSSize::new(1.0, 1.0)
+            }
+            DrawableResidencyAction::Restore => {
+                // Clear only after a real drawable size exists. The caller keeps the
+                // clock paused until the renderer and pacer have caught up.
+                iv.drawable_suspended.set(false);
+                full_size
+            }
+        };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         iv.layer.setContentsScale(scale);
         iv.layer.setDrawableSize(size);
         CATransaction::commit();
+        matches!(action, DrawableResidencyAction::Restore)
+    }
+
+    /// Reconciles the native-tab presentation clock without replacing it.
+    ///
+    /// The link is retained outside the `RefCell` borrow before sending Objective-C
+    /// messages, keeping this helper safe if framework code ever turns the run loop.
+    pub(super) fn set_display_link_paused(&self, paused: bool) {
+        let link = self.ivars().link.borrow().clone();
+        if let Some(link) = link
+            && link.isPaused() != paused
+        {
+            link.setPaused(paused);
+        }
     }
 
     /// Current AppKit-owned strip over the full-size content view, in window points.

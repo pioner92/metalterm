@@ -984,6 +984,20 @@ impl Renderer {
         self.dock_is_input()
     }
 
+    /// Whether the Input Dock's current state has shell- or terminal-owned ghost text.
+    /// The opt-in end-to-end driver samples this only between presented input events.
+    #[doc(hidden)]
+    pub fn input_dock_has_suggestion_for_test(&self) -> bool {
+        if !self.dock_is_input() {
+            return false;
+        }
+        let shell = self
+            .session
+            .as_ref()
+            .map_or("", |session| dock_command(session).2);
+        !dock_suggestion(shell, self.native_suggestion).is_empty()
+    }
+
     /// Whether the visual dock surface, including its one shared caret, is on screen.
     /// This is broader than [`Self::dock_is_input`] only during predicted zsh startup;
     /// row hiding, selection and terminal ownership continue to use the narrower truth.

@@ -21,12 +21,39 @@ gpu_p99_budget_ms=${MT_INPUT_GATE_GPU_P99_BUDGET_MS:-2}
 redundant_budget=${MT_INPUT_GATE_REDUNDANT_BUDGET:-450}
 binary_override=${MT_INPUT_GATE_BINARY:-}
 samples_path=${MT_INPUT_GATE_SAMPLES_PATH:-}
+hidden_tui=${MT_INPUT_GATE_HIDDEN_TUI:-}
+editing=${MT_INPUT_GATE_EDITING:-0}
+display_preference=${MT_INPUT_GATE_DISPLAY_PREFERENCE:-min}
+expected_display_hz=${MT_INPUT_GATE_EXPECTED_DISPLAY_HZ:-60}
+expected_screen_hz=${MT_INPUT_GATE_EXPECTED_SCREEN_HZ:-}
 
 for value in "$samples" "$warmup" "$interval_ms" "$run_seconds"; do
     case "$value" in
         ''|*[!0-9]*) echo "input-latency counts and durations must be integers" >&2; exit 1 ;;
     esac
 done
+case "$editing" in
+    0|1) ;;
+    *) echo "invalid input-latency scenario" >&2; exit 1 ;;
+esac
+case "$display_preference" in
+    min|max) ;;
+    *) echo "invalid input-latency display preference" >&2; exit 1 ;;
+esac
+case "$expected_display_hz" in
+    ''|*[!0-9]*) echo "invalid input-latency display frequency" >&2; exit 1 ;;
+esac
+case "$expected_screen_hz" in
+    *[!0-9]*) echo "invalid input-latency screen frequency" >&2; exit 1 ;;
+esac
+if [ "$editing" = 1 ] && [ -z "$hidden_tui" ]; then
+    echo "editing input-latency scenario requires MT_INPUT_GATE_HIDDEN_TUI" >&2
+    exit 1
+fi
+if [ -n "$hidden_tui" ] && [ ! -x "$hidden_tui" ]; then
+    echo "hidden-tab TUI is not executable: $hidden_tui" >&2
+    exit 1
+fi
 if [ "$samples" -lt 100 ]; then
     echo "MT_INPUT_GATE_SAMPLES must be at least 100 so p99 names a real tail sample" >&2
     exit 1
@@ -49,7 +76,7 @@ trap cleanup EXIT HUP INT TERM
 mkdir -p "$probe_root/config/metalterm" "$probe_root/zdot"
 log="$probe_root/run.log"
 
-if ! env \
+set -- env \
     XDG_CONFIG_HOME="$probe_root/config" \
     ZDOTDIR="$probe_root/zdot" \
     SHELL=/bin/zsh \
@@ -58,9 +85,25 @@ if ! env \
     MT_INPUT_LATENCY_AUTORUN=1 \
     MT_INPUT_LATENCY_AUTORUN_INTERVAL_MS="$interval_ms" \
     MT_RUN_SECONDS="$run_seconds" \
-    MT_FORCE_ACTIVE=1 \
-    MT_PREFER_MIN_REFRESH=1 \
-    "$binary" > "$log" 2>&1
+    MT_FORCE_ACTIVE=1
+if [ "$display_preference" = max ]; then
+    set -- "$@" MT_PREFER_MAX_REFRESH=1
+else
+    set -- "$@" MT_PREFER_MIN_REFRESH=1
+fi
+if [ "$editing" = 1 ]; then
+    tui_lock="$probe_root/tui-owner"
+    startup_input='if mkdir "$MT_HIDDEN_TUI_LOCK" 2>/dev/null; then exec "$MT_HIDDEN_TUI_BINARY"; fi\n'
+    set -- "$@" \
+        MT_HIDDEN_TUI_BINARY="$hidden_tui" \
+        MT_HIDDEN_TUI_LOCK="$tui_lock" \
+        MT_INPUT="$startup_input" \
+        MT_TAB_GATE_AUTORUN=1 \
+        MT_INPUT_LATENCY_AUTORUN_PATTERN=editing \
+        MT_BUFFER_PROBE=Tasks:
+fi
+
+if ! "$@" "$binary" > "$log" 2>&1
 then
     cat "$log" >&2
     echo "input-latency app run did not exit cleanly" >&2
@@ -107,6 +150,7 @@ dirty_p99=$(percentile "$dirty" p99)
 commit_p99=$(percentile "$commit" p99)
 gpu_p99=$(percentile "$gpu" p99)
 display_hz=$(awk '/mt-shell: display link asking for up to / { hz = $(NF - 1) } END { print hz }' "$log")
+screen_hz=$(awk '/mt-shell: bring-up window placed on / { hz = $(NF - 1) } END { print hz }' "$log")
 
 case "$valid:$direct:$queued:$fallback:$contended:$timed_out:$presentation_dropped:$invalid_presentation:$invalid_gpu:$missed_vsync:$commits_after_target:$redundant_frames:$overall_p50:$overall_p95:$overall_p99:$handler_p99:$dirty_p99:$commit_p99:$gpu_p99" in
     *[!0-9.:]*) cat "$log" >&2; echo "could not parse input-latency report" >&2; exit 1 ;;
@@ -123,10 +167,45 @@ if [ -n "$samples_path" ]; then
         "$commit_p99" "$gpu_p99" "$display_hz" >> "$samples_path"
 fi
 
-if [ "$display_hz" != 60 ]; then
+if [ "$display_hz" != "$expected_display_hz" ]; then
     cat "$log" >&2
-    echo "input-latency requires a 60 Hz display; observed link request: ${display_hz:-unknown} Hz" >&2
+    echo "input-latency requires a ${expected_display_hz} Hz display; observed link request: ${display_hz:-unknown} Hz" >&2
     exit 1
+fi
+if [ -n "$expected_screen_hz" ] && [ "$screen_hz" != "$expected_screen_hz" ]; then
+    cat "$log" >&2
+    echo "input-latency requires placement on a ${expected_screen_hz} Hz screen; observed: ${screen_hz:-unknown} Hz" >&2
+    exit 1
+fi
+
+if [ "$editing" = 1 ]; then
+    editing_result=$(grep 'input-latency: editing pattern ' "$log" | tail -n 1 || true)
+    link_ticks=$(grep '^elapsed .*display link ' "$log" \
+        | sed -E 's/.*display link ([0-9]+) ticks.*/\1/' || true)
+    editing_field() {
+        printf '%s\n' "$editing_result" | tr ' ' '\n' | awk -F= -v wanted="$1" '$1 == wanted { print $2; exit }'
+    }
+    editing_events=$(editing_field events)
+    editing_deletions=$(editing_field deletions)
+    editing_suggestions=$(editing_field suggestions_seen)
+    link_reports=$(printf '%s\n' "$link_ticks" | awk 'NF { count += 1 } END { print count + 0 }')
+    hidden_links=$(printf '%s\n' "$link_ticks" | awk '$1 == 0 { count += 1 } END { print count + 0 }')
+    tui_matches=$(grep 'startup-buffer-probe: ' "$log" \
+        | awk '{ total += $NF } END { print total + 0 }' || true)
+    case "$editing_events:$editing_deletions:$editing_suggestions:$link_reports:$hidden_links:$tui_matches" in
+        *[!0-9:]*) cat "$log" >&2; echo "editing scenario did not produce complete evidence" >&2; exit 1 ;;
+    esac
+    # MT_RUN_SECONDS is armed by the first tab. It emits this report and terminates the
+    # process before the second tab reports, so this single clock is the hidden TUI tab.
+    # The selected editing tab is independently witnessed by the valid presented samples.
+    if [ "$editing_events" -lt "$samples" ] || [ "$editing_deletions" -le 0 ] \
+        || [ "$editing_suggestions" -le 0 ] || [ "$link_reports" -ne 1 ] \
+        || [ "$hidden_links" -ne 1 ] || [ "$tui_matches" -le 0 ]
+    then
+        cat "$log" >&2
+        echo "editing scenario missed TUI, suggestion, deletion, or hidden-clock coverage" >&2
+        exit 1
+    fi
 fi
 
 if [ "$valid" -ne "$samples" ] || [ "$direct" -ne "$samples" ] \
@@ -157,4 +236,7 @@ printf '%s\n' "$result"
 printf '%s\n' "$overall"
 printf '%s\n' "$handler"
 echo "1 passed, 0 failed, 0 skipped"
+if [ "$editing" = 1 ]; then
+    echo "task-manager-editing: PASS — TUI matches ${tui_matches}; editing events/deletions/suggestions ${editing_events}/${editing_deletions}/${editing_suggestions}; hidden display ticks 0"
+fi
 echo "input-latency: PASS — compositor p50/p95/p99 ${overall_p50}/${overall_p95}/${overall_p99} ms; app p99 handler/dirty/commit/GPU ${handler_p99}/${dirty_p99}/${commit_p99}/${gpu_p99} ms; compositor-late ${missed_vsync}/${valid}"

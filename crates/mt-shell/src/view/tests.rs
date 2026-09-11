@@ -127,6 +127,7 @@ use super::input::{
     latency_autorun_delay_seconds, mouse_device_coordinates, rounded_grid_mouse_pixel,
 };
 use super::input_loss_is_audible;
+use super::lifecycle::{DrawableResidencyAction, drawable_residency_action};
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
     ClipboardChord, EffectiveOptionMode, ExitDisposition, FocusDirection, FontSizeChord, Ivars,
