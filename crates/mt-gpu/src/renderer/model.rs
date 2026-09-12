@@ -1,6 +1,11 @@
 use super::session::startup_input_must_reach_pty;
 use super::*;
 
+#[inline]
+pub(super) fn restoration_surface_may_yield(active: bool, update_changed: bool) -> bool {
+    active && update_changed
+}
+
 /// What the animator knew about the primary screen's view when a full-screen program
 /// parked it. The model preserves the primary buffer and its whole-line offset; this
 /// preserves the rest of the same coordinate without ever applying it to the alternate
@@ -20,6 +25,62 @@ pub(super) struct ParkedPrimary {
 }
 
 impl Renderer {
+    /// Stores a bounded visual surface while a restored shell starts. This is a cold
+    /// transition and deliberately does not alter session/parser hot paths.
+    pub fn install_restoration_surface(&mut self, surface: RestorationSurface) {
+        if !surface.has_visible_content() {
+            return;
+        }
+        // Keep the ordinary renderer footprint to one nullable pointer. The surface is
+        // restoration-only and already owns heap-backed sparse vectors, so paying one
+        // extra cold allocation is preferable to carrying the 56-byte value in every pane.
+        self.restoration_surface = Some(Box::new(surface));
+        self.grid_dirty = true;
+    }
+
+    /// Captures only the currently visible terminal cells for an AppKit archive.
+    /// `max_bytes` is enforced by the canonical wire representation.
+    pub fn capture_restoration_surface(&self, max_bytes: usize) -> Option<RestorationSurface> {
+        if let Some(surface) = &self.restoration_surface {
+            return surface.encode(max_bytes).map(|_| (**surface).clone());
+        }
+        RestorationSurface::capture(self.session.as_ref()?, max_bytes)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn restoration_surface_active_for_probe(&self) -> bool {
+        self.restoration_surface.is_some()
+    }
+
+    /// Replaces the child with a real Session whose output enters through the PTY reader
+    /// queue. Its inert child cannot emit a prompt or OSC sequence, so debug integration
+    /// tests cover the shipped parser/model pump without racing shell startup output.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn install_session_output_for_probe(&mut self, bytes: &[u8]) -> bool {
+        let Ok(session) = Session::spawn_probe(self.win_size(), self.theme) else {
+            return false;
+        };
+        if !session.enqueue_child_output_for_probe(bytes) {
+            return false;
+        }
+        if self.session.is_some() {
+            self.shutdown_session_for_probe();
+        }
+        self.session = Some(session);
+        true
+    }
+
+    /// Adds another deterministic PTY batch to the debug probe session.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn enqueue_session_output_for_probe(&self, bytes: &[u8]) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.enqueue_child_output_for_probe(bytes))
+    }
+
     /// Advances terminal state without acquiring a drawable or touching an in-flight
     /// frame slot. Called on every display-link tick, including Idle and Suspended, so
     /// delayed PTY output can wake the renderer and an occluded window keeps applying
@@ -86,6 +147,7 @@ impl Renderer {
         let mut semantic_event = None;
         let mut committed_blocks = Vec::new();
         let mut content_changed = false;
+        let mut restored_surface_yielded = false;
         let resize_anchor = self.native_resize.map(|_| {
             self.parked_primary
                 .map_or_else(|| self.view_anchor(), |parked| parked.anchor)
@@ -113,6 +175,11 @@ impl Renderer {
             } else {
                 session.pump(self.clock.time_ms())
             };
+            // OSC/title metadata can mark a row dirty without drawing text. Keep the
+            // restored surface until the new child has produced visible content.
+            restored_surface_yielded =
+                restoration_surface_may_yield(self.restoration_surface.is_some(), update.changed)
+                    && session.has_visible_content();
             // The first line-editor report makes the startup prediction real. Flush the
             // bounded typeahead before any bring-up hook so real user bytes keep their
             // order, then change only lifecycle state: Pending and Active reserve the
@@ -207,6 +274,10 @@ impl Renderer {
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
             committed_blocks = update.committed_blocks;
+        }
+        if restored_surface_yielded {
+            self.restoration_surface = None;
+            self.grid_dirty = true;
         }
 
         if let Some((before, after, map, revision)) = native_reflow {

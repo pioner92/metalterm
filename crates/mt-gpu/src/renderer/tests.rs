@@ -3,6 +3,87 @@
 use super::*;
 
 #[test]
+fn restoration_surface_is_cold_and_rejects_blank_snapshots() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    let visible = mt_core::StaticGrid::new(&["restored".to_owned()], 8, 1, 0xffffffff);
+    let snapshot = mt_core::RestorationSurface::capture(&visible, 4096).unwrap();
+    renderer.install_restoration_surface(snapshot);
+    assert!(renderer.restoration_surface.is_some());
+    renderer.close_session();
+    assert!(
+        renderer.restoration_surface.is_none(),
+        "closing a pane must not retain its cold restoration payload"
+    );
+    let blank = mt_core::StaticGrid::new(&[String::new()], 8, 1, 0xffffffff);
+    let blank = mt_core::RestorationSurface::capture(&blank, 4096).unwrap();
+    renderer.install_restoration_surface(blank);
+    assert!(renderer.restoration_surface.is_none());
+}
+
+#[test]
+fn restoration_surface_scans_for_content_only_after_changed_startup_data() {
+    assert!(!model::restoration_surface_may_yield(false, false));
+    assert!(!model::restoration_surface_may_yield(true, false));
+    assert!(!model::restoration_surface_may_yield(false, true));
+    assert!(model::restoration_surface_may_yield(true, true));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn live_session_capture_round_trips_and_real_pump_releases_the_cold_surface() {
+    use mt_core::GridSource;
+
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    assert!(renderer.install_session_output_for_probe(b"\x1b[2J\x1b[Hlive restoration marker"));
+    renderer.poll_session(0.0);
+
+    let captured = renderer
+        .capture_restoration_surface(192 * 1024)
+        .expect("live visible session must produce a bounded restoration surface");
+    let mut text = String::new();
+    for row in 0..captured.rows() {
+        for col in 0..captured.cols() {
+            text.push(captured.cell(col, row).map_or(' ', |cell| cell.ch));
+        }
+        text.push('\n');
+    }
+    assert!(
+        text.contains("live restoration marker"),
+        "captured {text:?}"
+    );
+
+    renderer.shutdown_session_for_probe();
+    renderer.install_restoration_surface(captured);
+    assert!(renderer.restoration_surface_active_for_probe());
+    assert!(renderer.install_session_output_for_probe(b"\x1b[2J\x1b[Hfresh shell output"));
+    assert!(
+        renderer.restoration_surface_active_for_probe(),
+        "starting a replacement child must not erase the snapshot before its output is parsed"
+    );
+    renderer.poll_session(0.1);
+    assert!(
+        !renderer.restoration_surface_active_for_probe(),
+        "the first visible parsed batch must release the cold snapshot"
+    );
+    renderer.shutdown_session_for_probe();
+}
+
+#[test]
 fn the_pending_session_handle_stays_small() {
     assert!(
         std::mem::size_of::<PendingSession>() <= 64,

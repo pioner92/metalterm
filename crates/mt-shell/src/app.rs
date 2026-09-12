@@ -12,8 +12,9 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationDidFinishRestoringWindowsNotification, NSApplicationLaunchIsDefaultLaunchKey,
     NSApplicationLaunchUserNotificationKey, NSApplicationTerminateReply, NSMenu, NSScreen,
-    NSUserInterfaceItemIdentification, NSWindow, NSWindowButton, NSWindowOrderingMode,
-    NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
+    NSSplitView, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowButton,
+    NSWindowOrderingMode, NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode,
+    NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSCoder, NSDictionary, NSError, NSNotification,
@@ -22,7 +23,9 @@ use objc2_foundation::{
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 
+use crate::split::PaneSplitView;
 use crate::view::{TerminalView, guard, guard_with};
+use crate::window_restore::{LayoutNode, WindowState};
 
 /// Default window size. The handoff's prototype frame is 1240×772 (README, "The two
 /// surfaces"); in the real app this is just the initial size of a normal resizable
@@ -125,8 +128,8 @@ define_class!(
             });
         }
 
-        /// Requests secure decoding for the AppKit-owned archive. Metalterm adds no
-        /// payload of its own; AppKit restores only its documented window state.
+        /// Requests secure decoding for AppKit's archive and Metalterm's bounded `NSData`
+        /// payload. The custom payload contains no Objective-C object graph of its own.
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
         fn application_supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
             guard_with("applicationSupportsSecureRestorableState:", true, || true)
@@ -159,7 +162,14 @@ define_class!(
             guard_with(
                 "applicationShouldTerminate:",
                 NSApplicationTerminateReply::TerminateCancel,
-                || crate::close::request_quit(app),
+                || {
+                    // Snapshot content changes continuously, but invalidating on every PTY
+                    // batch would tax the hot path. One cold invalidation at the actual
+                    // termination boundary gives AppKit the latest pixels for ordinary,
+                    // system, and updater quits.
+                    invalidate_restoration_for_update_relaunch();
+                    crate::close::request_quit(app)
+                },
             )
         }
 
@@ -184,14 +194,14 @@ define_class!(
         #[unsafe(method(restoreWindowWithIdentifier:state:completionHandler:))]
         unsafe fn restore_window(
             identifier: &NSString,
-            _state: &NSCoder,
+            state: &NSCoder,
             completion_handler: &block2::DynBlock<dyn Fn(*mut NSWindow, *mut NSError)>,
         ) {
             let restored = guard_with("restoreWindowWithIdentifier:state:completionHandler:", None, || {
                 if !RESTORATION_ENABLED.get() {
                     return None;
                 }
-                restore_terminal_window(identifier)
+                restore_terminal_window(identifier, state)
             });
             let window_ptr = restored
                 .as_ref()
@@ -200,7 +210,7 @@ define_class!(
                 });
             completion_handler.call((window_ptr, std::ptr::null_mut()));
             if let Some(restored) = restored {
-                schedule_restored_display_link(&restored.view);
+                schedule_restored_terminal(restored);
             }
             // Normally gated by the finish-restoring notification. This also covers an
             // old archive rejected while the setting is off, when no observer is installed.
@@ -259,13 +269,7 @@ define_class!(
         /// frame, so its first PTY is born with the real geometry too.
         #[unsafe(method(startRestoredDisplayLink:))]
         fn start_restored_display_link(&self, view: &TerminalView) {
-            guard("startRestoredDisplayLink:", || {
-                let _ = view.present_initial_frame();
-                let pending = view.spawn_initial_session_async();
-                view.start_clock_with_pending_session(pending);
-                view.start_display_link();
-                view.arm_bring_up_deadline();
-            });
+            guard("startRestoredDisplayLink:", || start_restored_view(view));
         }
 
         /// Starts Sparkle's background schedule, off the launch path. See
@@ -370,6 +374,20 @@ thread_local! {
     /// owners makes the lifetime unambiguous across the FFI boundary.
     static EXTRA_WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
 
+    /// Working directories waiting for the next-turn restored-pane start. Entries exist
+    /// only between AppKit's restoration callback and `startRestoredDisplayLink:`; using a
+    /// launch-only side table avoids adding storage or a branch to every live pane.
+    static RESTORED_CWDS: RefCell<Vec<(usize, std::path::PathBuf)>> = const { RefCell::new(Vec::new()) };
+
+    /// Divider objects and the optional maximized leaf waiting for the focused restored
+    /// pane's next-turn start. Applying them then means AppKit has already installed the
+    /// archived frame/screen, so nested ratios are measured against final geometry.
+    static RESTORED_LAYOUTS: RefCell<Vec<(usize, RestoredLayout)>> = const { RefCell::new(Vec::new()) };
+
+    /// One-shot authority for each delayed restored-pane start. Teardown removes the
+    /// token, so an AppKit-retained selector cannot spawn after its pane has closed.
+    static RESTORED_STARTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+
     /// Device, queue, shader library, pipelines and glyph atlases, shared by every
     /// terminal in the process. Thread-local rather than global because all of it is
     /// main-thread-only by construction.
@@ -409,6 +427,11 @@ thread_local! {
 
     /// Both halves of the gate can call the scheduler. This makes the enqueue exactly once.
     static INITIAL_WINDOW_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+
+    /// Debug-only observability for integration tests that exercise mutation wiring.
+    /// This is compiled out of release builds, so invalidation keeps its two-boolean cost.
+    #[cfg(debug_assertions)]
+    static RESTORATION_INVALIDATIONS: Cell<usize> = const { Cell::new(0) };
 
     /// Bring-up-only process-entry timestamp for `MT_STARTUP_TRACE=1`.
     static STARTUP_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -493,6 +516,40 @@ fn restore_windows_setting() -> bool {
         .unwrap_or(false)
 }
 
+const QUIT_ALWAYS_KEEPS_WINDOWS: &str = "NSQuitAlwaysKeepsWindows";
+
+/// Makes the explicit Metalterm setting win over macOS's global "Close windows when
+/// quitting" preference. Clearing our app-domain override on opt-out leaves the user's
+/// global policy untouched; non-restorable windows remain the authoritative off switch.
+fn sync_quit_restoration_policy(enabled: bool) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let Some(app_domain) = NSBundle::mainBundle().bundleIdentifier() else {
+        return;
+    };
+    sync_quit_restoration_policy_in(&defaults, &app_domain, enabled);
+}
+
+fn sync_quit_restoration_policy_in(
+    defaults: &NSUserDefaults,
+    app_domain: &NSString,
+    enabled: bool,
+) {
+    let key = NSString::from_str(QUIT_ALWAYS_KEEPS_WINDOWS);
+    let app_owns_key = defaults
+        .persistentDomainForName(app_domain)
+        .is_some_and(|domain| domain.objectForKey(&key).is_some());
+    if enabled {
+        // `objectForKey:` merges registered and global defaults. The restoration setting
+        // must write an app-domain value even when one of those lower-priority domains is
+        // already `true`, otherwise changing the global preference can silently disable us.
+        if !app_owns_key || !defaults.boolForKey(&key) {
+            defaults.setBool_forKey(true, &key);
+        }
+    } else if app_owns_key {
+        defaults.removeObjectForKey(&key);
+    }
+}
+
 /// Configures the launch-wide restoration policy before `finishLaunching` can decode an
 /// old archive. The observer exists only for an eligible opt-in launch.
 fn prepare_window_restoration(app: &NSApplication) {
@@ -509,6 +566,12 @@ fn prepare_window_restoration(app: &NSApplication) {
     RESTORATION_ENABLED.set(enabled);
     RESTORATION_FINISHED.set(!enabled);
     INITIAL_WINDOW_SCHEDULED.set(false);
+
+    // This must be in the app domain before finishLaunching asks AppKit to decode saved
+    // windows. Suppressed test/restart processes never mutate the user's persistent key.
+    if allowed {
+        sync_quit_restoration_policy(enabled);
+    }
 
     if !enabled {
         return;
@@ -558,19 +621,166 @@ fn maybe_schedule_initial_window() {
     }
 }
 
-fn schedule_restored_display_link(view: &TerminalView) {
+fn restored_view_key(view: &TerminalView) -> usize {
+    std::ptr::from_ref(view).addr()
+}
+
+fn view_tree_contains(root: &NSView, wanted: &TerminalView) -> bool {
+    if root
+        .downcast_ref::<TerminalView>()
+        .is_some_and(|view| std::ptr::eq(view, wanted))
+    {
+        return true;
+    }
+    root.subviews()
+        .iter()
+        .any(|child| view_tree_contains(&child, wanted))
+}
+
+fn restored_view_is_live(view: &TerminalView) -> bool {
+    if !RESTORATION_ENABLED.get() {
+        return false;
+    }
+    let Some(window) = view.window() else {
+        return false;
+    };
+    if !window.isRestorable()
+        || window
+            .identifier()
+            .as_deref()
+            .is_none_or(|identifier| restoration_slot(&identifier.to_string()).is_none())
+    {
+        return false;
+    }
+    crate::window_background::pane_root(&window).is_some_and(|root| view_tree_contains(&root, view))
+}
+
+/// Cancels launch-only restoration state for a pane that closed before its next-turn
+/// selector. Removing by identity before the Objective-C address can be reused prevents
+/// a later pane from inheriting an old CWD or layout.
+pub(crate) fn discard_restored_pending(view: &TerminalView) {
+    let key = restored_view_key(view);
+    RESTORED_STARTS.with_borrow_mut(|entries| entries.retain(|candidate| *candidate != key));
+    RESTORED_CWDS.with_borrow_mut(|entries| {
+        if let Some(index) = entries.iter().position(|(candidate, _)| *candidate == key) {
+            entries.swap_remove(index);
+        }
+    });
+    RESTORED_LAYOUTS.with_borrow_mut(|entries| {
+        if let Some(index) = entries.iter().position(|(candidate, _)| *candidate == key) {
+            entries.swap_remove(index);
+        }
+    });
+}
+
+fn take_restored_start(view: &TerminalView) -> bool {
+    let key = restored_view_key(view);
+    RESTORED_STARTS.with_borrow_mut(|entries| {
+        let Some(index) = entries.iter().position(|candidate| *candidate == key) else {
+            return false;
+        };
+        entries.swap_remove(index);
+        true
+    })
+}
+
+fn start_restored_view(view: &TerminalView) {
+    if !take_restored_start(view) || !restored_view_is_live(view) {
+        discard_restored_pending(view);
+        return;
+    }
+    apply_restored_layout(view);
+    let _ = view.present_initial_frame();
+    let cwd = take_restored_cwd(view);
+    let pending = cwd.as_deref().map_or_else(
+        || view.spawn_initial_session_async(),
+        |cwd| view.spawn_initial_session_async_at(cwd),
+    );
+    view.start_clock_with_pending_session(pending);
+    view.start_display_link();
+    view.arm_bring_up_deadline();
+}
+
+fn take_restored_cwd(view: &TerminalView) -> Option<std::path::PathBuf> {
+    let key = restored_view_key(view);
+    RESTORED_CWDS.with_borrow_mut(|entries| {
+        let index = entries
+            .iter()
+            .position(|(candidate, _)| *candidate == key)?;
+        Some(entries.swap_remove(index).1)
+    })
+}
+
+fn apply_restored_layout(view: &TerminalView) {
+    let key = restored_view_key(view);
+    let layout = RESTORED_LAYOUTS.with_borrow_mut(|entries| {
+        let index = entries
+            .iter()
+            .position(|(candidate, _)| *candidate == key)?;
+        Some(entries.swap_remove(index).1)
+    });
+    let Some(layout) = layout else { return };
+    // Pre-order: an inner split has no final length until every ancestor has its own.
+    for (split, ratio) in layout.splits {
+        let bounds = split.bounds();
+        let (origin, total) = if split.isVertical() {
+            (bounds.origin.x, bounds.size.width)
+        } else {
+            (bounds.origin.y, bounds.size.height)
+        };
+        let available = total - split.dividerThickness();
+        if available.is_finite() && available > 0.0 {
+            split.setPosition_ofDividerAtIndex(origin + available * ratio, 0);
+            split.layoutSubtreeIfNeeded();
+        }
+    }
+    if let Some(maximized) = layout.maximized {
+        maximized.maximize_from_restoration();
+    }
+}
+
+fn schedule_restored_terminal(mut restored: RestoredTerminal) {
+    // The pane the user was working in gets first claim on startup resources; every
+    // other shell still launches on the same following run-loop turn.
+    restored.panes.sort_by_key(|pane| !pane.focused);
+    let Some(first) = restored.panes.first() else {
+        return;
+    };
+    RESTORED_LAYOUTS.with_borrow_mut(|entries| {
+        entries.push((restored_view_key(&first.view), restored.layout));
+    });
+    for pane in restored.panes {
+        schedule_restored_display_link(pane);
+    }
+}
+
+fn schedule_restored_display_link(pane: RestoredPane) {
+    let key = restored_view_key(&pane.view);
+    RESTORED_STARTS.with_borrow_mut(|entries| {
+        if !entries.contains(&key) {
+            entries.push(key);
+        }
+    });
+    if let Some(cwd) = pane.cwd {
+        // The first replacement shell has not emitted OSC 7 yet. Seed the opt-in cache
+        // before handing the directory to its asynchronous spawn, so a quit/relaunch in
+        // that interval encodes the same local path rather than dropping it.
+        crate::view::seed_restoration_cwd_cache(&pane.view, &cwd);
+        RESTORED_CWDS.with_borrow_mut(|entries| {
+            entries.push((key, cwd.into()));
+        });
+    }
     let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
-        // The class callback cannot normally outlive the delegate. If that invariant is
-        // ever broken, leave the view inert rather than binding a display link before
-        // AppKit has applied the restored screen; an early link can remain attached to
-        // the wrong panel.
+        // The class callback cannot normally outlive the delegate. Keep the one-shot
+        // state for debug probes, but leave the view inert in production rather than
+        // binding a display link before AppKit has applied the restored screen.
         return;
     };
     unsafe {
         let _: () = msg_send![
             &*delegate,
             performSelector: sel!(startRestoredDisplayLink:),
-            withObject: view,
+            withObject: &*pane.view,
             afterDelay: 0.0f64,
         ];
     }
@@ -1241,10 +1451,6 @@ fn configure_terminal_window_restoration(
     mtm: MainThreadMarker,
     restored_identifier: Option<&NSString>,
 ) {
-    // State restoration needs placement and native-tab metadata, not a bitmap of the old
-    // terminal. Suppressing snapshots avoids persisting sensitive terminal pixels and avoids
-    // flashing stale scrollback while the deliberately fresh shell starts after login.
-    window.disableSnapshotRestoration();
     if !RESTORATION_ENABLED.get() {
         window.setRestorable(false);
         unsafe { window.setRestorationClass(None) };
@@ -1324,9 +1530,15 @@ fn preserve_frame_when_disabling_restoration(window: &NSWindow, mtm: MainThreadM
 /// suppressed even if its test config says otherwise.
 fn sync_window_restoration() {
     let enabled = RESTORATION_SESSION_ALLOWED.get() && restore_windows_setting();
+    if RESTORATION_SESSION_ALLOWED.get() {
+        sync_quit_restoration_policy(enabled);
+    }
     let was_enabled = RESTORATION_ENABLED.replace(enabled);
     if was_enabled == enabled {
         return;
+    }
+    if !enabled {
+        crate::view::clear_restoration_cwd_cache();
     }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -1350,6 +1562,39 @@ fn sync_window_restoration() {
         configure_terminal_window_restoration(&window, mtm, None);
     }
     NSApplication::sharedApplication(mtm).invalidateRestorableState();
+}
+
+/// Marks only the affected window dirty after a pane-tree, divider or focus mutation.
+/// It is never called from rendering, parsing, PTY pumping or ordinary keyboard input.
+pub(crate) fn invalidate_window_restoration(window: &NSWindow) {
+    if RESTORATION_ENABLED.get() && window.isRestorable() {
+        #[cfg(debug_assertions)]
+        RESTORATION_INVALIDATIONS.set(RESTORATION_INVALIDATIONS.get() + 1);
+        window.invalidateRestorableState();
+    }
+}
+
+/// Forces a fresh archive immediately before Sparkle replaces and relaunches the app.
+/// This is the key cold-path detail shared with Ghostty: relying on an earlier layout or
+/// CWD invalidation can leave the saved visual surface older than the pixels on screen.
+pub(crate) fn invalidate_restoration_for_update_relaunch() {
+    if !RESTORATION_ENABLED.get() {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.invalidateRestorableState();
+    for window in app.windows() {
+        invalidate_window_restoration(&window);
+    }
+}
+
+/// Cheap gate for the existing 20 Hz pane pump. Disabled (the default), cwd tracking is
+/// one thread-local boolean read and performs no string comparison or allocation.
+pub(crate) fn window_restoration_enabled() -> bool {
+    RESTORATION_ENABLED.get()
 }
 
 /// Nudges the three native traffic lights to sit centred in the rendered titlebar band
@@ -1459,10 +1704,87 @@ fn make_window(
 /// window ordering before AppKit has applied them.
 struct RestoredTerminal {
     window: Retained<NSWindow>,
-    view: Retained<TerminalView>,
+    panes: Vec<RestoredPane>,
+    layout: RestoredLayout,
 }
 
-fn restore_terminal_window(identifier: &NSString) -> Option<RestoredTerminal> {
+struct RestoredPane {
+    view: Retained<TerminalView>,
+    cwd: Option<String>,
+    focused: bool,
+}
+
+struct BuiltLayout {
+    root: Retained<NSView>,
+    panes: Vec<RestoredPane>,
+    splits: Vec<(Retained<NSSplitView>, f64)>,
+    maximized: Option<Retained<TerminalView>>,
+}
+
+struct RestoredLayout {
+    splits: Vec<(Retained<NSSplitView>, f64)>,
+    maximized: Option<Retained<TerminalView>>,
+}
+
+fn build_restored_layout(
+    node: &LayoutNode,
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    ctx: &Rc<GpuContext>,
+    scale: f64,
+) -> Option<BuiltLayout> {
+    match node {
+        LayoutNode::Pane {
+            cwd,
+            surface,
+            focused,
+            maximized,
+        } => {
+            let renderer = Renderer::new(Rc::clone(ctx), scale).ok()?;
+            let view = TerminalView::new(mtm, frame, renderer);
+            if let Some(surface) = surface.clone() {
+                view.install_restoration_surface(surface);
+            }
+            Some(BuiltLayout {
+                root: Retained::into_super(view.clone()),
+                panes: vec![RestoredPane {
+                    view: view.clone(),
+                    cwd: cwd.clone(),
+                    focused: *focused,
+                }],
+                splits: Vec::new(),
+                maximized: maximized.then_some(view),
+            })
+        }
+        LayoutNode::Split {
+            vertical,
+            ratio,
+            first,
+            second,
+        } => {
+            let split = PaneSplitView::new(mtm, frame, *vertical);
+            let mut first = build_restored_layout(first, mtm, frame, ctx, scale)?;
+            let mut second = build_restored_layout(second, mtm, frame, ctx, scale)?;
+            split.addSubview(&first.root);
+            split.addSubview(&second.root);
+            split.adjustSubviews();
+            first.panes.append(&mut second.panes);
+            let split: Retained<NSSplitView> = Retained::into_super(split);
+            let mut splits = Vec::with_capacity(1 + first.splits.len() + second.splits.len());
+            splits.push((split.clone(), *ratio));
+            splits.append(&mut first.splits);
+            splits.append(&mut second.splits);
+            Some(BuiltLayout {
+                root: Retained::into_super(split),
+                panes: first.panes,
+                splits,
+                maximized: first.maximized.or(second.maximized),
+            })
+        }
+    }
+}
+
+fn restore_terminal_window(identifier: &NSString, coder: &NSCoder) -> Option<RestoredTerminal> {
     let identifier_text = identifier.to_string();
     restoration_slot(&identifier_text)?;
     let mtm = MainThreadMarker::new()?;
@@ -1477,24 +1799,33 @@ fn restore_terminal_window(identifier: &NSString) -> Option<RestoredTerminal> {
     }
     let ctx = context()?;
     let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
-    let renderer = match Renderer::new(ctx, scale) {
-        Ok(renderer) => renderer,
-        Err(error) => {
-            eprintln!("metalterm: cannot restore window: {error}");
-            return None;
-        }
-    };
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
     let (window, _) = make_window(mtm, frame, false, Some(identifier));
-    let view = TerminalView::new(mtm, frame, renderer);
-    crate::window_background::install(&window, &view, mtm);
-    window.makeFirstResponder(Some(&view));
-    // State restoration preserves only the container. Every restored terminal begins a
-    // fresh shell; PTY/process/scrollback state is neither serialized nor promised. The
-    // shell is dispatched by `startRestoredDisplayLink:` after AppKit applies the archive's
-    // actual frame and screen, rather than here against the placeholder rectangle.
+    let state = crate::window_restore::decode_window(coder).unwrap_or_else(WindowState::single);
+    let content = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
+    let built = build_restored_layout(&state.root, mtm, content, &ctx, scale).or_else(|| {
+        build_restored_layout(&WindowState::single().root, mtm, content, &ctx, scale)
+    })?;
+    crate::window_background::install(&window, &built.root, mtm);
+    let focus = built
+        .panes
+        .iter()
+        .find(|pane| pane.focused)
+        .or_else(|| built.panes.first())?;
+    window.makeFirstResponder(Some(&focus.view));
+    // The bounded visible surface remains while every restored pane's fresh shell starts;
+    // it is not a PTY/process checkpoint and yields atomically at the first real glyph.
+    // Shell dispatch waits until AppKit applies the archived frame and screen rather than
+    // starting here against the placeholder rectangle.
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
-    Some(RestoredTerminal { window, view })
+    Some(RestoredTerminal {
+        window,
+        panes: built.panes,
+        layout: RestoredLayout {
+            splits: built.splits,
+            maximized: built.maximized,
+        },
+    })
 }
 
 enum TabDirectory<'a> {
@@ -1868,6 +2199,59 @@ pub fn preserve_frame_for_restoration_probe(window: &NSWindow, mtm: MainThreadMa
     preserve_frame_when_disabling_restoration(window, mtm);
 }
 
+/// Debug-only state gate for the main-thread restoration callback probe.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_window_restoration_enabled_for_probe(enabled: bool) -> bool {
+    RESTORATION_ENABLED.replace(enabled)
+}
+
+/// Debug-only completion of the next-turn layout step without installing an app delegate.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn apply_restored_layout_for_probe(view: &TerminalView) {
+    apply_restored_layout(view);
+}
+
+/// Debug-only execution of the shipped one-shot restored-pane start.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn start_restored_view_for_probe(view: &TerminalView) {
+    start_restored_view(view);
+}
+
+/// Debug-only launch-side-table observability for close-before-start regression tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn restored_pending_counts_for_probe() -> (usize, usize, usize) {
+    (
+        RESTORED_STARTS.with_borrow(Vec::len),
+        RESTORED_CWDS.with_borrow(Vec::len),
+        RESTORED_LAYOUTS.with_borrow(Vec::len),
+    )
+}
+
+/// Debug-only observation of real per-window invalidation calls. Taking also resets it,
+/// which keeps independent mutation assertions deterministic in one AppKit process.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_window_restoration_invalidations_for_probe() -> usize {
+    RESTORATION_INVALIDATIONS.replace(0)
+}
+
+/// Debug-only access to the shipped invalidation gate.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn invalidate_window_restoration_for_probe(window: &NSWindow) {
+    invalidate_window_restoration(window);
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn invalidate_restoration_for_update_relaunch_for_probe() {
+    invalidate_restoration_for_update_relaunch();
+}
+
 fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
     eprintln!("metalterm: {title}: {detail}");
     let alert = NSAlert::new(mtm);
@@ -1883,17 +2267,19 @@ mod tests {
     use super::{
         APPLE_PRESS_AND_HOLD_ENABLED, AppDelegate, HoverOwnerKey, HoverOwnerUpdate,
         INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule, LAUNCH_CONTEXT, LaunchContext,
-        RESTORATION_ENABLED, RESTORATION_FINISHED, hover_owner_update, initial_window_schedule,
-        restoration_identifier, restoration_session_allowed, restoration_slot,
-        terminal_keyboard_defaults,
+        QUIT_ALWAYS_KEEPS_WINDOWS, RESTORATION_ENABLED, RESTORATION_FINISHED, hover_owner_update,
+        initial_window_schedule, restoration_identifier, restoration_session_allowed,
+        restoration_slot, sync_quit_restoration_policy_in, terminal_keyboard_defaults,
     };
     use std::cell::Cell;
     use std::rc::Rc;
 
     use block2::RcBlock;
-    use objc2::{AnyThread, ClassType, ProtocolType, msg_send, sel};
+    use objc2::{AnyThread, ClassType, ProtocolType, msg_send, runtime::AnyObject, sel};
     use objc2_app_kit::{NSWindow, NSWindowRestoration};
-    use objc2_foundation::{NSError, NSKeyedArchiver, NSString, NSUserDefaults};
+    use objc2_foundation::{
+        NSDictionary, NSError, NSKeyedArchiver, NSNumber, NSString, NSUserDefaults,
+    };
 
     fn hover_key(window: usize, pane: usize) -> HoverOwnerKey {
         HoverOwnerKey { window, pane }
@@ -2000,6 +2386,49 @@ mod tests {
     }
 
     #[test]
+    fn restore_setting_owns_only_its_app_domain_quit_override() {
+        let suite = NSString::from_str("dev.metalterm.tests.quit-restoration");
+        let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite))
+            .expect("isolated user-defaults suite");
+        let key = NSString::from_str(QUIT_ALWAYS_KEEPS_WINDOWS);
+        let unrelated = NSString::from_str("MetaltermUnrelatedRestorationProbe");
+        defaults.removePersistentDomainForName(&suite);
+        defaults.setBool_forKey(true, &unrelated);
+
+        // Registration defaults simulate macOS's lower-priority global preference. It
+        // must not fool the app-domain check into skipping our own persistent override.
+        let inherited_true = NSNumber::new_bool(true);
+        let registration = NSDictionary::from_slices(&[&*key], &[&inherited_true as &AnyObject]);
+        unsafe { defaults.registerDefaults(&registration) };
+        assert!(defaults.boolForKey(&key));
+        assert!(
+            defaults
+                .persistentDomainForName(&suite)
+                .is_none_or(|domain| domain.objectForKey(&key).is_none())
+        );
+
+        sync_quit_restoration_policy_in(&defaults, &suite, true);
+        sync_quit_restoration_policy_in(&defaults, &suite, true);
+        assert!(defaults.boolForKey(&key));
+        assert!(defaults.boolForKey(&unrelated));
+        assert!(
+            defaults
+                .persistentDomainForName(&suite)
+                .is_some_and(|domain| domain.objectForKey(&key).is_some())
+        );
+
+        sync_quit_restoration_policy_in(&defaults, &suite, false);
+        sync_quit_restoration_policy_in(&defaults, &suite, false);
+        assert!(defaults.boolForKey(&unrelated));
+        assert!(
+            defaults
+                .persistentDomainForName(&suite)
+                .is_none_or(|domain| domain.objectForKey(&key).is_none())
+        );
+        defaults.removePersistentDomainForName(&suite);
+    }
+
+    #[test]
     fn a_cold_service_launch_gets_a_full_turn_before_home_fallback() {
         let service = LaunchContext {
             is_default: false,
@@ -2072,10 +2501,59 @@ mod tests {
 
     #[test]
     fn restoration_is_suppressed_for_internal_and_bring_up_launches() {
-        assert!(restoration_session_allowed(true, false, false));
-        assert!(!restoration_session_allowed(false, false, false));
-        assert!(!restoration_session_allowed(true, true, false));
-        assert!(!restoration_session_allowed(true, false, true));
+        for is_bundled in [false, true] {
+            for has_mt_override in [false, true] {
+                for restarting in [false, true] {
+                    assert_eq!(
+                        restoration_session_allowed(is_bundled, has_mt_override, restarting),
+                        is_bundled && !has_mt_override && !restarting,
+                        "bundled={is_bundled}, override={has_mt_override}, restarting={restarting}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_launch_reason_has_a_deterministic_fallback_schedule() {
+        for is_default in [false, true] {
+            for from_notification in [false, true] {
+                for has_terminal in [false, true] {
+                    for bring_up in [false, true] {
+                        for restarting in [false, true] {
+                            for is_bundled in [false, true] {
+                                let actual = initial_window_schedule(
+                                    LaunchContext {
+                                        is_default,
+                                        from_notification,
+                                    },
+                                    has_terminal,
+                                    bring_up,
+                                    restarting,
+                                    is_bundled,
+                                );
+                                let expected = if has_terminal {
+                                    InitialWindowSchedule::None
+                                } else if is_default
+                                    || from_notification
+                                    || bring_up
+                                    || restarting
+                                    || !is_bundled
+                                {
+                                    InitialWindowSchedule::NextTurn
+                                } else {
+                                    InitialWindowSchedule::AfterServiceTurn
+                                };
+                                assert_eq!(
+                                    actual, expected,
+                                    "default={is_default}, notification={from_notification}, terminal={has_terminal}, bring_up={bring_up}, restarting={restarting}, bundled={is_bundled}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2085,6 +2563,14 @@ mod tests {
         assert_eq!(restoration_slot("metalterm-terminal-0"), Some(0));
         assert_eq!(restoration_slot("metalterm-terminal-37"), Some(37));
         assert_eq!(restoration_slot("metalterm-terminal-037"), None);
+        assert_eq!(
+            restoration_slot("metalterm-terminal-4294967295"),
+            Some(u32::MAX)
+        );
+        assert_eq!(restoration_slot("metalterm-terminal-4294967296"), None);
+        assert_eq!(restoration_slot("metalterm-terminal--1"), None);
+        assert_eq!(restoration_slot("metalterm-terminal-+1"), None);
+        assert_eq!(restoration_slot("metalterm-terminal-1x"), None);
         assert_eq!(restoration_slot("metalterm-settings-appkit"), None);
         assert_eq!(restoration_slot("other-window-0"), None);
     }

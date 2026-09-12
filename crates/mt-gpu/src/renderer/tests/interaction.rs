@@ -789,6 +789,31 @@ fn a_session_started_without_a_directory_still_starts() {
     renderer.close_session();
 }
 
+#[test]
+fn a_remote_osc7_path_is_never_exposed_as_a_local_spawn_directory() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(
+        b"\x1b]7;file://definitely-remote.invalid/Users/alex/project\x07",
+        0,
+    );
+    renderer.session = Some(session);
+    assert_eq!(renderer.session_cwd(), None);
+    assert!(renderer.has_remote_session_cwd());
+    renderer.close_session();
+}
+
 /// A fresh window has no pane to inherit from — `start_session_in(None)` — and should
 /// still land where every other terminal's new-window default does: `$HOME`, not the
 /// app process's own directory.

@@ -567,6 +567,19 @@ define_class!(
             true
         }
 
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            guard_with("becomeFirstResponder", false, || {
+                let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if became
+                    && let Some(window) = self.window()
+                {
+                    crate::app::invalidate_window_restoration(&window);
+                }
+                became
+            })
+        }
+
         /// Native text-selection cursor for the terminal grid and the complete editable
         /// dock band, including its blank tail. AppKit owns the tracking; no permanent
         /// `mouseMoved:` hit-test is added to the input path.
@@ -2107,6 +2120,36 @@ define_class!(
 
 );
 
+/// Debug-only bridges for the AppKit restoration integration probe. They deliberately call
+/// the shipped mutation paths rather than reproducing their view-tree edits in test code.
+#[cfg(debug_assertions)]
+impl TerminalView {
+    #[doc(hidden)]
+    pub fn split_for_restoration_probe(&self) {
+        self.split_terminal(SplitAxis::Vertical, SplitSide::After);
+    }
+
+    #[doc(hidden)]
+    pub fn resize_for_restoration_probe(&self, direction: f64) {
+        self.resize_split(SplitAxis::Vertical, direction);
+    }
+
+    #[doc(hidden)]
+    pub fn equalize_for_restoration_probe(&self) {
+        self.equalize_splits();
+    }
+
+    #[doc(hidden)]
+    pub fn toggle_maximized_for_restoration_probe(&self) {
+        self.toggle_maximized();
+    }
+
+    #[doc(hidden)]
+    pub fn close_for_restoration_probe(&self) -> bool {
+        self.close_pane()
+    }
+}
+
 #[path = "view/lifecycle.rs"]
 mod lifecycle;
 
@@ -2115,6 +2158,8 @@ mod panes;
 
 #[path = "view/input.rs"]
 mod input;
+
+pub(crate) use input::{clear_restoration_cwd_cache, seed_restoration_cwd_cache};
 
 #[path = "view/geometry.rs"]
 mod geometry;

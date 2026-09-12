@@ -251,6 +251,21 @@ pub struct Session {
 }
 
 impl Session {
+    /// Queues bytes through the same buffer the PTY reader owns, so debug integration
+    /// probes exercise [`Self::pump`] rather than mutating `Term` behind its back.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn enqueue_child_output_for_probe(&self, bytes: &[u8]) -> bool {
+        let (lock, cv) = &*self.queue;
+        let Ok(mut queue) = lock.lock() else {
+            return false;
+        };
+        queue.bytes.extend(bytes);
+        self.pending.store(true, Ordering::Release);
+        cv.notify_all();
+        true
+    }
+
     pub fn spawn(size: WinSize) -> io::Result<Self> {
         Self::spawn_with_theme(size, default_theme())
     }
@@ -268,6 +283,26 @@ impl Session {
         let startup_trace_started =
             std::env::var_os("MT_STARTUP_TRACE").map(|_| std::time::Instant::now());
         let pty = Pty::spawn_in(size, theme, cwd)?;
+        Self::spawn_with_pty(size, theme, pty, startup_trace_started)
+    }
+
+    /// A real PTY and I/O-thread session backed by an inert child. Unlike a user's shell,
+    /// `/bin/cat` produces no startup prompt or OSC sequence, so probe bytes are the only
+    /// bytes which can enter the parser. The explicit executable also avoids mutating the
+    /// process-wide `SHELL` while other tests may be spawning production sessions.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn spawn_probe(size: WinSize, theme: Theme) -> io::Result<Self> {
+        let pty = Pty::spawn_probe(size, theme)?;
+        Self::spawn_with_pty(size, theme, pty, None)
+    }
+
+    fn spawn_with_pty(
+        size: WinSize,
+        theme: Theme,
+        pty: Pty,
+        startup_trace_started: Option<std::time::Instant>,
+    ) -> io::Result<Self> {
         let latency_session_id = pty.child_pid() as latency::SessionId;
         let term = product_term(size, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
@@ -1167,6 +1202,24 @@ impl Session {
         self.term.state.cwd.as_deref()
     }
 
+    /// The current OSC 7 directory only when it names this machine's filesystem.
+    ///
+    /// A remote `file://host/...` path is useful terminal metadata, but it must never be
+    /// handed to a newly spawned local shell or persisted as a local restore target.
+    #[must_use]
+    pub fn local_cwd(&self) -> Option<&str> {
+        self.term
+            .state
+            .current_cwd()
+            .and_then(|(path, local)| local.then_some(path))
+    }
+
+    /// Whether the most recent OSC 7 report names a remote filesystem.
+    #[must_use]
+    pub fn has_remote_cwd(&self) -> bool {
+        matches!(self.term.state.current_cwd(), Some((_, false)))
+    }
+
     /// Working directory that was active when the output on `row` was produced.
     /// Alternate-screen programs use the live directory because their transient grid
     /// does not share the primary scrollback's absolute-line history.
@@ -1373,6 +1426,19 @@ impl Session {
 
     pub fn scrollback_len(&self) -> usize {
         self.term.state.screen.scrollback_len()
+    }
+
+    /// Whether the live screen contains content that can affect a pixel.
+    ///
+    /// This is intentionally a cold-start probe for window restoration, not a render-path
+    /// query. Callers must use it only while replacing a persisted visual surface.
+    pub fn has_visible_content(&self) -> bool {
+        (0..self.rows()).any(|row| {
+            (0..self.cols()).any(|col| {
+                GridSource::cell(self, col, row)
+                    .is_some_and(|cell| crate::restoration_surface::cell_affects_pixels(&cell))
+            })
+        })
     }
 
     pub fn history_joins_screen(&self) -> bool {

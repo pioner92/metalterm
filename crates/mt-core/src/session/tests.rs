@@ -153,6 +153,28 @@ fn size() -> WinSize {
     }
 }
 
+#[test]
+#[cfg(debug_assertions)]
+fn probe_session_has_no_startup_output_and_shutdown_reaps_its_child() {
+    let mut session =
+        Session::spawn_probe(size(), crate::theme::default_theme()).expect("probe session");
+
+    // Give the real PTY reader longer than one 50 ms poll interval. A shell-backed
+    // fixture could enqueue a prompt or OSC 7 here and race the deterministic batch.
+    std::thread::sleep(Duration::from_millis(75));
+    assert!(!session.has_pending(), "inert probe child emitted output");
+
+    assert!(session.enqueue_child_output_for_probe(b"probe marker"));
+    let update = session.pump(1);
+    assert!(update.changed);
+    assert_eq!(session.cell(0, 0).map(|cell| cell.ch), Some('p'));
+
+    session.shutdown();
+    assert!(session.reader.is_none());
+    assert!(session.writer.is_none());
+    assert!(session.pty.is_reaped(), "probe child was not reaped");
+}
+
 fn line(s: &Session, row: u16) -> String {
     (0..s.cols())
         .map(|c| s.cell(c, row).map_or(' ', |x| x.ch))

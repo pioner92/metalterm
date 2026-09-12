@@ -19,8 +19,8 @@ use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, BLANK_INDEX, FontError, Style};
 use mt_core::{
-    Button, CommandBlock, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase, Session,
-    Theme, WinSize, default_theme, mouse, screen::Settle,
+    Button, CommandBlock, Deletion, GridSource, MouseEvent, MouseModifiers, RestorationSurface,
+    SemanticPhase, Session, Theme, WinSize, default_theme, mouse, screen::Settle,
 };
 
 use crate::cadence::{Pacer, SyncGate};
@@ -1660,6 +1660,9 @@ pub struct Renderer {
     /// The live terminal. `None` when the pty could not be spawned; the window still
     /// opens and says so rather than vanishing.
     session: Option<Session>,
+    /// A cold visual source restored before a new shell has painted. It is never consulted
+    /// after the first real content, so ordinary rendering keeps its existing session path.
+    restoration_surface: Option<Box<RestorationSurface>>,
     /// One source of truth for whether startup owes the dock a band and whether zsh has
     /// made that prediction real. See [`DockStartupState`].
     dock_startup: DockStartupState,

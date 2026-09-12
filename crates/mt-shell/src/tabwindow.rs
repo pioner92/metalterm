@@ -20,7 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask};
-use objc2_foundation::{MainThreadMarker, NSRect};
+use objc2_foundation::{MainThreadMarker, NSCoder, NSRect};
 
 use crate::view::{guard, guard_with};
 
@@ -40,6 +40,19 @@ define_class!(
             guard_with("windowShouldClose:", false, || {
                 crate::close::window_should_close(sender)
             })
+        }
+
+        /// Adds the pane tree to AppKit's own frame/tab/Space archive. The callback runs
+        /// only when AppKit persists invalidated restorable state, never during drawing.
+        #[unsafe(method(window:willEncodeRestorableState:))]
+        unsafe fn window_will_encode_restorable_state(
+            &self,
+            window: &NSWindow,
+            state: &NSCoder,
+        ) {
+            guard("window:willEncodeRestorableState:", || {
+                crate::window_restore::encode_window(window, state);
+            });
         }
     }
 

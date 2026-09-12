@@ -256,6 +256,16 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let active = self.divider_at(point);
+            let initial_position = active.and_then(|index| {
+                self.subviews().iter().nth(index).map(|pane| {
+                    let frame = pane.frame();
+                    if self.isVertical() {
+                        frame.origin.x + frame.size.width
+                    } else {
+                        frame.origin.y + frame.size.height
+                    }
+                })
+            });
             if let Some(index) = active {
                 self.ivars().active_divider.set(index as NSInteger);
                 self.sync_accent_layer(index);
@@ -271,6 +281,19 @@ define_class!(
                 self.ivars().active_divider.set(NO_ACTIVE_DIVIDER);
                 // The divider may have moved far from the rect invalidated on mouse-down.
                 self.invalidate_divider(index);
+                let final_position = self.subviews().iter().nth(index).map(|pane| {
+                    let frame = pane.frame();
+                    if self.isVertical() {
+                        frame.origin.x + frame.size.width
+                    } else {
+                        frame.origin.y + frame.size.height
+                    }
+                });
+                if restoration_divider_moved(initial_position, final_position)
+                    && let Some(window) = self.window()
+                {
+                    crate::app::invalidate_window_restoration(&window);
+                }
             }
         }
 
@@ -340,6 +363,12 @@ define_class!(
         }
     }
 );
+
+fn restoration_divider_moved(before: Option<f64>, after: Option<f64>) -> bool {
+    before.zip(after).is_some_and(|(before, after)| {
+        before.is_finite() && after.is_finite() && (after - before).abs() >= 0.01
+    })
+}
 
 unsafe impl NSObjectProtocol for PaneSplitView {}
 
@@ -578,7 +607,7 @@ mod tests {
     use super::{
         ACTIVE_DIVIDER_OPACITY, DIVIDER_FADE_SECONDS, GRAB_MARGIN_POINTS, MINIMUM_SUSPENDED,
         band_slice, below_band, combine_subtree_minimums, divider_limits, grab_rect,
-        minimum_pane_points, without_pane_minimum,
+        minimum_pane_points, restoration_divider_moved, without_pane_minimum,
     };
     use crate::view::PaneChrome;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -586,6 +615,17 @@ mod tests {
     /// A full-height divider rect, as AppKit hands one over for a vertical split.
     fn strip(height: f64) -> NSRect {
         NSRect::new(NSPoint::new(200.0, 0.0), NSSize::new(1.0, height))
+    }
+
+    #[test]
+    fn restoration_is_invalidated_only_when_a_divider_really_moves() {
+        assert!(!restoration_divider_moved(None, Some(20.0)));
+        assert!(!restoration_divider_moved(Some(20.0), None));
+        assert!(!restoration_divider_moved(Some(20.0), Some(20.009)));
+        assert!(!restoration_divider_moved(Some(f64::NAN), Some(30.0)));
+        assert!(!restoration_divider_moved(Some(30.0), Some(f64::INFINITY)));
+        assert!(restoration_divider_moved(Some(20.0), Some(20.01)));
+        assert!(restoration_divider_moved(Some(20.0), Some(30.0)));
     }
 
     /// The two pieces tile the whole strip with no gap and no overlap — the band's own

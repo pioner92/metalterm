@@ -624,7 +624,18 @@ impl Renderer {
         // all: the extraction is what lets a resize done while scrolled back into history
         // bracket the rewrap and keep `ScrollAnimator`'s position.
         self.flush_pty_resize();
-        if let Some(session) = &self.session {
+        if let Some(surface) = self.restoration_surface.as_ref() {
+            let atlas = Rc::clone(&self.atlas_handle.atlas);
+            build_instances_with_buckets(
+                &mut atlas.borrow_mut(),
+                &self.layout,
+                &**surface,
+                &self.column_buckets,
+                &self.settle.prev_col,
+                &mut self.cells,
+                &mut self.cell_ul,
+            );
+        } else if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
             build_instances_with_buckets(
                 &mut atlas.borrow_mut(),

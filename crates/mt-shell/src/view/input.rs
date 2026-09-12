@@ -95,6 +95,89 @@ thread_local! {
     /// OS repeat without calling `insertText:`. Main-thread and owner-tagged so this does
     /// not enlarge every pane and a focus change can never replay another pane's text.
     static TEXT_INPUT_STATE: RefCell<TextInputState> = RefCell::new(TextInputState::default());
+    /// Last OSC 7 directory observed for each pane while restoration is enabled.
+    ///
+    /// Keeping this launch-wide and opt-in avoids growing every `TerminalView` for a
+    /// feature that is off by default. Entries are main-thread-only, removed with their
+    /// pane, and the whole table is released immediately when restoration is disabled.
+    static RESTORATION_CWDS: RefCell<Vec<(usize, Option<String>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_restoration_cwd_cache() {
+    RESTORATION_CWDS.with_borrow_mut(Vec::clear);
+}
+
+fn update_restoration_cwd(
+    entries: &mut Vec<(usize, Option<String>)>,
+    owner: usize,
+    cwd: Option<&str>,
+    remote: bool,
+) -> bool {
+    if let Some((_, previous)) = entries
+        .iter_mut()
+        .find(|(candidate, _)| *candidate == owner)
+    {
+        if previous.as_deref() == cwd {
+            return false;
+        }
+        // Before a new shell emits OSC 7, retain the restored local directory so an
+        // immediate re-encode remains idempotent. A remote report is an authoritative
+        // replacement, but is represented as `None`: it must not become a local target.
+        if cwd.is_none() && !remote {
+            return false;
+        }
+        *previous = cwd.map(str::to_owned);
+        return true;
+    }
+    entries.push((owner, cwd.map(str::to_owned)));
+    cwd.is_some() || remote
+}
+
+pub(crate) fn seed_restoration_cwd_cache(view: &TerminalView, cwd: &str) {
+    let owner = view.text_input_owner();
+    RESTORATION_CWDS.with_borrow_mut(|entries| {
+        if let Some((_, cached)) = entries
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == owner)
+        {
+            *cached = Some(cwd.to_owned());
+        } else {
+            entries.push((owner, Some(cwd.to_owned())));
+        }
+    });
+}
+
+fn cached_restoration_cwd(owner: usize) -> Option<String> {
+    RESTORATION_CWDS.with_borrow(|entries| {
+        entries
+            .iter()
+            .find(|(candidate, _)| *candidate == owner)
+            .and_then(|(_, cwd)| cwd.clone())
+    })
+}
+
+fn resolve_session_cwd(
+    local: Option<&str>,
+    remote: bool,
+    cached: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    // An OSC 7 remote host is authoritative immediately. The 20 Hz cache cleanup may not
+    // have run yet, and an intervening split/archive must never revive its old local path.
+    if remote {
+        None
+    } else {
+        local.map(str::to_owned).or_else(cached)
+    }
+}
+
+fn forget_restoration_cwd(entries: &mut Vec<(usize, Option<String>)>, owner: usize) {
+    if let Some(index) = entries
+        .iter()
+        .position(|(candidate, _)| *candidate == owner)
+    {
+        entries.swap_remove(index);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,6 +461,11 @@ pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32
 }
 
 impl TerminalView {
+    fn forget_restoration_cwd(&self) {
+        let owner = self.text_input_owner();
+        RESTORATION_CWDS.with_borrow_mut(|entries| forget_restoration_cwd(entries, owner));
+    }
+
     /// Font/interface-scale and layout changes can move the rectangles without changing
     /// input ownership. AppKit cannot observe renderer-only geometry changes.
     pub(super) fn invalidate_text_cursor_rects(&self) {
@@ -1493,11 +1581,119 @@ impl TerminalView {
 
     /// Where this pane's shell currently is, for a new pane to inherit.
     pub fn session_cwd(&self) -> Option<String> {
+        let renderer = self.ivars().renderer.borrow();
+        let local = renderer.session_cwd();
+        let remote = renderer.has_remote_session_cwd();
+        resolve_session_cwd(local, remote, || {
+            cached_restoration_cwd(self.text_input_owner())
+        })
+    }
+
+    /// Captures the visible grid only when AppKit is already encoding an opted-in
+    /// restoration archive. No copy is retained by an ordinary live pane.
+    pub(crate) fn restoration_surface(
+        &self,
+        max_bytes: usize,
+    ) -> Option<mt_core::RestorationSurface> {
         self.ivars()
             .renderer
             .borrow()
-            .session_cwd()
-            .map(str::to_owned)
+            .capture_restoration_surface(max_bytes)
+    }
+
+    /// Installs a cold visual surface before the replacement shell starts.
+    pub(crate) fn install_restoration_surface(&self, surface: mt_core::RestorationSurface) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .install_restoration_surface(surface);
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn has_pending_initial_session_for_probe(&self) -> bool {
+        let key = pending_session_key(self);
+        PENDING_INITIAL_SESSIONS
+            .with_borrow(|pending| pending.iter().any(|candidate| candidate.key == key))
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn install_restoration_surface_for_probe(&self, surface: mt_core::RestorationSurface) {
+        self.install_restoration_surface(surface);
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn restoration_surface_active_for_probe(&self) -> bool {
+        self.ivars()
+            .renderer
+            .borrow()
+            .restoration_surface_active_for_probe()
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn restoration_surface_text_for_probe(&self) -> String {
+        use mt_core::GridSource;
+
+        let surface = self
+            .ivars()
+            .renderer
+            .borrow()
+            .capture_restoration_surface(192 * 1024);
+        let Some(surface) = surface else {
+            return String::new();
+        };
+        let mut text = String::new();
+        for row in 0..surface.rows() {
+            for col in 0..surface.cols() {
+                text.push(surface.cell(col, row).map_or(' ', |cell| cell.ch));
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Installs a real Session with a deterministic first PTY batch. Debug-only: the
+    /// shipped app has no synthetic-output entry point.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn install_session_output_for_restoration_probe(&self, bytes: &[u8]) -> bool {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .install_session_output_for_probe(bytes)
+    }
+
+    /// Queues another real parser batch for a restoration integration probe.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn enqueue_session_output_for_restoration_probe(&self, bytes: &[u8]) -> bool {
+        self.ivars()
+            .renderer
+            .borrow()
+            .enqueue_session_output_for_probe(bytes)
+    }
+
+    /// Executes the shipped model-pump body once. `on_model_pump` schedules its normal
+    /// successor; clearing the latch makes that delayed call terminate without chaining.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn pump_session_once_for_restoration_probe(&self) {
+        self.ivars().model_pump_started.set(true);
+        self.on_model_pump();
+        self.ivars().model_pump_started.set(false);
+    }
+
+    /// Reaps the inert probe child before a short-lived integration process can exit.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn shutdown_session_for_restoration_probe(&self) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .shutdown_session_for_probe();
     }
 
     /// A presentation-independent main-runloop pump. CADisplayLink stops when a window
@@ -1538,6 +1734,7 @@ impl TerminalView {
         let rang;
         let opacity;
         let settings_changed;
+        let restoration_cwd_changed;
         {
             let now = current_time();
             let mut renderer = self.ivars().renderer.borrow_mut();
@@ -1561,6 +1758,18 @@ impl TerminalView {
             // test against the value already applied — no AppKit call on the pump.
             opacity = renderer.window_opacity();
             settings_changed = renderer.took_setting_change();
+            restoration_cwd_changed = if crate::app::window_restoration_enabled() {
+                let remote = renderer.has_remote_session_cwd();
+                let owner = self.text_input_owner();
+                // Keep the session's string borrowed through the comparison. The cache
+                // allocates only for a real directory transition, never on the 20 Hz
+                // unchanged path covered by `unchanged_restoration_cwd_check_is_allocation_free`.
+                RESTORATION_CWDS.with_borrow_mut(|entries| {
+                    update_restoration_cwd(entries, owner, renderer.session_cwd(), remote)
+                })
+            } else {
+                false
+            };
         }
         self.ring_bell(rang);
         // Includes `$EDITOR` reloads. The first renderer that observes the shared file
@@ -1571,6 +1780,9 @@ impl TerminalView {
         }
         if (self.ivars().window_opacity.get() - opacity).abs() >= f64::EPSILON {
             self.sync_window_opacity(opacity);
+        }
+        if restoration_cwd_changed && let Some(window) = self.window() {
+            crate::app::invalidate_window_restoration(&window);
         }
         // PTY output may have toggled DECSET 1003 in this pump.
         self.sync_mouse_moved_events();
@@ -1936,6 +2148,8 @@ impl TerminalView {
         // The TLS outlives every pane. Release its last committed text before this view's
         // address can be reused by another Objective-C object.
         self.clear_text_input_repeat();
+        self.forget_restoration_cwd();
+        crate::app::discard_restored_pending(self);
         let iv = self.ivars();
         self.stop_observing_content_layout();
         take_pending_session(self);
@@ -2354,6 +2568,90 @@ mod repeat_tests {
 
     fn key(key_code: u16) -> RepeatKey {
         RepeatKey::new(OWNER, key_code, NSEventModifierFlags::empty())
+    }
+
+    #[test]
+    fn restoration_cwd_cache_tracks_only_real_per_pane_transitions() {
+        let mut entries = Vec::new();
+        assert!(!update_restoration_cwd(&mut entries, 1, None, false));
+        assert!(!update_restoration_cwd(&mut entries, 1, None, false));
+        assert!(update_restoration_cwd(
+            &mut entries,
+            1,
+            Some("/tmp/one"),
+            false
+        ));
+        assert!(!update_restoration_cwd(
+            &mut entries,
+            1,
+            Some("/tmp/one"),
+            false
+        ));
+        assert!(update_restoration_cwd(
+            &mut entries,
+            2,
+            Some("/tmp/two"),
+            false
+        ));
+        assert!(update_restoration_cwd(&mut entries, 1, None, true));
+        assert_eq!(entries.iter().find(|entry| entry.0 == 1), Some(&(1, None)));
+        assert_eq!(
+            entries.iter().find(|entry| entry.0 == 2),
+            Some(&(2, Some("/tmp/two".to_owned())))
+        );
+
+        forget_restoration_cwd(&mut entries, 1);
+        assert_eq!(entries, vec![(2, Some("/tmp/two".to_owned()))]);
+        forget_restoration_cwd(&mut entries, 99);
+        assert_eq!(entries.len(), 1, "forgetting an unknown pane is idempotent");
+    }
+
+    #[test]
+    fn unchanged_restoration_cwd_check_is_allocation_free() {
+        let mut entries = vec![(OWNER, Some("/tmp/stable".to_owned()))];
+        let (allocations, requested_bytes) = crate::keys::tests::s070f_measure_allocations(|| {
+            for _ in 0..10_000 {
+                assert!(!update_restoration_cwd(
+                    &mut entries,
+                    OWNER,
+                    Some("/tmp/stable"),
+                    false,
+                ));
+            }
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(requested_bytes, 0);
+    }
+
+    #[test]
+    fn restored_local_cwd_survives_unknown_startup_but_remote_osc_clears_it() {
+        let mut entries = vec![(OWNER, Some("/restored/project".to_owned()))];
+        assert!(!update_restoration_cwd(&mut entries, OWNER, None, false));
+        assert_eq!(entries, vec![(OWNER, Some("/restored/project".to_owned()))]);
+
+        assert!(update_restoration_cwd(&mut entries, OWNER, None, true));
+        assert_eq!(entries, vec![(OWNER, None)]);
+        assert!(update_restoration_cwd(
+            &mut entries,
+            OWNER,
+            Some("/new/local/project"),
+            false
+        ));
+        assert_eq!(
+            entries,
+            vec![(OWNER, Some("/new/local/project".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn remote_cwd_wins_before_the_periodic_cache_cleanup() {
+        let cache_was_read = std::cell::Cell::new(false);
+        let cwd = resolve_session_cwd(None, true, || {
+            cache_was_read.set(true);
+            Some("/stale/local/project".to_owned())
+        });
+        assert_eq!(cwd, None);
+        assert!(!cache_was_read.get());
     }
 
     #[test]

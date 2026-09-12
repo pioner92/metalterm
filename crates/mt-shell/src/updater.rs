@@ -61,6 +61,15 @@ define_class!(
         #[unsafe(method(updater:willInstallUpdate:))]
         fn will_install_update(&self, _updater: &AnyObject, _item: &AnyObject) {
             set_update_available(false);
+            crate::app::invalidate_restoration_for_update_relaunch();
+        }
+
+        /// Sparkle calls this at the last safe point before replacing and relaunching the
+        /// bundle. Force AppKit to re-encode every window so the visual surfaces reflect
+        /// the terminal the user was actually looking at, not the last structural edit.
+        #[unsafe(method(updaterWillRelaunchApplication:))]
+        fn updater_will_relaunch_application(&self, _updater: &AnyObject) {
+            crate::app::invalidate_restoration_for_update_relaunch();
         }
     }
 );
@@ -269,9 +278,35 @@ pub fn available() -> bool {
     })
 }
 
+/// Dispatches Sparkle's first pre-install callback through Objective-C. Debug integration
+/// tests use the actual selector and delegate implementation, not the shared helper.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn invoke_will_install_update_for_probe(mtm: MainThreadMarker) {
+    let delegate = delegate(mtm);
+    let dummy = NSObject::new();
+    let _: () = unsafe {
+        msg_send![
+            &*delegate,
+            updater: &*dummy,
+            willInstallUpdate: &*dummy
+        ]
+    };
+}
+
+/// Dispatches Sparkle's last pre-relaunch callback through Objective-C.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn invoke_will_relaunch_application_for_probe(mtm: MainThreadMarker) {
+    let delegate = delegate(mtm);
+    let dummy = NSObject::new();
+    let _: () = unsafe { msg_send![&*delegate, updaterWillRelaunchApplication: &*dummy] };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2::{ClassType, sel};
 
     /// The gate, checked without AppKit: a test binary is not a bundle, so both keys are
     /// absent and the framework is never reached.
@@ -314,5 +349,19 @@ mod tests {
         set_update_available_with_version(true, Some("0.1.4".to_string()));
         assert_eq!(update_version().as_deref(), Some("0.1.4"));
         set_update_available_with_version(before_available, before_version);
+    }
+
+    #[test]
+    fn updater_delegate_exports_both_restoration_snapshot_hooks() {
+        assert!(
+            UpdateDelegate::class()
+                .instance_method(sel!(updater:willInstallUpdate:))
+                .is_some()
+        );
+        assert!(
+            UpdateDelegate::class()
+                .instance_method(sel!(updaterWillRelaunchApplication:))
+                .is_some()
+        );
     }
 }

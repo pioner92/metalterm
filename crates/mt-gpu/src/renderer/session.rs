@@ -977,7 +977,14 @@ impl Renderer {
     /// straight to [`Self::start_session_in`], so nothing needs to own it.
     #[must_use]
     pub fn session_cwd(&self) -> Option<&str> {
-        self.session.as_ref()?.cwd()
+        self.session.as_ref()?.local_cwd()
+    }
+
+    /// A remote OSC 7 path must clear a pre-start restoration fallback rather than being
+    /// treated as a local directory for a fresh shell.
+    #[must_use]
+    pub fn has_remote_session_cwd(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::has_remote_cwd)
     }
 
     /// Whether the child has supplied content that makes the initial cursor/grid real.
@@ -1016,6 +1023,7 @@ impl Renderer {
     /// The second call takes `None` and does nothing at all.
     pub fn close_session(&mut self) {
         self.native_resize = None;
+        self.restoration_surface = None;
         if let Some(session) = self.session.take() {
             session.close();
         }
@@ -1034,6 +1042,18 @@ impl Renderer {
         // Dropping the watcher drops the `Sender` its thread is parked on, which is the
         // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
         self.git_watcher = None;
+    }
+
+    /// Debug probes own inert child processes and must reap them before their short-lived
+    /// test process exits. Production close remains asynchronous so UI gestures never
+    /// wait for a shell; this seam deliberately performs the same shutdown synchronously.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn shutdown_session_for_probe(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            session.shutdown();
+        }
+        self.close_session();
     }
 
     pub(super) fn win_size(&self) -> WinSize {

@@ -125,6 +125,13 @@ impl TerminalView {
             return;
         };
         let Some(window) = self.window() else { return };
+        if !crate::window_restore::can_split(&window, self) {
+            eprintln!(
+                "metalterm: pane split refused because the layout reached the restoration safety limit"
+            );
+            objc2_app_kit::NSBeep();
+            return;
+        }
         // A split changes the tree the maximized pane's saved dividers were measured
         // against, so the layout goes back first and the split happens in it. The
         // alternative — dropping the saved positions and splitting the collapsed layout —
@@ -236,12 +243,18 @@ impl TerminalView {
         // tested arithmetic every other divider goes through, rather than a second formula
         // that happens to agree at n = 2.
         even_dividers(&split);
-        window.makeFirstResponder(Some(&second));
+        // A successful focus handoff already invalidates through
+        // `becomeFirstResponder`; retain the explicit fallback only for the rare AppKit
+        // refusal so one split normally emits exactly one dirty-state notification.
+        let focus_invalidated = window.makeFirstResponder(Some(&second));
         // The new pane opens where this one is, which is what every terminal it competes
         // with does. Read before the new session starts, from this pane's OSC 7 state.
         let inherited = self.session_cwd();
         second.start_clock_in(inherited.as_deref().map(std::path::Path::new));
         second.start_display_link();
+        if !focus_invalidated {
+            crate::app::invalidate_window_restoration(&window);
+        }
     }
 
     /// Closes *this pane*, and reports whether it did. `false` means the pane is the
@@ -436,6 +449,8 @@ impl TerminalView {
                 window.makeFirstResponder(None);
             }
         }
+
+        crate::app::invalidate_window_restoration(&window);
 
         // Not `drop`: this is a method on the object being released, and the run loop is
         // the right place for the last one to land.
@@ -724,6 +739,9 @@ impl TerminalView {
     /// pane never reaches `resize_drawable`'s one-pixel floor and is never told anything.
     pub(super) fn toggle_maximized(&self) {
         if self.restore_maximized() {
+            if let Some(window) = self.window() {
+                crate::app::invalidate_window_restoration(&window);
+            }
             return;
         }
         // Whichever pane holds the tab gives it back first. `⌘]` still reaches a pane
@@ -733,6 +751,9 @@ impl TerminalView {
         // `restore_maximized_in_window` leans on is enforced here or nowhere.
         self.restore_maximized_in_window();
         self.maximize_pane();
+        if let Some(window) = self.window() {
+            crate::app::invalidate_window_restoration(&window);
+        }
     }
 
     /// Moves one divider on `axis` by [`RESIZE_SPLIT_STEP_POINTS`].
@@ -814,6 +835,9 @@ impl TerminalView {
         split.setPosition_ofDividerAtIndex(target, divider as isize);
         split.layoutSubtreeIfNeeded();
         transaction.present();
+        if let Some(window) = self.window() {
+            crate::app::invalidate_window_restoration(&window);
+        }
     }
 
     /// `⌃⌘=`: every divider in the window back onto an even share.
@@ -870,6 +894,9 @@ impl TerminalView {
             split.layoutSubtreeIfNeeded();
         }
         transaction.present();
+        if let Some(window) = self.window() {
+            crate::app::invalidate_window_restoration(&window);
+        }
     }
 
     /// Every split in this pane's window, outermost first.
@@ -980,6 +1007,9 @@ impl TerminalView {
             if pane.restore_maximized() {
                 // At most one pane in a window is ever maximized: maximizing takes the
                 // whole tab, so there is nothing left for a second one to take.
+                if let Some(window) = self.window() {
+                    crate::app::invalidate_window_restoration(&window);
+                }
                 break;
             }
         }
@@ -998,8 +1028,31 @@ impl TerminalView {
             .is_some_and(|content| descend(&content))
     }
 
+    /// Whether this leaf owns the normal divider positions hidden by maximize. Queried
+    /// only when AppKit encodes a window archive.
+    pub(crate) fn is_maximized_for_restoration(&self) -> bool {
+        self.ivars().maximized.borrow().is_some()
+    }
+
+    /// The normal two-pane ratio for a split currently collapsed by maximize.
+    pub(crate) fn ratio_before_maximize(&self, wanted: &NSSplitView) -> Option<f64> {
+        let saved = self.ivars().maximized.borrow();
+        let level = saved
+            .as_ref()?
+            .iter()
+            .find(|level| std::ptr::eq::<NSSplitView>(&*level.split, wanted))?;
+        let position = *level.positions.first()?;
+        let available = level.total - wanted.dividerThickness();
+        (available.is_finite() && available > 0.0).then_some(position / available)
+    }
+
+    /// Reapplies a saved maximized leaf after the normal tree has been reconstructed.
+    pub(crate) fn maximize_from_restoration(&self) {
+        self.maximize_pane();
+    }
+
     /// Whether this pane holds the window's keyboard focus.
-    pub(super) fn is_key_pane(&self) -> bool {
+    pub(crate) fn is_key_pane(&self) -> bool {
         self.window()
             .and_then(|window| window.firstResponder())
             .is_some_and(|responder| {

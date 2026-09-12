@@ -120,6 +120,7 @@ impl Renderer {
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
+            restoration_surface: None,
             dock_startup: DockStartupState::Hidden,
             inline_agent_dock: InlineAgentDock::default(),
             inline_agent_executable: None,

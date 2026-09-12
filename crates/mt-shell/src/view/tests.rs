@@ -185,10 +185,11 @@ fn s082_mouse_layout_baseline_is_visible() {
     println!("s082_size_ReleaseOwed={release_owed}");
     println!("s082_size_Ivars={ivars}");
     assert_eq!(
-        // Integrated baseline plus 32 inline bytes for Nu resize synchronization.
+        // Integrated baseline plus 32 inline bytes for Nu resize synchronization and
+        // one nullable pointer for the cold window-restoration visual surface.
         renderer,
-        10_040,
-        "Renderer layout changed from integrated parity plus native-resize baseline"
+        10_048,
+        "Renderer layout changed from integrated parity, native resize and restoration baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");
     assert!(

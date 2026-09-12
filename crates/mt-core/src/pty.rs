@@ -143,6 +143,19 @@ impl Pty {
         Self::spawn_shell_with_config(size, theme, cwd, &config, trace)
     }
 
+    /// A real PTY backed by an inert child for debug integration probes. Naming the
+    /// executable directly avoids process-wide environment changes, while `/bin/cat`
+    /// remains silent until written to and therefore cannot race injected output.
+    #[cfg(debug_assertions)]
+    pub(crate) fn spawn_probe(size: WinSize, theme: Theme) -> io::Result<Self> {
+        let config = SpawnConfig {
+            shell: OsString::from("/bin/cat"),
+            startup_command: None,
+            input_dock: false,
+        };
+        Self::spawn_shell_with_config(size, theme, None, &config, None)
+    }
+
     fn spawn_shell_with_config(
         size: WinSize,
         theme: Theme,

@@ -14,6 +14,7 @@ pub mod material;
 pub mod mouse;
 pub mod pty;
 pub mod reflow;
+pub mod restoration_surface;
 pub mod screen;
 pub mod semantic;
 pub mod session;
@@ -38,6 +39,7 @@ pub use pty::{
     Pty, ShellSettings, WinSize, input_dock_expected, set_shell_settings, shell_settings_declared,
 };
 pub use reflow::ReflowMap;
+pub use restoration_surface::RestorationSurface;
 pub use screen::{
     CLUSTER_COMPACTION_MIN_DEAD, ClusterCompaction, ClusterId, Deletion, LinkId, NO_CLUSTER,
     NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor, ext_flags, flags,

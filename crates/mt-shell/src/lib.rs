@@ -21,6 +21,7 @@ pub mod tabwindow;
 pub mod updater;
 pub mod view;
 pub mod window_background;
+mod window_restore;
 
 pub use app::run;
 pub use view::{ResizeSnapshot, TerminalView, current_time};
