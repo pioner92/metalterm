@@ -72,6 +72,15 @@ const FEED_URL: &str = "https://metalterm.dev/appcast.xml";
 /// whatever the network handed it, and `mt_shell::updater` treats a half-configured build
 /// as an unconfigured one rather than trusting the operator to notice.
 const SPARKLE_PUBLIC_KEY: &str = "yM00BD3uKrSpYJ9Xfl4AKLqUVlp6lHFhoy/eXCeqYsU=";
+/// The audited upstream archive behind `assets/Sparkle.framework`.
+///
+/// These values are intentionally code, not an unchecked comment: every bundle validates
+/// the framework plists against them, and the tests keep the provenance documentation in
+/// sync. A dependency bump therefore has one explicit contract to update.
+const VENDORED_SPARKLE_VERSION: &str = "2.9.6";
+const VENDORED_SPARKLE_BUILD: &str = "2061";
+const VENDORED_SPARKLE_ARCHIVE_SHA256: &str =
+    "52bf9e88cdd972fc0c81501377a880e90d47031bd8ca5462488f843e2609e192";
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -245,6 +254,7 @@ fn bundle(release: bool, kind: BundleKind, flavor: BundleFlavor) -> Result<PathB
     }
 
     sign(&app, &root)?;
+    verify_bundle_signature(&app)?;
 
     let architecture = match kind {
         BundleKind::Native => "native",
@@ -493,6 +503,25 @@ fn sign(app: &Path, root: &Path) -> Result<(), String> {
         println!("xtask: signed with {identity}, {runtime}");
     }
     Ok(())
+}
+
+/// Verifies the exact nested signature graph after signing it.
+///
+/// Signing commands returning success is not enough: signing an outer container too early,
+/// or signing the framework at its symlinked root, can leave a bundle that `codesign` rejects
+/// only when Sparkle is first loaded. The strict deep verification is the same check used for
+/// the production artifact, made unconditional for every bundle build.
+fn verify_bundle_signature(app: &Path) -> Result<(), String> {
+    run(
+        "codesign",
+        &[
+            "--verify".as_ref(),
+            "--deep".as_ref(),
+            "--strict".as_ref(),
+            app.as_os_str(),
+        ],
+    )
+    .map_err(|e| format!("bundle signature verification failed: {e}"))
 }
 
 /// Short commit hash, with `-dirty` when the tree has uncommitted changes.
@@ -1237,6 +1266,176 @@ fn find_metallib(build_root: &Path, profile: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no default.metallib under {}", build_dir.display()))
 }
 
+fn plist_raw_string(plist: &Path, key: &str) -> Result<String, String> {
+    let output = Command::new("plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
+        .arg(plist)
+        .output()
+        .map_err(|e| format!("plutil reading {}: {e}", plist.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not read {key} from {}: {}",
+            plist.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn objc_metadata_has_method(metadata: &str, selector: &str) -> bool {
+    let lines = metadata.lines().collect::<Vec<_>>();
+    lines.windows(3).any(|record| {
+        let mut name = record[0].split_whitespace();
+        let mut types = record[1].split_whitespace();
+        let mut implementation = record[2].split_whitespace();
+        name.next() == Some("name")
+            && name.last() == Some(selector)
+            && types.next() == Some("types")
+            && implementation.next() == Some("imp")
+            && implementation
+                .next()
+                .is_some_and(|address| address != "0x0")
+    })
+}
+
+fn verify_sparkle_objc_abi(binary: &Path) -> Result<(), String> {
+    for architecture in ["arm64", "x86_64"] {
+        let output = Command::new("otool")
+            .args(["-arch", architecture, "-ov"])
+            .arg(binary)
+            .output()
+            .map_err(|e| format!("otool reading {} ({architecture}): {e}", binary.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "could not inspect Sparkle Objective-C metadata in {} ({architecture}): {}",
+                binary.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let metadata = String::from_utf8_lossy(&output.stdout);
+        for selector in [
+            "updater",
+            "canCheckForUpdates",
+            "automaticallyChecksForUpdates",
+            "checkForUpdatesInBackground",
+            "checkForUpdates:",
+        ] {
+            if !objc_metadata_has_method(&metadata, selector) {
+                return Err(format!(
+                    "Sparkle {} ({architecture}) does not export Objective-C selector {selector}",
+                    binary.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_relative_symlink(root: &Path, relative: &str, target: &str) -> Result<(), String> {
+    let path = root.join(relative);
+    let actual = fs::read_link(&path)
+        .map_err(|e| format!("{} must be a symlink to {target}: {e}", path.display()))?;
+    if actual != Path::new(target) {
+        return Err(format!(
+            "{} points to {}, expected {target}",
+            path.display(),
+            actual.display()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_sparkle_provenance(root: &Path) -> Result<(), String> {
+    let path = root.join("docs/signing-and-notarization.md");
+    let provenance = fs::read_to_string(&path)
+        .map_err(|e| format!("reading Sparkle provenance from {}: {e}", path.display()))?;
+    for expected in [
+        format!("Sparkle {VENDORED_SPARKLE_VERSION}"),
+        format!("Sparkle-{VENDORED_SPARKLE_VERSION}.tar.xz"),
+        VENDORED_SPARKLE_ARCHIVE_SHA256.to_owned(),
+    ] {
+        if !provenance.contains(&expected) {
+            return Err(format!(
+                "{} does not record `{expected}` for the vendored Sparkle archive",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the source framework before it can enter an application bundle.
+///
+/// This deliberately checks both release provenance and the stripped layout. A framework
+/// copied from a newer archive without updating the reviewed version/hash contract, a
+/// single-architecture helper, or reintroduced XPC/compiler payload now fails at bundle time
+/// instead of becoming a release artifact.
+fn verify_vendored_sparkle(root: &Path) -> Result<(), String> {
+    let framework = root.join("assets/Sparkle.framework");
+    if !framework.is_dir() {
+        return Err(format!("no Sparkle framework at {}", framework.display()));
+    }
+
+    for (link, target) in [
+        ("Versions/Current", "B"),
+        ("Sparkle", "Versions/Current/Sparkle"),
+        ("Autoupdate", "Versions/Current/Autoupdate"),
+        ("Updater.app", "Versions/Current/Updater.app"),
+        ("Resources", "Versions/Current/Resources"),
+    ] {
+        require_relative_symlink(&framework, link, target)?;
+    }
+
+    let version = framework.join("Versions/B");
+    for name in ["Headers", "PrivateHeaders", "Modules", "XPCServices"] {
+        for path in [framework.join(name), version.join(name)] {
+            if path.exists() {
+                return Err(format!(
+                    "stripped Sparkle payload unexpectedly contains {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let binaries = [
+        version.join("Sparkle"),
+        version.join("Autoupdate"),
+        version.join("Updater.app/Contents/MacOS/Updater"),
+    ];
+    for binary in &binaries {
+        if !binary.is_file() {
+            return Err(format!(
+                "vendored Sparkle executable is missing: {}",
+                binary.display()
+            ));
+        }
+        verify_universal_binary(binary)?;
+    }
+    verify_sparkle_objc_abi(&binaries[0])?;
+
+    for plist in [
+        version.join("Resources/Info.plist"),
+        version.join("Updater.app/Contents/Info.plist"),
+    ] {
+        let actual_version = plist_raw_string(&plist, "CFBundleShortVersionString")?;
+        if actual_version != VENDORED_SPARKLE_VERSION {
+            return Err(format!(
+                "{} is Sparkle {actual_version}, expected {VENDORED_SPARKLE_VERSION}",
+                plist.display()
+            ));
+        }
+        let actual_build = plist_raw_string(&plist, "CFBundleVersion")?;
+        if actual_build != VENDORED_SPARKLE_BUILD {
+            return Err(format!(
+                "{} is Sparkle build {actual_build}, expected {VENDORED_SPARKLE_BUILD}",
+                plist.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Copies the vendored Sparkle framework into `Contents/Frameworks`.
 ///
 /// `ditto`, not a recursive copy: a framework is held together by symlinks —
@@ -1253,9 +1452,8 @@ fn find_metallib(build_root: &Path, profile: &str) -> Result<PathBuf, String> {
 /// reachable, and the exact bytes that ship should be the ones in version control.
 fn embed_sparkle(root: &Path, app: &Path) -> Result<(), String> {
     let source = root.join("assets/Sparkle.framework");
-    if !source.is_dir() {
-        return Err(format!("no Sparkle framework at {}", source.display()));
-    }
+    verify_sparkle_provenance(root)?;
+    verify_vendored_sparkle(root)?;
     let frameworks = app.join("Contents/Frameworks");
     fs::create_dir_all(&frameworks)
         .map_err(|e| format!("creating {}: {e}", frameworks.display()))?;
@@ -1913,6 +2111,177 @@ fn sparkle_keys() -> String {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    struct SparkleFixture {
+        root: PathBuf,
+    }
+
+    impl Drop for SparkleFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn temp_fixture(name: &str) -> SparkleFixture {
+        let root = env::temp_dir().join(format!("mt-xtask-sparkle-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("fixture root directory");
+        SparkleFixture { root }
+    }
+
+    fn sparkle_fixture(name: &str) -> SparkleFixture {
+        let fixture = temp_fixture(name);
+        let root = &fixture.root;
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).expect("fixture assets directory");
+        let source = workspace_root().join("assets/Sparkle.framework");
+        let destination = assets.join("Sparkle.framework");
+        let status = Command::new("ditto")
+            .arg(source)
+            .arg(destination)
+            .status()
+            .expect("ditto must start");
+        assert!(status.success(), "ditto must copy the framework fixture");
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).expect("fixture docs directory");
+        fs::copy(
+            workspace_root().join("docs/signing-and-notarization.md"),
+            docs.join("signing-and-notarization.md"),
+        )
+        .expect("copying provenance fixture");
+        fixture
+    }
+
+    fn replace_plist_value(plist: &Path, old: &str, new: &str) {
+        let source = fs::read_to_string(plist).expect("fixture plist");
+        let needle = format!("<string>{old}</string>");
+        assert!(source.contains(&needle), "fixture has no value {old}");
+        fs::write(
+            plist,
+            source.replacen(&needle, &format!("<string>{new}</string>"), 1),
+        )
+        .expect("mutating fixture plist");
+    }
+
+    #[test]
+    fn vendored_sparkle_matches_the_reviewed_release_contract() {
+        verify_vendored_sparkle(&workspace_root()).expect("vendored Sparkle contract");
+        verify_sparkle_provenance(&workspace_root()).expect("Sparkle provenance contract");
+    }
+
+    #[test]
+    fn sparkle_abi_requires_a_method_implementation_not_only_a_property_name() {
+        let method = "name 0x41dd0 canCheckForUpdates\ntypes 0x50045 c16@0:8\nimp 0x1375b";
+        assert!(objc_metadata_has_method(method, "canCheckForUpdates"));
+
+        let property =
+            "name 0x41dd0 canCheckForUpdates\nattributes 0x50045 Tc,N,V_canCheckForUpdates";
+        assert!(!objc_metadata_has_method(property, "canCheckForUpdates"));
+        assert!(!objc_metadata_has_method(
+            method,
+            "checkForUpdatesInBackground"
+        ));
+        assert!(!objc_metadata_has_method(
+            "name 0x41dd0 canCheckForUpdates\ntypes 0x50045 c16@0:8\nimp 0x0",
+            "canCheckForUpdates"
+        ));
+    }
+
+    #[test]
+    fn stale_sparkle_provenance_is_rejected() {
+        let fixture = sparkle_fixture("stale-provenance");
+        let path = fixture.root.join("docs/signing-and-notarization.md");
+        let source = fs::read_to_string(&path).expect("provenance fixture");
+        fs::write(
+            &path,
+            source.replace(VENDORED_SPARKLE_ARCHIVE_SHA256, "stale-sha256"),
+        )
+        .expect("mutating provenance fixture");
+        let error = verify_sparkle_provenance(&fixture.root)
+            .expect_err("stale provenance must fail the bundle");
+        assert!(error.contains(VENDORED_SPARKLE_ARCHIVE_SHA256));
+    }
+
+    #[test]
+    fn a_sparkle_version_or_build_mismatch_is_rejected() {
+        let version_fixture = sparkle_fixture("wrong-version");
+        let plist = version_fixture
+            .root
+            .join("assets/Sparkle.framework/Versions/B/Resources/Info.plist");
+        replace_plist_value(&plist, VENDORED_SPARKLE_VERSION, "0.0.0");
+        let error = verify_vendored_sparkle(&version_fixture.root)
+            .expect_err("an unreviewed Sparkle version must fail");
+        assert!(error.contains("expected 2.9.6"), "wrong error: {error}");
+
+        let build_fixture = sparkle_fixture("wrong-build");
+        let plist = build_fixture
+            .root
+            .join("assets/Sparkle.framework/Versions/B/Resources/Info.plist");
+        replace_plist_value(&plist, VENDORED_SPARKLE_BUILD, "0");
+        let error = verify_vendored_sparkle(&build_fixture.root)
+            .expect_err("an unreviewed Sparkle build must fail");
+        assert!(error.contains("expected 2061"), "wrong error: {error}");
+    }
+
+    #[test]
+    fn stripped_sparkle_payload_cannot_silently_grow_back() {
+        let fixture = sparkle_fixture("forbidden-payload");
+        let headers = fixture
+            .root
+            .join("assets/Sparkle.framework/Versions/B/Headers");
+        fs::create_dir_all(headers).expect("forbidden fixture directory");
+        let error = verify_vendored_sparkle(&fixture.root)
+            .expect_err("compiler-only framework payload must fail");
+        assert!(
+            error.contains("unexpectedly contains"),
+            "wrong error: {error}"
+        );
+    }
+
+    #[test]
+    fn sparkle_symlink_topology_and_nested_executables_are_required() {
+        let link_fixture = sparkle_fixture("broken-link");
+        let link = link_fixture.root.join("assets/Sparkle.framework/Sparkle");
+        fs::remove_file(&link).expect("removing fixture symlink");
+        std::os::unix::fs::symlink("Versions/A/Sparkle", &link)
+            .expect("creating wrong fixture symlink");
+        let error = verify_vendored_sparkle(&link_fixture.root)
+            .expect_err("a broken framework topology must fail");
+        assert!(error.contains("expected Versions/Current/Sparkle"));
+
+        let binary_fixture = sparkle_fixture("missing-binary");
+        let binary = binary_fixture
+            .root
+            .join("assets/Sparkle.framework/Versions/B/Autoupdate");
+        fs::remove_file(binary).expect("removing fixture executable");
+        let error = verify_vendored_sparkle(&binary_fixture.root)
+            .expect_err("a missing updater executable must fail");
+        assert!(
+            error.contains("executable is missing"),
+            "wrong error: {error}"
+        );
+
+        let architecture_fixture = sparkle_fixture("single-architecture");
+        let binary = architecture_fixture
+            .root
+            .join("assets/Sparkle.framework/Versions/B/Sparkle");
+        fs::write(binary, b"not a universal Mach-O").expect("mutating fixture executable");
+        let error = verify_vendored_sparkle(&architecture_fixture.root)
+            .expect_err("a non-universal framework executable must fail");
+        assert!(error.contains("not universal"), "wrong error: {error}");
+    }
+
+    #[test]
+    fn strict_signature_verification_rejects_an_unsigned_bundle() {
+        let fixture = temp_fixture("unsigned-bundle");
+        let app = fixture.root.join("Unsigned.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).expect("unsigned app fixture");
+        let error = verify_bundle_signature(&app).expect_err("an unsigned app must fail");
+        assert!(
+            error.contains("signature verification failed"),
+            "wrong error: {error}"
+        );
+    }
 
     #[test]
     fn test_bundle_overrides_are_strict_and_safe_for_plist_interpolation() {

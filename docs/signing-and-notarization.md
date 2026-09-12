@@ -125,9 +125,9 @@ instead of a round trip that comes back as a log URL.
 
 ## Sparkle inside the bundle
 
-`assets/Sparkle.framework` is Sparkle 2.9.5, vendored. The tarball it came from is
-`Sparkle-2.9.5.tar.xz` from `github.com/sparkle-project/Sparkle/releases`, sha256
-`015336b601493e05c237964954bff6191370003d94edefe663724c88840d73cc`. Vendored rather than
+`assets/Sparkle.framework` is Sparkle 2.9.6, vendored. The tarball it came from is
+`Sparkle-2.9.6.tar.xz` from `github.com/sparkle-project/Sparkle/releases`, sha256
+`52bf9e88cdd972fc0c81501377a880e90d47031bd8ca5462488f843e2609e192`. Vendored rather than
 downloaded during the build: a release must not depend on GitHub being reachable, and the
 bytes that ship should be the ones in version control. Record the hash of any replacement
 here so a future copy is comparable to this one.

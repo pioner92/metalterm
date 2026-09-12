@@ -22,6 +22,25 @@ use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 use crate::keys;
 use crate::view::{guard, guard_with};
 
+/// Resolves the three application-owned validation rules without constructing AppKit UI.
+///
+/// The closures are deliberately lazy. Validating an unrelated item must not load Sparkle,
+/// and validating Check for Updates must not inspect terminal windows. Besides avoiding work
+/// on every menu opening, this gives the routing contract a deterministic test seam.
+fn application_action_enabled(
+    action: Option<Sel>,
+    has_terminal_window: impl FnOnce() -> bool,
+    updater_can_check: impl FnOnce() -> bool,
+) -> bool {
+    match action {
+        Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
+            has_terminal_window()
+        }
+        Some(action) if action == sel!(checkForUpdates:) => updater_can_check(),
+        _ => true,
+    }
+}
+
 define_class!(
     // SAFETY: NSObject imposes no subclassing requirements, and this type has no Drop.
     #[unsafe(super(NSObject))]
@@ -122,8 +141,8 @@ define_class!(
 
         /// Greys out New Tab when there is no terminal window left for a tab to join,
         /// Close All Windows when there is nothing to close, and Check for Updates… when
-        /// this build has no updater behind it. Every other item this target owns is
-        /// unconditional.
+        /// this build has no updater behind it or Sparkle is already busy. Every other item
+        /// this target owns is unconditional.
         ///
         /// Check for Updates… is the one place where greying out beats leaving enabled: an
         /// unbundled run has no framework to load and a build with no feed has nowhere to
@@ -138,18 +157,14 @@ define_class!(
             // `Bool::YES`, not `Default` (#59). `Bool` is not `Default` anyway, and the
             // choice matters: greying an item out on a swallowed failure hides the only
             // way the user has to act, while leaving it enabled costs at most one click
-            // that does nothing. This method only ever *disables* two items, so "enabled"
-            // is also the answer it gives for everything else.
+            // that does nothing. This method only ever *disables* these three application
+            // actions, so "enabled" is also the answer it gives for everything else.
             guard_with("validateMenuItem:", Bool::YES, || {
-                let enabled = match item.action() {
-                    Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
-                        crate::app::has_terminal_window()
-                    }
-                    Some(action) if action == sel!(checkForUpdates:) => {
-                        crate::updater::available()
-                    }
-                    _ => true,
-                };
+                let enabled = application_action_enabled(
+                    item.action(),
+                    crate::app::has_terminal_window,
+                    crate::updater::can_check_for_updates,
+                );
                 Bool::new(enabled)
             })
         }
@@ -1219,6 +1234,50 @@ pub fn dock_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_menu_validation_follows_only_sparkles_readiness() {
+        assert!(application_action_enabled(
+            Some(sel!(checkForUpdates:)),
+            || panic!("update validation must not inspect terminal windows"),
+            || true,
+        ));
+        assert!(!application_action_enabled(
+            Some(sel!(checkForUpdates:)),
+            || panic!("update validation must not inspect terminal windows"),
+            || false,
+        ));
+    }
+
+    #[test]
+    fn terminal_menu_validation_does_not_touch_the_updater() {
+        for action in [sel!(newTab:), sel!(closeAllWindows:)] {
+            assert!(application_action_enabled(
+                Some(action),
+                || true,
+                || panic!("terminal validation must not initialize Sparkle"),
+            ));
+            assert!(!application_action_enabled(
+                Some(action),
+                || false,
+                || panic!("terminal validation must not initialize Sparkle"),
+            ));
+        }
+    }
+
+    #[test]
+    fn unrelated_menu_validation_is_unconditional_and_lazy() {
+        assert!(application_action_enabled(
+            Some(sel!(openSettings:)),
+            || panic!("an unrelated item must not inspect terminal windows"),
+            || panic!("an unrelated item must not initialize Sparkle"),
+        ));
+        assert!(application_action_enabled(
+            None,
+            || panic!("an item without an action must not inspect terminal windows"),
+            || panic!("an item without an action must not initialize Sparkle"),
+        ));
+    }
 
     #[test]
     fn menu_fallback_only_rewrites_layout_changed_command_keys() {

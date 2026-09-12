@@ -215,6 +215,15 @@ fn controller(_mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
     })
 }
 
+/// The updater owned by a standard controller.
+///
+/// The controller retains this object for its own lifetime. Keeping the lookup in one
+/// place also keeps background checks and menu validation on the same live updater.
+fn updater(controller: &AnyObject) -> Option<&AnyObject> {
+    let raw: *mut AnyObject = unsafe { msg_send![controller, updater] };
+    unsafe { raw.as_ref() }
+}
+
 /// Starts the background schedule and requests its first check, if this build has one.
 ///
 /// Sparkle's regular schedule can wait up to its daily interval after a recent check. The
@@ -236,10 +245,8 @@ pub fn start(mtm: MainThreadMarker) {
 fn check_for_updates_in_background(controller: &AnyObject) {
     guard("checkForUpdatesInBackground", || {
         // `SPUStandardUpdaterController` owns this updater for as long as `controller` is
-        // retained in `CONTROLLER`, so borrowing the dynamically-returned object for these two
-        // messages is sufficient.
-        let updater: *mut AnyObject = unsafe { msg_send![controller, updater] };
-        let Some(updater) = (unsafe { updater.as_ref() }) else {
+        // retained in `CONTROLLER`, so borrowing the dynamically-returned object is sufficient.
+        let Some(updater) = updater(controller) else {
             return;
         };
         // Match Sparkle's documented launch-check contract: never override a preference that
@@ -267,14 +274,51 @@ pub fn check_for_updates(mtm: MainThreadMarker) {
     });
 }
 
-/// Whether the menu item should be enabled.
+/// Reads Sparkle's own readiness flag from a specific updater.
 ///
-/// False for an unbundled run and for a build with no feed configured, which is honest:
-/// there is no mechanism behind the item, and a click would do nothing at all. This is the
-/// one place a grey item is better than a dead one.
-pub fn available() -> bool {
-    guard_with("updater available", false, || {
-        MainThreadMarker::new().is_some_and(|mtm| controller(mtm).is_some())
+/// Keeping the selector behind this narrow seam lets tests exercise the same dynamically
+/// dispatched Objective-C call as production, including a missing object and an incompatible
+/// object that raises for the selector. There is no trait or mock on the shipping path.
+fn updater_can_check(updater: Option<&AnyObject>) -> bool {
+    let Some(updater) = updater else {
+        return false;
+    };
+    let can_check: Bool = unsafe { msg_send![updater, canCheckForUpdates] };
+    can_check.as_bool()
+}
+
+/// Resolves an updater from a specific controller and applies the readiness contract.
+/// Kept separate so the two dynamic selectors can fail independently in regression tests.
+fn controller_can_check(controller: Option<&AnyObject>) -> bool {
+    let Some(controller) = controller else {
+        return false;
+    };
+    updater_can_check(updater(controller))
+}
+
+/// One exception boundary for the entire dynamic readiness query.
+///
+/// The controller lookup and both Sparkle selectors can fail independently. Keeping all three
+/// inside one guard preserves the fail-closed contract without stacking exception catchers on
+/// a menu-validation path.
+fn guarded_can_check(query: impl FnOnce() -> bool) -> bool {
+    guard_with("updater can check for updates", false, query)
+}
+
+/// Whether a user-initiated update check can run now.
+///
+/// False for an unbundled or unconfigured build, and while Sparkle is in a phase such as a
+/// background download where it cannot accept a user check. Sparkle specifically exposes
+/// `canCheckForUpdates` for menu validation; controller existence alone is not enough.
+pub fn can_check_for_updates() -> bool {
+    guarded_can_check(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(controller) = controller(mtm) else {
+            return false;
+        };
+        controller_can_check(Some(&controller))
     })
 }
 
@@ -306,7 +350,67 @@ pub fn invoke_will_relaunch_application_for_probe(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2::{ClassType, sel};
+    use objc2::{AnyThread, ClassType, sel};
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = AnyThread]
+        #[name = "MTTestUpdaterCanCheck"]
+        struct TestUpdaterCanCheck;
+
+        unsafe impl NSObjectProtocol for TestUpdaterCanCheck {}
+
+        impl TestUpdaterCanCheck {
+            #[unsafe(method(canCheckForUpdates))]
+            fn can_check_for_updates(&self) -> Bool {
+                Bool::YES
+            }
+        }
+    );
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = AnyThread]
+        #[name = "MTTestControllerWithoutUpdater"]
+        struct TestControllerWithoutUpdater;
+
+        unsafe impl NSObjectProtocol for TestControllerWithoutUpdater {}
+
+        impl TestControllerWithoutUpdater {
+            #[unsafe(method(updater))]
+            fn updater(&self) -> Option<&AnyObject> {
+                None
+            }
+        }
+    );
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = AnyThread]
+        #[name = "MTTestUpdaterCannotCheck"]
+        struct TestUpdaterCannotCheck;
+
+        unsafe impl NSObjectProtocol for TestUpdaterCannotCheck {}
+
+        impl TestUpdaterCannotCheck {
+            #[unsafe(method(canCheckForUpdates))]
+            fn can_check_for_updates(&self) -> Bool {
+                Bool::NO
+            }
+        }
+    );
+
+    fn updater_that_can_check() -> Retained<TestUpdaterCanCheck> {
+        unsafe { msg_send![TestUpdaterCanCheck::alloc(), init] }
+    }
+
+    fn updater_that_cannot_check() -> Retained<TestUpdaterCannotCheck> {
+        unsafe { msg_send![TestUpdaterCannotCheck::alloc(), init] }
+    }
+
+    fn controller_without_updater() -> Retained<TestControllerWithoutUpdater> {
+        unsafe { msg_send![TestControllerWithoutUpdater::alloc(), init] }
+    }
 
     /// The gate, checked without AppKit: a test binary is not a bundle, so both keys are
     /// absent and the framework is never reached.
@@ -330,6 +434,49 @@ mod tests {
         let feed = "https://metalterm.dev/appcast.xml";
         let key = "";
         assert!(!(!feed.is_empty() && !key.is_empty()));
+    }
+
+    #[test]
+    fn menu_readiness_follows_sparkles_live_can_check_flag() {
+        let ready = updater_that_can_check();
+        let busy = updater_that_cannot_check();
+        assert!(guarded_can_check(|| updater_can_check(Some(&ready))));
+        assert!(!guarded_can_check(|| updater_can_check(Some(&busy))));
+    }
+
+    #[test]
+    fn menu_readiness_is_false_without_a_controller_or_updater() {
+        assert!(!guarded_can_check(|| controller_can_check(None)));
+        let controller = controller_without_updater();
+        assert!(!guarded_can_check(|| controller_can_check(Some(
+            &controller
+        ))));
+        assert!(!guarded_can_check(|| updater_can_check(None)));
+        assert!(
+            !can_check_for_updates(),
+            "an unbundled test binary must not expose a working update action"
+        );
+    }
+
+    /// An older or damaged dynamically loaded framework must disable the item, not abort the
+    /// application when the selector is missing. Plain `NSObject` deliberately does not
+    /// implement `canCheckForUpdates`, so this exercises the Objective-C exception path.
+    #[test]
+    fn an_incompatible_updater_fails_closed_instead_of_aborting() {
+        let incompatible = NSObject::new();
+        assert!(!guarded_can_check(|| updater_can_check(Some(
+            &incompatible
+        ))));
+    }
+
+    /// A corrupted controller can be missing its `updater` selector before Sparkle's updater
+    /// object is even reached. That exception must follow the same fail-closed contract.
+    #[test]
+    fn an_incompatible_controller_fails_closed_instead_of_aborting() {
+        let incompatible = NSObject::new();
+        assert!(!guarded_can_check(|| controller_can_check(Some(
+            &incompatible
+        ))));
     }
 
     #[test]
