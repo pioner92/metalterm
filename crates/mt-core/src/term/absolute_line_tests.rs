@@ -162,6 +162,86 @@ fn text_folds_the_grid_and_chars_preserves_it() {
     assert_eq!(chars[3], 'x');
 }
 
+#[test]
+fn search_text_is_logical_while_its_points_stay_in_grid_columns() {
+    assert_eq!(std::mem::size_of::<crate::SearchPoint>(), 4);
+    let mut plain = Term::new(12, 2);
+    plain.advance(b"ascii", 1000);
+    let line = plain.absolute_line(plain.line_at_row(0)).unwrap();
+    let mut chars = Vec::new();
+    let mut points = Vec::new();
+    line.write_search_line(plain.cols(), 0, true, usize::MAX, &mut chars, &mut points);
+    assert_eq!(&chars[..5], &['a', 's', 'c', 'i', 'i']);
+    assert!(
+        points.is_empty(),
+        "plain one-column text built a coordinate map"
+    );
+
+    let mut unicode = Term::new(12, 2);
+    unicode.advance("中e\u{301}x".as_bytes(), 1000);
+    let line = unicode.absolute_line(unicode.line_at_row(0)).unwrap();
+    chars.clear();
+    points.clear();
+    line.write_search_line(unicode.cols(), 0, true, usize::MAX, &mut chars, &mut points);
+    assert_eq!(&chars[..4], &['中', 'e', '\u{301}', 'x']);
+    assert_eq!(points.len(), chars.len());
+    let mapped: Vec<(u32, u32)> = points[..4]
+        .iter()
+        .map(|point| (point.linear_offset(), point.width()))
+        .collect();
+    assert_eq!(mapped, vec![(0, 2), (2, 1), (2, 1), (3, 1)]);
+}
+
+#[test]
+fn stored_clusters_map_every_scalar_to_their_single_display_span() {
+    let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+    let mut term = Term::new(12, 2);
+    term.advance(b"\x1b[?2027h", 1000);
+    term.advance(format!("{family}x").as_bytes(), 1000);
+    let line = term.absolute_line(term.line_at_row(0)).unwrap();
+    let mut chars = Vec::new();
+    let mut points = Vec::new();
+    line.write_search_line(term.cols(), 0, true, usize::MAX, &mut chars, &mut points);
+
+    let cluster_len = family.chars().count();
+    assert_eq!(chars[..cluster_len].iter().collect::<String>(), family);
+    assert!(
+        points[..cluster_len]
+            .iter()
+            .all(|point| (point.linear_offset(), point.width()) == (0, 2))
+    );
+    assert_eq!(chars[cluster_len], 'x');
+    assert_eq!(points[cluster_len].linear_offset(), 2);
+}
+
+#[test]
+fn search_point_preserves_its_largest_representable_offset_and_width_bit() {
+    let mut term = Term::new(2, 1);
+    term.advance("界".as_bytes(), 0);
+    let line = term.absolute_line(term.line_at_row(0)).unwrap();
+    let mut chars = Vec::new();
+    let mut points = Vec::new();
+    line.write_search_line(
+        term.cols(),
+        crate::SearchPoint::MAX_LINEAR_OFFSET as usize,
+        true,
+        usize::MAX,
+        &mut chars,
+        &mut points,
+    );
+
+    assert_eq!(chars, vec!['界']);
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        (
+            points[0].linear_offset(),
+            points[0].width(),
+            std::mem::size_of::<crate::SearchPoint>(),
+        ),
+        (crate::SearchPoint::MAX_LINEAR_OFFSET, 2, 4)
+    );
+}
+
 /// A copy has to know whether to put a newline between two lines or join them, and
 /// only the buffer knows — both rows are full to the last column.
 #[test]

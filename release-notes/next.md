@@ -6,6 +6,7 @@
 
 ## Fixed
 
+- Fixed Find so CJK text, combining marks, and emoji clusters match without losing exact grid highlighting.
 - Restored terminal windows to their previous macOS Spaces with their split layouts, pane directories, focus, and last visible terminal text while fresh shells start.
 - Kept typing responsive when other native tabs are hidden by suspending their display clocks.
 - Restored terminal rendering after macOS wakes sleeping displays or moves a window between displays.

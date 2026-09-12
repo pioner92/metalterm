@@ -42,7 +42,7 @@ pub use reflow::ReflowMap;
 pub use restoration_surface::RestorationSurface;
 pub use screen::{
     CLUSTER_COMPACTION_MIN_DEAD, ClusterCompaction, ClusterId, Deletion, LinkId, NO_CLUSTER,
-    NO_LINK, Reflowed, Screen, ScreenMode, ViewAnchor, ext_flags, flags,
+    NO_LINK, Reflowed, Screen, ScreenMode, SearchPoint, ViewAnchor, ext_flags, flags,
 };
 pub use semantic::{
     CommandBlock, PROMPT_CLICK_LEFT, PROMPT_CLICK_RIGHT, PROMPT_DOCK_CURSOR,

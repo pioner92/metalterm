@@ -399,12 +399,20 @@ fn every_find_close_clears_the_field_and_highlights() {
             eprintln!("no Metal device or no shell; skipping");
             return;
         };
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance("\r\n界".as_bytes(), 0);
+        renderer.refresh_row_infos();
         renderer.toggle_overlay(overlay::Kind::Find, 1.0);
-        renderer.overlay_paste("line", 1.1);
+        renderer.overlay_paste("界", 1.1);
         renderer.advance_search(1.2);
+        renderer.refresh_matches();
 
-        assert_eq!(renderer.find_panel().query(), "line");
-        assert_eq!(renderer.search_query, "line");
+        assert_eq!(renderer.find_panel().query(), "界");
+        assert_eq!(renderer.search_query, "界");
         assert!(renderer.scan.is_some(), "{close}: no active search");
         assert!(
             !renderer.matches_in_view.is_empty(),
@@ -439,6 +447,71 @@ fn every_find_close_clears_the_field_and_highlights() {
             "{close}: current hit survived"
         );
     }
+}
+
+/// An empty query owns no incremental search state. This is stronger than returning no
+/// matches: `Scan` owns the reusable Unicode offset map, so dropping it also guarantees
+/// that an idle Find retains no map and has no per-frame search work to perform.
+#[test]
+fn empty_find_owns_no_scan_or_unicode_map() {
+    let Some(mut renderer) = renderer_with_history(30) else {
+        eprintln!("no Metal device or no shell; skipping");
+        return;
+    };
+    renderer.toggle_overlay(overlay::Kind::Find, 1.0);
+
+    assert_eq!(renderer.find_panel().query(), "");
+    assert_eq!(renderer.search_query, "");
+    assert!(renderer.scan.is_none());
+    crate::search::take_test_scan_entries();
+    renderer.advance_search(1.05);
+    renderer.refresh_matches();
+    assert_eq!(
+        crate::search::take_test_scan_entries(),
+        0,
+        "empty Find entered the search scanner"
+    );
+
+    // Prove this also holds after filling the Unicode coordinate map, rather than only
+    // after allocating an otherwise-empty Scan.
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance("界".as_bytes(), 0);
+    renderer.refresh_row_infos();
+    renderer.overlay_paste("界", 1.1);
+    assert!(
+        renderer.scan.is_some(),
+        "non-empty query did not arm a scan"
+    );
+    renderer.advance_search(1.15);
+    renderer.refresh_matches();
+    assert!(
+        renderer.scan.as_ref().is_some_and(|scan| scan.total() > 0),
+        "Unicode fixture did not populate the active scan"
+    );
+    assert!(
+        crate::search::take_test_scan_entries() >= 2,
+        "active Unicode search did not exercise both scanner halves"
+    );
+    renderer.set_search_query("", 1.2);
+
+    assert_eq!(renderer.search_query, "");
+    assert!(renderer.scan.is_none(), "empty query retained its scan");
+    assert!(
+        renderer.matches_in_view.is_empty(),
+        "empty query retained visible matches"
+    );
+    assert_eq!(renderer.current_match, None);
+    renderer.advance_search(1.25);
+    renderer.refresh_matches();
+    assert_eq!(
+        crate::search::take_test_scan_entries(),
+        0,
+        "cleared Find kept entering the search scanner"
+    );
 }
 
 /// `⌘E` is offered to an open Find first, then to the session when Find declines it.

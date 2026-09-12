@@ -1299,6 +1299,11 @@ impl Session {
         self.term.absolute_line(line)
     }
 
+    /// One absolute line specialized for Find's logical Unicode reader.
+    pub fn absolute_search_line(&self, line: u64) -> Option<crate::screen::LineRef<'_>> {
+        self.term.absolute_search_line(line)
+    }
+
     /// Inline objects placed in this session's output.
     pub fn objects(&self) -> &crate::ObjectTable {
         self.term.objects()

@@ -11,6 +11,22 @@
 
 use std::ops::Range;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCAN_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_test_scan_entry() {
+    TEST_SCAN_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+}
+
+/// Returns and clears this test thread's number of scanner entries.
+#[cfg(test)]
+pub(crate) fn take_test_scan_entries() -> usize {
+    TEST_SCAN_ENTRIES.with(|entries| entries.replace(0))
+}
+
 /// The most matches the cached half of a sweep will hold. A one-character query over a
 /// full 50 000-line scrollback would otherwise be a list with no bound at all.
 const HISTORY_CAP: usize = 2048;
@@ -247,6 +263,13 @@ fn matches_one(node: &Node, c: char, case: bool) -> bool {
 /// instead of presenting a wrong total as settled.
 const MATCH_STEPS: u32 = 50_000;
 
+/// Maximum scalars extracted from one logical line before the result becomes a floor.
+///
+/// This is the matcher's existing work budget applied one stage earlier. Without it, one
+/// stored grapheme containing an attacker-controlled run of zero-width scalars is expanded
+/// in full on every live refresh before the matcher gets a chance to spend a single step.
+const LOGICAL_SCALAR_LIMIT: usize = MATCH_STEPS as usize;
+
 /// Matches `nodes` against `line[at..]`, returning the end index of the match.
 ///
 /// `steps` is the remaining budget, shared across the whole attempt; it reaching zero is
@@ -293,10 +316,36 @@ fn walk(nodes: &[Node], line: &[char], at: usize, case: bool, steps: &mut u32) -
     }
 }
 
-/// `word`: the span must not touch a word character on either side.
-fn word_bounded(line: &[char], start: usize, end: usize) -> bool {
-    let before = start == 0 || !is_word(line[start - 1]);
-    let after = end >= line.len() || !is_word(line[end]);
+/// Whether the displayed grapheme owning `at` contains a word scalar.
+fn point_is_word(line: &[char], points: &[mt_core::SearchPoint], at: usize) -> bool {
+    let owner = points[at];
+    let mut first = at;
+    while first > 0 && points[first - 1] == owner {
+        first -= 1;
+    }
+    line[first..]
+        .iter()
+        .zip(&points[first..])
+        .take_while(|(_, point)| **point == owner)
+        .any(|(&ch, _)| is_word(ch))
+}
+
+/// `word`: the span must not touch a word grapheme or cut through one.
+///
+/// Combining marks and stored clusters emit several scalars owned by one grid cell. Test
+/// the whole neighbouring grapheme rather than its adjacent scalar: the final scalar of
+/// `e\u{301}` is not alphanumeric, but it cannot create a word boundary before the next
+/// letter in `résumé`.
+fn word_bounded(line: &[char], points: &[mt_core::SearchPoint], start: usize, end: usize) -> bool {
+    debug_assert!(points.is_empty() || points.len() == line.len());
+    if points.is_empty() {
+        return (start == 0 || !is_word(line[start - 1]))
+            && (end >= line.len() || !is_word(line[end]));
+    }
+    let before = start == 0
+        || (points[start - 1] != points[start] && !point_is_word(line, points, start - 1));
+    let after =
+        end >= line.len() || (points[end - 1] != points[end] && !point_is_word(line, points, end));
     before && after
 }
 
@@ -311,6 +360,7 @@ fn scan_line(
     pattern: &Pattern,
     options: SearchOptions,
     line: &[char],
+    points: &[mt_core::SearchPoint],
     mut push: impl FnMut(usize, usize) -> bool,
 ) -> bool {
     // One budget for the whole line, not one per starting column: a pattern that is
@@ -338,7 +388,7 @@ fn scan_line(
         match end {
             // A zero-width match (`a*` against nothing) would loop forever here.
             Some(end) if end > col => {
-                if !options.word || word_bounded(line, col, end) {
+                if !options.word || word_bounded(line, points, col, end) {
                     if !push(col, end) {
                         return true;
                     }
@@ -399,9 +449,28 @@ pub trait LineSource {
     /// primary's space, so a cached history match would alias straight onto them.
     fn alternate(&self) -> bool;
 
-    /// **Appends** exactly [`Self::cols`] characters of `line`, blank past its end, and
-    /// answers whether the line wraps into the next. `None` past the end of the buffer.
-    fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool>;
+    /// Whether one display row continues into the next, without materializing text.
+    /// Used only to drain the remainder of a pathological over-limit logical line.
+    fn line_wrapped(&self, line: u64) -> Option<bool>;
+
+    /// Appends one display row to a logical search line and answers whether it wraps.
+    ///
+    /// `points` stays empty while character offsets are identical to grid offsets. A
+    /// source that emits a different number of scalars than columns materializes it for
+    /// the whole logical line, including any identity prefix. `linear_base` is this row's
+    /// first column in that line. `logical` requires the full representation; false permits
+    /// the source's safe plain-ASCII literal fast path. `char_limit` is the maximum final
+    /// length of `out`; implementations must not expand a stored cluster past it. `None`
+    /// means `line` is past the buffer.
+    fn read_line(
+        &self,
+        line: u64,
+        linear_base: usize,
+        logical: bool,
+        char_limit: usize,
+        out: &mut Vec<char>,
+        points: &mut Vec<mt_core::SearchPoint>,
+    ) -> Option<bool>;
 }
 
 /// The renderer feeds a search its `Session` directly, never the model inside it — this
@@ -441,9 +510,27 @@ impl LineSource for mt_core::Session {
         self.is_alternate_screen()
     }
 
-    fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool> {
-        let line = self.absolute_line(line)?;
-        line.write_chars(0, mt_core::GridSource::cols(self), out);
+    fn line_wrapped(&self, line: u64) -> Option<bool> {
+        Some(self.absolute_line(line)?.wrapped())
+    }
+
+    fn read_line(
+        &self,
+        line: u64,
+        linear_base: usize,
+        logical: bool,
+        char_limit: usize,
+        out: &mut Vec<char>,
+        points: &mut Vec<mt_core::SearchPoint>,
+    ) -> Option<bool> {
+        let line = self.absolute_search_line(line)?;
+        let cols = mt_core::GridSource::cols(self);
+        if !logical && points.is_empty() && !line.has_search_extensions() {
+            let count = usize::from(cols).min(char_limit.saturating_sub(out.len())) as u16;
+            line.write_chars(0, count, out);
+        } else {
+            line.write_search_line(cols, linear_base, true, char_limit, out, points);
+        }
         Some(line.wrapped())
     }
 }
@@ -463,9 +550,21 @@ impl LineSource for mt_core::Session {
 /// falling off the far end takes its matches with it. A rewrap is the one thing that
 /// cannot be followed — it renumbers every line *and* moves every wrap boundary — so a
 /// column change starts the cached half over.
+#[derive(Default)]
+struct SearchScratch {
+    /// One logical line's characters, reused: a sweep must not allocate per line.
+    chars: Vec<char>,
+    /// Empty is the identity fast path. Unicode rows materialize it once and retain its
+    /// capacity for the next logical line.
+    points: Vec<mt_core::SearchPoint>,
+}
+
 pub struct Scan {
     pattern: Pattern,
     options: SearchOptions,
+    /// False only when grid placeholders cannot affect the query's semantics. This keeps
+    /// the dominant plain-ASCII literal on the exact pre-Unicode reader.
+    logical: bool,
     /// The layout the cached half was swept at. A change here throws it away.
     cols: u16,
     alternate: bool,
@@ -482,16 +581,24 @@ pub struct Scan {
     gave_up: bool,
     history: Vec<Match>,
     live: Vec<Match>,
-    /// One logical line's characters, reused: a sweep must not allocate per line.
-    chars: Vec<char>,
+    /// Search-only working storage. Keeping both reusable vectors behind one pointer means
+    /// a closed Find (`Renderer::scan == None`) pays neither their heap nor inline cost.
+    scratch: Box<SearchScratch>,
 }
 
 impl Scan {
     #[must_use]
     pub fn new(query: &str, options: SearchOptions) -> Self {
+        let pattern = Pattern::compile(query, options);
+        let logical = options.regex
+            || options.word
+            || matches!(&pattern, Pattern::Literal(chars) if chars
+                .iter()
+                .any(|ch| !ch.is_ascii() || ch.is_ascii_whitespace()));
         Self {
-            pattern: Pattern::compile(query, options),
+            pattern,
             options,
+            logical,
             // Nothing has been swept at any width yet, so the first `sync` starts the
             // sweep rather than continuing one.
             cols: 0,
@@ -504,7 +611,7 @@ impl Scan {
             gave_up: false,
             history: Vec::new(),
             live: Vec::new(),
-            chars: Vec::new(),
+            scratch: Box::default(),
         }
     }
 
@@ -593,28 +700,45 @@ impl Scan {
     /// anything it is drawing has changed — during a scan the view is normally at the live
     /// bottom, where nothing the sweep finds needs geometry at all.
     pub fn sweep(&mut self, src: &dyn LineSource, budget: usize) -> Option<Range<u64>> {
+        #[cfg(test)]
+        note_test_scan_entry();
         self.sync(src);
         if matches!(self.pattern, Pattern::Empty) || self.cols == 0 {
             self.at = self.live_start;
             return None;
         }
         let cols = self.cols;
-        let mut chars = std::mem::take(&mut self.chars);
+        let mut chars = std::mem::take(&mut self.scratch.chars);
+        let mut points = std::mem::take(&mut self.scratch.points);
         let mut read = 0usize;
         let mut found: Option<Range<u64>> = None;
         while read < budget && self.at < self.live_start && !self.capped {
             let start = self.at;
             chars.clear();
-            let end = read_logical(src, start, self.live_start, &mut chars, &mut read);
+            points.clear();
+            let (end, extracted) = read_logical(
+                src,
+                start,
+                self.live_start,
+                self.logical,
+                &mut chars,
+                &mut points,
+                &mut read,
+            );
+            self.gave_up |= !extracted;
             self.at = end.max(start + 1);
+            // A truncated prefix is not a searchable line: its artificial end could make
+            // `$`, `^` on a continuation, or whole-word boundaries report false hits.
+            if !extracted {
+                continue;
+            }
             if chars.is_empty() {
                 continue;
             }
             let before = self.history.len();
             let (pattern, options, hits) = (&self.pattern, self.options, &mut self.history);
-            let whole = scan_line(pattern, options, &chars, |at, to| {
-                hits.push(place(start, cols, at, to));
-                hits.len() < HISTORY_CAP
+            let whole = scan_line(pattern, options, &chars, &points, |at, to| {
+                push_match(hits, place(start, cols, &points, at, to), HISTORY_CAP)
             });
             // A line that spent the matcher's budget is a floor, not an answer: the count
             // must not settle on it.
@@ -624,12 +748,15 @@ impl Scan {
                 found = Some(found.map_or(start..end, |span| span.start..end));
             }
         }
-        self.chars = chars;
+        self.scratch.chars = chars;
+        self.scratch.points = points;
         found
     }
 
     /// Rescans the mutable tail. Bounded by the live screen's height.
     pub fn refresh_live(&mut self, src: &dyn LineSource) {
+        #[cfg(test)]
+        note_test_scan_entry();
         self.sync(src);
         self.live.clear();
         self.live_capped = false;
@@ -637,61 +764,141 @@ impl Scan {
             return;
         }
         let (cols, stop) = (self.cols, src.lines().end);
-        let mut chars = std::mem::take(&mut self.chars);
+        let mut chars = std::mem::take(&mut self.scratch.chars);
+        let mut points = std::mem::take(&mut self.scratch.points);
         let mut at = self.live_start;
         let mut read = 0usize;
         while at < stop && !self.live_capped {
             let start = at;
             chars.clear();
-            let end = read_logical(src, start, stop, &mut chars, &mut read);
+            points.clear();
+            let (end, extracted) = read_logical(
+                src,
+                start,
+                stop,
+                self.logical,
+                &mut chars,
+                &mut points,
+                &mut read,
+            );
+            self.gave_up |= !extracted;
             at = end.max(start + 1);
+            if !extracted {
+                continue;
+            }
             if chars.is_empty() {
                 continue;
             }
             let (pattern, options, hits) = (&self.pattern, self.options, &mut self.live);
-            let whole = scan_line(pattern, options, &chars, |a, to| {
-                hits.push(place(start, cols, a, to));
-                hits.len() < LIVE_CAP
+            let whole = scan_line(pattern, options, &chars, &points, |a, to| {
+                push_match(hits, place(start, cols, &points, a, to), LIVE_CAP)
             });
             self.gave_up |= !whole;
             self.live_capped = self.live.len() >= LIVE_CAP;
         }
-        self.chars = chars;
+        self.scratch.chars = chars;
+        self.scratch.points = points;
     }
 }
 
 /// Appends one **logical** line — every display line a wrap runs across — and returns the
-/// line after it. A query straddling the wrap point is invisible otherwise, and the text
-/// past it would be searched from the wrong column.
+/// line after it plus whether extraction completed. A query straddling the wrap point is
+/// invisible otherwise, and the text past it would be searched from the wrong column.
+fn drain_logical_tail(src: &dyn LineSource, mut line: u64, stop: u64, read: &mut usize) -> u64 {
+    while line < stop {
+        let Some(wrapped) = src.line_wrapped(line) else {
+            break;
+        };
+        *read += 1;
+        line += 1;
+        if !wrapped {
+            break;
+        }
+    }
+    line
+}
+
 fn read_logical(
     src: &dyn LineSource,
     start: u64,
     stop: u64,
+    logical: bool,
     out: &mut Vec<char>,
+    points: &mut Vec<mt_core::SearchPoint>,
     read: &mut usize,
-) -> u64 {
+) -> (u64, bool) {
     let mut line = start;
+    let mut linear_base = 0usize;
+    let char_limit = LOGICAL_SCALAR_LIMIT + 1;
+    let last_col = usize::from(src.cols()).saturating_sub(1);
     loop {
-        let Some(wrapped) = src.read_line(line, out) else {
-            return line;
+        if linear_base.saturating_add(last_col) > mt_core::SearchPoint::MAX_LINEAR_OFFSET as usize {
+            return (drain_logical_tail(src, line, stop, read), false);
+        }
+        let Some(wrapped) = src.read_line(line, linear_base, logical, char_limit, out, points)
+        else {
+            return (line, true);
         };
         *read += 1;
         line += 1;
-        if !wrapped || line >= stop {
-            return line;
+        if out.len() > LOGICAL_SCALAR_LIMIT {
+            out.truncate(LOGICAL_SCALAR_LIMIT);
+            if !points.is_empty() {
+                points.truncate(LOGICAL_SCALAR_LIMIT);
+            }
+            let line = if wrapped {
+                drain_logical_tail(src, line, stop, read)
+            } else {
+                line
+            };
+            return (line, false);
         }
+        if !wrapped || line >= stop {
+            return (line, true);
+        }
+        linear_base += usize::from(src.cols());
     }
 }
 
-/// A character offset into a joined logical line, back as an absolute position. Every
-/// display line contributed exactly `cols` characters, which is what makes this exact.
-fn place(start: u64, cols: u16, at: usize, end: usize) -> Match {
+/// A logical-text offset back to an absolute grid position. The empty map is the identity
+/// path; otherwise its first and last scalar owners give the exact display span.
+fn place(start: u64, cols: u16, points: &[mt_core::SearchPoint], at: usize, end: usize) -> Match {
     let cols = usize::from(cols);
+    if !points.is_empty() {
+        debug_assert!(end <= points.len());
+        let first = points[at];
+        let last = points[end - 1];
+        let at = first.linear_offset() as usize;
+        let end = last.linear_offset() as usize + last.width() as usize;
+        return Match {
+            line: start + (at / cols) as u64,
+            col: (at % cols) as u16,
+            len: (end - at) as u32,
+        };
+    }
     Match {
         line: start + (at / cols) as u64,
         col: (at % cols) as u16,
         len: (end - at) as u32,
     }
+}
+
+/// Adds one visual hit while keeping the match key unique.
+///
+/// A regex can match several adjacent scalars owned by the same grapheme (`e` and its
+/// combining mark, for example). They are distinct scalar matches but the renderer has
+/// only one display span and navigation identity for that cell, so keep one hit and widen
+/// it if another scalar match reaches farther.
+fn push_match(hits: &mut Vec<Match>, found: Match, cap: usize) -> bool {
+    if let Some(last) = hits.last_mut() {
+        debug_assert!(last.key() <= found.key(), "search matches lost grid order");
+        if last.key() == found.key() {
+            last.len = last.len.max(found.len);
+            return hits.len() < cap;
+        }
+    }
+    hits.push(found);
+    hits.len() < cap
 }
 
 #[cfg(test)]
@@ -718,7 +925,7 @@ mod backtracking_budget {
 
         let start = std::time::Instant::now();
         let mut hits = 0usize;
-        let whole = scan_line(&pattern, options, &line, |_, _| {
+        let whole = scan_line(&pattern, options, &line, &[], |_, _| {
             hits += 1;
             true
         });
@@ -743,7 +950,7 @@ mod backtracking_budget {
         for query in ["error", "c[ao]nnot", "code \\d+", "^error", "hosts.*13"] {
             let pattern = Pattern::compile(query, options);
             let mut hits = 0usize;
-            let whole = scan_line(&pattern, options, &line, |_, _| {
+            let whole = scan_line(&pattern, options, &line, &[], |_, _| {
                 hits += 1;
                 true
             });
@@ -823,15 +1030,95 @@ mod tests {
             self.alternate
         }
 
-        fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool> {
+        fn line_wrapped(&self, line: u64) -> Option<bool> {
+            let (_, wrapped) = self.lines.get(line.checked_sub(self.first)? as usize)?;
+            Some(*wrapped)
+        }
+
+        fn read_line(
+            &self,
+            line: u64,
+            _linear_base: usize,
+            _logical: bool,
+            char_limit: usize,
+            out: &mut Vec<char>,
+            _points: &mut Vec<mt_core::SearchPoint>,
+        ) -> Option<bool> {
             let (text, wrapped) = self.lines.get(line.checked_sub(self.first)? as usize)?;
             out.extend(
                 text.chars()
                     .chain(std::iter::repeat(' '))
-                    .take(usize::from(self.width)),
+                    .take(usize::from(self.width).min(char_limit.saturating_sub(out.len()))),
             );
             Some(*wrapped)
         }
+    }
+
+    struct TermBuffer<'a>(&'a mt_core::Term);
+
+    impl LineSource for TermBuffer<'_> {
+        fn cols(&self) -> u16 {
+            mt_core::GridSource::cols(self.0)
+        }
+
+        fn lines(&self) -> Range<u64> {
+            self.0.line_range()
+        }
+
+        fn live_start(&self) -> u64 {
+            let range = self.0.line_range();
+            let rows = u64::from(mt_core::GridSource::rows(self.0));
+            let mut start = range.end.saturating_sub(rows).max(range.start);
+            let mut back = 0;
+            while back < rows
+                && start > range.start
+                && self
+                    .0
+                    .absolute_line(start - 1)
+                    .is_some_and(|line| line.wrapped())
+            {
+                start -= 1;
+                back += 1;
+            }
+            start
+        }
+
+        fn alternate(&self) -> bool {
+            self.0.is_alternate_screen()
+        }
+
+        fn line_wrapped(&self, line: u64) -> Option<bool> {
+            Some(self.0.absolute_line(line)?.wrapped())
+        }
+
+        fn read_line(
+            &self,
+            line: u64,
+            linear_base: usize,
+            logical: bool,
+            char_limit: usize,
+            out: &mut Vec<char>,
+            points: &mut Vec<mt_core::SearchPoint>,
+        ) -> Option<bool> {
+            let line = self.0.absolute_search_line(line)?;
+            if !logical && points.is_empty() && !line.has_search_extensions() {
+                let count =
+                    usize::from(self.cols()).min(char_limit.saturating_sub(out.len())) as u16;
+                line.write_chars(0, count, out);
+            } else {
+                line.write_search_line(self.cols(), linear_base, true, char_limit, out, points);
+            }
+            Some(line.wrapped())
+        }
+    }
+
+    fn term_scan(term: &mt_core::Term, query: &str, options: SearchOptions) -> Vec<Match> {
+        let src = TermBuffer(term);
+        let mut scan = Scan::new(query, options);
+        scan.sweep(&src, usize::MAX);
+        scan.refresh_live(&src);
+        assert!(scan.is_complete());
+        scan.iter().copied().collect()
     }
 
     /// One sweep with no budget worth speaking of, then the tail — the answer a
@@ -983,6 +1270,609 @@ mod tests {
         assert_eq!(found[0].1, 6);
     }
 
+    #[test]
+    fn adjacent_and_mixed_cjk_match_in_logical_text_but_report_grid_columns() {
+        let mut term = mt_core::Term::new(20, 3);
+        term.advance("你好 A你B好C".as_bytes(), 0);
+
+        assert_eq!(
+            term_scan(&term, "你好", SearchOptions::default()),
+            vec![Match {
+                line: term.line_at_row(0),
+                col: 0,
+                len: 4,
+            }]
+        );
+        assert_eq!(
+            term_scan(&term, "好", SearchOptions::default()),
+            vec![
+                Match {
+                    line: term.line_at_row(0),
+                    col: 2,
+                    len: 2,
+                },
+                Match {
+                    line: term.line_at_row(0),
+                    col: 9,
+                    len: 2,
+                },
+            ]
+        );
+        assert_eq!(
+            term_scan(&term, "你B好", SearchOptions::default()),
+            vec![Match {
+                line: term.line_at_row(0),
+                col: 6,
+                len: 5,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_cjk_match_crossing_a_soft_wrap_keeps_one_linear_grid_span() {
+        let mut term = mt_core::Term::new(4, 3);
+        term.advance("AB你好".as_bytes(), 0);
+        let first = term.line_at_row(0);
+        assert!(term.absolute_line(first).is_some_and(|line| line.wrapped()));
+        assert_eq!(
+            term_scan(&term, "你好", SearchOptions::default()),
+            vec![Match {
+                line: first,
+                col: 2,
+                len: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn decomposed_and_stored_cluster_text_are_both_searchable() {
+        let needle = "e\u{301}";
+        let mut decomposed = mt_core::Term::new(12, 2);
+        decomposed.advance(needle.as_bytes(), 0);
+        let line = decomposed.line_at_row(0);
+        assert_eq!(
+            term_scan(&decomposed, needle, SearchOptions::default()),
+            vec![Match {
+                line,
+                col: 0,
+                len: 1,
+            }]
+        );
+
+        let mut clustered = mt_core::Term::new(12, 2);
+        clustered.advance(b"\x1b[?2027h", 0);
+        clustered.advance(needle.as_bytes(), 0);
+        let line = clustered.line_at_row(0);
+        assert_eq!(
+            term_scan(&clustered, needle, SearchOptions::default()),
+            vec![Match {
+                line,
+                col: 0,
+                len: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_zwj_emoji_cluster_is_searchable_as_its_complete_sequence() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mut term = mt_core::Term::new(12, 2);
+        term.advance(b"\x1b[?2027h", 0);
+        term.advance(family.as_bytes(), 0);
+        let line = term.line_at_row(0);
+        assert_eq!(
+            term_scan(&term, family, SearchOptions::default()),
+            vec![Match {
+                line,
+                col: 0,
+                len: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_pathological_logical_scalar_stream_is_bounded_before_matching() {
+        struct OversizedLine {
+            continuation: bool,
+        }
+
+        impl LineSource for OversizedLine {
+            fn cols(&self) -> u16 {
+                1
+            }
+
+            fn lines(&self) -> Range<u64> {
+                0..if self.continuation { 3 } else { 1 }
+            }
+
+            fn live_start(&self) -> u64 {
+                0
+            }
+
+            fn alternate(&self) -> bool {
+                false
+            }
+
+            fn line_wrapped(&self, line: u64) -> Option<bool> {
+                match line {
+                    0 => Some(self.continuation),
+                    1 if self.continuation => Some(false),
+                    2 if self.continuation => Some(false),
+                    _ => None,
+                }
+            }
+
+            fn read_line(
+                &self,
+                line: u64,
+                _linear_base: usize,
+                _logical: bool,
+                char_limit: usize,
+                out: &mut Vec<char>,
+                _points: &mut Vec<mt_core::SearchPoint>,
+            ) -> Option<bool> {
+                match line {
+                    0 => {
+                        out.extend(std::iter::repeat_n(
+                            'x',
+                            char_limit.saturating_sub(out.len()),
+                        ));
+                        Some(self.continuation)
+                    }
+                    1 if self.continuation => {
+                        if out.len() < char_limit {
+                            out.push('b');
+                        }
+                        Some(false)
+                    }
+                    2 if self.continuation => {
+                        if out.len() < char_limit {
+                            out.push('b');
+                        }
+                        Some(false)
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let source = OversizedLine {
+            continuation: false,
+        };
+        let mut scan = Scan::new("not-present", SearchOptions::default());
+        scan.sweep(&source, usize::MAX);
+        scan.refresh_live(&source);
+
+        assert!(!scan.is_complete(), "truncated extraction claimed a total");
+        assert_eq!(scan.scratch.chars.len(), LOGICAL_SCALAR_LIMIT);
+        assert!(scan.scratch.points.is_empty());
+        assert_eq!(scan.total(), 0);
+
+        // The retained prefix is deliberately not matched: it has an artificial end.
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let mut anchored = Scan::new("^x+$", regex);
+        anchored.refresh_live(&source);
+        assert_eq!(anchored.total(), 0, "truncation created a false `$` hit");
+        assert!(!anchored.is_complete());
+
+        // Nor may the physical continuation become a new logical start after the prefix
+        // is discarded; drain through the real hard break before resuming the scan.
+        let wrapped = OversizedLine { continuation: true };
+        let mut continuation = Scan::new("^b", regex);
+        continuation.refresh_live(&wrapped);
+        assert_eq!(
+            continuation.total(),
+            1,
+            "the continuation was matched or the next hard-broken line was skipped"
+        );
+        assert_eq!(continuation.get(0).map(|hit| hit.line), Some(2));
+        assert!(!continuation.is_complete());
+
+        struct OffsetOverflow;
+
+        impl LineSource for OffsetOverflow {
+            fn cols(&self) -> u16 {
+                u16::MAX
+            }
+
+            fn lines(&self) -> Range<u64> {
+                let rows =
+                    u64::from(mt_core::SearchPoint::MAX_LINEAR_OFFSET) / u64::from(u16::MAX) + 2;
+                0..rows
+            }
+
+            fn live_start(&self) -> u64 {
+                0
+            }
+
+            fn alternate(&self) -> bool {
+                false
+            }
+
+            fn line_wrapped(&self, line: u64) -> Option<bool> {
+                self.lines()
+                    .contains(&line)
+                    .then(|| line + 1 < self.lines().end)
+            }
+
+            fn read_line(
+                &self,
+                line: u64,
+                _linear_base: usize,
+                _logical: bool,
+                _char_limit: usize,
+                _out: &mut Vec<char>,
+                _points: &mut Vec<mt_core::SearchPoint>,
+            ) -> Option<bool> {
+                self.line_wrapped(line)
+            }
+        }
+
+        let mut overflow = Scan::new("x", SearchOptions::default());
+        overflow.refresh_live(&OffsetOverflow);
+        assert_eq!(overflow.total(), 0);
+        assert!(!overflow.is_complete(), "offset overflow claimed a total");
+    }
+
+    #[test]
+    fn regex_and_whole_word_modes_use_unicode_text_and_grid_coordinates() {
+        let mut term = mt_core::Term::new(20, 2);
+        term.advance("x你好y 你好".as_bytes(), 0);
+        let line = term.line_at_row(0);
+        let options = SearchOptions {
+            regex: true,
+            word: true,
+            ..SearchOptions::default()
+        };
+        assert_eq!(
+            term_scan(&term, "你.", options),
+            vec![Match {
+                line,
+                col: 7,
+                len: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn ascii_results_are_identical_with_an_empty_or_materialized_map() {
+        let mut plain = mt_core::Term::new(20, 2);
+        plain.advance(b"alpha", 0);
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let expected = term_scan(&plain, "alpha", options);
+
+        let mut mapped = mt_core::Term::new(20, 2);
+        mapped.advance("alpha界".as_bytes(), 0);
+        assert_eq!(term_scan(&mapped, "alpha", options), expected);
+    }
+
+    #[test]
+    fn optimized_ascii_literals_keep_grid_coordinates_after_wide_text() {
+        let mut term = mt_core::Term::new(20, 2);
+        term.advance("界alpha".as_bytes(), 0);
+        let line = term.line_at_row(0);
+        assert_eq!(
+            term_scan(&term, "alpha", SearchOptions::default()),
+            vec![Match {
+                line,
+                col: 2,
+                len: 5,
+            }]
+        );
+    }
+
+    #[test]
+    fn ascii_fast_path_never_treats_hidden_unicode_as_absent() {
+        let mut marked = mt_core::Term::new(20, 2);
+        marked.advance("a\u{301}b".as_bytes(), 0);
+        assert!(term_scan(&marked, "ab", SearchOptions::default()).is_empty());
+
+        let mut clustered = mt_core::Term::new(20, 2);
+        clustered.advance(b"\x1b[?2027h", 0);
+        clustered.advance("1\u{fe0f}\u{20e3}2".as_bytes(), 0);
+        assert!(term_scan(&clustered, "12", SearchOptions::default()).is_empty());
+
+        let mut wide = mt_core::Term::new(20, 2);
+        wide.advance("你B".as_bytes(), 0);
+        assert!(term_scan(&wide, " B", SearchOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn a_materialized_map_stays_aligned_across_plain_wrapped_rows() {
+        let mut term = mt_core::Term::new(4, 3);
+        term.advance("a\u{301}bcdEFGHi\u{301}JKL".as_bytes(), 0);
+        let first = term.line_at_row(0);
+        assert!(term.absolute_line(first).is_some_and(|line| line.wrapped()));
+        assert!(
+            term.absolute_line(first + 1)
+                .is_some_and(|line| line.wrapped())
+        );
+
+        assert_eq!(
+            term_scan(&term, "GHi\u{301}J", SearchOptions::default()),
+            vec![Match {
+                line: first + 1,
+                col: 2,
+                len: 4,
+            }]
+        );
+
+        // The production history reader used to append this second, plain row without
+        // appending points after the first row had materialized the map.
+        let mut history = mt_core::Term::new(4, 3);
+        history.advance("a\u{301}bcdEFGH\r\nx\r\nx\r\nx\r\nx".as_bytes(), 0);
+        let found = term_scan(&history, "EF", SearchOptions::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].col, found[0].len), (0, 2));
+    }
+
+    #[test]
+    fn a_wide_wrap_spacer_is_not_search_text_but_a_real_space_is() {
+        let mut wrapped = mt_core::Term::new(3, 3);
+        wrapped.advance("你好".as_bytes(), 0);
+        let first = wrapped.line_at_row(0);
+        assert_eq!(
+            term_scan(&wrapped, "你好", SearchOptions::default()),
+            vec![Match {
+                line: first,
+                col: 0,
+                len: 5,
+            }]
+        );
+
+        let mut spaced = mt_core::Term::new(8, 2);
+        spaced.advance("你 好".as_bytes(), 0);
+        assert_eq!(
+            term_scan(&spaced, "你 好", SearchOptions::default()).len(),
+            1
+        );
+        assert!(term_scan(&spaced, "你好", SearchOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn scalar_matches_inside_one_grapheme_coalesce_to_one_visual_hit() {
+        let mut term = mt_core::Term::new(10, 2);
+        term.advance("Xe\u{301}Y".as_bytes(), 0);
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let found = term_scan(&term, r"\S", options);
+        assert_eq!(
+            found.iter().map(|hit| hit.col).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(found.windows(2).all(|pair| pair[0].key() != pair[1].key()));
+
+        let source = TermBuffer(&term);
+        let mut scan = Scan::new(r"\S", options);
+        scan.sweep(&source, usize::MAX);
+        scan.refresh_live(&source);
+        let mut index = 2usize;
+        let mut backwards = Vec::new();
+        for _ in 0..3 {
+            let key = scan.get(index).unwrap().key();
+            index = (scan.index_of(key).unwrap() + scan.total() - 1) % scan.total();
+            backwards.push(scan.get(index).unwrap().col);
+        }
+        assert_eq!(backwards, vec![1, 0, 2]);
+
+        index = 0;
+        let mut forwards = Vec::new();
+        for _ in 0..3 {
+            let key = scan.get(index).unwrap().key();
+            index = (scan.index_of(key).unwrap() + 1) % scan.total();
+            forwards.push(scan.get(index).unwrap().col);
+        }
+        assert_eq!(forwards, vec![1, 2, 0]);
+
+        let mut history_and_live = mt_core::Term::new(10, 3);
+        history_and_live.advance("e\u{301}\u{301}\r\n\r\n\r\n\r\ne\u{301}".as_bytes(), 0);
+        let found = term_scan(&history_and_live, "\u{301}", SearchOptions::default());
+        assert_eq!(found.len(), 2);
+        assert_ne!(found[0].key(), found[1].key());
+    }
+
+    #[test]
+    fn coalescing_same_cell_matches_keeps_the_widest_span() {
+        let mut hits = vec![Match {
+            line: 7,
+            col: 3,
+            len: 1,
+        }];
+        assert!(push_match(
+            &mut hits,
+            Match {
+                line: 7,
+                col: 3,
+                len: 4,
+            },
+            HISTORY_CAP,
+        ));
+        assert_eq!(
+            hits,
+            vec![Match {
+                line: 7,
+                col: 3,
+                len: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn whole_word_does_not_split_a_base_from_its_combining_marks() {
+        let options = SearchOptions {
+            word: true,
+            ..SearchOptions::default()
+        };
+        let text = "re\u{301}sume\u{301}";
+
+        let mut decomposed = mt_core::Term::new(20, 2);
+        decomposed.advance(text.as_bytes(), 0);
+        assert!(term_scan(&decomposed, "re", options).is_empty());
+        assert!(term_scan(&decomposed, "sume\u{301}", options).is_empty());
+        assert_eq!(term_scan(&decomposed, text, options).len(), 1);
+
+        let mut clustered = mt_core::Term::new(20, 2);
+        clustered.advance(b"\x1b[?2027h", 0);
+        clustered.advance(text.as_bytes(), 0);
+        assert!(term_scan(&clustered, "re", options).is_empty());
+        assert!(term_scan(&clustered, "sume\u{301}", options).is_empty());
+        assert_eq!(term_scan(&clustered, text, options).len(), 1);
+    }
+
+    #[test]
+    fn erased_side_tables_do_not_disable_the_ascii_identity_path() {
+        let mut term = mt_core::Term::new(20, 2);
+        term.advance("e\u{301}".as_bytes(), 0);
+        term.advance(b"\x1b[2J\x1b[H", 0);
+        term.advance(b"plain ascii", 0);
+
+        let line = term.absolute_line(term.line_at_row(0)).unwrap();
+        assert!(!line.has_search_extensions());
+        let mut chars = Vec::new();
+        let mut points = Vec::new();
+        line.write_search_line(
+            mt_core::GridSource::cols(&term),
+            0,
+            false,
+            usize::MAX,
+            &mut chars,
+            &mut points,
+        );
+        assert!(points.is_empty());
+        assert_eq!(chars[..11].iter().collect::<String>(), "plain ascii");
+
+        let mut clustered = mt_core::Term::new(20, 2);
+        clustered.advance(b"\x1b[?2027h", 0);
+        clustered.advance("👨\u{200d}👩".as_bytes(), 0);
+        clustered.advance(b"\x1b[2J\x1b[Hplain ascii", 0);
+        let line = clustered
+            .absolute_search_line(clustered.line_at_row(0))
+            .unwrap();
+        chars.clear();
+        points.clear();
+        assert!(!line.has_search_extensions());
+        line.write_search_line(
+            mt_core::GridSource::cols(&clustered),
+            0,
+            false,
+            usize::MAX,
+            &mut chars,
+            &mut points,
+        );
+        assert!(points.is_empty());
+        assert_eq!(chars[..11].iter().collect::<String>(), "plain ascii");
+    }
+
+    #[test]
+    fn unicode_history_stays_cached_while_the_live_tail_changes() {
+        let mut term = mt_core::Term::new(12, 3);
+        term.advance("你好\r\n".as_bytes(), 0);
+        for _ in 0..8 {
+            term.advance(b"quiet\r\n", 0);
+        }
+
+        let mut scan = Scan::new("好", SearchOptions::default());
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        let cached = scan.get(0).expect("history CJK match was not found");
+        assert!(cached.line < TermBuffer(&term).live_start());
+        assert_eq!((cached.col, cached.len), (2, 2));
+
+        term.advance(b"\x1b[2J\x1b[H", 0);
+        term.advance("好".as_bytes(), 0);
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        let found: Vec<Match> = scan.iter().copied().collect();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], cached, "the immutable history hit moved");
+        assert!(found[1].line >= TermBuffer(&term).live_start());
+        assert_eq!((found[1].col, found[1].len), (0, 2));
+    }
+
+    #[test]
+    fn evicted_unicode_history_drops_its_mapped_match() {
+        let mut term = mt_core::Term::new(8, 2);
+        term.set_history_limit(3);
+        term.advance("界\r\nquiet\r\nquiet\r\nquiet".as_bytes(), 0);
+        let mut scan = Scan::new("界", SearchOptions::default());
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        let hit = scan.get(0).expect("Unicode history hit missing");
+        assert!(hit.line < TermBuffer(&term).live_start());
+        assert_eq!((hit.col, hit.len), (0, 2));
+
+        term.advance(b"\r\nmore\r\nmore\r\nmore\r\nmore", 0);
+        assert!(
+            term.line_range().start > hit.line,
+            "fixture did not evict hit"
+        );
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        assert_eq!(scan.total(), 0, "evicted mapped hit survived");
+        assert!(scan.is_complete());
+    }
+
+    #[test]
+    fn resize_and_alternate_screen_transitions_rebuild_unicode_coordinates() {
+        let mut resized = mt_core::Term::new(4, 3);
+        resized.advance("ABCD你好\r\n".as_bytes(), 0);
+        for _ in 0..8 {
+            resized.advance(b"tail\r\n", 0);
+        }
+        let mut resized_scan = Scan::new("你好", SearchOptions::default());
+        resized_scan.sweep(&TermBuffer(&resized), usize::MAX);
+        resized_scan.refresh_live(&TermBuffer(&resized));
+        let before = resized_scan.get(0).expect("cached history hit missing");
+        assert!(before.line < TermBuffer(&resized).live_start());
+        assert_eq!((before.col, before.len), (0, 4));
+
+        resized.resize(6, 3);
+        resized_scan.sweep(&TermBuffer(&resized), usize::MAX);
+        resized_scan.refresh_live(&TermBuffer(&resized));
+        assert_eq!(resized_scan.total(), 1);
+        let after = resized_scan.get(0).expect("rewrapped history hit missing");
+        assert!(after.line < TermBuffer(&resized).live_start());
+        assert_eq!((after.col, after.len), (4, 4));
+        assert_ne!(
+            after.key(),
+            before.key(),
+            "cached coordinates survived reflow"
+        );
+        assert_eq!(
+            resized_scan.iter().copied().collect::<Vec<_>>(),
+            term_scan(&resized, "你好", SearchOptions::default()),
+            "restarted scan disagrees with a fresh post-reflow scan"
+        );
+
+        let mut term = mt_core::Term::new(12, 3);
+        term.advance("你好".as_bytes(), 0);
+        let mut scan = Scan::new("好", SearchOptions::default());
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        assert_eq!((scan.get(0).unwrap().col, scan.get(0).unwrap().len), (2, 2));
+
+        term.advance(b"\x1b[?1049h", 0);
+        term.advance("好".as_bytes(), 0);
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        assert_eq!(scan.total(), 1, "primary hit leaked into alternate screen");
+        assert_eq!((scan.get(0).unwrap().col, scan.get(0).unwrap().len), (0, 2));
+
+        term.advance(b"\x1b[?1049l", 0);
+        scan.sweep(&TermBuffer(&term), usize::MAX);
+        scan.refresh_live(&TermBuffer(&term));
+        assert_eq!(scan.total(), 1, "alternate hit leaked back into primary");
+        assert_eq!((scan.get(0).unwrap().col, scan.get(0).unwrap().len), (2, 2));
+    }
+
     // ---- the incremental driver ---------------------------------------------
 
     /// A history of `n` lines with the needle at `at`, and a screenful of live rows.
@@ -1064,6 +1954,97 @@ mod tests {
             "the fixture finished in one pass and tested nothing"
         );
         assert_eq!(scan.iter().copied().collect::<Vec<_>>(), once);
+    }
+
+    #[test]
+    fn mixed_unicode_history_is_identical_across_single_line_sweep_slices() {
+        let mut term = mt_core::Term::new(12, 3);
+        for line in 0..120 {
+            let text = if line % 3 == 0 {
+                "界 alpha"
+            } else if line % 3 == 1 {
+                "e\u{301} alpha"
+            } else {
+                "plain alpha"
+            };
+            term.advance(text.as_bytes(), 0);
+            term.advance(b"\r\n", 0);
+        }
+        let source = TermBuffer(&term);
+        let expected = term_scan(&term, "alpha", SearchOptions::default());
+        let mut sliced = Scan::new("alpha", SearchOptions::default());
+        let mut passes = 0;
+        while !sliced.is_complete() {
+            sliced.sweep(&source, 1);
+            sliced.refresh_live(&source);
+            passes += 1;
+            assert!(passes < 500, "Unicode sweep never completed");
+        }
+        assert!(passes > 1);
+        assert_eq!(sliced.iter().copied().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn refreshing_unicode_live_tail_never_rereads_cached_history() {
+        struct Counted<'a> {
+            source: TermBuffer<'a>,
+            history_reads: std::cell::Cell<usize>,
+        }
+
+        impl LineSource for Counted<'_> {
+            fn cols(&self) -> u16 {
+                self.source.cols()
+            }
+
+            fn lines(&self) -> Range<u64> {
+                self.source.lines()
+            }
+
+            fn live_start(&self) -> u64 {
+                self.source.live_start()
+            }
+
+            fn alternate(&self) -> bool {
+                self.source.alternate()
+            }
+
+            fn line_wrapped(&self, line: u64) -> Option<bool> {
+                self.source.line_wrapped(line)
+            }
+
+            fn read_line(
+                &self,
+                line: u64,
+                linear_base: usize,
+                logical: bool,
+                char_limit: usize,
+                out: &mut Vec<char>,
+                points: &mut Vec<mt_core::SearchPoint>,
+            ) -> Option<bool> {
+                if line < self.live_start() {
+                    self.history_reads.set(self.history_reads.get() + 1);
+                }
+                self.source
+                    .read_line(line, linear_base, logical, char_limit, out, points)
+            }
+        }
+
+        let mut term = mt_core::Term::new(12, 3);
+        for _ in 0..20 {
+            term.advance("界 alpha\r\n".as_bytes(), 0);
+        }
+        let source = Counted {
+            source: TermBuffer(&term),
+            history_reads: std::cell::Cell::new(0),
+        };
+        let mut scan = Scan::new("界", SearchOptions::default());
+        scan.sweep(&source, usize::MAX);
+        scan.refresh_live(&source);
+        assert!(source.history_reads.get() > 0, "fixture had no history");
+        source.history_reads.set(0);
+
+        scan.refresh_live(&source);
+        assert_eq!(source.history_reads.get(), 0);
     }
 
     /// Until it finishes, the count is a floor and says so.
@@ -1215,6 +2196,22 @@ mod tests {
             !scan.is_complete(),
             "a capped count was presented as a total"
         );
+    }
+
+    #[test]
+    fn unicode_live_matches_stop_exactly_at_the_live_cap() {
+        let rows = u16::try_from(LIVE_CAP + 8).unwrap();
+        let mut term = mt_core::Term::new(4, rows);
+        for _ in 0..LIVE_CAP + 1 {
+            term.advance("界\r\n".as_bytes(), 0);
+        }
+        let mut scan = Scan::new("界", SearchOptions::default());
+        scan.refresh_live(&TermBuffer(&term));
+
+        assert_eq!(scan.total(), LIVE_CAP);
+        assert!(!scan.is_complete(), "live cap claimed an exact total");
+        assert!(scan.iter().all(|hit| (hit.col, hit.len) == (0, 2)));
+        assert!(scan.iter().map(|hit| hit.key()).is_sorted());
     }
 
     /// A fresh query picks the hit nearest what the user is looking at. Index 0 over a

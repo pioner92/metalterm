@@ -295,6 +295,16 @@ impl Term {
         self.state.screen.line(usize::try_from(index).ok()?)
     }
 
+    /// One absolute line with live Unicode side tables trimmed to the row extent.
+    ///
+    /// This is the search-only counterpart of [`Self::absolute_line`]. Keeping it
+    /// separate preserves the general line-reading hot path when Find is closed.
+    #[must_use]
+    pub fn absolute_search_line(&self, line: u64) -> Option<crate::screen::LineRef<'_>> {
+        let index = line.checked_sub(self.oldest_line())?;
+        self.state.screen.search_line(usize::try_from(index).ok()?)
+    }
+
     /// The absolute lines [`Self::absolute_line`] will answer for: the oldest line still
     /// in history up to, but not including, one past the last live row.
     ///

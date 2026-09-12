@@ -48,6 +48,30 @@ fn the_same_cluster_twenty_times_interns_once() {
     assert_eq!(s.cluster_storage_bytes(), 20 * 4 * size_of::<ClusterId>());
 }
 
+#[test]
+fn search_writer_never_expands_a_stored_cluster_past_its_limit() {
+    let text = vec!['x'; 1_024];
+    let mut screen = Screen::new(2, 1, FG);
+    let id = screen.intern_cluster(&text).unwrap();
+    screen.put(0, 0, 'x', FG, 0, 0, 1);
+    screen.set_cluster(0, 0, id).unwrap();
+
+    let mut chars = Vec::new();
+    let mut points = Vec::new();
+    screen
+        .line(0)
+        .unwrap()
+        .write_search_line(2, 0, true, 257, &mut chars, &mut points);
+
+    assert_eq!(chars.len(), 257);
+    assert_eq!(points.len(), 257);
+    assert!(
+        points
+            .iter()
+            .all(|point| { (point.linear_offset(), point.width()) == (0, 1) })
+    );
+}
+
 /// Fact three: a history line **without** a cluster packs `None` and allocates no
 /// third array, which is what makes the id free for the overwhelming majority of
 /// scrollback.

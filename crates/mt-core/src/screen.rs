@@ -89,6 +89,45 @@ pub type ClusterId = u32;
 /// "nothing here", so allocating it costs no second pass.
 pub const NO_CLUSTER: ClusterId = 0;
 
+/// One logical search scalar's position in the terminal grid.
+///
+/// Search matches Unicode scalars, while selection and highlighting address display
+/// columns. Keeping that translation beside the temporary search text avoids changing
+/// [`Cell`] or retaining per-line metadata in scrollback. The high bit records the only
+/// non-unit display width a terminal cell can have; the other 31 bits are the cell's
+/// offset in the joined logical line.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPoint(u32);
+
+impl SearchPoint {
+    const WIDE: u32 = 1 << 31;
+    const OFFSET_MASK: u32 = !Self::WIDE;
+    /// Largest linear grid offset represented by the compact search map.
+    pub const MAX_LINEAR_OFFSET: u32 = Self::OFFSET_MASK;
+
+    #[inline]
+    fn new(linear_offset: usize, wide: bool) -> Self {
+        assert!(
+            linear_offset <= Self::OFFSET_MASK as usize,
+            "logical search line exceeds the compact coordinate map"
+        );
+        Self(linear_offset as u32 | if wide { Self::WIDE } else { 0 })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn linear_offset(self) -> u32 {
+        self.0 & Self::OFFSET_MASK
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn width(self) -> u32 {
+        if self.0 & Self::WIDE == 0 { 1 } else { 2 }
+    }
+}
+
 /// Minimum unreachable entries before a cold boundary considers table compaction.
 ///
 /// The second policy arm lives in [`Screen::compact_clusters_if_needed`]: dead entries
@@ -440,6 +479,20 @@ impl Cell {
         ((self.fg_flags >> 24) as u16) | (((self.bg_flags >> 24) as u16) << 8)
     }
 
+    /// Search's compact view of the two width bits: trail, narrow, or wide.
+    #[inline]
+    const fn search_width(self) -> u8 {
+        const WIDE_WORD: u32 = 1 << 31;
+        const WIDE_TRAIL_WORD: u32 = 1 << 25;
+        if self.bg_flags & WIDE_TRAIL_WORD != 0 || self.ext() & ext_flags::WIDE_SPACER != 0 {
+            0
+        } else if self.fg_flags & WIDE_WORD != 0 {
+            2
+        } else {
+            1
+        }
+    }
+
     #[inline]
     pub(crate) const fn ext(self) -> u8 {
         ((self.scalar_meta >> Self::EXT_SHIFT) & 0b111) as u8
@@ -720,6 +773,35 @@ impl LineRef<'_> {
             .is_some_and(|cell| cell.text_present() && cell.flags() & flags::WIDE_TRAIL == 0)
     }
 
+    /// Whether this line can hide additional Unicode scalars beside a base cell.
+    ///
+    /// History rows normally answer from absent per-line tables. Live side tables cover the
+    /// whole grid once allocated, so inspect this row's slices rather than forcing every
+    /// later ASCII row through the logical writer after one combining character appeared.
+    #[must_use]
+    #[inline]
+    pub fn has_search_extensions(&self) -> bool {
+        if let Some(marks) = self.marks {
+            let mut at = 0;
+            while at < marks.len() {
+                if marks[at][0] != '\0' {
+                    return true;
+                }
+                at += 1;
+            }
+        }
+        if let Some(clusters) = self.clusters {
+            let mut at = 0;
+            while at < clusters.len() {
+                if clusters[at] != NO_CLUSTER {
+                    return true;
+                }
+                at += 1;
+            }
+        }
+        false
+    }
+
     /// Unicode-scalar count and, when unadorned, the cell's one plain scalar.
     ///
     /// Shell editor cursors are character offsets, not terminal columns. Most cells own
@@ -836,6 +918,158 @@ impl LineRef<'_> {
                 .get(usize::from(col))
                 .map_or(' ', |cell| cell.ch())
         }));
+    }
+
+    /// Appends one display row as logical search text and lazily records its grid map.
+    ///
+    /// Ordinary one-column cells preserve the identity `text offset == grid offset`, so
+    /// `points` stays empty for the overwhelmingly common ASCII path. On the first wide,
+    /// combining, or stored-cluster cell, the identity prefix is materialized once. Every
+    /// scalar owned by a grapheme then points at the same cell and width, while a wide
+    /// continuation emits no scalar. Both vectors are caller-owned scratch buffers and
+    /// retain their capacity between logical lines.
+    ///
+    /// `linear_base` is this display row's first column in the joined logical line.
+    /// `force_logical` is false only for a plain non-whitespace ASCII literal; the writer
+    /// may still promote that query when this line owns combining or clustered text.
+    /// `char_limit` bounds the complete caller-owned logical-line buffer; a caller that
+    /// needs to detect truncation passes one sentinel slot beyond its accepted limit.
+    #[inline]
+    pub fn write_search_line(
+        &self,
+        cols: u16,
+        linear_base: usize,
+        force_logical: bool,
+        char_limit: usize,
+        out: &mut Vec<char>,
+        points: &mut Vec<SearchPoint>,
+    ) {
+        #[inline]
+        fn materialize_identity(out: &[char], points: &mut Vec<SearchPoint>) {
+            if points.is_empty() {
+                points.extend((0..out.len()).map(|offset| SearchPoint::new(offset, false)));
+            }
+        }
+
+        if out.len() >= char_limit {
+            return;
+        }
+
+        // A non-whitespace ASCII literal cannot match a continuation placeholder, and
+        // its grid offsets already are the desired highlight coordinates. Combining and
+        // stored-cluster side tables can hide scalars between ASCII bases, so they still
+        // require the logical path even for such a query.
+        if !force_logical && points.is_empty() && !self.has_search_extensions() {
+            let count = usize::from(cols).min(char_limit - out.len()) as u16;
+            self.write_chars(0, count, out);
+            return;
+        }
+
+        let cols = usize::from(cols);
+        let mut col = 0usize;
+        let bounded = out.len().saturating_add(cols) > char_limit;
+
+        // Keep the dominant path small: a session with neither side table pays no lookup
+        // for either, and an ordinary row writes exactly what `write_chars` did until the
+        // first width marker. Once mapping starts it stays active for the logical line.
+        if points.is_empty() && self.marks.is_none() && self.clusters.is_none() {
+            while col < cols {
+                if bounded && out.len() >= char_limit {
+                    return;
+                }
+                let Some(&cell) = self.cells.get(col) else {
+                    out.push(' ');
+                    col += 1;
+                    continue;
+                };
+                if cell.search_width() != 1 {
+                    break;
+                }
+                out.push(cell.ch());
+                col += 1;
+            }
+            if col == cols {
+                return;
+            }
+            materialize_identity(out, points);
+        } else if points.is_empty() {
+            while col < cols {
+                if bounded && out.len() >= char_limit {
+                    return;
+                }
+                let Some(&cell) = self.cells.get(col) else {
+                    out.push(' ');
+                    col += 1;
+                    continue;
+                };
+                let special = cell.search_width() != 1
+                    || self
+                        .clusters
+                        .and_then(|clusters| clusters.get(col))
+                        .is_some_and(|&id| id != NO_CLUSTER)
+                    || self
+                        .marks
+                        .and_then(|marks| marks.get(col))
+                        .is_some_and(|marks| marks[0] != '\0');
+                if special {
+                    break;
+                }
+                out.push(cell.ch());
+                col += 1;
+            }
+            if col == cols {
+                return;
+            }
+            materialize_identity(out, points);
+        }
+
+        for col in col..cols {
+            if out.len() >= char_limit {
+                return;
+            }
+            let Some(&cell) = self.cells.get(col) else {
+                out.push(' ');
+                points.push(SearchPoint::new(linear_base + col, false));
+                continue;
+            };
+
+            let width = cell.search_width();
+            let cluster = self
+                .clusters
+                .and_then(|clusters| clusters.get(col))
+                .filter(|&&id| id != NO_CLUSTER)
+                .and_then(|&id| self.cluster_table?.text(id));
+            let marks = self.marks.and_then(|marks| marks.get(col));
+            let has_marks = marks.is_some_and(|marks| marks[0] != '\0');
+            let special = width != 1 || cluster.is_some() || has_marks;
+            if special {
+                materialize_identity(out, points);
+            }
+            if width == 0 {
+                continue;
+            }
+
+            let point = SearchPoint::new(linear_base + col, width == 2);
+            if let Some(text) = cluster {
+                let count = text.len().min(char_limit - out.len());
+                out.extend(&text[..count]);
+                points.extend(std::iter::repeat_n(point, count));
+                continue;
+            }
+
+            out.push(cell.ch());
+            points.push(point);
+            if let Some(marks) = marks {
+                let marks = marks.iter().take_while(|&&mark| mark != '\0');
+                for &mark in marks {
+                    if out.len() >= char_limit {
+                        return;
+                    }
+                    out.push(mark);
+                    points.push(point);
+                }
+            }
+        }
     }
 }
 

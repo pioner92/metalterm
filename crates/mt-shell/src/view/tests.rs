@@ -185,11 +185,12 @@ fn s082_mouse_layout_baseline_is_visible() {
     println!("s082_size_ReleaseOwed={release_owed}");
     println!("s082_size_Ivars={ivars}");
     assert_eq!(
-        // Integrated baseline plus 32 inline bytes for Nu resize synchronization and
-        // one nullable pointer for the cold window-restoration visual surface.
+        // The two reusable search vectors live behind one Scan-owned pointer, so an idle
+        // Renderer is 16 bytes smaller than the former 10,048-byte pre-Unicode baseline.
+        // With Find closed `scan` is None and owns no search scratch allocation.
         renderer,
-        10_048,
-        "Renderer layout changed from integrated parity, native resize and restoration baseline"
+        10_032,
+        "Renderer layout changed from the search-closed zero-overhead baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");
     assert!(

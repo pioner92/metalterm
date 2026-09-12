@@ -726,6 +726,36 @@ impl Screen {
         })
     }
 
+    /// One buffer line for Find's logical-text reader.
+    ///
+    /// History already stores compact side tables. For a live row, marks and clusters
+    /// cannot exist beyond `row_extent`: every writer reaches their owner column first.
+    /// Trimming only this search-specific view prevents stale, allocated side tables from
+    /// turning a short ASCII search row into an 80-column metadata scan while leaving the
+    /// general [`Self::line`] path exactly as it was before Unicode Find.
+    #[must_use]
+    pub fn search_line(&self, index: usize) -> Option<LineRef<'_>> {
+        if index < self.history.len() {
+            return self.line(index);
+        }
+        let row = index - self.history.len();
+        if row >= usize::from(self.rows) {
+            return None;
+        }
+        let stride = usize::from(self.cols);
+        let row = row as u16;
+        let at = self.row_start(row);
+        let extension_end = at + usize::from(self.row_extent[usize::from(row)]).min(stride);
+        Some(LineRef {
+            cells: &self.cells[at..at + stride],
+            marks: (!self.marks.is_empty()).then(|| &self.marks[at..extension_end]),
+            links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
+            clusters: (!self.clusters.is_empty()).then(|| &self.clusters[at..extension_end]),
+            cluster_table: Some(&self.cluster_table),
+            wrapped: self.is_wrapped(row),
+        })
+    }
+
     /// Whether the top of the live screen still continues the last line of history.
     ///
     /// False after `clear`, and after anything else that erases row 0 outright: the
