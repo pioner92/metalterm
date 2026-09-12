@@ -12,6 +12,12 @@ import unittest
 GATE = Path(__file__).resolve().with_name("check-frame-pacing.sh")
 FIXTURE = """#!/bin/sh
 set -eu
+if [ "${FRAME_TEST_SKIP_UPDATER_WITNESS:-0}" != 1 ]; then
+    printf 'updater-disabled\n' > "$MT_PERFORMANCE_UPDATER_WITNESS_FILE"
+fi
+if [ "${FRAME_TEST_SKIP_SHELL_WITNESS:-0}" != 1 ]; then
+    printf 'shell-prompt-presented\n' > "$MT_PERFORMANCE_SHELL_WITNESS_FILE"
+fi
 run=0
 [ ! -f "$FRAME_TEST_ROOT/run" ] || run=$(cat "$FRAME_TEST_ROOT/run")
 run=$((run + 1))
@@ -27,7 +33,7 @@ printf '%s\\n' "gpu 0.175 mean / $gpu_max max ms over 72 · cpu 0.140 mean / 0.1
 
 
 class FramePacingEvidence(unittest.TestCase):
-    def run_gate(self, fail_at=0, long_at=""):
+    def run_gate(self, fail_at=0, long_at="", skip_updater=False, skip_shell=False):
         with tempfile.TemporaryDirectory(prefix="mt-frame-gate-test-") as directory:
             root = Path(directory)
             binary = root / "fixture"
@@ -43,6 +49,8 @@ class FramePacingEvidence(unittest.TestCase):
                 FRAME_TEST_ROOT=str(root),
                 FRAME_TEST_FAIL_AT=str(fail_at),
                 FRAME_TEST_LONG_AT=str(long_at),
+                FRAME_TEST_SKIP_UPDATER_WITNESS="1" if skip_updater else "0",
+                FRAME_TEST_SKIP_SHELL_WITNESS="1" if skip_shell else "0",
             )
             result = subprocess.run(["sh", str(GATE)], env=env, text=True, capture_output=True)
             with (root / "samples.tsv").open() as stream:
@@ -83,6 +91,17 @@ class FramePacingEvidence(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(runs, 3)
         self.assertTrue(all(r["steady_long_intervals"] == "0" for r in rows))
+
+    def test_missing_performance_witnesses_fail_closed(self):
+        for kind in ["updater", "shell"]:
+            with self.subTest(kind=kind):
+                result, rows, runs = self.run_gate(
+                    skip_updater=kind == "updater", skip_shell=kind == "shell"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(runs, 1)
+                self.assertEqual(rows, [])
+                self.assertIn("did not prove", result.stderr)
 
 
 if __name__ == "__main__":

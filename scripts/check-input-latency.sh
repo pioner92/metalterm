@@ -1,7 +1,8 @@
 #!/bin/sh
 # Release-only 60 Hz input-path contract. This is compositor presentation timing, not a
 # photodiode measurement: MTLDrawable.presentedTime says when Core Animation presented the
-# drawable, while a panel scan-out and the user's eyes are outside the process.
+# drawable, while a panel scan-out and the user's eyes are outside the process. The app runs
+# from a non-repository directory with Sparkle and git-status polling explicitly disabled.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -17,7 +18,7 @@ p99_budget_ms=${MT_INPUT_GATE_P99_BUDGET_MS:-100}
 handler_p99_budget_ms=${MT_INPUT_GATE_HANDLER_P99_BUDGET_MS:-1}
 dirty_p99_budget_ms=${MT_INPUT_GATE_DIRTY_P99_BUDGET_MS:-5}
 commit_p99_budget_ms=${MT_INPUT_GATE_COMMIT_P99_BUDGET_MS:-1}
-gpu_p99_budget_ms=${MT_INPUT_GATE_GPU_P99_BUDGET_MS:-2}
+gpu_execution_p99_budget_ms=${MT_INPUT_GATE_GPU_EXECUTION_P99_BUDGET_MS:-0.75}
 redundant_budget=${MT_INPUT_GATE_REDUNDANT_BUDGET:-450}
 binary_override=${MT_INPUT_GATE_BINARY:-}
 samples_path=${MT_INPUT_GATE_SAMPLES_PATH:-}
@@ -75,6 +76,8 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 mkdir -p "$probe_root/config/metalterm" "$probe_root/zdot"
 log="$probe_root/run.log"
+updater_witness="$probe_root/updater-disabled"
+shell_witness="$probe_root/shell-prompt-presented"
 
 set -- env \
     XDG_CONFIG_HOME="$probe_root/config" \
@@ -85,6 +88,10 @@ set -- env \
     MT_INPUT_LATENCY_AUTORUN=1 \
     MT_INPUT_LATENCY_AUTORUN_INTERVAL_MS="$interval_ms" \
     MT_RUN_SECONDS="$run_seconds" \
+    MT_PERFORMANCE_DISABLE_UPDATER=1 \
+    MT_PERFORMANCE_DISABLE_GIT_STATUS=1 \
+    MT_PERFORMANCE_UPDATER_WITNESS_FILE="$updater_witness" \
+    MT_PERFORMANCE_SHELL_WITNESS_FILE="$shell_witness" \
     MT_FORCE_ACTIVE=1
 if [ "$display_preference" = max ]; then
     set -- "$@" MT_PREFER_MAX_REFRESH=1
@@ -103,10 +110,20 @@ if [ "$editing" = 1 ]; then
         MT_BUFFER_PROBE=Tasks:
 fi
 
-if ! "$@" "$binary" > "$log" 2>&1
+if ! (cd "$probe_root" && "$@" "$binary") > "$log" 2>&1
 then
     cat "$log" >&2
     echo "input-latency app run did not exit cleanly" >&2
+    exit 1
+fi
+if [ "$(cat "$updater_witness" 2>/dev/null || true)" != "updater-disabled" ]; then
+    cat "$log" >&2
+    echo "input-latency did not prove that Sparkle was disabled" >&2
+    exit 1
+fi
+if [ "$(cat "$shell_witness" 2>/dev/null || true)" != "shell-prompt-presented" ]; then
+    cat "$log" >&2
+    echo "input-latency did not prove that the first shell prompt was presented" >&2
     exit 1
 fi
 
@@ -115,9 +132,12 @@ overall=$(grep 'input-latency: NSEvent -> presented ' "$log" | tail -n 1 || true
 handler=$(grep 'input-latency: NSEvent -> handler ' "$log" | tail -n 1 || true)
 dirty=$(grep 'input-latency: event -> dirty row ' "$log" | tail -n 1 || true)
 commit=$(grep 'input-latency: scheduled -> commit ' "$log" | tail -n 1 || true)
+gpu_start=$(grep 'input-latency: commit -> GPU start ' "$log" | tail -n 1 || true)
+gpu_execution=$(grep 'input-latency: GPU execution ' "$log" | tail -n 1 || true)
 gpu=$(grep 'input-latency: commit -> GPU complete ' "$log" | tail -n 1 || true)
 if [ -z "$result" ] || [ -z "$overall" ] || [ -z "$handler" ] \
-    || [ -z "$dirty" ] || [ -z "$commit" ] || [ -z "$gpu" ]; then
+    || [ -z "$dirty" ] || [ -z "$commit" ] || [ -z "$gpu_start" ] \
+    || [ -z "$gpu_execution" ] || [ -z "$gpu" ]; then
     cat "$log" >&2
     echo "input-latency probe did not produce a complete report" >&2
     exit 1
@@ -127,7 +147,10 @@ field() {
     printf '%s\n' "$result" | tr ' ' '\n' | awk -F= -v wanted="$1" '$1 == wanted { print $2; exit }'
 }
 percentile() {
-    printf '%s\n' "$1" | sed -E "s/.*$2=[[:space:]]*([0-9.]+) ms.*/\\1/"
+    printf '%s\n' "$1" | sed -E "s/.*$2=[[:space:]]*(-?[0-9.]+) ms.*/\\1/"
+}
+stage_count() {
+    printf '%s\n' "$1" | sed -E 's/.* n=([0-9]+).*/\1/'
 }
 
 valid=$(field samples)
@@ -148,23 +171,35 @@ overall_p99=$(percentile "$overall" p99)
 handler_p99=$(percentile "$handler" p99)
 dirty_p99=$(percentile "$dirty" p99)
 commit_p99=$(percentile "$commit" p99)
+gpu_start_p99=$(percentile "$gpu_start" p99)
+gpu_execution_p99=$(percentile "$gpu_execution" p99)
 gpu_p99=$(percentile "$gpu" p99)
+gpu_start_count=$(stage_count "$gpu_start")
+gpu_execution_count=$(stage_count "$gpu_execution")
+gpu_count=$(stage_count "$gpu")
 display_hz=$(awk '/mt-shell: display link asking for up to / { hz = $(NF - 1) } END { print hz }' "$log")
 screen_hz=$(awk '/mt-shell: bring-up window placed on / { hz = $(NF - 1) } END { print hz }' "$log")
 
-case "$valid:$direct:$queued:$fallback:$contended:$timed_out:$presentation_dropped:$invalid_presentation:$invalid_gpu:$missed_vsync:$commits_after_target:$redundant_frames:$overall_p50:$overall_p95:$overall_p99:$handler_p99:$dirty_p99:$commit_p99:$gpu_p99" in
+case "$valid:$direct:$queued:$fallback:$contended:$timed_out:$presentation_dropped:$invalid_presentation:$invalid_gpu:$missed_vsync:$commits_after_target:$redundant_frames:$overall_p50:$overall_p95:$overall_p99:$handler_p99:$dirty_p99:$commit_p99:$gpu_execution_p99:$gpu_start_count:$gpu_execution_count:$gpu_count" in
     *[!0-9.:]*) cat "$log" >&2; echo "could not parse input-latency report" >&2; exit 1 ;;
+esac
+# Only commit-relative GPU diagnostics may be negative: Metal can start or even finish a
+# short command buffer before `commit()` returns. Every duration and hard-gated stage must
+# remain non-negative, so a malformed negative execution value fails closed.
+case "$gpu_start_p99:$gpu_p99" in
+    *[!0-9.:-]*) cat "$log" >&2; echo "could not parse signed GPU diagnostics" >&2; exit 1 ;;
 esac
 
 # Preserve the observation before any acceptance check, including wrong-display
-# and sample-integrity failures. The first twelve columns remain compatible.
+# and sample-integrity failures. The first eleven columns remain compatible.
 if [ -n "$samples_path" ]; then
     mkdir -p "$(dirname -- "$samples_path")"
-    printf 'samples\tdirect\tcommits_after_target\tmissed_vsync\tredundant_frames\tp50_ms\tp95_ms\tp99_ms\thandler_p99_ms\tevent_to_dirty_p99_ms\tscheduled_to_commit_p99_ms\tcommit_to_gpu_p99_ms\tdisplay_hz\n' > "$samples_path"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf 'samples\tdirect\tcommits_after_target\tmissed_vsync\tredundant_frames\tp50_ms\tp95_ms\tp99_ms\thandler_p99_ms\tevent_to_dirty_p99_ms\tscheduled_to_commit_p99_ms\tcommit_to_gpu_start_p99_ms\tgpu_execution_p99_ms\tcommit_to_gpu_p99_ms\tdisplay_hz\n' > "$samples_path"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$valid" "$direct" "$commits_after_target" "$missed_vsync" "$redundant_frames" \
         "$overall_p50" "$overall_p95" "$overall_p99" "$handler_p99" "$dirty_p99" \
-        "$commit_p99" "$gpu_p99" "$display_hz" >> "$samples_path"
+        "$commit_p99" "$gpu_start_p99" "$gpu_execution_p99" "$gpu_p99" "$display_hz" \
+        >> "$samples_path"
 fi
 
 if [ "$display_hz" != "$expected_display_hz" ]; then
@@ -212,6 +247,8 @@ if [ "$valid" -ne "$samples" ] || [ "$direct" -ne "$samples" ] \
     || [ "$queued" -ne 0 ] || [ "$fallback" -ne 0 ] || [ "$contended" -ne 0 ] \
     || [ "$timed_out" -ne 0 ] || [ "$presentation_dropped" -ne 0 ] \
     || [ "$invalid_presentation" -ne 0 ] || [ "$invalid_gpu" -ne 0 ] \
+    || [ "$gpu_start_count" -ne "$valid" ] || [ "$gpu_execution_count" -ne "$valid" ] \
+    || [ "$gpu_count" -ne "$valid" ] \
     || [ "$commits_after_target" -ne 0 ] || [ "$redundant_frames" -gt "$redundant_budget" ]
 then
     cat "$log" >&2
@@ -221,11 +258,11 @@ fi
 
 if ! awk -v p50="$overall_p50" -v p95="$overall_p95" -v p99="$overall_p99" \
     -v handler="$handler_p99" -v dirty="$dirty_p99" -v commit="$commit_p99" \
-    -v gpu="$gpu_p99" -v b50="$p50_budget_ms" -v b95="$p95_budget_ms" \
+    -v gpu_execution="$gpu_execution_p99" -v b50="$p50_budget_ms" -v b95="$p95_budget_ms" \
     -v b99="$p99_budget_ms" -v bh="$handler_p99_budget_ms" \
     -v bd="$dirty_p99_budget_ms" -v bc="$commit_p99_budget_ms" \
-    -v bg="$gpu_p99_budget_ms" \
-    'BEGIN { exit !(p50 <= b50 && p95 <= b95 && p99 <= b99 && handler <= bh && dirty <= bd && commit <= bc && gpu <= bg) }'
+    -v bg="$gpu_execution_p99_budget_ms" \
+    'BEGIN { exit !(p50 <= b50 && p95 <= b95 && p99 <= b99 && handler <= bh && dirty <= bd && commit <= bc && gpu_execution <= bg) }'
 then
     cat "$log" >&2
     echo "input-latency percentile exceeded its budget" >&2
@@ -235,8 +272,14 @@ fi
 printf '%s\n' "$result"
 printf '%s\n' "$overall"
 printf '%s\n' "$handler"
+printf '%s\n' "$dirty"
+printf '%s\n' "$commit"
+printf '%s\n' "$gpu_start"
+printf '%s\n' "$gpu_execution"
+printf '%s\n' "$gpu"
+grep 'input-latency: GPU tail ' "$log" || true
 echo "1 passed, 0 failed, 0 skipped"
 if [ "$editing" = 1 ]; then
     echo "task-manager-editing: PASS — TUI matches ${tui_matches}; editing events/deletions/suggestions ${editing_events}/${editing_deletions}/${editing_suggestions}; hidden display ticks 0"
 fi
-echo "input-latency: PASS — compositor p50/p95/p99 ${overall_p50}/${overall_p95}/${overall_p99} ms; app p99 handler/dirty/commit/GPU ${handler_p99}/${dirty_p99}/${commit_p99}/${gpu_p99} ms; compositor-late ${missed_vsync}/${valid}"
+echo "input-latency: PASS — compositor p50/p95/p99 ${overall_p50}/${overall_p95}/${overall_p99} ms; app-gated p99 handler/dirty/commit/GPU-execution ${handler_p99}/${dirty_p99}/${commit_p99}/${gpu_execution_p99} ms; diagnostic GPU-queue/GPU-total ${gpu_start_p99}/${gpu_p99} ms; compositor-late ${missed_vsync}/${valid}"

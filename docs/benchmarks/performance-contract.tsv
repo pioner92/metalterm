@@ -45,7 +45,7 @@ input.p99_ms	max	67.169	100	ms	NSEvent to compositor tail; allows one compositor
 input.handler_p99_ms	max	0.142	1	ms	NSEvent handler CPU time
 input.event_to_dirty_p99_ms	max	2.859	5	ms	NSEvent through PTY echo and parser dirtying
 input.scheduled_to_commit_p99_ms	max	0.258	1	ms	App scheduling and command-buffer encoding
-input.commit_to_gpu_p99_ms	max	0.903	2	ms	GPU completion after command-buffer commit
+input.gpu_execution_p99_ms	max	0.251	0.75	ms	App-owned GPU execution from GPUStartTime to GPUEndTime; queue and total remain mandatory diagnostics
 tab_open.tabs	exact	5	5	count	Tabs opened in one measured run
 tab_open.first_frame_p90_ms	max	38.972	50	ms	Internal request to first frame
 tab_open.request_p90_ms	max	39.501	80	ms	Internal request completion

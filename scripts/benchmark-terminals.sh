@@ -128,6 +128,8 @@ launch_midpoint_ms=''
 launch_upper_ms=''
 launch_uncertainty_ms=''
 launch_probes=''
+launch_disable_updater=0
+launch_serial=0
 results=()
 
 cleanup() {
@@ -286,6 +288,7 @@ APPLESCRIPT
 
 launch() {
   local app=$1 bundle=$2 result pid upper midpoint uncertainty probes
+  local updater_witness='' shell_witness=''
   local -a app_args launch_env
   case "$app" in
     Ghostty|Rio) app_args=(-e /bin/zsh -f) ;;
@@ -298,8 +301,19 @@ launch() {
     METALTERM_COMPLETION_DUMP="$tmp_dir/zcompdump"
   )
   [[ -n $launch_input ]] && launch_env+=(MT_INPUT="$launch_input")
+  if (( launch_disable_updater )) && [[ $app == Metalterm* ]]; then
+    (( launch_serial += 1 ))
+    updater_witness="$tmp_dir/updater-disabled-$launch_serial"
+    shell_witness="$tmp_dir/shell-prompt-presented-$launch_serial"
+    launch_env+=(
+      MT_PERFORMANCE_DISABLE_UPDATER=1
+      MT_PERFORMANCE_DISABLE_GIT_STATUS=1
+      MT_PERFORMANCE_UPDATER_WITNESS_FILE="$updater_witness"
+      MT_PERFORMANCE_SHELL_WITNESS_FILE="$shell_witness"
+    )
+  fi
 
-  if ! result=$(env "${launch_env[@]}" "$observer" --timeout-ms 20000 \
+  if ! result=$(cd "$tmp_dir" && env "${launch_env[@]}" "$observer" --timeout-ms 20000 \
     "$bundle" "${app_args[@]}"); then
     print -u2 "benchmark: ${launch_context:-$app launch} failed for $bundle"
     pid=${result%%$'\t'*}
@@ -328,6 +342,18 @@ launch() {
   launch_midpoint_ms=$midpoint
   launch_uncertainty_ms=$uncertainty
   launch_probes=$probes
+  if [[ -n $updater_witness ]]; then
+    if ! wait_for_file "$updater_witness" || [[ $(<$updater_witness) != updater-disabled ]]; then
+      print -u2 "benchmark: ${launch_context:-$app launch} did not prove Sparkle was disabled"
+      stop "$pid" || true
+      return 1
+    fi
+    if ! wait_for_file "$shell_witness" || [[ $(<$shell_witness) != shell-prompt-presented ]]; then
+      print -u2 "benchmark: ${launch_context:-$app launch} did not prove the first shell prompt was presented"
+      stop "$pid" || true
+      return 1
+    fi
+  fi
 }
 
 stop() {
@@ -375,6 +401,7 @@ startup_sample_file() {
 measure_startup_once() {
   local app=$1 bundle=$2 run=$3 pid
   launch_input=''
+  launch_disable_updater=0
   launch_context="$app startup run $run"
   launch "$app" "$bundle"
   pid=$launched_pid
@@ -391,6 +418,7 @@ measure_startup_once() {
 warmup_app() {
   local app=$1 bundle=$2 pid
   launch_input=''
+  launch_disable_updater=0
   launch_context="$app discarded warmup"
   launch "$app" "$bundle"
   pid=$launched_pid
@@ -408,6 +436,7 @@ measure_resources_once() {
   local idle loaded delta pty_value
 
   launch_input=''
+  launch_disable_updater=1
   launch_context="$app idle RSS run $run"
   launch "$app" "$bundle"
   pid=$launched_pid

@@ -94,23 +94,26 @@ run_once() {
     mkdir -p "$cache"
     local log="$base/$cache_mode-$run.log"
 
-    /usr/bin/env -i \
-        HOME="$base/home" \
-        USER="${USER:-metalterm}" \
-        LOGNAME="${LOGNAME:-${USER:-metalterm}}" \
-        PATH="$PATH_FOR_CHILD" \
-        LANG=en_US.UTF-8 \
-        SHELL="$command_path" \
-        TMPDIR="$cache/" \
-        XDG_CONFIG_HOME="$base/config" \
-        ZDOTDIR="$base/home/zdot" \
-        METALTERM_COMPLETION_DUMP="$cache/.zcompdump" \
-        MT_STARTUP_TRACE=1 \
-        MT_BUFFER_PROBE='%' \
-        MT_RUN_SECONDS="$RUN_SECONDS" \
-        MT_FORCE_ACTIVE=1 \
-        "${optional_app_env[@]}" \
-        /usr/bin/caffeinate -d -u "$APP" > "$log" 2>&1
+    (
+        cd "$base"
+        /usr/bin/env -i \
+            HOME="$base/home" \
+            USER="${USER:-metalterm}" \
+            LOGNAME="${LOGNAME:-${USER:-metalterm}}" \
+            PATH="$PATH_FOR_CHILD" \
+            LANG=en_US.UTF-8 \
+            SHELL="$command_path" \
+            TMPDIR="$cache/" \
+            XDG_CONFIG_HOME="$base/config" \
+            ZDOTDIR="$base/home/zdot" \
+            METALTERM_COMPLETION_DUMP="$cache/.zcompdump" \
+            MT_STARTUP_TRACE=1 \
+            MT_BUFFER_PROBE='%' \
+            MT_RUN_SECONDS="$RUN_SECONDS" \
+            MT_FORCE_ACTIVE=1 \
+            "${optional_app_env[@]}" \
+            /usr/bin/caffeinate -d -u "$APP"
+    ) > "$log" 2>&1
 
     local first content prompt percent_count
     first=$(awk '/first frame submitted$/ { print $2; exit }' "$log")
@@ -155,24 +158,45 @@ run_first_tab_once() {
     fi
     mkdir -p "$cache"
     local log="$base/tab-$cache_mode-$run.log"
+    local updater_witness="$cache/updater-disabled"
+    local shell_witness="$cache/shell-prompt-presented"
+    rm -f -- "$updater_witness" "$shell_witness"
 
-    /usr/bin/env -i \
-        HOME="$base/home" \
-        USER="${USER:-metalterm}" \
-        LOGNAME="${LOGNAME:-${USER:-metalterm}}" \
-        PATH="$PATH_FOR_CHILD" \
-        LANG=en_US.UTF-8 \
-        SHELL="$command_path" \
-        TMPDIR="$cache/" \
-        XDG_CONFIG_HOME="$base/config" \
-        ZDOTDIR="$base/home/zdot" \
-        METALTERM_COMPLETION_DUMP="$cache/.zcompdump" \
-        MT_STARTUP_TRACE=1 \
-        MT_INPUT_AFTER_PROMPT=$'git st\t' \
-        MT_RUN_SECONDS="$RUN_SECONDS" \
-        MT_FORCE_ACTIVE=1 \
-        "${optional_app_env[@]}" \
-        /usr/bin/caffeinate -d -u "$APP" > "$log" 2>&1
+    (
+        cd "$base"
+        /usr/bin/env -i \
+            HOME="$base/home" \
+            USER="${USER:-metalterm}" \
+            LOGNAME="${LOGNAME:-${USER:-metalterm}}" \
+            PATH="$PATH_FOR_CHILD" \
+            LANG=en_US.UTF-8 \
+            SHELL="$command_path" \
+            TMPDIR="$cache/" \
+            XDG_CONFIG_HOME="$base/config" \
+            ZDOTDIR="$base/home/zdot" \
+            METALTERM_COMPLETION_DUMP="$cache/.zcompdump" \
+            MT_STARTUP_TRACE=1 \
+            MT_INPUT_AFTER_PROMPT=$'git st\t' \
+            MT_RUN_SECONDS="$RUN_SECONDS" \
+            MT_PERFORMANCE_DISABLE_UPDATER=1 \
+            MT_PERFORMANCE_DISABLE_GIT_STATUS=1 \
+            MT_PERFORMANCE_UPDATER_WITNESS_FILE="$updater_witness" \
+            MT_PERFORMANCE_SHELL_WITNESS_FILE="$shell_witness" \
+            MT_FORCE_ACTIVE=1 \
+            "${optional_app_env[@]}" \
+            /usr/bin/caffeinate -d -u "$APP"
+    ) > "$log" 2>&1
+
+    if [[ ! -f $updater_witness || $(<$updater_witness) != updater-disabled ]]; then
+        print -u2 "startup-matrix: first-Tab run did not prove Sparkle was disabled"
+        tail -n 40 "$log" >&2
+        exit 1
+    fi
+    if [[ ! -f $shell_witness || $(<$shell_witness) != shell-prompt-presented ]]; then
+        print -u2 "startup-matrix: first-Tab run did not prove the first prompt was presented"
+        tail -n 40 "$log" >&2
+        exit 1
+    fi
 
     local first_tab
     first_tab=$(awk '/completion:first-tab-ready$/ { print $2; exit }' "$log")

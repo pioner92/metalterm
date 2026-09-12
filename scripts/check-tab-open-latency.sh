@@ -2,6 +2,7 @@
 # Internal request-to-frame/tab-ready timing. An opt-in in-process timer delivers each
 # request on AppKit's main loop; every measured clock starts inside the same `open_tab`
 # implementation as Command-T. Menu/chord routing is covered separately by AppKit E2E.
+# Sparkle and git-status polling are disabled and witnessed for this isolated microbenchmark.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -60,17 +61,26 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 mkdir -p "$probe_root/config/metalterm" "$probe_root/zdot"
+updater_witness="$probe_root/updater-disabled"
+shell_witness="$probe_root/shell-prompt-presented"
 
-env \
-    XDG_CONFIG_HOME="$probe_root/config" \
-    ZDOTDIR="$probe_root/zdot" \
-    SHELL=/bin/zsh \
-    MT_TAB_TRACE=1 \
-    MT_TAB_GATE_AUTORUN="$tabs" \
-    MT_RUN_SECONDS="$run_seconds" \
-    MT_FORCE_ACTIVE=1 \
-    MT_TEST_NO_FOCUS=1 \
-    "$binary" > "$log" 2>&1 &
+(
+    cd "$probe_root"
+    exec env \
+        XDG_CONFIG_HOME="$probe_root/config" \
+        ZDOTDIR="$probe_root/zdot" \
+        SHELL=/bin/zsh \
+        MT_TAB_TRACE=1 \
+        MT_TAB_GATE_AUTORUN="$tabs" \
+        MT_RUN_SECONDS="$run_seconds" \
+        MT_PERFORMANCE_DISABLE_UPDATER=1 \
+        MT_PERFORMANCE_DISABLE_GIT_STATUS=1 \
+        MT_PERFORMANCE_UPDATER_WITNESS_FILE="$updater_witness" \
+        MT_PERFORMANCE_SHELL_WITNESS_FILE="$shell_witness" \
+        MT_FORCE_ACTIVE=1 \
+        MT_TEST_NO_FOCUS=1 \
+        "$binary"
+) > "$log" 2>&1 &
 owned_pid=$!
 
 (
@@ -104,6 +114,16 @@ fi
 if [ "$run_status" -ne 0 ]; then
     cat "$log" >&2
     echo "tab-latency app run exited with status $run_status" >&2
+    exit 1
+fi
+if [ "$(cat "$updater_witness" 2>/dev/null || true)" != "updater-disabled" ]; then
+    cat "$log" >&2
+    echo "tab-latency did not prove that Sparkle was disabled" >&2
+    exit 1
+fi
+if [ "$(cat "$shell_witness" 2>/dev/null || true)" != "shell-prompt-presented" ]; then
+    cat "$log" >&2
+    echo "tab-latency did not prove that the first shell prompt was presented" >&2
     exit 1
 fi
 

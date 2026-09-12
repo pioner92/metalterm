@@ -10,9 +10,9 @@ if [ -z "$tui" ]; then
     exit 1
 fi
 
-# The ordinary input gate retains its 2 ms GPU contract. This scenario adds a real external
-# TUI and gates the regression directly at zero hidden display ticks; 5 ms keeps unrelated
-# WindowServer/GPU tail variance from masking that binary invariant.
+# This scenario adds a real external TUI and gates the regression directly at zero hidden
+# display ticks. GPU execution keeps the ordinary app-owned input contract; queue and total
+# latency remain mandatory diagnostics rather than mixing system scheduling into the gate.
 env \
     MT_INPUT_GATE_HIDDEN_TUI="$tui" \
     MT_INPUT_GATE_EDITING=1 \
@@ -21,5 +21,5 @@ env \
     MT_INPUT_GATE_P50_BUDGET_MS="${MT_TASK_MANAGER_P50_BUDGET_MS:-90}" \
     MT_INPUT_GATE_P95_BUDGET_MS="${MT_TASK_MANAGER_P95_BUDGET_MS:-95}" \
     MT_INPUT_GATE_P99_BUDGET_MS="${MT_TASK_MANAGER_P99_BUDGET_MS:-100}" \
-    MT_INPUT_GATE_GPU_P99_BUDGET_MS="${MT_TASK_MANAGER_GPU_P99_BUDGET_MS:-5}" \
+    MT_INPUT_GATE_GPU_EXECUTION_P99_BUDGET_MS="${MT_TASK_MANAGER_GPU_EXECUTION_P99_BUDGET_MS:-0.75}" \
     sh "$root/scripts/check-input-latency.sh"

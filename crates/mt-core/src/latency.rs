@@ -44,6 +44,7 @@ struct Sample {
     frame_interval: Option<f64>,
     commit_start: Option<f64>,
     commit_end: Option<f64>,
+    gpu_start: Option<f64>,
     gpu_end: Option<f64>,
     gpu_callback: Option<f64>,
     presented: Option<f64>,
@@ -397,22 +398,24 @@ pub fn mark_commit_finished(id: u64) {
     }
 }
 
-/// `gpu_end_host` is Metal's exact `GPUEndTime`; callback delivery is retained separately
-/// so profiler overhead and driver callback latency do not inflate GPU execution.
-pub fn mark_gpu_completed(id: u64, gpu_end_host: f64) {
+/// `gpu_start_host` and `gpu_end_host` are Metal's exact GPU execution timestamps;
+/// callback delivery is retained separately so driver callback latency does not inflate
+/// either queueing or execution.
+pub fn mark_gpu_completed(id: u64, gpu_start_host: f64, gpu_end_host: f64) {
     let Some(probe) = probe() else { return };
     let callback = now(probe);
     let mut report = false;
     if let Ok(mut state) = probe.state.lock()
         && state.current.as_ref().is_some_and(|sample| sample.id == id)
     {
-        let mapped = state
+        let mapped_interval = state
             .current
             .as_ref()
-            .and_then(|sample| host_to_probe(sample, gpu_end_host));
-        if let Some(mapped) = mapped {
+            .and_then(|sample| gpu_interval_to_probe(sample, gpu_start_host, gpu_end_host));
+        if let Some((mapped_start, mapped_end)) = mapped_interval {
             let sample = state.current.as_mut().expect("matched above");
-            sample.gpu_end = Some(mapped);
+            sample.gpu_start = Some(mapped_start);
+            sample.gpu_end = Some(mapped_end);
             sample.gpu_callback = Some(callback);
             report = finalize_if_complete(probe, &mut state);
         } else {
@@ -470,9 +473,16 @@ fn host_to_probe(sample: &Sample, host: f64) -> Option<f64> {
     }
 }
 
+fn gpu_interval_to_probe(sample: &Sample, start_host: f64, end_host: f64) -> Option<(f64, f64)> {
+    let start = host_to_probe(sample, start_host)?;
+    let end = host_to_probe(sample, end_host)?;
+    (end >= start).then_some((start, end))
+}
+
 fn finalize_if_complete(probe: &Probe, state: &mut State) -> bool {
     let complete = state.current.as_ref().is_some_and(|sample| {
         sample.presented.is_some()
+            && sample.gpu_start.is_some()
             && sample.gpu_end.is_some()
             && sample.commit_end.is_some()
             && sample.parse_dirty.is_some()
@@ -681,12 +691,63 @@ fn report_results(probe: &Probe) {
         |s| s.commit_start,
         |s| s.commit_end,
     );
-    print_stage(
+    // Metal can begin executing before `commit()` returns, so a negative value is valid
+    // evidence rather than a sample to discard.
+    print_signed_stage(
+        "commit -> GPU start",
+        samples,
+        |s| s.commit_end,
+        |s| s.gpu_start,
+    );
+    print_stage("GPU execution", samples, |s| s.gpu_start, |s| s.gpu_end);
+    // Like GPU start, completion may precede the return from `commit()` for a very short
+    // command buffer. Preserve that signed diagnostic; execution itself stays a duration.
+    print_signed_stage(
         "commit -> GPU complete",
         samples,
         |s| s.commit_end,
         |s| s.gpu_end,
     );
+    print_stage(
+        "GPU callback delivery",
+        samples,
+        |s| s.gpu_end,
+        |s| s.gpu_callback,
+    );
+    let mut gpu_tail: Vec<&Sample> = samples
+        .iter()
+        .filter(|sample| sample.commit_end.is_some() && sample.gpu_end.is_some())
+        .collect();
+    gpu_tail.sort_by(|a, b| {
+        let duration = |sample: &Sample| {
+            sample.gpu_end.expect("filtered") - sample.commit_end.expect("filtered")
+        };
+        duration(b).total_cmp(&duration(a))
+    });
+    for sample in gpu_tail.into_iter().take(5) {
+        let ms = |value: f64| value * 1_000.0;
+        let queue = sample
+            .gpu_start
+            .zip(sample.commit_end)
+            .map_or(f64::NAN, |(end, start)| ms(end - start));
+        let execution = sample
+            .gpu_end
+            .zip(sample.gpu_start)
+            .map_or(f64::NAN, |(end, start)| ms(end - start));
+        let callback = sample
+            .gpu_callback
+            .zip(sample.gpu_end)
+            .map_or(f64::NAN, |(end, start)| ms(end - start));
+        eprintln!(
+            "input-latency: GPU tail id={} commit_to_end={:.3} ms queue={:.3} ms execution={:.3} ms callback={:.3} ms submissions={}",
+            sample.id,
+            ms(sample.gpu_end.expect("filtered") - sample.commit_end.expect("filtered")),
+            queue,
+            execution,
+            callback,
+            sample.frame_submissions,
+        );
+    }
     print_stage(
         "GPU complete -> presented",
         samples,
@@ -715,7 +776,7 @@ fn report_results(probe: &Probe) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sample, host_to_probe, percentile};
+    use super::{Sample, gpu_interval_to_probe, host_to_probe, percentile};
 
     #[test]
     fn percentile_uses_nearest_rank_for_tail_samples() {
@@ -737,5 +798,21 @@ mod tests {
         assert_eq!(host_to_probe(&sample, 0.0), None);
         assert_eq!(host_to_probe(&sample, f64::NAN), None);
         assert_eq!(host_to_probe(&sample, 8.0), None);
+    }
+
+    #[test]
+    fn gpu_execution_requires_two_ordered_driver_timestamps() {
+        let sample = Sample {
+            event: 1.0,
+            handler: 2.0,
+            handler_host: 10.0,
+            ..Sample::default()
+        };
+        let (start, end) = gpu_interval_to_probe(&sample, 10.1, 10.2).expect("valid interval");
+        assert!((start - 2.1).abs() < 1e-9);
+        assert!((end - 2.2).abs() < 1e-9);
+        assert_eq!(gpu_interval_to_probe(&sample, 0.0, 10.2), None);
+        assert_eq!(gpu_interval_to_probe(&sample, f64::NAN, 10.2), None);
+        assert_eq!(gpu_interval_to_probe(&sample, 10.2, 10.1), None);
     }
 }

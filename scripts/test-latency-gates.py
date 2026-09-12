@@ -15,17 +15,31 @@ input-latency: NSEvent -> presented p50= 60.0 ms p95= 70.0 ms p99= {p99} ms n=10
 input-latency: NSEvent -> handler p99= 0.2 ms n=100
 input-latency: event -> dirty row p99= 2.0 ms n=100
 input-latency: scheduled -> commit p99= 0.2 ms n=100
+input-latency: commit -> GPU start p99= 0.6 ms n=100
+input-latency: GPU execution p99= 0.2 ms n=100
 input-latency: commit -> GPU complete p99= 0.8 ms n=100
 """
 
 
 class LatencyEvidence(unittest.TestCase):
-    def run_gate(self, kind, report, extra_env=None, binary_name="fixture"):
+    def run_gate(self, kind, report, extra_env=None, binary_name="fixture",
+                 publish_updater=True, publish_shell=True):
         with tempfile.TemporaryDirectory(prefix="mt-latency-gate-test-") as directory:
             root = Path(directory)
             binary = root / binary_name
+            readiness = (
+                "printf 'updater-disabled\\n' "
+                "> \"$MT_PERFORMANCE_UPDATER_WITNESS_FILE\"\n"
+                if publish_updater else ""
+            )
+            readiness += (
+                "printf 'shell-prompt-presented\\n' "
+                "> \"$MT_PERFORMANCE_SHELL_WITNESS_FILE\"\n"
+                if publish_shell else ""
+            )
             binary.write_text(
-                "#!/bin/sh\n"
+                "#!/bin/sh\n" + readiness
+                +
                 "if [ \"${MT_FIXTURE_ASSERT_TUI_ENV-}\" = 1 ]; then\n"
                 "  expected='if mkdir \"$MT_HIDDEN_TUI_LOCK\" 2>/dev/null; "
                 "then exec \"$MT_HIDDEN_TUI_BINARY\"; fi\\n'\n"
@@ -48,9 +62,27 @@ class LatencyEvidence(unittest.TestCase):
             with (root / "output").open("w") as output:
                 result = subprocess.run(["sh", str(SCRIPTS / name)], env=env,
                                         stdout=output, stderr=subprocess.STDOUT, timeout=10)
-            with (root / "samples.tsv").open() as stream:
-                rows = list(csv.DictReader(stream, delimiter="\t"))
+            samples = root / "samples.tsv"
+            if samples.exists():
+                with samples.open() as stream:
+                    rows = list(csv.DictReader(stream, delimiter="\t"))
+            else:
+                rows = []
             return result.returncode, rows, (root / "output").read_text()
+
+    def test_runtime_gates_require_the_updater_disabled_witness(self):
+        report = INPUT_REPORT.format(hz=60, redundant=300, p99=70)
+        code, rows, output = self.run_gate("input", report, publish_updater=False)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(rows, [])
+        self.assertIn("prove that Sparkle was disabled", output)
+
+    def test_runtime_gates_require_the_shell_prompt_witness(self):
+        report = INPUT_REPORT.format(hz=60, redundant=300, p99=70)
+        code, rows, output = self.run_gate("input", report, publish_shell=False)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(rows, [])
+        self.assertIn("first shell prompt was presented", output)
 
     def test_input_success_and_failures_all_retain_the_observation(self):
         for hz, redundant, p99, succeeds in [
@@ -69,6 +101,52 @@ class LatencyEvidence(unittest.TestCase):
                 self.assertEqual(rows[0]["display_hz"], str(hz))
                 if hz != 60:
                     self.assertIn("requires a 60 Hz display", output)
+
+    def test_gpu_execution_is_gated_while_queue_and_total_stay_diagnostic(self):
+        report = INPUT_REPORT.format(hz=60, redundant=300, p99=70)
+        execution_failure = report.replace(
+            "GPU execution p99= 0.2 ms", "GPU execution p99= 0.751 ms"
+        )
+        code, rows, output = self.run_gate("input", execution_failure)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(rows[0]["gpu_execution_p99_ms"], "0.751")
+
+        external_queue_tail = report.replace(
+            "commit -> GPU start p99= 0.6 ms", "commit -> GPU start p99= 5.0 ms"
+        ).replace(
+            "commit -> GPU complete p99= 0.8 ms", "commit -> GPU complete p99= 5.2 ms"
+        )
+        code, rows, output = self.run_gate("input", external_queue_tail)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(rows[0]["commit_to_gpu_p99_ms"], "5.2")
+        self.assertIn("diagnostic GPU-queue/GPU-total 5.0/5.2 ms", output)
+
+        impossible_execution = report.replace(
+            "GPU execution p99= 0.2 ms", "GPU execution p99= -1.0 ms"
+        )
+        code, _, output = self.run_gate("input", impossible_execution)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("could not parse input-latency report", output)
+
+        commit_returned_late = report.replace(
+            "commit -> GPU start p99= 0.6 ms", "commit -> GPU start p99= -0.2 ms"
+        ).replace(
+            "commit -> GPU complete p99= 0.8 ms", "commit -> GPU complete p99= -0.05 ms"
+        )
+        code, rows, output = self.run_gate("input", commit_returned_late)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(rows[0]["commit_to_gpu_start_p99_ms"], "-0.2")
+        self.assertEqual(rows[0]["commit_to_gpu_p99_ms"], "-0.05")
+
+    def test_gpu_stage_population_must_match_the_valid_sample_population(self):
+        report = INPUT_REPORT.format(hz=60, redundant=300, p99=70).replace(
+            "GPU execution p99= 0.2 ms n=100",
+            "GPU execution p99= 0.2 ms n=99",
+        )
+        code, rows, output = self.run_gate("input", report)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("dropped a sample", output)
 
     def test_task_manager_editing_requires_every_piece_of_regression_evidence(self):
         template = INPUT_REPORT.format(hz=60, redundant=300, p99=70)

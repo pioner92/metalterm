@@ -62,9 +62,13 @@ print -r -- "bundle_mib"$'\t'"$bundle_mib" >> "$output/manifest.tsv"
 print -r -- "macos"$'\t'"$os_version ($os_build)" >> "$output/manifest.tsv"
 print -r -- "captured_at_utc"$'\t'"$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   >> "$output/manifest.tsv"
+print -r -- "startup_policy"$'\t'"production launch; updater deferred outside first-window path" \
+  >> "$output/manifest.tsv"
+print -r -- "steady_state_policy"$'\t'"Sparkle and git-status subprocess polling disabled; first shell prompt witnessed before steady-state measurement" \
+  >> "$output/manifest.tsv"
 
 print -u2 "capture[$label]: foreground GUI measurements will activate Metalterm and send input; keep the desktop idle until they finish"
-print -u2 "capture[$label]: foreground startup, idle/10k RAM, and PTY throughput"
+print -u2 "capture[$label]: production startup; isolated idle/10k RAM and PTY throughput"
 "$root/scripts/benchmark-terminals.sh" \
   --app Metalterm \
   --metalterm-app "$bundle" \

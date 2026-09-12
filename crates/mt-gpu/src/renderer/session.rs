@@ -921,8 +921,14 @@ impl Renderer {
                 // Started with the session it watches, not in `new`: a terminal whose pty
                 // never came up has no `cwd` to report, and a `close_session` that ended
                 // the watcher would have nothing to restart it from.
-                self.git_watcher
-                    .get_or_insert_with(mt_core::GitStatusWatcher::new);
+                if std::env::var("MT_PERFORMANCE_DISABLE_GIT_STATUS")
+                    .is_ok_and(|value| value == "1")
+                {
+                    eprintln!("mt-performance: git status polling disabled for benchmark");
+                } else {
+                    self.git_watcher
+                        .get_or_insert_with(mt_core::GitStatusWatcher::new);
+                }
                 // The file was read in `new`, before there was a child to give half of it
                 // to. Everything that lives in the model has to be handed over now.
                 self.adopt_session_settings();

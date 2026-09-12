@@ -22,6 +22,25 @@ use objc2_foundation::{MainThreadMarker, NSBundle, NSString};
 
 use crate::view::{guard, guard_with};
 
+/// Prevents Sparkle from being scheduled at all for an explicitly isolated performance
+/// harness. This is narrower than a generic "disable updates" setting: ordinary launches,
+/// tests, and manual update checks are unchanged unless the harness sets the exact value `1`.
+pub(crate) fn disabled_for_performance_harness() -> bool {
+    if !std::env::var("MT_PERFORMANCE_DISABLE_UPDATER").is_ok_and(|value| value == "1") {
+        return false;
+    }
+    eprintln!("mt-performance: updater disabled for benchmark");
+    if let Some(path) = std::env::var_os("MT_PERFORMANCE_UPDATER_WITNESS_FILE")
+        && let Err(error) = std::fs::write(&path, b"updater-disabled\n")
+    {
+        eprintln!(
+            "mt-performance: could not publish updater witness {}: {error}",
+            std::path::Path::new(&path).display()
+        );
+    }
+    true
+}
+
 thread_local! {
     /// The live `SPUStandardUpdaterController`. It owns the timer for background checks,
     /// so dropping it stops them — it is kept for the life of the process on purpose.

@@ -254,7 +254,11 @@ impl Renderer {
                     // SAFETY: Metal invokes the block with the live command buffer whose
                     // handler was registered below.
                     let buffer = unsafe { buffer.as_ref() };
-                    mt_core::latency::mark_gpu_completed(id, buffer.GPUEndTime());
+                    mt_core::latency::mark_gpu_completed(
+                        id,
+                        buffer.GPUStartTime(),
+                        buffer.GPUEndTime(),
+                    );
                 },
             );
             // SAFETY: `RcBlock` is a valid Objective-C block. Metal copies it for the

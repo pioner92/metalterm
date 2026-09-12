@@ -3,6 +3,7 @@
 # e9caec8. That change let two main-thread frame paths call CAMetalLayer.nextDrawable with
 # a two-drawable pool. Individual pixels were correct, but some 60 Hz callbacks waited
 # several milliseconds for a drawable, so recordings hid the bad physical frame pacing.
+# Runtime samples use a non-repository cwd and explicitly suppress updater/git background work.
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -64,22 +65,38 @@ frame_input=${frame_input%.}
 run=1
 while [ "$run" -le "$runs" ]; do
     log="$probe_root/run-$run.log"
-    if ! env \
+    updater_witness="$probe_root/updater-disabled-$run"
+    shell_witness="$probe_root/shell-prompt-presented-$run"
+    if ! (cd "$probe_root" && env \
         XDG_CONFIG_HOME="$probe_root/config" \
         ZDOTDIR="$probe_root/zdot" \
         SHELL=/bin/zsh \
         MT_RUN_SECONDS="$run_seconds" \
+        MT_PERFORMANCE_DISABLE_UPDATER=1 \
+        MT_PERFORMANCE_DISABLE_GIT_STATUS=1 \
+        MT_PERFORMANCE_UPDATER_WITNESS_FILE="$updater_witness" \
+        MT_PERFORMANCE_SHELL_WITNESS_FILE="$shell_witness" \
         MT_FORCE_ACTIVE=1 \
         MT_SETTINGS_WINDOW=1 \
         MT_PREFER_MIN_REFRESH=1 \
         MT_WINDOW_SIZE=1240x772 \
-        MT_INPUT="$frame_input" \
+        MT_INPUT_AFTER_PROMPT="$frame_input" \
         MT_SCROLL_TEST="$scroll_lines" \
         MT_LOG_LONG=1 \
-        "$binary" > "$log" 2>&1
+        "$binary") > "$log" 2>&1
     then
         cat "$log" >&2
         echo "frame-pacing run $run did not exit cleanly" >&2
+        exit 1
+    fi
+    if [ "$(cat "$updater_witness" 2>/dev/null || true)" != "updater-disabled" ]; then
+        cat "$log" >&2
+        echo "frame-pacing run $run did not prove that Sparkle was disabled" >&2
+        exit 1
+    fi
+    if [ "$(cat "$shell_witness" 2>/dev/null || true)" != "shell-prompt-presented" ]; then
+        cat "$log" >&2
+        echo "frame-pacing run $run did not prove that the first shell prompt was presented" >&2
         exit 1
     fi
 

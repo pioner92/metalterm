@@ -201,6 +201,22 @@ wait_for_sessions() {
   return 1
 }
 
+wait_for_performance_witness() {
+  local marker=$1 expected=$2 description=$3 deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )); do
+    if [[ -f $marker ]]; then
+      [[ $(<$marker) == $expected ]] || {
+        print -u2 "invalid $description witness: $marker"
+        return 1
+      }
+      return 0
+    fi
+    sleep 0.02
+  done
+  print -u2 "timed out waiting for the $description witness"
+  return 1
+}
+
 open_tab_and_wait() {
   local pid=$1 expected=$2 attempt actual
   for attempt in 1 2 3; do
@@ -300,12 +316,27 @@ case "$app" in
 esac
 
 for (( run = 1; run <= runs; ++run )); do
-  result=$(env XDG_CONFIG_HOME="$config_home" ZDOTDIR="$zdot_dir" SHELL=/bin/zsh \
-    METALTERM_COMPLETION_DUMP="$tmp_dir/zcompdump" \
+  launch_env=(XDG_CONFIG_HOME="$config_home" ZDOTDIR="$zdot_dir" SHELL=/bin/zsh \
+    METALTERM_COMPLETION_DUMP="$tmp_dir/zcompdump")
+  if [[ $app == Metalterm ]]; then
+    updater_witness="$tmp_dir/updater-disabled-$run"
+    shell_witness="$tmp_dir/shell-prompt-presented-$run"
+    launch_env+=(
+      MT_PERFORMANCE_DISABLE_UPDATER=1
+      MT_PERFORMANCE_DISABLE_GIT_STATUS=1
+      MT_PERFORMANCE_UPDATER_WITNESS_FILE="$updater_witness"
+      MT_PERFORMANCE_SHELL_WITNESS_FILE="$shell_witness"
+    )
+  fi
+  result=$(cd "$tmp_dir" && env "${launch_env[@]}" \
     "$observer" --timeout-ms 20000 "$bundle" "${app_args[@]}")
   IFS=$'\t' read -r owned_pid _ <<< "$result"
   [[ $owned_pid == <-> ]] || { print -u2 "could not parse launched PID: $result"; exit 1; }
   wait_for_sessions "$owned_pid" 1
+  if [[ $app == Metalterm ]]; then
+    wait_for_performance_witness "$updater_witness" updater-disabled updater-disabled
+    wait_for_performance_witness "$shell_witness" shell-prompt-presented shell-prompt-presented
+  fi
 
   current=1
   for wanted in $counts; do

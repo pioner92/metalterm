@@ -305,6 +305,9 @@ define_class!(
 /// The delayed selector is the same mechanism `TerminalView`'s model pump uses. It is
 /// registered before `app.run()` and fires once the run loop is turning.
 fn schedule_updater_start(mtm: MainThreadMarker) {
+    if crate::updater::disabled_for_performance_harness() {
+        return;
+    }
     let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
         // No delegate means `install_delegate` has not run; start inline rather than
         // silently dropping the schedule.
@@ -485,10 +488,24 @@ pub(crate) fn startup_mark_first_content_frame() {
 }
 
 pub(crate) fn startup_mark_first_prompt_frame() {
-    if STARTUP_STARTED.get().is_some() && !STARTUP_FIRST_PROMPT_REPORTED.replace(true) {
+    if STARTUP_FIRST_PROMPT_REPORTED.replace(true) {
+        return;
+    }
+    if let Some(path) = std::env::var_os("MT_PERFORMANCE_SHELL_WITNESS_FILE")
+        && let Err(error) = std::fs::write(&path, b"shell-prompt-presented\n")
+    {
+        eprintln!(
+            "mt-performance: could not publish shell witness {}: {error}",
+            std::path::Path::new(&path).display()
+        );
+    }
+    if STARTUP_STARTED.get().is_some() {
         startup_mark("first prompt-ready frame submitted");
         STARTUP_STARTED.set(None);
     }
+    // The tab microbenchmark must not overlap asynchronous startup of the first PTY.
+    // Its initial call deliberately remained a no-op until this rendered prompt witness.
+    schedule_tab_gate_autorun();
 }
 
 #[derive(Clone, Copy)]
@@ -853,6 +870,11 @@ fn schedule_tab_gate_autorun() {
             .filter(|count| *count > 0)
     });
     let Some(count) = count else { return };
+    if *TAB_TRACE_ENABLED.get_or_init(|| std::env::var_os("MT_TAB_TRACE").is_some())
+        && !STARTUP_FIRST_PROMPT_REPORTED.get()
+    {
+        return;
+    }
     if TAB_GATE_AUTORUN_STARTED.replace(true) {
         return;
     }
