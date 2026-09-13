@@ -703,14 +703,25 @@ impl Renderer {
         self.atlas_handle.mark_needs_clear();
     }
 
-    /// Notices that the shared atlas was repacked — by this terminal or another one —
-    /// and throws away everything that described the old one.
+    /// Adopts shared atlas state changed by this terminal or another one.
     ///
     /// `sync_glyph_table_for_slot` uploads only the entries past what a slot has already
     /// seen, so without this a terminal that did not trigger the repack would decide it
     /// was already up to date and keep drawing with indices that now name other glyphs.
-    pub(super) fn adopt_atlas_generation(&mut self) {
-        let generation = self.atlas().generation();
+    ///
+    /// The colour page has the same cross-renderer edge: a terminal can be created while
+    /// the shared atlas is still colourless, then another terminal can open the page.
+    /// A cached emoji produces no upload in the first terminal, so it must acquire the
+    /// page here. `has_colour_page` rides the atlas borrow this function already performs;
+    /// the shared texture is borrowed and retained only once, when it first exists.
+    pub(super) fn adopt_shared_atlas_state(&mut self) {
+        let (generation, has_colour_page) = {
+            let atlas = self.atlas();
+            (atlas.generation(), atlas.has_colour_page())
+        };
+        if has_colour_page && self.text.colour_texture.is_none() {
+            self.text.set_colour_texture(self.atlas_handle.colour());
+        }
         if generation == self.seen_atlas_generation {
             return;
         }
@@ -1025,7 +1036,7 @@ impl Renderer {
 
         // Before anything reads a glyph index this frame: a repack renumbers them all.
         self.recover_full_atlas(now);
-        self.adopt_atlas_generation();
+        self.adopt_shared_atlas_state();
 
         if self.advance_overlay(dt, now) {
             self.pacer.note_animation(now, 0.016);

@@ -2,6 +2,337 @@
 
 use super::*;
 
+macro_rules! assert_same_metal_texture {
+    ($actual:expr, $expected:expr, $message:literal) => {
+        assert!(
+            std::ptr::eq(
+                objc2::rc::Retained::as_ptr($actual).cast::<u8>(),
+                objc2::rc::Retained::as_ptr($expected).cast::<u8>(),
+            ),
+            $message
+        );
+    };
+}
+
+/// Headless builders legitimately have no Metal device. Once a device exists, every
+/// later setup error is a product failure rather than a missing test prerequisite.
+fn gpu_context_or_skip() -> Option<std::rc::Rc<crate::context::GpuContext>> {
+    match crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) {
+        Ok(ctx) => Some(ctx),
+        Err(crate::gpu::GpuError::NoDevice) => {
+            eprintln!("no Metal device; skipping");
+            None
+        }
+        Err(error) => panic!("Metal device exists but renderer context setup failed: {error}"),
+    }
+}
+
+/// The negative half of the shared-page contract: opening more tabs must not turn the
+/// lazy colour path into a per-tab cost. With no colour glyph, neither the CPU atlas nor
+/// either renderer owns an RGBA page and there is no colour work to upload.
+#[test]
+fn new_renderers_do_not_open_or_bind_a_colour_page_for_a_cold_shared_atlas() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Some(ctx) = gpu_context_or_skip() else {
+        return;
+    };
+    let mut first =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the first renderer did not open");
+    let mut second =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the second renderer did not open");
+
+    assert!(
+        std::rc::Rc::ptr_eq(&first.atlas_handle.atlas, &second.atlas_handle.atlas),
+        "equal tabs did not share one atlas"
+    );
+    assert!(!first.atlas().has_colour_page());
+    assert!(first.atlas_handle.colour().is_none());
+    assert!(first.text.colour_texture.is_none());
+    assert!(second.text.colour_texture.is_none());
+    assert!(first.atlas_mut().take_colour_uploads().is_empty());
+    assert!(second.atlas_mut().take_colour_uploads().is_empty());
+
+    assert!(first.prepare_frame_unpaced(0.016, 1.0 / 60.0).is_some());
+    assert!(second.prepare_frame_unpaced(0.016, 1.0 / 60.0).is_some());
+
+    assert!(!first.atlas().has_colour_page());
+    assert!(first.atlas_handle.colour().is_none());
+    assert!(first.text.colour_texture.is_none());
+    assert!(second.text.colour_texture.is_none());
+    assert!(first.atlas_mut().take_colour_uploads().is_empty());
+    assert!(second.atlas_mut().take_colour_uploads().is_empty());
+}
+
+/// A later tab can arrive after the shared atlas has already packed and uploaded an
+/// emoji. It gets no new colour upload of its own: the cached glyph index is the whole
+/// point of sharing the atlas. Its renderer therefore has to bind the page that already
+/// exists at construction time instead of waiting for an upload that will never come.
+#[test]
+fn every_new_renderer_binds_the_existing_shared_colour_page_without_an_upload() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Some(ctx) = gpu_context_or_skip() else {
+        return;
+    };
+    let mut first =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the first renderer did not open");
+
+    let glyph = first
+        .atlas_mut()
+        .index_for('🐟', mt_atlas::Style::Regular, 0);
+    assert_ne!(
+        glyph & mt_atlas::COLOUR_BIT,
+        0,
+        "the fish did not resolve through the colour emoji face"
+    );
+    let uploads = first.atlas_mut().take_colour_uploads();
+    assert_eq!(uploads.len(), 1, "the first tab did not rasterize the fish");
+    let size = first.atlas().colour_page_size();
+    let page = first
+        .atlas_handle
+        .colour_or_open(&ctx.gpu, size)
+        .expect("the first colour page did not open");
+    first.text.set_colour_texture(Some(page.clone()));
+
+    let mut second =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the second renderer did not open");
+    let third =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the third renderer did not open");
+    assert!(
+        second.atlas_mut().take_colour_uploads().is_empty(),
+        "the cached fish unexpectedly gave the second tab an upload"
+    );
+    assert!(
+        third.atlas_mut().take_colour_uploads().is_empty(),
+        "the cached fish unexpectedly gave the third tab an upload"
+    );
+    assert!(std::rc::Rc::ptr_eq(
+        &first.atlas_handle.atlas,
+        &second.atlas_handle.atlas
+    ));
+    assert!(std::rc::Rc::ptr_eq(
+        &second.atlas_handle.atlas,
+        &third.atlas_handle.atlas
+    ));
+    let second_page = second
+        .text
+        .colour_texture
+        .as_ref()
+        .expect("the second tab did not bind the existing colour page");
+    let third_page = third
+        .text
+        .colour_texture
+        .as_ref()
+        .expect("the third tab did not bind the existing colour page");
+    assert_same_metal_texture!(
+        second_page,
+        &page,
+        "the second tab bound a different colour page"
+    );
+    assert_same_metal_texture!(
+        third_page,
+        &page,
+        "the third tab bound a different colour page"
+    );
+
+    first.atlas_mut().reset();
+    let page_after_repack = first
+        .atlas_handle
+        .colour()
+        .expect("repacking dropped the allocated shared colour page");
+    assert_same_metal_texture!(
+        &page_after_repack,
+        &page,
+        "repacking replaced the shared GPU colour page"
+    );
+    assert!(
+        second.prepare_frame_unpaced(0.016, 1.0 / 60.0).is_some(),
+        "the second tab did not adopt the repacked atlas generation"
+    );
+    let rebound_after_repack = second
+        .text
+        .colour_texture
+        .as_ref()
+        .expect("the second tab dropped its colour page after repacking");
+    assert_same_metal_texture!(
+        rebound_after_repack,
+        &page,
+        "the second tab changed colour pages after repacking"
+    );
+}
+
+/// The ordering the constructor-only fix cannot cover: both tabs are already alive and
+/// colourless when one of them first encounters an emoji. The peer's lookup is a cache
+/// hit, so it has no upload event of its own to teach it about the newly opened page.
+/// Frame preparation must adopt that shared state before either glyph pass can encode.
+#[test]
+fn an_existing_cold_renderer_adopts_a_colour_page_opened_by_its_peer() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Some(ctx) = gpu_context_or_skip() else {
+        return;
+    };
+    let mut first =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the first renderer did not open");
+    let mut second =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the second renderer did not open");
+    assert!(first.text.colour_texture.is_none());
+    assert!(second.text.colour_texture.is_none());
+
+    let first_glyph = first
+        .atlas_mut()
+        .index_for('🐟', mt_atlas::Style::Regular, 0);
+    assert_ne!(
+        first_glyph & mt_atlas::COLOUR_BIT,
+        0,
+        "the fish did not resolve through the colour emoji face"
+    );
+    let uploads = first.atlas_mut().take_colour_uploads();
+    assert_eq!(uploads.len(), 1, "the first tab did not rasterize the fish");
+    let size = first.atlas().colour_page_size();
+    let page = first
+        .atlas_handle
+        .colour_or_open(&ctx.gpu, size)
+        .expect("the peer's colour page did not open");
+    first.text.set_colour_texture(Some(page.clone()));
+
+    let cached_glyph = second
+        .atlas_mut()
+        .index_for('🐟', mt_atlas::Style::Regular, 0);
+    assert_eq!(
+        cached_glyph, first_glyph,
+        "the peer missed the shared glyph cache"
+    );
+    assert!(
+        second.atlas_mut().take_colour_uploads().is_empty(),
+        "the cache hit unexpectedly created a second colour upload"
+    );
+    assert!(
+        second.text.colour_texture.is_none(),
+        "the fixture did not leave the existing peer cold"
+    );
+
+    assert!(
+        second.prepare_frame_unpaced(0.016, 1.0 / 60.0).is_some(),
+        "the peer did not prepare a frame"
+    );
+
+    let adopted = second
+        .text
+        .colour_texture
+        .as_ref()
+        .expect("the existing peer did not adopt the newly shared colour page");
+    assert_same_metal_texture!(
+        adopted,
+        &page,
+        "the existing peer adopted a different colour page"
+    );
+    assert!(
+        second.atlas_mut().take_colour_uploads().is_empty(),
+        "adopting the shared page generated a redundant upload"
+    );
+}
+
+/// A font regrid is another way a renderer joins a cached atlas. It must adopt that
+/// atlas's page, then drop the binding when it moves again to an atlas which has never
+/// seen colour. Retaining the old page would be just as incorrect as failing to bind the
+/// new one: its packed coordinates belong to a different atlas.
+#[test]
+fn font_regrid_adopts_a_warm_colour_page_and_drops_it_for_a_cold_atlas() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Some(ctx) = gpu_context_or_skip() else {
+        return;
+    };
+    let mut renderer =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the renderer did not open");
+    let family = renderer.font_family.clone();
+    let line_height = renderer.line_height;
+    let initial_size = renderer.atlas().font().size();
+    let mut other_sizes = [10.0, 20.0, 15.0]
+        .into_iter()
+        .filter(|size| (size - initial_size).abs() > f64::EPSILON);
+    let warm_size = other_sizes.next().expect("no alternate warm font size");
+    let cold_size = other_sizes.next().expect("no alternate cold font size");
+    let warm_handle = ctx
+        .atlas_with_line_height(&family, warm_size, 2.0, line_height)
+        .expect("the warm target atlas did not open");
+    let warm_page_size = warm_handle.atlas.borrow().colour_page_size();
+    let warm_page = warm_handle
+        .colour_or_open(&ctx.gpu, warm_page_size)
+        .expect("the warm target colour page did not open");
+
+    renderer.set_font_size(warm_size);
+
+    assert!(std::rc::Rc::ptr_eq(
+        &renderer.atlas_handle.atlas,
+        &warm_handle.atlas
+    ));
+    let rebound = renderer
+        .text
+        .colour_texture
+        .as_ref()
+        .expect("regrid did not bind the target atlas's colour page");
+    assert_same_metal_texture!(
+        rebound,
+        &warm_page,
+        "regrid bound a page from a different atlas"
+    );
+
+    renderer.set_font_size(cold_size);
+
+    assert!(renderer.atlas_handle.colour().is_none());
+    assert!(
+        renderer.text.colour_texture.is_none(),
+        "regrid retained the previous atlas's colour page"
+    );
+}
+
+/// Moving between displays replaces the atlas through a separate product path from a
+/// font regrid. It obeys the same ownership rule: bind the exact cached page for the new
+/// scale, and clear it when the next scale's atlas is cold.
+#[test]
+fn backing_scale_change_adopts_a_warm_colour_page_and_drops_it_for_a_cold_atlas() {
+    crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+    let Some(ctx) = gpu_context_or_skip() else {
+        return;
+    };
+    let mut renderer =
+        Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("the renderer did not open");
+    let family = renderer.font_family.clone();
+    let size = renderer.atlas().font().size();
+    let line_height = renderer.line_height;
+    let warm_handle = ctx
+        .atlas_with_line_height(&family, size, 1.0, line_height)
+        .expect("the warm target atlas did not open");
+    let warm_page_size = warm_handle.atlas.borrow().colour_page_size();
+    let warm_page = warm_handle
+        .colour_or_open(&ctx.gpu, warm_page_size)
+        .expect("the warm target colour page did not open");
+
+    renderer.resize(1000.0, 700.0, 1.0);
+
+    assert!(std::rc::Rc::ptr_eq(
+        &renderer.atlas_handle.atlas,
+        &warm_handle.atlas
+    ));
+    let rebound = renderer
+        .text
+        .colour_texture
+        .as_ref()
+        .expect("scale change did not bind the target atlas's colour page");
+    assert_same_metal_texture!(
+        rebound,
+        &warm_page,
+        "scale change bound a page from a different atlas"
+    );
+
+    renderer.resize(1000.0, 700.0, 1.5);
+
+    assert!(renderer.atlas_handle.colour().is_none());
+    assert!(
+        renderer.text.colour_texture.is_none(),
+        "scale change retained the previous atlas's colour page"
+    );
+}
+
 #[test]
 fn restoration_surface_is_cold_and_rejects_blank_snapshots() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {

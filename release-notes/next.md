@@ -6,6 +6,7 @@
 
 ## Fixed
 
+- Fixed colour emoji rendering in additional tabs and splits.
 - Kept plain-text and program-authored links whole, hoverable, and clickable after terminal resizing wraps them across rows.
 - Hardened automatic updates and disabled Check for Updates while Sparkle cannot start another check.
 - Fixed Find so CJK text, combining marks, and emoji clusters match without losing exact grid highlighting.

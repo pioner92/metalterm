@@ -46,7 +46,12 @@ impl Renderer {
                 font.cell_height()
             );
         }
-        let text = TextResources::new(&ctx.gpu, &ctx.pipelines, handle.texture.clone())?;
+        let mut text = TextResources::new(&ctx.gpu, &ctx.pipelines, handle.texture.clone())?;
+        // A later tab can join after another renderer has already opened and uploaded the
+        // shared colour page. Its first emoji is then a cache hit and produces no upload,
+        // so the frame path has no reason to discover the page again. Bind the existing
+        // handle now; `None` remains the allocation-free path for sessions without emoji.
+        text.set_colour_texture(handle.colour());
         let layout = GridLayout::new(&handle.atlas.borrow(), 1.0, 1.0);
         let mut column_buckets = Vec::new();
         write_column_buckets(&layout, &mut column_buckets);
