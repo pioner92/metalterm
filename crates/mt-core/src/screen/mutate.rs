@@ -1,11 +1,12 @@
 use super::*;
 
 impl Screen {
-    /// Whether this live cell is the invisible margin spacer left by a wrapped wide glyph.
+    /// Whether this viewport cell is the invisible margin spacer left by a wrapped wide
+    /// glyph.
     #[must_use]
     pub fn is_wide_spacer(&self, col: u16, row: u16) -> bool {
-        self.index(col, row)
-            .is_some_and(|index| self.cells[index].ext() & ext_flags::WIDE_SPACER != 0)
+        self.view_cell_with_birth(col, row)
+            .is_some_and(|(cell, ..)| cell.ext() & ext_flags::WIDE_SPACER != 0)
     }
 
     // ---- combining marks -------------------------------------------------------
@@ -662,22 +663,7 @@ impl Screen {
     /// worst, and it runs on a click or a hover, never per frame.
     #[must_use]
     pub fn link_span(&self, col: u16, line: usize) -> Option<(u16, u16, LinkId)> {
-        let row = self.line(line)?;
-        let ids = row.links?;
-        let at = usize::from(col);
-        let id = *ids.get(at)?;
-        if id == NO_LINK {
-            return None;
-        }
-        let first = ids[..at]
-            .iter()
-            .rposition(|&other| other != id)
-            .map_or(0, |i| i + 1);
-        let last = ids[at..]
-            .iter()
-            .position(|&other| other != id)
-            .map_or(ids.len() - 1, |n| at + n - 1);
-        Some((first as u16, last as u16, id))
+        self.line(line)?.link_span(col)
     }
 
     #[inline]

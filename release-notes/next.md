@@ -6,6 +6,7 @@
 
 ## Fixed
 
+- Kept plain-text and program-authored links whole, hoverable, and clickable after terminal resizing wraps them across rows.
 - Hardened automatic updates and disabled Check for Updates while Sparkle cannot start another check.
 - Fixed Find so CJK text, combining marks, and emoji clusters match without losing exact grid highlighting.
 - Restored terminal windows to their previous macOS Spaces with their split layouts, pane directories, focus, and last visible terminal text while fresh shells start.

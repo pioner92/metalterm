@@ -1719,10 +1719,11 @@ impl TermState {
             // Neither *infers* it from the blank, and `R3j` measured why they cannot be
             // imitated by a rule that does: a genuine space printed at this same column is
             // **kept** by all three engines, and after the two writes `Screen`'s state is
-            // byte-for-byte identical. So the fact is recorded here, at the one write that
-            // knows it, and `reflow::rewrap` only reads it. One `|` into a register already
-            // in hand; the bit lives in `Cell`'s packed three-bit `ext` field. Shed for free
-            // too: every other write path hands a fresh `ext`.
+            // byte-for-byte identical. So the fact is recorded here, where printing knows
+            // it; resize reflow sets the same provenance if its new margin creates another
+            // spacer. One `|` into a register already in hand; the bit lives in `Cell`'s
+            // packed three-bit `ext` field. Shed for free too: every other write path hands
+            // a fresh `ext`.
             let ext = ext | crate::screen::ext_flags::WIDE_SPACER;
             self.screen.put_ext(col, row, ' ', fg, bg, attrs, ext, now);
             self.wrap_pending = true;

@@ -268,7 +268,7 @@ const MATCH_STEPS: u32 = 50_000;
 /// This is the matcher's existing work budget applied one stage earlier. Without it, one
 /// stored grapheme containing an attacker-controlled run of zero-width scalars is expanded
 /// in full on every live refresh before the matcher gets a chance to spend a single step.
-const LOGICAL_SCALAR_LIMIT: usize = MATCH_STEPS as usize;
+pub(crate) const LOGICAL_SCALAR_LIMIT: usize = MATCH_STEPS as usize;
 
 /// Matches `nodes` against `line[at..]`, returning the end index of the match.
 ///
@@ -818,35 +818,52 @@ fn drain_logical_tail(src: &dyn LineSource, mut line: u64, stop: u64, read: &mut
     line
 }
 
-fn read_logical(
+#[derive(Clone, Copy)]
+struct LogicalReadMode {
+    logical: bool,
+    drain_tail: bool,
+    row_limit: Option<usize>,
+}
+
+fn read_logical_impl(
     src: &dyn LineSource,
     start: u64,
     stop: u64,
-    logical: bool,
+    mode: LogicalReadMode,
     out: &mut Vec<char>,
     points: &mut Vec<mt_core::SearchPoint>,
     read: &mut usize,
 ) -> (u64, bool) {
     let mut line = start;
     let mut linear_base = 0usize;
+    let mut rows_read = 0usize;
     let char_limit = LOGICAL_SCALAR_LIMIT + 1;
     let last_col = usize::from(src.cols()).saturating_sub(1);
     loop {
-        if linear_base.saturating_add(last_col) > mt_core::SearchPoint::MAX_LINEAR_OFFSET as usize {
-            return (drain_logical_tail(src, line, stop, read), false);
+        if mode.row_limit.is_some_and(|limit| rows_read >= limit) {
+            return (line, false);
         }
-        let Some(wrapped) = src.read_line(line, linear_base, logical, char_limit, out, points)
+        if linear_base.saturating_add(last_col) > mt_core::SearchPoint::MAX_LINEAR_OFFSET as usize {
+            let end = if mode.drain_tail {
+                drain_logical_tail(src, line, stop, read)
+            } else {
+                line
+            };
+            return (end, false);
+        }
+        let Some(wrapped) = src.read_line(line, linear_base, mode.logical, char_limit, out, points)
         else {
             return (line, true);
         };
         *read += 1;
+        rows_read += 1;
         line += 1;
         if out.len() > LOGICAL_SCALAR_LIMIT {
             out.truncate(LOGICAL_SCALAR_LIMIT);
             if !points.is_empty() {
                 points.truncate(LOGICAL_SCALAR_LIMIT);
             }
-            let line = if wrapped {
+            let line = if mode.drain_tail && wrapped {
                 drain_logical_tail(src, line, stop, read)
             } else {
                 line
@@ -860,9 +877,68 @@ fn read_logical(
     }
 }
 
+/// Search must resume after the hard boundary following an oversized logical line, so it
+/// drains a rejected tail before continuing the sweep.
+pub(crate) fn read_logical(
+    src: &dyn LineSource,
+    start: u64,
+    stop: u64,
+    logical: bool,
+    out: &mut Vec<char>,
+    points: &mut Vec<mt_core::SearchPoint>,
+    read: &mut usize,
+) -> (u64, bool) {
+    read_logical_impl(
+        src,
+        start,
+        stop,
+        LogicalReadMode {
+            logical,
+            drain_tail: true,
+            row_limit: None,
+        },
+        out,
+        points,
+        read,
+    )
+}
+
+/// Hover asks about one point and never resumes a sweep after rejection. Stop at the
+/// scalar/coordinate budget instead of draining an arbitrary wrapped tail that cannot
+/// affect the fail-closed answer.
+pub(crate) fn read_logical_bounded(
+    src: &dyn LineSource,
+    start: u64,
+    stop: u64,
+    logical: bool,
+    out: &mut Vec<char>,
+    points: &mut Vec<mt_core::SearchPoint>,
+    read: &mut usize,
+) -> (u64, bool) {
+    read_logical_impl(
+        src,
+        start,
+        stop,
+        LogicalReadMode {
+            logical,
+            drain_tail: false,
+            row_limit: Some(LOGICAL_SCALAR_LIMIT),
+        },
+        out,
+        points,
+        read,
+    )
+}
+
 /// A logical-text offset back to an absolute grid position. The empty map is the identity
 /// path; otherwise its first and last scalar owners give the exact display span.
-fn place(start: u64, cols: u16, points: &[mt_core::SearchPoint], at: usize, end: usize) -> Match {
+pub(crate) fn place(
+    start: u64,
+    cols: u16,
+    points: &[mt_core::SearchPoint],
+    at: usize,
+    end: usize,
+) -> Match {
     let cols = usize::from(cols);
     if !points.is_empty() {
         debug_assert!(end <= points.len());

@@ -92,6 +92,24 @@ fn a_marked_trailing_space_does_not_extend_the_line() {
     );
 }
 
+#[test]
+fn a_wide_margin_spacer_is_retained_only_by_history_compaction() {
+    let mut cells = vec![Cell::blank(FG); 5];
+    cells[0] = Cell::new('a', FG, 0, 0, 0, false, true);
+    cells[4] = Cell::wide_spacer(FG);
+
+    assert!(
+        !cells[4].occupies_row(),
+        "layout provenance changed the live visible-content boundary"
+    );
+    assert_eq!(
+        content_len(&cells, None),
+        5,
+        "history compaction trimmed the continuity marker at the wide margin"
+    );
+    assert_eq!(trim_trailing(&cells, None).len(), 5);
+}
+
 /// **The rewrap keeps a marked trailing space — `R3f-04`, fixed by `R3g`.** This test
 /// asserted the wrong state deliberately until then, in the shape Pass 2's defect tests
 /// use: the suite stayed green while the defect stood and this reddened when it was fixed.

@@ -537,21 +537,32 @@ impl Renderer {
     /// scratch-buffer fallback for a click delivered before the first mouse move.
     #[must_use]
     pub fn link_target(&mut self, cell: (u16, u16)) -> Option<String> {
-        if let Some(link) = self
-            .hover_link
-            .filter(|link| link.row == cell.1 && (link.first_col..=link.last_col).contains(&cell.0))
-        {
+        if self.hover_link.is_some_and(|link| {
+            link.kind == detect::LinkKind::Path && self.link_span_contains_cell(link, cell)
+        }) {
             // Output can arrive between the frame that painted the underline and the
             // mouse-down event. Re-read text/cwd on the rare click path so a stale span
             // can never open the target that used to occupy these cells.
-            if link.kind == detect::LinkKind::Path
-                && self.current_path_fingerprint(cell) != self.path_scan_fingerprint
-            {
+            if self.current_path_fingerprint(cell) != self.path_scan_fingerprint {
                 return None;
             }
             return self.hover_target.clone();
         }
-        self.immediate_link_under(cell).map(|(_, target)| target)
+        // URL and OSC 8 targets are cheap to resolve synchronously. Always resolve them
+        // again on mouse-down: output or reflow may have changed a previously hovered
+        // span without a pointer event.
+        let session = self.session.as_ref()?;
+        if let Some((_, _, _, uri)) = session.link_span_at(cell.0, cell.1) {
+            return Some(uri.to_owned());
+        }
+        let top_line = self.viewport_top_line();
+        detect::url_at(
+            session,
+            top_line + u64::from(cell.1),
+            cell.0,
+            &mut self.link_scratch,
+        )
+        .map(|(_, target)| target)
     }
 
     /// Where the ⌘-hover is, and the only thing that ever underlines a link.
@@ -582,13 +593,25 @@ impl Renderer {
 
         // Movement inside a resolved span cannot change the answer. This is the common
         // case while the hand travels across a path, and costs only three integer tests.
-        if self.hover_link.is_some_and(|link| {
-            link.row == cell.1 && (link.first_col..=link.last_col).contains(&cell.0)
-        }) {
+        if self
+            .hover_link
+            .is_some_and(|link| self.link_span_contains_cell(link, cell))
+        {
             return true;
         }
 
         self.resolve_link_hover(cell, now, false)
+    }
+
+    /// Geometry spans across a resize-created wide margin so the content on both rows is
+    /// one link, but the layout-only spacer itself is not clickable or hoverable.
+    fn link_span_contains_cell(&self, link: detect::LinkSpan, cell: (u16, u16)) -> bool {
+        let point = self.selection_point(cell);
+        link.contains(point.line, point.col, self.layout.cols)
+            && !self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_wide_spacer(cell.0, cell.1))
     }
 
     /// Re-evaluates the pointer after output/reflow changed the cells beneath it.
@@ -600,13 +623,15 @@ impl Renderer {
     }
 
     fn resolve_link_hover(&mut self, cell: (u16, u16), now: f64, force: bool) -> bool {
-        if let Some((link, target)) = self.immediate_link_under(cell) {
+        if let Some(link) = self.immediate_link_under(cell) {
             if let Some(resolver) = &mut self.path_link_resolver {
                 resolver.cancel();
             }
             self.path_scan_boundary = None;
             self.path_scan_fingerprint = None;
-            self.hover_target = Some(target);
+            // Clicks re-resolve explicit and plain URLs synchronously, so retaining a
+            // second owned URI here would allocate on every forced hover refresh.
+            self.hover_target = None;
             if force || self.hover_link != Some(link) {
                 self.paint_hover_link(Some(link));
                 self.pacer.note_activity(now);
@@ -707,32 +732,25 @@ impl Renderer {
 
     /// OSC 8 and URLs need no filesystem work, so they remain synchronous.
     ///
-    /// An OSC 8 short-circuits the scan entirely: the model already knows the span, so
-    /// this costs one array index instead of a row of text. It takes precedence for the
-    /// same reason [`Self::link_target`] does — and it is expressed as a `detect::Link`
-    /// so the hover underline, the cursor and the click all keep the one code path.
-    fn immediate_link_under(&mut self, cell: (u16, u16)) -> Option<(detect::Link, String)> {
+    /// An OSC 8 short-circuits text extraction entirely: the model already knows the id,
+    /// and extends it only across contiguous visible row edges. It takes precedence for
+    /// the same reason [`Self::link_target`] does — and it is expressed as a
+    /// `detect::LinkSpan` so the hover underline, cursor and click share one geometry.
+    fn immediate_link_under(&mut self, cell: (u16, u16)) -> Option<detect::LinkSpan> {
+        let top_line = self.viewport_top_line();
         let session = self.session.as_ref()?;
-        if let Some((first_col, last_col, uri)) = session.link_at(cell.0, cell.1) {
-            return Some((
-                detect::Link {
-                    row: cell.1,
-                    first_col,
-                    last_col,
-                    kind: detect::LinkKind::Url,
-                },
-                uri.to_owned(),
-            ));
+        if let Some((line, col, len, _)) = session.link_span_at(cell.0, cell.1) {
+            return Some(detect::LinkSpan {
+                match_: crate::search::Match { line, col, len },
+                kind: detect::LinkKind::Url,
+            });
         }
-        detect::links_in_row(session, cell.1, &mut self.link_chars, &mut self.link_scan);
-        let link = detect::link_at(&self.link_scan, cell.0, cell.1)?;
-        if link.kind != detect::LinkKind::Url {
-            return None;
-        }
-        let target = (link.first_col..=link.last_col)
-            .filter_map(|col| session.cell(col, link.row).map(|cell| cell.ch))
-            .collect();
-        Some((link, target))
+        detect::url_span_at(
+            session,
+            top_line + u64::from(cell.1),
+            cell.0,
+            &mut self.link_scratch,
+        )
     }
 
     /// Applies completed filesystem work on the display-link tick.
@@ -762,7 +780,10 @@ impl Renderer {
                     && (found.link.first_col..=found.link.last_col).contains(&cell.0)
             })
         });
-        let next = found.as_ref().map(|found| found.link);
+        let top_line = self.viewport_top_line();
+        let next = found
+            .as_ref()
+            .map(|found| detect::LinkSpan::from_view(found.link, top_line));
         let cursor = next.is_some();
         self.hover_target = found.map(|found| found.absolute_path);
         if self.hover_link != next {
@@ -782,37 +803,60 @@ impl Renderer {
     /// Both halves are idempotent — `mark_hover_link` decides from the model, not from the
     /// flags it finds — so this is also the repair after a rebuild wrote fresh flags over
     /// the mark, and it does not need to know whether that happened.
-    pub(super) fn paint_hover_link(&mut self, next: Option<detect::Link>) {
+    pub(super) fn paint_hover_link(&mut self, next: Option<detect::LinkSpan>) {
         let previous = self.hover_link.take();
         if previous.is_none() && next.is_none() {
             return;
         }
-        let cols = self.layout.cols;
+        let (cols, rows, top_line) = (
+            self.layout.cols,
+            self.layout.render_rows(),
+            self.viewport_top_line(),
+        );
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        if let Some(link) = previous {
-            detect::mark_hover_link(&mut self.cells, cols, &link, session, false);
-        }
-        if let Some(link) = next {
-            detect::mark_hover_link(&mut self.cells, cols, &link, session, true);
+        let cells = &mut self.cells;
+        let flag_rows = &mut self.flag_rows;
+        let mut dirty_ranges: [Option<(u16, u16)>; 2] = [None, None];
+        for (index, (link, on)) in [(previous, false), (next, true)].into_iter().enumerate() {
+            let Some(link) = link else { continue };
+            super::for_each_match_run(link.match_, top_line, rows, cols, |row, col, len| {
+                detect::mark_hover_link(
+                    cells,
+                    cols,
+                    &detect::Link {
+                        row,
+                        first_col: col,
+                        last_col: col + len - 1,
+                        kind: link.kind,
+                    },
+                    session,
+                    on,
+                );
+                flag_rows.update(cells, cols, row);
+                dirty_ranges[index] = Some(
+                    dirty_ranges[index]
+                        .map_or((row, row), |(first, last)| (first.min(row), last.max(row))),
+                );
+            });
         }
         self.hover_link = next;
-        // Two rows at most, and usually the same row twice — a duplicate would spend
-        // `SlotDirty`'s budget towards collapsing the frame into a full upload.
-        let previous_row = previous.map(|link| link.row);
-        let next_row = next
-            .map(|link| link.row)
-            .filter(|row| Some(*row) != previous_row);
-        let mut rows = [0u16; 2];
-        let mut count = 0;
-        for row in [previous_row, next_row].into_iter().flatten() {
-            // Without this the decoration pass skips the row and the mark draws nothing.
-            self.flag_rows.update(&self.cells, cols, row);
-            rows[count] = row;
-            count += 1;
+        match dirty_ranges {
+            [Some(a), Some(b)] if a.0 <= b.1.saturating_add(1) && b.0 <= a.1.saturating_add(1) => {
+                self.slot_dirty.mark_row_range(
+                    a.0.min(b.0),
+                    a.1.max(b.1),
+                    self.layout.render_rows(),
+                );
+            }
+            [a, b] => {
+                for (first, last) in a.into_iter().chain(b) {
+                    self.slot_dirty
+                        .mark_row_range(first, last, self.layout.render_rows());
+                }
+            }
         }
-        self.mark_rows_dirty(&rows[..count]);
     }
 
     pub fn scroll_to_bottom(&mut self, now: f64) {

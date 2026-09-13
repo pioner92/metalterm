@@ -1189,12 +1189,12 @@ fn reveal_offset(line: u64, top_line: u64, live_top: u64, rows: u16) -> Option<u
 /// are per row — handed one whole it would draw off the end of the row it started on. The
 /// rows outside the view contribute nothing, so a match hanging off either edge keeps the
 /// half that is visible, exactly as the selection band does.
-fn push_match_runs(
+fn for_each_match_run(
     found: crate::search::Match,
     top_line: u64,
     rows: u16,
     cols: u16,
-    out: &mut Vec<(u16, u16, u16)>,
+    mut visit: impl FnMut(u16, u16, u16),
 ) {
     let (mut line, mut col, mut left) = (found.line, found.col, found.len);
     while left > 0 && col < cols {
@@ -1203,12 +1203,24 @@ fn push_match_runs(
             .checked_sub(top_line)
             .filter(|row| *row < u64::from(rows))
         {
-            out.push((row as u16, col, take));
+            visit(row as u16, col, take);
         }
         left -= u32::from(take);
         line += 1;
         col = 0;
     }
+}
+
+fn push_match_runs(
+    found: crate::search::Match,
+    top_line: u64,
+    rows: u16,
+    cols: u16,
+    out: &mut Vec<(u16, u16, u16)>,
+) {
+    for_each_match_run(found, top_line, rows, cols, |row, col, len| {
+        out.push((row, col, len));
+    });
 }
 
 /// The Motion section's chosen chips, resolved from the settings file.
@@ -1607,7 +1619,7 @@ pub struct Renderer {
     hover_cell: Option<(u16, u16)>,
     /// The link currently wearing the hover underline, so the mark can be taken off again
     /// without re-scanning to find out where it was.
-    hover_link: Option<detect::Link>,
+    hover_link: Option<detect::LinkSpan>,
     /// Openable target paired with `hover_link`. Paths arrive from the worker already
     /// absolute; URLs and OSC 8 targets are copied only for the single active hover.
     hover_target: Option<String>,
@@ -1628,10 +1640,9 @@ pub struct Renderer {
     settings_button_hover_start: Option<f64>,
     /// Whether Sparkle has found an update the user can install.
     settings_update_available: bool,
-    /// Scratch for the one row a hover scans. Reused: a pointer crossing the screen
-    /// samples up to 120 times a second and must not allocate for any of them.
-    link_chars: Vec<char>,
-    link_scan: Vec<detect::Link>,
+    /// Scratch for the one logical line a hover scans. Reused so extraction adds no
+    /// recurring allocation after first capacity growth.
+    link_scratch: detect::LinkScratch,
     /// Which `parse`-tagged substitutions are switched on. Empty by default —
     /// the design's rule that "no `data` primitive can be triggered by
     /// third-party stdout in a default config".

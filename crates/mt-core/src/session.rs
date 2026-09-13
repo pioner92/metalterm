@@ -1251,6 +1251,94 @@ impl Session {
         Some((first, last, uri))
     }
 
+    /// The visible contiguous OSC 8 hyperlink under a viewport cell, expressed in
+    /// absolute display-line coordinates so a renderer can project the whole link after
+    /// reflow. One row past the nominal viewport is accepted when scrollback supplies it:
+    /// the renderer exposes that partially visible overscan row during fractional scroll.
+    ///
+    /// Reflow keeps hyperlink ids on their cells. A run touching the right edge and the
+    /// same id touching the next row's left edge are therefore one link, not two
+    /// row-local links. Gaps and different ids stop the walk, including an ordinary hard
+    /// newline whose unused tail is not part of the hyperlink. The walk is bounded by the
+    /// viewport: offscreen portions cannot be painted, and scanning arbitrary scrollback
+    /// on every hover refresh would turn one long-lived OSC 8 id into a latency trap. It
+    /// borrows existing side tables and allocates nothing.
+    #[must_use]
+    pub fn link_span_at(&self, col: u16, row: u16) -> Option<(u64, u16, u32, &str)> {
+        let cols = self.cols();
+        if cols == 0 || col >= cols || row > self.rows() {
+            return None;
+        }
+        let first_visible = self.line_at_row(0);
+        let last_visible = self.line_at_row(self.rows());
+        let line = self.line_at_row(row);
+        let (first, last, id) = self.absolute_line(line)?.link_span(col)?;
+
+        let (mut first_line, mut first_col) = (line, first);
+        while first_col == 0 && first_line > first_visible {
+            let previous = first_line - 1;
+            let Some(previous_line) = self.absolute_line(previous) else {
+                break;
+            };
+            let edge = if previous_line.is_wide_spacer(cols - 1) {
+                let Some(edge) = (cols - 1).checked_sub(1) else {
+                    break;
+                };
+                edge
+            } else {
+                cols - 1
+            };
+            let Some((candidate_first, candidate_last, candidate_id)) =
+                previous_line.link_span(edge)
+            else {
+                break;
+            };
+            if candidate_id != id || candidate_last != edge {
+                break;
+            }
+            first_line = previous;
+            first_col = candidate_first;
+        }
+
+        let (mut last_line, mut last_col) = (line, last);
+        while last_line < last_visible {
+            let Some(current_line) = self.absolute_line(last_line) else {
+                break;
+            };
+            let edge = if current_line.is_wide_spacer(cols - 1) {
+                let Some(edge) = (cols - 1).checked_sub(1) else {
+                    break;
+                };
+                edge
+            } else {
+                cols - 1
+            };
+            if last_col != edge {
+                break;
+            }
+            let next = last_line + 1;
+            let Some((candidate_first, candidate_last, candidate_id)) =
+                self.absolute_line(next).and_then(|line| line.link_span(0))
+            else {
+                break;
+            };
+            if candidate_id != id || candidate_first != 0 {
+                break;
+            }
+            last_line = next;
+            last_col = candidate_last;
+        }
+
+        let rows = last_line.checked_sub(first_line)?;
+        let length = rows
+            .checked_mul(u64::from(cols))?
+            .checked_add(u64::from(last_col))?
+            .checked_sub(u64::from(first_col))?
+            .checked_add(1)?;
+        let uri = self.term.state.links.uri(id)?;
+        Some((first_line, first_col, u32::try_from(length).ok()?, uri))
+    }
+
     /// Height of the live content, which is not the cursor row: an application may draw
     /// below the cursor and then move it back (ZLE completion does exactly that).
     pub fn content_rows(&self) -> u16 {
@@ -1485,6 +1573,10 @@ impl GridSource for Session {
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
         self.term.cell(col, row)
+    }
+
+    fn is_wide_spacer(&self, col: u16, row: u16) -> bool {
+        self.term.is_wide_spacer(col, row)
     }
 
     fn cluster(&self, id: crate::screen::ClusterId) -> &[char] {

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mt_core::{GridSource, SearchPoint, Term};
+use mt_gpu::detect::{LinkScratch, url_span_at};
 use mt_gpu::search::{LineSource, Scan, SearchOptions};
 
 struct CountingAllocator;
@@ -339,6 +340,54 @@ fn measure_pair(
 fn require_release() {
     #[cfg(debug_assertions)]
     panic!("run this benchmark with --release");
+}
+
+/// Focused contract for the hot part of Command-hover. Target-string ownership belongs
+/// to the rare click path; rebuilding under a stationary pointer must reuse both logical
+/// line buffers and make no allocator calls after warm-up.
+#[test]
+#[ignore = "manual release-mode wrapped-link hover latency and allocation harness"]
+fn wrapped_link_hover_reuses_scratch_without_allocating() {
+    require_release();
+    const ITERATIONS: usize = 100_000;
+    let mut term = Term::new(24, 8);
+    term.advance(
+        b"https://example.dev/a/long/wrapped/link/for/the/hover/hot/path",
+        0,
+    );
+    let source = Unicode(&term);
+    let line = term.line_at_row(1);
+    let mut scratch = LinkScratch::default();
+    for _ in 0..32 {
+        assert!(url_span_at(&source, line, 3, &mut scratch).is_some());
+    }
+
+    let mut elapsed = [Duration::ZERO; 6];
+    let mut allocation_max = 0;
+    for sample in &mut elapsed {
+        ALLOCATIONS.store(0, Ordering::Relaxed);
+        COUNTING.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        for _ in 0..ITERATIONS {
+            black_box(url_span_at(
+                black_box(&source),
+                black_box(line),
+                black_box(3),
+                black_box(&mut scratch),
+            ));
+        }
+        *sample = started.elapsed();
+        COUNTING.store(false, Ordering::Relaxed);
+        allocation_max = allocation_max.max(ALLOCATIONS.load(Ordering::Relaxed));
+    }
+    elapsed.sort_unstable();
+    let median = (elapsed[2] + elapsed[3]) / 2;
+    let ns_per_hover = median.as_nanos() as f64 / ITERATIONS as f64;
+    println!("wrapped-link-hover ns_per_hover={ns_per_hover:.3} allocations={allocation_max}");
+    assert_eq!(
+        allocation_max, 0,
+        "warmed stationary wrapped-link hover allocated"
+    );
 }
 
 #[test]

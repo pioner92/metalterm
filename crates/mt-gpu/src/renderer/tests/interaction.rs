@@ -2,6 +2,38 @@
 
 use super::*;
 
+fn link_test_renderer() -> Option<Renderer> {
+    let required = std::env::var_os("MT_REQUIRE_METAL_LINK_TEST").is_some();
+    let ctx = match crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) {
+        Ok(ctx) => ctx,
+        Err(error) if required => panic!("Metal context required: {error}"),
+        Err(error) => {
+            eprintln!("no Metal device; skipping: {error}");
+            return None;
+        }
+    };
+    match Renderer::new(std::rc::Rc::clone(&ctx), 2.0) {
+        Ok(renderer) => Some(renderer),
+        Err(error) if required => panic!("renderer required: {error}"),
+        Err(error) => {
+            eprintln!("no renderer; skipping: {error}");
+            None
+        }
+    }
+}
+
+fn link_test_session(renderer: &Renderer) -> Option<mt_core::Session> {
+    let required = std::env::var_os("MT_REQUIRE_METAL_LINK_TEST").is_some();
+    match mt_core::Session::spawn(renderer.win_size()) {
+        Ok(session) => Some(session),
+        Err(error) if required => panic!("session required: {error}"),
+        Err(error) => {
+            eprintln!("no shell; skipping: {error}");
+            None
+        }
+    }
+}
+
 /// Stepping onto a hit that is already on screen must not move the view: the key
 /// changes which match is washed strongly, and nothing else.
 #[test]
@@ -281,18 +313,12 @@ fn cursor_blink_state_is_read_by_the_renderer() {
 /// writes fresh flags over the mark.
 #[test]
 fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
+    let Some(mut renderer) = link_test_renderer() else {
         return;
     };
     renderer.resize(1200.0, 700.0, 2.0);
     renderer.start_clock(0.0);
-    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
-        eprintln!("no shell; skipping");
+    let Some(mut session) = link_test_session(&renderer) else {
         return;
     };
     const URL: &str = "https://example.dev/x";
@@ -368,20 +394,318 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
     );
 }
 
+/// The renderer consumes an absolute logical span, but its cell buffer and dirty tracker
+/// are row-based. Every visible projection must be marked and cleared together.
 #[test]
-fn path_hover_rejects_remote_context_and_a_stale_click() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
+fn a_wrapped_url_is_clickable_and_underlined_as_one_link() {
+    let Some(mut renderer) = link_test_renderer() else {
         return;
     };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
+    renderer.resize(900.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Some(mut session) = link_test_session(&renderer) else {
+        return;
+    };
+    let cols = renderer.layout.cols;
+    let url = format!("https://example.dev/{}", "x".repeat(usize::from(cols)));
+    session.term_mut().advance(url.as_bytes(), 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    assert!(renderer.set_link_hover(Some((1, 0)), 0.0));
+    assert!(
+        renderer.hover_target.is_none(),
+        "URL hover retained an owned click target"
+    );
+    assert_eq!(renderer.link_target((1, 0)).as_deref(), Some(url.as_str()));
+    assert_eq!(
+        renderer.link_target((1, 1)).as_deref(),
+        Some(url.as_str()),
+        "the second visual row opened only its own fragment"
+    );
+
+    let mut underlined = Vec::new();
+    for row in 0..renderer.layout.rows {
+        for col in 0..cols {
+            let index = usize::from(row) * usize::from(cols) + usize::from(col);
+            if renderer.cells[index].flags & crate::grid::flags::UNDERLINE != 0 {
+                underlined.push((col, row));
+            }
+        }
+    }
+    let expected = (0..url.len())
+        .map(|offset| {
+            (
+                (offset % usize::from(cols)) as u16,
+                (offset / usize::from(cols)) as u16,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        underlined, expected,
+        "the URL projection marked wrong cells"
+    );
+    assert_eq!(renderer.flag_rows.span(), Some((0, 1)));
+
+    assert!(!renderer.set_link_hover(None, 0.0));
+    assert!(
+        renderer
+            .cells
+            .iter()
+            .all(|cell| { cell.flags & crate::grid::flags::UNDERLINE == 0 })
+    );
+    assert_eq!(renderer.flag_rows.span(), None);
+}
+
+/// The issue's real lifecycle: the pointer and Command key stay still while AppKit
+/// narrows the drawable. The resize must reflow the model, replace the cached absolute
+/// span, repair every underline row, and leave both click entry points authoritative.
+#[test]
+fn a_stationary_url_hover_is_recomputed_through_renderer_resize() {
+    let Some(mut renderer) = link_test_renderer() else {
+        return;
+    };
+    renderer.resize(500.0, 700.0, 2.0);
+    let narrow_cols = renderer.layout.cols;
+    renderer.resize(1200.0, 700.0, 2.0);
+    let wide_cols = renderer.layout.cols;
+    assert!(wide_cols > narrow_cols + 8, "fixture cannot force a reflow");
+
+    renderer.start_clock(0.0);
+    let Some(mut session) = link_test_session(&renderer) else {
+        return;
+    };
+    let url = format!(
+        "https://example.dev/{}",
+        "x".repeat(usize::from(narrow_cols))
+    );
+    assert!(url.len() < usize::from(wide_cols));
+    session.term_mut().advance(url.as_bytes(), 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    assert!(renderer.set_link_hover(Some((1, 0)), 0.0));
+    let before = renderer.hover_link.expect("wide hover has no span");
+    assert_eq!(before.match_.len, url.len() as u32);
+    assert_eq!(renderer.flag_rows.span(), Some((0, 0)));
+
+    // No second pointer sample: `hover_cell` must drive the post-reflow refresh.
+    renderer.resize(500.0, 700.0, 2.0);
+    renderer.rebuild_grid();
+    assert_eq!(renderer.layout.cols, narrow_cols);
+    assert_eq!(renderer.take_link_cursor_update(), Some(true));
+    let after = renderer
+        .hover_link
+        .expect("resize dropped the stationary hover");
+    assert!(
+        renderer.hover_target.is_none(),
+        "forced hover refresh allocated and retained a URL target"
+    );
+    assert_eq!(after.match_.len, url.len() as u32);
+    assert_eq!(
+        after, before,
+        "reflow must preserve the logical span while changing its viewport projection"
+    );
+
+    let underlined = (0..renderer.layout.rows)
+        .flat_map(|row| (0..narrow_cols).map(move |col| (col, row)))
+        .filter(|&(col, row)| {
+            let index = usize::from(row) * usize::from(narrow_cols) + usize::from(col);
+            renderer.cells[index].flags & crate::grid::flags::UNDERLINE != 0
+        })
+        .collect::<Vec<_>>();
+    let expected = (0..url.len())
+        .map(|offset| {
+            (
+                (offset % usize::from(narrow_cols)) as u16,
+                (offset / usize::from(narrow_cols)) as u16,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(underlined, expected);
+    assert_eq!(renderer.flag_rows.span(), Some((0, 1)));
+    assert_eq!(renderer.link_target((1, 0)).as_deref(), Some(url.as_str()));
+    assert_eq!(renderer.link_target((1, 1)).as_deref(), Some(url.as_str()));
+
+    // The inverse transition is just as important: the pointer stays on row 1 while
+    // widening moves the whole URL back to row 0. Stale hover, cursor and underline must
+    // all disappear without waiting for another mouse event.
+    assert!(renderer.set_link_hover(Some((1, 1)), 0.1));
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.rebuild_grid();
+    assert_eq!(renderer.take_link_cursor_update(), Some(false));
+    assert!(renderer.hover_link.is_none());
+    assert_eq!(renderer.link_target((1, 1)), None);
+    assert!(
+        renderer
+            .cells
+            .iter()
+            .all(|cell| cell.flags & crate::grid::flags::UNDERLINE == 0)
+    );
+    assert_eq!(renderer.flag_rows.span(), None);
+}
+
+#[test]
+fn a_stationary_hover_tracks_the_viewport_after_scroll() {
+    let Some(mut renderer) = link_test_renderer() else {
         return;
     };
     renderer.resize(1200.0, 700.0, 2.0);
     renderer.start_clock(0.0);
-    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
-        eprintln!("no shell; skipping");
+    let Some(mut session) = link_test_session(&renderer) else {
+        return;
+    };
+    for line in 0..usize::from(renderer.layout.rows) + 8 {
+        session.term_mut().advance(
+            format!("https://example.dev/item-{line:03}\r\n").as_bytes(),
+            0,
+        );
+    }
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    let cell = (1, 1);
+    let before_target = renderer.link_target(cell).expect("fixture row has no URL");
+    assert!(renderer.set_link_hover(Some(cell), 0.0));
+    let before_span = renderer.hover_link.expect("initial hover has no span");
+
+    let delta = renderer.anchor_gap().0 + 1.0;
+    assert!(renderer.scroll_drag(delta, 0.1));
+    renderer.rebuild_grid();
+    assert!(renderer.view_lines_back() > 0);
+    assert_eq!(renderer.take_link_cursor_update(), Some(true));
+    let after_span = renderer.hover_link.expect("scroll dropped the hover");
+    let after_target = renderer.link_target(cell).expect("scrolled row has no URL");
+    assert_ne!(
+        after_span, before_span,
+        "scroll kept stale absolute geometry"
+    );
+    assert_ne!(
+        after_target, before_target,
+        "scroll kept the old click target"
+    );
+
+    let expected = (0..after_target.len() as u16)
+        .map(|col| (col, cell.1))
+        .collect::<Vec<_>>();
+    let actual = (0..renderer.layout.rows)
+        .flat_map(|row| (0..renderer.layout.cols).map(move |col| (col, row)))
+        .filter(|&(col, row)| {
+            let index = usize::from(row) * usize::from(renderer.layout.cols) + usize::from(col);
+            renderer.cells[index].flags & crate::grid::flags::UNDERLINE != 0
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_fractional_scroll_overscan_row_keeps_plain_and_osc8_link_affordances() {
+    const PLAIN: &str = "https://example.dev/overscan";
+    const OSC_TARGET: &str = "https://target.example/overscan";
+    const OSC_LABEL: &str = "click-here";
+
+    for osc in [false, true] {
+        let Some(mut renderer) = link_test_renderer() else {
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Some(mut session) = link_test_session(&renderer) else {
+            return;
+        };
+        for _ in 0..usize::from(renderer.layout.rows) + 8 {
+            if osc {
+                session.term_mut().advance(
+                    format!("\x1b]8;;{OSC_TARGET}\x07{OSC_LABEL}\x1b]8;;\x07\r\n").as_bytes(),
+                    0,
+                );
+            } else {
+                session
+                    .term_mut()
+                    .advance(format!("{PLAIN}\r\n").as_bytes(), 0);
+            }
+        }
+        renderer.session = Some(session);
+        renderer.rebuild_grid();
+        assert!(renderer.scroll_drag(2.9, 0.1));
+        renderer.rebuild_grid();
+        assert!(renderer.scroll.position().fract() > 0.0);
+
+        let overscan = renderer.layout.rows;
+        let row_top = f64::from(renderer.rows[usize::from(overscan)].y);
+        let (clip_top, clip_bottom) = renderer.layout.feed_clip_band();
+        let visible_top = row_top.max(clip_top);
+        let visible_bottom = (row_top + renderer.layout.cell_h).min(clip_bottom);
+        assert!(
+            visible_bottom > visible_top,
+            "fractional scroll did not expose the overscan row"
+        );
+        let point = (
+            renderer.layout.column_x(1) + renderer.layout.cell_w * 0.5,
+            (visible_top + visible_bottom) * 0.5,
+        );
+        let cell = renderer
+            .grid_cell_at(point.0, point.1)
+            .expect("visible overscan pixels were not hit-testable");
+        assert_eq!(cell, (1, overscan));
+        assert!(renderer.set_link_hover(Some(cell), 0.2));
+        assert_eq!(
+            renderer.link_target(cell).as_deref(),
+            Some(if osc { OSC_TARGET } else { PLAIN })
+        );
+
+        let expected_len = if osc { OSC_LABEL.len() } else { PLAIN.len() };
+        let base = usize::from(overscan) * usize::from(renderer.layout.cols);
+        let underlined = (0..renderer.layout.cols)
+            .filter(|&col| {
+                renderer.cells[base + usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            underlined,
+            (0..expected_len as u16).collect::<Vec<_>>(),
+            "the partially visible overscan link had incomplete underline geometry"
+        );
+        assert_eq!(renderer.flag_rows.span(), Some((overscan, overscan)));
+    }
+}
+
+#[test]
+fn a_plain_url_click_revalidates_text_changed_after_hover() {
+    let Some(mut renderer) = link_test_renderer() else {
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Some(mut session) = link_test_session(&renderer) else {
+        return;
+    };
+    session.term_mut().advance(b"https://old.example/a", 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+    assert!(renderer.set_link_hover(Some((10, 0)), 0.0));
+
+    // The PTY mutates the hovered cells before a renderer rebuild or mouse move.
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\r\x1b[2Khttps://new.example/b", 0);
+    assert_eq!(
+        renderer.link_target((10, 0)).as_deref(),
+        Some("https://new.example/b")
+    );
+}
+
+#[test]
+fn path_hover_rejects_remote_context_and_a_stale_click() {
+    let Some(mut renderer) = link_test_renderer() else {
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Some(mut session) = link_test_session(&renderer) else {
         return;
     };
     session
@@ -409,7 +733,10 @@ fn path_hover_rejects_remote_context_and_a_stale_click() {
         last_col: 9,
         kind: crate::detect::LinkKind::Path,
     };
-    renderer.hover_link = Some(link);
+    renderer.hover_link = Some(crate::detect::LinkSpan::from_view(
+        link,
+        renderer.viewport_top_line(),
+    ));
     renderer.hover_target = Some("/tmp/Cargo.toml".to_owned());
     renderer.path_scan_fingerprint = renderer.current_path_fingerprint((3, 0));
     assert_eq!(
@@ -436,18 +763,12 @@ fn path_hover_rejects_remote_context_and_a_stale_click() {
 /// scans text alone cannot open this link at all, whatever the scan is worth.
 #[test]
 fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
+    let Some(mut renderer) = link_test_renderer() else {
         return;
     };
     renderer.resize(1200.0, 700.0, 2.0);
     renderer.start_clock(0.0);
-    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
-        eprintln!("no shell; skipping");
+    let Some(mut session) = link_test_session(&renderer) else {
         return;
     };
     const URL: &str = "https://example.dev/ticket/42";
@@ -489,6 +810,180 @@ fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
     );
     assert!(!renderer.set_link_hover(Some((1, 0)), 0.0));
     assert!(underlined(&renderer).is_empty());
+
+    // Program-authored semantics outrank a URL-shaped label. The plain-text scanner
+    // must never replace an OSC 8 destination merely because both are now LinkSpans.
+    renderer.session.as_mut().unwrap().term_mut().advance(
+        b"\r\x1b[2K\x1b]8;;https://target.example/osc\x07https://visible.example/text\x1b]8;;\x07",
+        0,
+    );
+    assert_eq!(
+        renderer.link_target((10, 0)).as_deref(),
+        Some("https://target.example/osc")
+    );
+}
+
+/// OSC 8 carries a semantic destination rather than a URL-shaped label, but resize
+/// reflow must give it the same whole-link projection and click behavior as plain URLs.
+#[test]
+fn a_reflowed_osc_8_link_is_clickable_and_underlined_from_every_row() {
+    let Some(mut renderer) = link_test_renderer() else {
+        return;
+    };
+    renderer.resize(500.0, 700.0, 2.0);
+    let narrow_cols = renderer.layout.cols;
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Some(mut session) = link_test_session(&renderer) else {
+        return;
+    };
+    const URI: &str = "https://target.example/not-the-label";
+    let label = "z".repeat(usize::from(narrow_cols) + 7);
+    session.term_mut().advance(
+        format!("\x1b]8;;{URI}\x07{label}\x1b]8;;\x07").as_bytes(),
+        0,
+    );
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+    renderer.resize(500.0, 700.0, 2.0);
+    renderer.rebuild_grid();
+
+    assert!(renderer.set_link_hover(Some((1, 1)), 0.0));
+    assert!(
+        renderer.hover_target.is_none(),
+        "OSC 8 hover retained a duplicate owned URI"
+    );
+    assert_eq!(renderer.link_target((1, 0)).as_deref(), Some(URI));
+    assert_eq!(renderer.link_target((1, 1)).as_deref(), Some(URI));
+    let underlined = (0..renderer.layout.rows)
+        .flat_map(|row| (0..narrow_cols).map(move |col| (col, row)))
+        .filter(|&(col, row)| {
+            let index = usize::from(row) * usize::from(narrow_cols) + usize::from(col);
+            renderer.cells[index].flags & crate::grid::flags::UNDERLINE != 0
+        })
+        .collect::<Vec<_>>();
+    let expected = (0..label.len())
+        .map(|offset| {
+            (
+                (offset % usize::from(narrow_cols)) as u16,
+                (offset / usize::from(narrow_cols)) as u16,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(underlined, expected);
+    assert_eq!(renderer.flag_rows.span(), Some((0, 1)));
+
+    assert!(!renderer.set_link_hover(None, 0.0));
+    assert!(
+        renderer
+            .cells
+            .iter()
+            .all(|cell| { cell.flags & crate::grid::flags::UNDERLINE == 0 })
+    );
+    assert_eq!(renderer.flag_rows.span(), None);
+}
+
+#[test]
+fn a_reflowed_osc_8_wide_margin_keeps_one_span_but_no_blank_hit() {
+    let Some(mut renderer) = link_test_renderer() else {
+        return;
+    };
+    renderer.resize(500.0, 700.0, 2.0);
+    let narrow_cols = renderer.layout.cols;
+    renderer.resize(1200.0, 700.0, 2.0);
+    assert!(renderer.layout.cols > narrow_cols + 4);
+    renderer.start_clock(0.0);
+    let Some(mut session) = link_test_session(&renderer) else {
+        return;
+    };
+    const URI: &str = "https://target.example/wide-margin";
+    let label = format!("{}漢ef", "a".repeat(usize::from(narrow_cols - 1)));
+    session.term_mut().advance(
+        format!("\x1b]8;;{URI}\x07{label}\x1b]8;;\x07").as_bytes(),
+        0,
+    );
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+    renderer.resize(500.0, 700.0, 2.0);
+    renderer.rebuild_grid();
+
+    assert!(renderer.set_link_hover(Some((1, 1)), 0.0));
+    let from_first = renderer.hover_link.expect("first OSC span is missing");
+    assert_eq!(renderer.link_target((1, 0)).as_deref(), Some(URI));
+    assert_eq!(renderer.link_target((1, 1)).as_deref(), Some(URI));
+    renderer.set_link_hover(Some((1, 0)), 0.1);
+    assert_eq!(renderer.hover_link, Some(from_first));
+
+    let expected = (0..narrow_cols - 1)
+        .map(|col| (col, 0))
+        .chain((0..4).map(|col| (col, 1)))
+        .collect::<Vec<_>>();
+    let actual = (0..renderer.layout.rows)
+        .flat_map(|row| (0..narrow_cols).map(move |col| (col, row)))
+        .filter(|&(col, row)| {
+            let index = usize::from(row) * usize::from(narrow_cols) + usize::from(col);
+            renderer.cells[index].flags & crate::grid::flags::UNDERLINE != 0
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual, expected,
+        "wide margin changed the painted link cells"
+    );
+
+    let spacer = (narrow_cols - 1, 0);
+    assert_eq!(renderer.link_target(spacer), None);
+    assert!(
+        !renderer.set_link_hover(Some(spacer), 0.2),
+        "layout-only wide spacer kept the cached hand cursor"
+    );
+    assert!(renderer.hover_link.is_none());
+    assert!(
+        renderer
+            .cells
+            .iter()
+            .all(|cell| cell.flags & crate::grid::flags::UNDERLINE == 0)
+    );
+
+    let rows = renderer.layout.rows;
+    for line in 0..usize::from(rows) + 4 {
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(format!("\r\nfiller-{line}").as_bytes(), 0);
+    }
+    renderer.rebuild_grid();
+    let history = renderer.scrollback_lines();
+    assert!(
+        history >= 2.0,
+        "fixture did not move both link rows into history"
+    );
+    assert!(renderer.scroll_drag(renderer.anchor_gap().0 + history + 1.0, 0.3));
+    renderer.rebuild_grid();
+
+    assert_eq!(renderer.link_target((1, 1)).as_deref(), Some(URI));
+    assert!(
+        renderer.set_link_hover(Some((1, 1)), 0.4),
+        "the historical wide-trail cell lost its OSC 8 hit"
+    );
+    let historical = (0..renderer.layout.rows)
+        .flat_map(|row| (0..narrow_cols).map(move |col| (col, row)))
+        .filter(|&(col, row)| {
+            let index = usize::from(row) * usize::from(narrow_cols) + usize::from(col);
+            renderer.cells[index].flags & crate::grid::flags::UNDERLINE != 0
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        historical, expected,
+        "history projection lost content cells or painted the retained spacer"
+    );
+    assert_eq!(renderer.link_target(spacer), None);
+    assert!(
+        !renderer.set_link_hover(Some(spacer), 0.5),
+        "historical spacer became hoverable through GridSource"
+    );
+    assert!(renderer.hover_link.is_none());
 }
 
 /// SGR 8, end to end: the parser's `ext` bit, through the instance builder, to a cell

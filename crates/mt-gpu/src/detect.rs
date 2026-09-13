@@ -19,7 +19,9 @@
 //! program's own width arithmetic is disturbed.
 
 use mt_atlas::atlas::BLANK_INDEX;
-use mt_core::GridSource;
+use mt_core::{GridSource, SearchPoint};
+
+use crate::search::{LOGICAL_SCALAR_LIMIT, LineSource, Match, place, read_logical_bounded};
 
 /// Which `parse`-tagged substitutions are switched on.
 ///
@@ -257,6 +259,58 @@ pub struct Link {
     pub kind: LinkKind,
 }
 
+/// A detected link in the model's absolute display-line coordinates.
+///
+/// Unlike [`Link`], this can cross any number of soft-wrapped display rows. The length is
+/// measured in grid columns, exactly like a search [`Match`], so one small value is enough
+/// to cache the hover while resize/scroll projection stays a renderer concern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct LinkSpan {
+    pub(crate) match_: Match,
+    pub(crate) kind: LinkKind,
+}
+
+impl LinkSpan {
+    /// Whether an absolute grid point belongs to this link.
+    #[must_use]
+    pub(crate) fn contains(self, line: u64, col: u16, cols: u16) -> bool {
+        let cols = u64::from(cols.max(1));
+        let Some(row_offset) = line.checked_sub(self.match_.line) else {
+            return false;
+        };
+        let point = row_offset
+            .saturating_mul(cols)
+            .saturating_add(u64::from(col));
+        let start = u64::from(self.match_.col);
+        point >= start && point < start.saturating_add(u64::from(self.match_.len))
+    }
+
+    #[must_use]
+    pub(crate) fn from_view(link: Link, top_line: u64) -> Self {
+        Self {
+            match_: Match {
+                line: top_line + u64::from(link.row),
+                col: link.first_col,
+                len: u32::from(link.last_col.saturating_sub(link.first_col) + 1),
+            },
+            kind: link.kind,
+        }
+    }
+}
+
+/// Reused storage for the one logical line inspected by a held-command hover.
+///
+/// Empty vectors allocate nothing. Once a wrapped link has been visited their capacity is
+/// retained, so logical-line extraction adds no recurring allocator churn. The click path
+/// owns its target separately; hover needs only the compact span.
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct LinkScratch {
+    chars: Vec<char>,
+    points: Vec<SearchPoint>,
+}
+
 /// Schemes taken as the start of a URL. Bare `www.` is deliberately absent: it is a guess
 /// about intent rather than a fact about the text, and it fires on ordinary prose.
 const SCHEMES: [&str; 5] = ["https://", "http://", "file://", "ftp://", "mailto:"];
@@ -293,9 +347,9 @@ pub fn links(source: &dyn GridSource, out: &mut Vec<Link>) {
 
 /// One row's links, appended to `out`.
 ///
-/// What the hover and the click both use. The pointer is on exactly one row, so scanning
-/// the other forty-nine answers a question nobody asked. `chars` is the caller's scratch,
-/// so a pointer crossing the screen allocates nothing.
+/// The row-local primitive used by full-screen detection. Plain-text hover/click uses
+/// [`url_at`] instead because its logical line may cross soft wraps. `chars` is caller-owned
+/// scratch, so repeated rows do not allocate.
 pub fn links_in_row(source: &dyn GridSource, row: u16, chars: &mut Vec<char>, out: &mut Vec<Link>) {
     chars.clear();
     chars.extend((0..source.cols()).map(|col| source.cell(col, row).map_or(' ', |cell| cell.ch)));
@@ -316,6 +370,16 @@ fn scan_row(text: &str, row: u16, out: &mut Vec<Link>) {
 /// heap allocation and one copy of the row's whole tail **per column**. Measured on a
 /// 200×50 screen carrying no links whatsoever: 414 µs before, 78 µs after.
 fn scan_cells(chars: &[char], row: u16, out: &mut Vec<Link>) {
+    scan_cells_until(chars, row, true, |link| {
+        out.push(link);
+        true
+    });
+}
+
+/// Visits detected spans in order, stopping as soon as `visit` returns false.
+/// `paths` is a call-site constant: URL hover neither branches into the path grammar nor
+/// builds path candidates that only the filesystem resolver is allowed to consume.
+fn scan_cells_until(chars: &[char], row: u16, paths: bool, mut visit: impl FnMut(Link) -> bool) {
     let mut col = 0usize;
     while col < chars.len() {
         // A link starts at a word boundary, or every substring of a URL would match.
@@ -332,7 +396,7 @@ fn scan_cells(chars: &[char], row: u16, out: &mut Vec<Link>) {
         });
         let kind = if scheme.is_some() {
             Some(LinkKind::Url)
-        } else if is_path_start(&chars[col..]) {
+        } else if paths && is_path_start(&chars[col..]) {
             Some(LinkKind::Path)
         } else {
             None
@@ -356,15 +420,131 @@ fn scan_cells(chars: &[char], row: u16, out: &mut Vec<Link>) {
             LinkKind::Path => end - col >= 3,
         };
         if long_enough {
-            out.push(Link {
+            let link = Link {
                 row,
                 first_col: col as u16,
                 last_col: (end - 1) as u16,
                 kind,
-            });
+            };
+            if !visit(link) {
+                return;
+            }
         }
         col = end.max(col + 1);
     }
+}
+
+/// Resolves the plain-text URL under one absolute grid point.
+///
+/// A terminal soft-wrap is layout, not content. The authoritative scan therefore reads the
+/// complete logical line from history and the live screen, asks the existing detector about
+/// the unwrapped text, then maps the match back to absolute grid coordinates. Hard newlines
+/// remain boundaries because only rows carrying `wrapped` are joined.
+///
+/// Work is capped by Find's existing logical-scalar budget. Crossing that cap fails closed:
+/// opening a truncated URL is worse than declining an adversarial or corrupted line.
+fn url_match_at(
+    source: &dyn LineSource,
+    line: u64,
+    col: u16,
+    scratch: &mut LinkScratch,
+) -> Option<(LinkSpan, usize, usize)> {
+    let cols = source.cols().max(1);
+    if col >= cols || !source.lines().contains(&line) {
+        return None;
+    }
+
+    let range = source.lines();
+    let mut start = line;
+    // Wide cells and clusters mean display rows are not interchangeable with scalars.
+    // Bound the walk in rows by the same generous budget instead of dividing by width:
+    // the real Session is capped by scrollback first, while a hostile LineSource still
+    // cannot make this pointer-path loop unbounded.
+    let max_rows = LOGICAL_SCALAR_LIMIT;
+    let mut rows = 1usize;
+    while start > range.start && source.line_wrapped(start - 1)? {
+        if rows >= max_rows {
+            return None;
+        }
+        start -= 1;
+        rows += 1;
+    }
+
+    scratch.chars.clear();
+    scratch.points.clear();
+    let mut read = 0usize;
+    let (_, complete) = read_logical_bounded(
+        source,
+        start,
+        range.end,
+        true,
+        &mut scratch.chars,
+        &mut scratch.points,
+        &mut read,
+    );
+    if !complete || scratch.chars.is_empty() {
+        return None;
+    }
+
+    // LOGICAL_SCALAR_LIMIT is below u16::MAX, so the row-local scanner's compact columns
+    // can safely serve as temporary scalar offsets here.
+    let mut resolved = None;
+    scan_cells_until(&scratch.chars, 0, false, |found| {
+        let first = usize::from(found.first_col);
+        let end = usize::from(found.last_col) + 1;
+        let match_ = place(start, cols, &scratch.points, first, end);
+        let span = LinkSpan {
+            match_,
+            kind: LinkKind::Url,
+        };
+        let contains_point = if scratch.points.is_empty() {
+            span.contains(line, col, cols)
+        } else {
+            let linear = line
+                .checked_sub(start)
+                .and_then(|rows| rows.checked_mul(u64::from(cols)))
+                .and_then(|offset| offset.checked_add(u64::from(col)));
+            linear.is_some_and(|linear| {
+                scratch.points[first..end].iter().any(|point| {
+                    let at = u64::from(point.linear_offset());
+                    linear >= at && linear < at + u64::from(point.width())
+                })
+            })
+        };
+        if contains_point {
+            resolved = Some((span, first, end));
+            return false;
+        }
+        true
+    });
+    resolved
+}
+
+/// Resolves only the span under one point, retaining all scratch capacity.
+///
+/// This is the held-command hover path: after the first logical line grows the two
+/// vectors, repeated rebuilds under a stationary pointer allocate nothing. The function
+/// is public only so the dedicated performance contract can exercise the exact production
+/// primitive without constructing a Metal renderer.
+#[doc(hidden)]
+pub fn url_span_at(
+    source: &dyn LineSource,
+    line: u64,
+    col: u16,
+    scratch: &mut LinkScratch,
+) -> Option<LinkSpan> {
+    url_match_at(source, line, col, scratch).map(|(span, _, _)| span)
+}
+
+pub(crate) fn url_at(
+    source: &dyn LineSource,
+    line: u64,
+    col: u16,
+    scratch: &mut LinkScratch,
+) -> Option<(LinkSpan, String)> {
+    let (span, first, end) = url_match_at(source, line, col, scratch)?;
+    let target = scratch.chars[first..end].iter().collect();
+    Some((span, target))
 }
 
 /// A path starts at a root: `/`, `~/`, `./` or `../`. A bare relative name is not taken —
@@ -421,10 +601,10 @@ pub fn mark_hover_link(
         let Some(cell) = cells.get_mut(base + usize::from(col)) else {
             return;
         };
-        let programs_own = source
-            .cell(col, link.row)
-            .is_some_and(|c| c.flags & mt_core::screen::flags::UNDERLINE != 0);
-        if programs_own {
+        let model = source.cell(col, link.row);
+        let programs_own = model.is_some_and(|c| c.flags & mt_core::screen::flags::UNDERLINE != 0);
+        let layout_only = source.is_wide_spacer(col, link.row);
+        if programs_own || layout_only {
             continue;
         }
         // Safe to clobber the style field here and only here: the model has just said this
@@ -909,6 +1089,85 @@ mod tests {
 
     mod hyperlinks {
         use super::*;
+        use std::cell::Cell;
+        use std::ops::Range;
+
+        struct TermBuffer<'a>(&'a mt_core::Term);
+
+        impl LineSource for TermBuffer<'_> {
+            fn cols(&self) -> u16 {
+                mt_core::GridSource::cols(self.0)
+            }
+
+            fn lines(&self) -> Range<u64> {
+                self.0.line_range()
+            }
+
+            fn live_start(&self) -> u64 {
+                self.0.line_range().start
+            }
+
+            fn alternate(&self) -> bool {
+                self.0.is_alternate_screen()
+            }
+
+            fn line_wrapped(&self, line: u64) -> Option<bool> {
+                Some(self.0.absolute_line(line)?.wrapped())
+            }
+
+            fn read_line(
+                &self,
+                line: u64,
+                linear_base: usize,
+                logical: bool,
+                char_limit: usize,
+                out: &mut Vec<char>,
+                points: &mut Vec<SearchPoint>,
+            ) -> Option<bool> {
+                let line = self.0.absolute_search_line(line)?;
+                if !logical && points.is_empty() && !line.has_search_extensions() {
+                    let count =
+                        usize::from(self.cols()).min(char_limit.saturating_sub(out.len())) as u16;
+                    line.write_chars(0, count, out);
+                } else {
+                    line.write_search_line(self.cols(), linear_base, true, char_limit, out, points);
+                }
+                Some(line.wrapped())
+            }
+        }
+
+        fn point_at(span: LinkSpan, offset: u32, cols: u16) -> (u64, u16) {
+            let linear = u64::from(span.match_.col) + u64::from(offset);
+            (
+                span.match_.line + linear / u64::from(cols),
+                (linear % u64::from(cols)) as u16,
+            )
+        }
+
+        fn assert_every_cell_resolves(term: &mt_core::Term, span: LinkSpan, target: &str) {
+            let source = TermBuffer(term);
+            let mut scratch = LinkScratch::default();
+            let view_top = term.line_at_row(0);
+            for offset in 0..span.match_.len {
+                let (line, col) = point_at(span, offset, source.cols());
+                let view_row = line
+                    .checked_sub(view_top)
+                    .and_then(|row| u16::try_from(row).ok())
+                    .filter(|&row| row < mt_core::GridSource::rows(term));
+                if view_row.is_some_and(|row| term.is_wide_spacer(col, row)) {
+                    assert_eq!(
+                        url_at(&source, line, col, &mut scratch),
+                        None,
+                        "layout-only spacer {offset} resolved as URL content"
+                    );
+                    continue;
+                }
+                let (found, resolved) = url_at(&source, line, col, &mut scratch)
+                    .unwrap_or_else(|| panic!("cell {offset} did not resolve"));
+                assert_eq!(found, span, "cell {offset} found a different span");
+                assert_eq!(resolved, target, "cell {offset} found a partial URL");
+            }
+        }
 
         fn spans(line: &str) -> Vec<(String, LinkKind)> {
             let mut out = Vec::new();
@@ -931,6 +1190,401 @@ mod tests {
             assert_eq!(
                 spans("see https://example.com/a?b=1 for it"),
                 vec![("https://example.com/a?b=1".to_string(), LinkKind::Url)]
+            );
+        }
+
+        /// Issue #33: after reflow either visual half must resolve the original URL.
+        #[test]
+        fn a_url_reflowed_by_resize_resolves_whole_from_every_visual_row() {
+            const URL: &str = "https://github.com/pioner92/metalterm-site/issues/new";
+            let mut term = mt_core::Term::new(80, 8);
+            term.advance(URL.as_bytes(), 0);
+            term.resize(16, 8);
+
+            let source = TermBuffer(&term);
+            let line = term.line_at_row(0);
+            let mut scratch = LinkScratch::default();
+            let (span, target) = url_at(&source, line, 0, &mut scratch).unwrap();
+            assert_eq!(target, URL);
+            assert_eq!(span.match_.len, URL.len() as u32);
+            assert!(span.match_.len > u32::from(source.cols()));
+            assert_every_cell_resolves(&term, span, URL);
+        }
+
+        #[test]
+        fn hard_newline_is_a_url_boundary_not_a_wrap() {
+            const FIRST: &str = "https://github.com/pioner92/metalterm-site/issues/n";
+            let mut term = mt_core::Term::new(80, 4);
+            term.advance(format!("{FIRST}\r\new").as_bytes(), 0);
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+
+            let (_, target) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
+            assert_eq!(target, FIRST);
+            assert_eq!(
+                url_at(&source, term.line_at_row(1), 0, &mut scratch),
+                None,
+                "hard-newline text was joined onto the URL"
+            );
+        }
+
+        #[test]
+        fn two_urls_on_one_wrapped_logical_line_keep_separate_targets() {
+            const FIRST: &str = "https://one.example/alpha";
+            const SECOND: &str = "https://two.example/beta";
+            let mut term = mt_core::Term::new(80, 8);
+            term.advance(format!("{FIRST} {SECOND}").as_bytes(), 0);
+            term.resize(13, 8);
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+
+            let (first, target) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
+            assert_eq!(target, FIRST);
+            let second_offset = (FIRST.len() + 1) as u64;
+            let second_line = first.match_.line + second_offset / u64::from(source.cols());
+            let second_col = (second_offset % u64::from(source.cols())) as u16;
+            let (second, target) = url_at(&source, second_line, second_col, &mut scratch).unwrap();
+            assert_eq!(target, SECOND);
+            assert_ne!(first, second);
+        }
+
+        #[test]
+        fn wrapped_trailing_punctuation_stays_outside_the_url() {
+            const URL: &str = "https://example.dev/a/b";
+            let mut term = mt_core::Term::new(80, 6);
+            term.advance(format!("see {URL}).").as_bytes(), 0);
+            term.resize(12, 6);
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+            let (span, target) = url_at(&source, term.line_at_row(0), 4, &mut scratch).unwrap();
+            assert_eq!(target, URL);
+            assert_every_cell_resolves(&term, span, URL);
+            let (line, col) = point_at(span, span.match_.len, source.cols());
+            assert_eq!(url_at(&source, line, col, &mut scratch), None);
+        }
+
+        #[test]
+        fn wide_and_clustered_prefix_maps_the_wrapped_url_to_grid_cells() {
+            const URL: &str = "https://example.dev/unicode";
+            let mut term = mt_core::Term::new(80, 8);
+            term.advance(format!("日e\u{301} {URL}").as_bytes(), 0);
+            term.resize(12, 8);
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+            let (span, target) = url_at(&source, term.line_at_row(0), 4, &mut scratch).unwrap();
+            assert_eq!(target, URL);
+            assert_eq!(span.match_.col, 4, "wide/cluster mapping lost grid width");
+            assert_every_cell_resolves(&term, span, URL);
+        }
+
+        #[test]
+        fn wide_and_clustered_url_content_keeps_its_text_and_cell_span() {
+            const URL: &str = "https://例え.test/e\u{301}";
+            let mut term = mt_core::Term::new(80, 6);
+            term.advance(URL.as_bytes(), 0);
+            term.resize(11, 6);
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+            let (span, target) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
+            assert_eq!(target, URL);
+            assert!(
+                span.match_.len > URL.chars().count() as u32,
+                "wide URL content was measured as scalars rather than grid cells"
+            );
+            assert_every_cell_resolves(&term, span, URL);
+        }
+
+        #[test]
+        fn a_resize_wide_spacer_is_inside_geometry_but_is_not_a_link_hit() {
+            const URL: &str = "http://ab漢cd";
+            let mut term = mt_core::Term::new(20, 6);
+            term.advance(URL.as_bytes(), 0);
+            term.resize(5, 6);
+            let source = TermBuffer(&term);
+            let spacer = (0..mt_core::GridSource::rows(&term))
+                .flat_map(|row| (0..source.cols()).map(move |col| (col, row)))
+                .find(|&(col, row)| term.is_wide_spacer(col, row))
+                .expect("fixture did not create a wide margin spacer");
+            let mut scratch = LinkScratch::default();
+            assert_eq!(
+                url_at(&source, term.line_at_row(spacer.1), spacer.0, &mut scratch),
+                None,
+                "layout-only spacer became a clickable URL cell"
+            );
+            let (_, target) = url_at(&source, term.line_at_row(2), 1, &mut scratch).unwrap();
+            assert_eq!(target, URL);
+        }
+
+        #[test]
+        fn a_plain_wide_url_survives_spacer_history_trim_and_rewiden() {
+            const URL: &str = "http://ab漢cd";
+            let mut term = mt_core::Term::new(24, 4);
+            term.advance(URL.as_bytes(), 0);
+            term.resize(5, 4);
+            let original_top = term.line_at_row(0);
+            term.advance(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7", 0);
+
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+            let (narrow, target) = url_at(&source, original_top + 2, 1, &mut scratch)
+                .expect("wide URL stopped resolving after its spacer entered history");
+            assert_eq!(target, URL);
+            assert_eq!(narrow.match_.len, 14, "history dropped the spacer column");
+
+            term.resize(24, 4);
+            let source = TermBuffer(&term);
+            let mut widened = None;
+            'lines: for line in source.lines() {
+                for col in 0..source.cols() {
+                    if let Some((span, target)) = url_at(&source, line, col, &mut scratch)
+                        && target == URL
+                    {
+                        widened = Some(span);
+                        break 'lines;
+                    }
+                }
+            }
+            let widened = widened.expect("rewidening could not reconstruct the history URL");
+            assert_eq!(
+                widened.match_.len, 13,
+                "rewidening retained a fake space instead of consuming spacer provenance"
+            );
+        }
+
+        #[test]
+        fn an_offscreen_wrapped_url_remains_resolvable_by_absolute_line() {
+            const URL: &str = "https://example.dev/history/item";
+            let mut term = mt_core::Term::new(12, 4);
+            term.advance(URL.as_bytes(), 0);
+            let source = TermBuffer(&term);
+            let mut scratch = LinkScratch::default();
+            let (span, _) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
+            let tail = point_at(span, span.match_.len - 1, source.cols());
+
+            term.advance(b"\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix", 0);
+            assert!(tail.0 < term.line_at_row(0), "URL never entered history");
+            let source = TermBuffer(&term);
+            let (_, target) = url_at(&source, tail.0, tail.1, &mut scratch).unwrap();
+            assert_eq!(target, URL);
+        }
+
+        #[test]
+        fn wrapped_paths_do_not_bypass_the_filesystem_resolver() {
+            let mut term = mt_core::Term::new(80, 5);
+            term.advance(b"/Users/alex/Documents/very-long-file-name.rs", 0);
+            term.resize(12, 5);
+            let source = TermBuffer(&term);
+            assert_eq!(
+                url_at(&source, term.line_at_row(1), 1, &mut LinkScratch::default()),
+                None
+            );
+        }
+
+        #[test]
+        fn an_overlong_logical_line_fails_closed_at_the_shared_search_budget() {
+            struct OverlongLine {
+                reads: Cell<usize>,
+                wrap_checks: Cell<usize>,
+            }
+
+            impl LineSource for OverlongLine {
+                fn cols(&self) -> u16 {
+                    1
+                }
+
+                fn lines(&self) -> Range<u64> {
+                    0..1_000_000
+                }
+
+                fn live_start(&self) -> u64 {
+                    0
+                }
+
+                fn alternate(&self) -> bool {
+                    false
+                }
+
+                fn line_wrapped(&self, line: u64) -> Option<bool> {
+                    self.wrap_checks.set(self.wrap_checks.get() + 1);
+                    self.lines()
+                        .contains(&line)
+                        .then_some(line + 1 < self.lines().end)
+                }
+
+                fn read_line(
+                    &self,
+                    line: u64,
+                    _linear_base: usize,
+                    _logical: bool,
+                    char_limit: usize,
+                    out: &mut Vec<char>,
+                    _points: &mut Vec<SearchPoint>,
+                ) -> Option<bool> {
+                    let wrapped = self
+                        .lines()
+                        .contains(&line)
+                        .then_some(line + 1 < self.lines().end)?;
+                    self.reads.set(self.reads.get() + 1);
+                    if out.len() < char_limit {
+                        const PREFIX: &[u8] = b"https://";
+                        out.push(PREFIX.get(line as usize).copied().map_or('a', char::from));
+                    }
+                    Some(wrapped)
+                }
+            }
+
+            let source = OverlongLine {
+                reads: Cell::new(0),
+                wrap_checks: Cell::new(0),
+            };
+            assert_eq!(
+                url_at(&source, 0, 0, &mut LinkScratch::default()),
+                None,
+                "a truncated logical line must never produce a partial target"
+            );
+            assert_eq!(
+                source.reads.get(),
+                LOGICAL_SCALAR_LIMIT,
+                "the independent row cap must reject before probing an extra wrapped row"
+            );
+            assert_eq!(
+                source.wrap_checks.get(),
+                0,
+                "hover drained the million-row tail after reaching its scalar budget"
+            );
+
+            source.reads.set(0);
+            source.wrap_checks.set(0);
+            assert_eq!(
+                url_at(
+                    &source,
+                    LOGICAL_SCALAR_LIMIT as u64 + 5,
+                    0,
+                    &mut LinkScratch::default()
+                ),
+                None,
+                "backward discovery crossed its row budget"
+            );
+            assert_eq!(source.reads.get(), 0);
+            assert_eq!(source.wrap_checks.get(), LOGICAL_SCALAR_LIMIT);
+        }
+
+        #[test]
+        fn coordinate_overflow_fails_without_draining_the_tail() {
+            struct OffsetOverflow {
+                reads: Cell<usize>,
+                wrap_checks: Cell<usize>,
+            }
+
+            impl LineSource for OffsetOverflow {
+                fn cols(&self) -> u16 {
+                    u16::MAX
+                }
+
+                fn lines(&self) -> Range<u64> {
+                    0..1_000_000
+                }
+
+                fn live_start(&self) -> u64 {
+                    0
+                }
+
+                fn alternate(&self) -> bool {
+                    false
+                }
+
+                fn line_wrapped(&self, line: u64) -> Option<bool> {
+                    self.wrap_checks.set(self.wrap_checks.get() + 1);
+                    self.lines().contains(&line).then_some(true)
+                }
+
+                fn read_line(
+                    &self,
+                    line: u64,
+                    _linear_base: usize,
+                    _logical: bool,
+                    _char_limit: usize,
+                    _out: &mut Vec<char>,
+                    _points: &mut Vec<SearchPoint>,
+                ) -> Option<bool> {
+                    self.reads.set(self.reads.get() + 1);
+                    self.lines().contains(&line).then_some(true)
+                }
+            }
+
+            let source = OffsetOverflow {
+                reads: Cell::new(0),
+                wrap_checks: Cell::new(0),
+            };
+            assert_eq!(url_at(&source, 0, 0, &mut LinkScratch::default()), None);
+            let coordinate_rows =
+                usize::try_from(u64::from(SearchPoint::MAX_LINEAR_OFFSET) / u64::from(u16::MAX))
+                    .unwrap();
+            assert_eq!(source.reads.get(), coordinate_rows);
+            assert_eq!(
+                source.wrap_checks.get(),
+                0,
+                "coordinate overflow drained the unused logical tail"
+            );
+        }
+
+        #[test]
+        fn empty_wrapped_rows_hit_the_pointer_row_budget_without_draining_the_tail() {
+            struct EmptyWrapped {
+                reads: Cell<usize>,
+                wrap_checks: Cell<usize>,
+            }
+
+            impl LineSource for EmptyWrapped {
+                fn cols(&self) -> u16 {
+                    1
+                }
+
+                fn lines(&self) -> Range<u64> {
+                    0..1_000_000
+                }
+
+                fn live_start(&self) -> u64 {
+                    0
+                }
+
+                fn alternate(&self) -> bool {
+                    false
+                }
+
+                fn line_wrapped(&self, line: u64) -> Option<bool> {
+                    self.wrap_checks.set(self.wrap_checks.get() + 1);
+                    self.lines().contains(&line).then_some(true)
+                }
+
+                fn read_line(
+                    &self,
+                    line: u64,
+                    _linear_base: usize,
+                    _logical: bool,
+                    _char_limit: usize,
+                    _out: &mut Vec<char>,
+                    _points: &mut Vec<SearchPoint>,
+                ) -> Option<bool> {
+                    self.reads.set(self.reads.get() + 1);
+                    self.lines().contains(&line).then_some(true)
+                }
+            }
+
+            let source = EmptyWrapped {
+                reads: Cell::new(0),
+                wrap_checks: Cell::new(0),
+            };
+            assert_eq!(url_at(&source, 0, 0, &mut LinkScratch::default()), None);
+            assert_eq!(
+                source.reads.get(),
+                LOGICAL_SCALAR_LIMIT,
+                "pointer extraction crossed its independent row budget"
+            );
+            assert_eq!(
+                source.wrap_checks.get(),
+                0,
+                "row-budget rejection drained the remaining wrapped tail"
             );
         }
 

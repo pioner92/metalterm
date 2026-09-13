@@ -1,6 +1,122 @@
 use super::*;
 
 #[test]
+fn logical_osc_8_span_crosses_only_contiguous_reflow_rows() {
+    let mut session = Session::spawn(size()).expect("could not spawn a session");
+    session.term = Term::new(24, 6);
+    const URI: &str = "https://target.example/full";
+    const LABEL: &str = "abcdefghijklmnopq";
+    session.term.advance(
+        format!("x \x1b]8;;{URI}\x07{LABEL}\x1b]8;;\x07 tail").as_bytes(),
+        0,
+    );
+    session.term.resize(10, 6);
+
+    let expected = (session.line_at_row(0), 2, LABEL.len() as u32, URI);
+    for &(col, row) in &[(2, 0), (9, 0), (0, 1), (8, 1)] {
+        assert_eq!(
+            session.link_span_at(col, row),
+            Some(expected),
+            "cell ({col}, {row}) did not resolve the complete reflowed OSC 8 span"
+        );
+    }
+    assert_eq!(
+        session.link_span_at(1, 0),
+        None,
+        "plain prefix joined the link"
+    );
+    assert_eq!(
+        session.link_span_at(9, 1),
+        None,
+        "plain suffix joined the link"
+    );
+
+    // Keeping one OSC 8 id open across a hard newline must not paint the unused tail
+    // between the two written runs. The same semantic id is not enough: continuity is
+    // established only through touching row edges.
+    session.term = Term::new(10, 4);
+    session.term.advance(
+        format!("\x1b]8;;{URI}\x07abc\r\ndef\x1b]8;;\x07").as_bytes(),
+        0,
+    );
+    assert_eq!(session.link_span_at(1, 0), Some((0, 0, 3, URI)));
+    assert_eq!(session.link_span_at(1, 1), Some((1, 0, 3, URI)));
+
+    // Adjacent edge-to-edge runs with different OSC 8 ids are still different links.
+    session.term = Term::new(10, 4);
+    session.term.advance(
+        b"\x1b]8;;https://one.example\x07abcdefghij\x1b]8;;\x07\x1b]8;;https://two.example\x07klm\x1b]8;;\x07",
+        0,
+    );
+    assert_eq!(
+        session.link_span_at(5, 0),
+        Some((0, 0, 10, "https://one.example"))
+    );
+    assert_eq!(
+        session.link_span_at(1, 1),
+        Some((1, 0, 3, "https://two.example"))
+    );
+
+    // A program can leave one id open for thousands of wrapped rows. Hover work is
+    // deliberately bounded to what the renderer can paint, not the scrollback depth.
+    session.term = Term::new(4, 2);
+    session.term.advance(
+        format!("\x1b]8;;{URI}\x07abcdefghijklmnopqrst\x1b]8;;\x07").as_bytes(),
+        0,
+    );
+    let visible_top = session.line_at_row(0);
+    let (line, col, len, uri) = session.link_span_at(1, 1).unwrap();
+    assert_eq!((line, col, uri), (visible_top, 0, URI));
+    assert!(len <= 8, "hover walked and retained offscreen OSC 8 rows");
+
+    // A wide glyph moved away from the right margin leaves one provenance-marked blank.
+    // It is not clickable, but it must not split the same OSC 8 id on either side.
+    session.term = Term::new(24, 4);
+    session.term.advance(
+        format!("\x1b]8;;{URI}\x07abcd漢ef\x1b]8;;\x07").as_bytes(),
+        0,
+    );
+    session.term.resize(5, 4);
+    let expected = (session.line_at_row(0), 0, 9, URI);
+    assert_eq!(session.link_span_at(1, 0), Some(expected));
+    assert_eq!(session.link_span_at(1, 1), Some(expected));
+    assert_eq!(
+        session.link_span_at(4, 0),
+        None,
+        "wide margin spacer became an OSC 8 hit"
+    );
+
+    session
+        .term
+        .advance(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7", 0);
+    let history = session.scrollback_len();
+    assert!(
+        history >= 2,
+        "fixture did not move the wrapped link into history"
+    );
+    session.set_view_lines(history);
+    let expected = (session.line_at_row(0), 0, 9, URI);
+    assert_eq!(
+        session.link_span_at(1, 0),
+        Some(expected),
+        "history trimming lost the wide-margin continuity marker"
+    );
+    assert_eq!(
+        session.link_span_at(1, 1),
+        Some(expected),
+        "the OSC 8 run split after entering history"
+    );
+
+    session.term.resize(24, 4);
+    session.set_view_lines(session.scrollback_len());
+    assert_eq!(
+        session.link_span_at(1, 0),
+        Some((session.line_at_row(0), 0, 8, URI)),
+        "rewidening retained a fake blank or lost the OSC 8 run"
+    );
+}
+
+#[test]
 fn a_resize_cursor_reply_retries_after_backpressure_without_new_output() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
     s.stopping.store(true, Ordering::Release);

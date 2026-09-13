@@ -78,6 +78,26 @@ impl SlotDirty {
         }
     }
 
+    /// Marks one inclusive contiguous row range without first materialising it in a
+    /// temporary `Vec`. Hover projections produce at most two such ranges (old and new),
+    /// including while `poll_session` already owns the renderer's general row scratch.
+    pub fn mark_row_range(&mut self, first: u16, last: u16, grid_rows: u16) {
+        if first > last {
+            return;
+        }
+        let cap = usize::from(grid_rows);
+        for slot in 0..FRAMES_IN_FLIGHT {
+            if self.all[slot] {
+                continue;
+            }
+            self.rows[slot].extend(first..=last);
+            if self.rows[slot].len() > cap {
+                self.rows[slot].clear();
+                self.all[slot] = true;
+            }
+        }
+    }
+
     /// What `slot` owes, without clearing it.
     pub fn work(&self, slot: usize) -> SlotWork {
         let slot = slot % FRAMES_IN_FLIGHT;
@@ -168,6 +188,24 @@ mod tests {
             SlotWork::Rows { row_info: false },
             "draining one slot must not absolve the others"
         );
+    }
+
+    #[test]
+    fn a_row_range_is_queued_without_changing_slot_independence_or_bounds() {
+        let mut dirty = drained();
+        dirty.mark_row_range(3, 5, GRID_ROWS);
+        for slot in 0..FRAMES_IN_FLIGHT {
+            let rows = dirty.take_rows(slot);
+            assert_eq!(rows, [3, 4, 5]);
+            dirty.restore_rows(slot, rows);
+        }
+
+        dirty.mark_row_range(9, 8, GRID_ROWS);
+        assert_eq!(dirty.queued_rows(), 0, "an empty range queued work");
+        dirty.mark_row_range(0, GRID_ROWS, GRID_ROWS);
+        for slot in 0..FRAMES_IN_FLIGHT {
+            assert_eq!(dirty.work(slot), SlotWork::Everything);
+        }
     }
 
     /// The occluded-window leak. `poll_session` runs in Suspended by design — it is what

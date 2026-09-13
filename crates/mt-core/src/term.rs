@@ -732,6 +732,10 @@ impl GridSource for Term {
         self.state.screen.cell(col, row)
     }
 
+    fn is_wide_spacer(&self, col: u16, row: u16) -> bool {
+        self.state.screen.is_wide_spacer(col, row)
+    }
+
     /// Reached only for a cell that carries an id, so an ordinary session never calls it.
     fn cluster(&self, id: crate::screen::ClusterId) -> &[char] {
         self.state.screen.cluster_text(id).unwrap_or(&[])

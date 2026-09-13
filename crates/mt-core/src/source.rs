@@ -158,6 +158,13 @@ pub trait GridSource {
     /// grid and the model's grid can disagree for a frame during a resize.
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell>;
 
+    /// Whether this viewport cell is the layout-only margin left by a wide glyph moving
+    /// to the next row. It is intentionally not a [`SourceCell`]—there is nothing to
+    /// draw—but logical hit-testing must distinguish it from a real printed space.
+    fn is_wide_spacer(&self, _col: u16, _row: u16) -> bool {
+        false
+    }
+
     /// Command-block membership for a visible row. Sources without shell semantics
     /// keep the default, which means no gutter decoration.
     fn row_semantic(&self, _row: u16) -> RowSemantic {

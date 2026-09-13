@@ -215,8 +215,8 @@ pub mod ext_flags {
     /// program printed at the same column, while `Screen`'s state after the two writes is
     /// byte-for-byte identical: cells, `ext`, `wrap_col`, marks, links. No function of the
     /// reflow's input can tell them apart, so the fact is marked where it is known — at
-    /// the one `print_char` write that creates it — which is rio's design
-    /// (`Wide::LeadingSpacer`, set at print time) at zero size cost.
+    /// the operation that creates it — which is rio's `Wide::LeadingSpacer` design at
+    /// zero size cost. Printing and resize reflow can both create the gap.
     ///
     /// Shed for free: every other write path hands `put_ext` a fresh `ext` off the pen, so
     /// an overwritten or erased spacer loses the bit with no cleanup code anywhere.
@@ -440,6 +440,11 @@ impl Cell {
     /// A never-used cell.
     pub(crate) const fn blank(fg: u32) -> Self {
         Self::new(' ', fg, 0, 0, 0, false, false)
+    }
+
+    /// The layout-only column left when a wide cell moves to the next row.
+    pub(crate) const fn wide_spacer(fg: u32) -> Self {
+        Self::new(' ', fg, 0, 0, ext_flags::WIDE_SPACER, false, false)
     }
 
     /// A cell blanked by an erase or a scroll.
@@ -737,6 +742,30 @@ pub struct LineRef<'a> {
 }
 
 impl LineRef<'_> {
+    /// The OSC 8 run containing `col`, in this one stored display line.
+    ///
+    /// Kept on the borrowed line so callers that already work in absolute-line
+    /// coordinates can extend a reflowed link across adjacent rows without converting
+    /// back through viewport or buffer-relative indices.
+    #[must_use]
+    pub(crate) fn link_span(&self, col: u16) -> Option<(u16, u16, LinkId)> {
+        let ids = self.links?;
+        let at = usize::from(col);
+        let id = *ids.get(at)?;
+        if id == NO_LINK {
+            return None;
+        }
+        let first = ids[..at]
+            .iter()
+            .rposition(|&other| other != id)
+            .map_or(0, |i| i + 1);
+        let last = ids[at..]
+            .iter()
+            .position(|&other| other != id)
+            .map_or(ids.len() - 1, |n| at + n - 1);
+        Some((first as u16, last as u16, id))
+    }
+
     /// How many columns this line actually stores.
     ///
     /// Not the grid width: a history line was trimmed of its blank tail on the way in,
@@ -762,6 +791,16 @@ impl LineRef<'_> {
         self.cells
             .get(usize::from(col))
             .is_some_and(|cell| cell.flags() & flags::WIDE_TRAIL != 0)
+    }
+
+    /// Whether this column is the layout-only margin left when a wide cell moved to the
+    /// next row. Unlike a printed space it carries no text or OSC 8 id, but continuity
+    /// walkers may step across it when the same semantic run resumes at column zero.
+    #[must_use]
+    pub(crate) fn is_wide_spacer(&self, col: u16) -> bool {
+        self.cells
+            .get(usize::from(col))
+            .is_some_and(|cell| cell.ext() & ext_flags::WIDE_SPACER != 0)
     }
 
     /// Whether this column owns text rather than an unused, erased, or wide-continuation
@@ -1131,10 +1170,11 @@ fn record_settle(settle: &mut Settle, live: u16, cols: u16, from: &[u32], first_
 
 /// How many columns a line keeps on the way into history — `R3e-01`.
 ///
-/// `Cell::occupies_row` alone cuts a trailing space that carries a combining mark: the mark
-/// lives in a side table the cell type cannot see (`R4c-02`), so the column reads blank and
-/// goes, and the mark goes with it. Both witnesses keep it — rio and wezterm read
-/// `"X \u{301}"` out of scrollback where we read `"X"`.
+/// `Cell::occupies_row` alone cuts two kinds of meaningful trailing blank: a space that
+/// carries a combining mark, and the provenance-marked margin left when a wide glyph moves
+/// to the next row. The former owns text in the marks side table; the latter is layout
+/// continuity needed to rejoin the glyph after another resize. Both must survive history
+/// compaction even though neither extends the live row's visible-content boundary.
 ///
 /// **Consulted here, at the sites that have the marks in hand**, and deliberately not by
 /// widening `occupies_row`: that predicate is also the *live grid's* content boundary
@@ -1145,7 +1185,7 @@ fn record_settle(settle: &mut Settle, live: u16, cols: u16, from: &[u32], first_
 fn content_len(cells: &[Cell], marks: Option<&[Marks]>) -> usize {
     let by_cell = cells
         .iter()
-        .rposition(|cell| cell.occupies_row())
+        .rposition(|cell| cell.occupies_row() || cell.ext() & ext_flags::WIDE_SPACER != 0)
         .map_or(0, |last| last + 1);
     // Bounded by `cells` because a rewrapped row can hand over a marks array longer than the
     // cells it kept; a mark with no column is not content.
@@ -1793,6 +1833,10 @@ impl GridSource for Screen {
             cluster,
             ul_colour,
         })
+    }
+
+    fn is_wide_spacer(&self, col: u16, row: u16) -> bool {
+        Screen::is_wide_spacer(self, col, row)
     }
 
     fn cluster(&self, id: ClusterId) -> &[char] {

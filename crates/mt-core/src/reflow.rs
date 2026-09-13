@@ -285,8 +285,8 @@ pub(crate) fn rewrap(
             // after the two writes `Screen`'s state is byte-for-byte identical. A structural
             // rule here — "drop a continued row's trailing blank before a wide lead" — closes
             // the three measured widths and opens three fresh divergences on ordinary mixed
-            // Latin/CJK text. So the provenance is marked at the one write that knows it
-            // (`term.rs`'s spacer write) and only read here.
+            // Latin/CJK text. So the provenance is marked by the operation that knows it:
+            // `term.rs` while printing, or the new-margin branch below during reflow.
             //
             // The spacer is always on a continued row: `print_char` sets `wrap_pending` and
             // flushes it in the same call. `R3g`/`R3h`'s last-row extent (`by_cell.max(by_mark)`
@@ -338,7 +338,14 @@ pub(crate) fn rewrap(
                     // needs an anchor; a plain wrap off the end of a full row wastes
                     // nothing and stays linear from the one the row already has.
                     let vacated = col < width;
-                    out.last_mut().expect("a row is always open").wrapped = true;
+                    let row = out.last_mut().expect("a row is always open");
+                    row.wrapped = true;
+                    if vacated {
+                        // This new margin created the same layout-only spacer as the live
+                        // print path. Mark it so logical readers omit it without guessing
+                        // away a genuine space that the program printed.
+                        row.cells[col] = Cell::wide_spacer(default_fg);
+                    }
                     out.push(OutRow {
                         cells: vec![Cell::blank(default_fg); width],
                         marks: any_marks.then(|| vec![NO_MARKS; width]),
@@ -586,6 +593,11 @@ mod tests {
         assert_eq!(out.len(), 2, "the pair could not fit beside 'ab'");
         assert_eq!(out[0].cells[2].ch(), ' ', "column vacated for the pair");
         assert_eq!(out[0].cells[2].flags() & flags::WIDE, 0);
+        assert_eq!(
+            out[0].cells[2].ext() & ext_flags::WIDE_SPACER,
+            ext_flags::WIDE_SPACER,
+            "resize-created spacer lost the provenance logical readers need"
+        );
         assert_eq!(out[1].cells[0].ch(), '漢');
         assert_eq!(
             out[1].cells[1].flags() & flags::WIDE_TRAIL,
