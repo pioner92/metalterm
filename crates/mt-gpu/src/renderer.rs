@@ -1237,6 +1237,44 @@ struct MotionVariants {
     scale: f32,
 }
 
+/// Identity of the one row/cwd path scan that may be pending or displayed.
+///
+/// `fingerprint` deliberately has no independent validity bit: `boundary` is already the
+/// authoritative lifetime of the request. Keeping both values behind this type prevents a
+/// stale fingerprint from being observed after `clear`, and exact boundary equality means a
+/// hash collision between two different fragments cannot reuse the old answer.
+#[derive(Debug, Default)]
+struct PathScanIdentity {
+    boundary: Option<(u16, u16, u16)>,
+    fingerprint: u64,
+}
+
+impl PathScanIdentity {
+    fn clear(&mut self) {
+        self.boundary = None;
+    }
+
+    fn set(&mut self, boundary: (u16, u16, u16), fingerprint: u64) {
+        self.boundary = Some(boundary);
+        self.fingerprint = fingerprint;
+    }
+
+    #[must_use]
+    fn boundary(&self) -> Option<(u16, u16, u16)> {
+        self.boundary
+    }
+
+    #[must_use]
+    fn fingerprint(&self) -> Option<u64> {
+        self.boundary.map(|_| self.fingerprint)
+    }
+
+    #[must_use]
+    fn matches(&self, boundary: (u16, u16, u16), fingerprint: u64) -> bool {
+        self.boundary == Some(boundary) && self.fingerprint == fingerprint
+    }
+}
+
 impl Default for MotionVariants {
     fn default() -> Self {
         Self {
@@ -1627,8 +1665,7 @@ pub struct Renderer {
     /// suppresses repeat submissions while the pointer moves inside the same fragment.
     /// Lazy so a pane that never sees a ⌘-path hover owns no channel or atomic allocation.
     path_link_resolver: Option<PathLinkResolver>,
-    path_scan_boundary: Option<(u16, u16, u16)>,
-    path_scan_fingerprint: Option<u64>,
+    path_scan: PathScanIdentity,
     /// A worker result can change the cursor without a mouse event. The AppKit view takes
     /// this after `poll_session`, keeping cursor APIs out of the renderer.
     link_cursor_update: Option<bool>,

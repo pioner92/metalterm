@@ -20,6 +20,7 @@
 
 use mt_atlas::atlas::BLANK_INDEX;
 use mt_core::{GridSource, SearchPoint};
+use std::num::NonZeroU64;
 
 use crate::search::{LOGICAL_SCALAR_LIMIT, LineSource, Match, place, read_logical_bounded};
 
@@ -264,38 +265,80 @@ pub struct Link {
 /// Unlike [`Link`], this can cross any number of soft-wrapped display rows. The length is
 /// measured in grid columns, exactly like a search [`Match`], so one small value is enough
 /// to cache the hover while resize/scroll projection stays a renderer concern.
+///
+/// `col`, `len` and `kind` share one non-zero word. Keeping the absolute `u64` line and the
+/// full `u32` length is important: absolute line numbering is deliberately long-lived and a
+/// bounded logical span may be wider than `u16`. The always-set high bit gives
+/// `Option<LinkSpan>` a niche, keeping this absolute multi-row cache to 16 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct LinkSpan {
-    pub(crate) match_: Match,
-    pub(crate) kind: LinkKind,
+    line: u64,
+    packed: NonZeroU64,
 }
 
 impl LinkSpan {
+    const LEN_MASK: u64 = u32::MAX as u64;
+    const KIND_BIT: u64 = 1 << 48;
+    const PRESENT_BIT: u64 = 1 << 63;
+
+    #[must_use]
+    pub(crate) fn new(match_: Match, kind: LinkKind) -> Self {
+        let kind = match kind {
+            LinkKind::Url => 0,
+            LinkKind::Path => Self::KIND_BIT,
+        };
+        let packed =
+            Self::PRESENT_BIT | u64::from(match_.col) | (u64::from(match_.len) << 16) | kind;
+        Self {
+            line: match_.line,
+            packed: NonZeroU64::new(packed).expect("LinkSpan presence bit is always set"),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn match_(self) -> Match {
+        Match {
+            line: self.line,
+            col: self.packed.get() as u16,
+            len: ((self.packed.get() >> 16) & Self::LEN_MASK) as u32,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn kind(self) -> LinkKind {
+        if self.packed.get() & Self::KIND_BIT == 0 {
+            LinkKind::Url
+        } else {
+            LinkKind::Path
+        }
+    }
+
     /// Whether an absolute grid point belongs to this link.
     #[must_use]
     pub(crate) fn contains(self, line: u64, col: u16, cols: u16) -> bool {
+        let match_ = self.match_();
         let cols = u64::from(cols.max(1));
-        let Some(row_offset) = line.checked_sub(self.match_.line) else {
+        let Some(row_offset) = line.checked_sub(match_.line) else {
             return false;
         };
         let point = row_offset
             .saturating_mul(cols)
             .saturating_add(u64::from(col));
-        let start = u64::from(self.match_.col);
-        point >= start && point < start.saturating_add(u64::from(self.match_.len))
+        let start = u64::from(match_.col);
+        point >= start && point < start.saturating_add(u64::from(match_.len))
     }
 
     #[must_use]
     pub(crate) fn from_view(link: Link, top_line: u64) -> Self {
-        Self {
-            match_: Match {
+        Self::new(
+            Match {
                 line: top_line + u64::from(link.row),
                 col: link.first_col,
                 len: u32::from(link.last_col.saturating_sub(link.first_col) + 1),
             },
-            kind: link.kind,
-        }
+            link.kind,
+        )
     }
 }
 
@@ -493,10 +536,7 @@ fn url_match_at(
         let first = usize::from(found.first_col);
         let end = usize::from(found.last_col) + 1;
         let match_ = place(start, cols, &scratch.points, first, end);
-        let span = LinkSpan {
-            match_,
-            kind: LinkKind::Url,
-        };
+        let span = LinkSpan::new(match_, LinkKind::Url);
         let contains_point = if scratch.points.is_empty() {
             span.contains(line, col, cols)
         } else {
@@ -1092,6 +1132,25 @@ mod tests {
         use std::cell::Cell;
         use std::ops::Range;
 
+        #[test]
+        fn absolute_link_span_keeps_full_ranges_in_a_compact_option() {
+            assert_eq!(std::mem::size_of::<LinkSpan>(), 16);
+            assert_eq!(std::mem::size_of::<Option<LinkSpan>>(), 16);
+
+            for line in [0, u64::MAX] {
+                for col in [0, u16::MAX] {
+                    for len in [0, 1, u32::MAX] {
+                        for kind in [LinkKind::Url, LinkKind::Path] {
+                            let match_ = Match { line, col, len };
+                            let span = LinkSpan::new(match_, kind);
+                            assert_eq!(span.match_(), match_);
+                            assert_eq!(span.kind(), kind);
+                        }
+                    }
+                }
+            }
+        }
+
         struct TermBuffer<'a>(&'a mt_core::Term);
 
         impl LineSource for TermBuffer<'_> {
@@ -1137,9 +1196,10 @@ mod tests {
         }
 
         fn point_at(span: LinkSpan, offset: u32, cols: u16) -> (u64, u16) {
-            let linear = u64::from(span.match_.col) + u64::from(offset);
+            let match_ = span.match_();
+            let linear = u64::from(match_.col) + u64::from(offset);
             (
-                span.match_.line + linear / u64::from(cols),
+                match_.line + linear / u64::from(cols),
                 (linear % u64::from(cols)) as u16,
             )
         }
@@ -1148,7 +1208,7 @@ mod tests {
             let source = TermBuffer(term);
             let mut scratch = LinkScratch::default();
             let view_top = term.line_at_row(0);
-            for offset in 0..span.match_.len {
+            for offset in 0..span.match_().len {
                 let (line, col) = point_at(span, offset, source.cols());
                 let view_row = line
                     .checked_sub(view_top)
@@ -1206,8 +1266,8 @@ mod tests {
             let mut scratch = LinkScratch::default();
             let (span, target) = url_at(&source, line, 0, &mut scratch).unwrap();
             assert_eq!(target, URL);
-            assert_eq!(span.match_.len, URL.len() as u32);
-            assert!(span.match_.len > u32::from(source.cols()));
+            assert_eq!(span.match_().len, URL.len() as u32);
+            assert!(span.match_().len > u32::from(source.cols()));
             assert_every_cell_resolves(&term, span, URL);
         }
 
@@ -1241,7 +1301,7 @@ mod tests {
             let (first, target) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
             assert_eq!(target, FIRST);
             let second_offset = (FIRST.len() + 1) as u64;
-            let second_line = first.match_.line + second_offset / u64::from(source.cols());
+            let second_line = first.match_().line + second_offset / u64::from(source.cols());
             let second_col = (second_offset % u64::from(source.cols())) as u16;
             let (second, target) = url_at(&source, second_line, second_col, &mut scratch).unwrap();
             assert_eq!(target, SECOND);
@@ -1259,7 +1319,7 @@ mod tests {
             let (span, target) = url_at(&source, term.line_at_row(0), 4, &mut scratch).unwrap();
             assert_eq!(target, URL);
             assert_every_cell_resolves(&term, span, URL);
-            let (line, col) = point_at(span, span.match_.len, source.cols());
+            let (line, col) = point_at(span, span.match_().len, source.cols());
             assert_eq!(url_at(&source, line, col, &mut scratch), None);
         }
 
@@ -1273,7 +1333,7 @@ mod tests {
             let mut scratch = LinkScratch::default();
             let (span, target) = url_at(&source, term.line_at_row(0), 4, &mut scratch).unwrap();
             assert_eq!(target, URL);
-            assert_eq!(span.match_.col, 4, "wide/cluster mapping lost grid width");
+            assert_eq!(span.match_().col, 4, "wide/cluster mapping lost grid width");
             assert_every_cell_resolves(&term, span, URL);
         }
 
@@ -1288,7 +1348,7 @@ mod tests {
             let (span, target) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
             assert_eq!(target, URL);
             assert!(
-                span.match_.len > URL.chars().count() as u32,
+                span.match_().len > URL.chars().count() as u32,
                 "wide URL content was measured as scalars rather than grid cells"
             );
             assert_every_cell_resolves(&term, span, URL);
@@ -1329,7 +1389,7 @@ mod tests {
             let (narrow, target) = url_at(&source, original_top + 2, 1, &mut scratch)
                 .expect("wide URL stopped resolving after its spacer entered history");
             assert_eq!(target, URL);
-            assert_eq!(narrow.match_.len, 14, "history dropped the spacer column");
+            assert_eq!(narrow.match_().len, 14, "history dropped the spacer column");
 
             term.resize(24, 4);
             let source = TermBuffer(&term);
@@ -1346,7 +1406,8 @@ mod tests {
             }
             let widened = widened.expect("rewidening could not reconstruct the history URL");
             assert_eq!(
-                widened.match_.len, 13,
+                widened.match_().len,
+                13,
                 "rewidening retained a fake space instead of consuming spacer provenance"
             );
         }
@@ -1359,7 +1420,7 @@ mod tests {
             let source = TermBuffer(&term);
             let mut scratch = LinkScratch::default();
             let (span, _) = url_at(&source, term.line_at_row(0), 0, &mut scratch).unwrap();
-            let tail = point_at(span, span.match_.len - 1, source.cols());
+            let tail = point_at(span, span.match_().len - 1, source.cols());
 
             term.advance(b"\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix", 0);
             assert!(tail.0 < term.line_at_row(0), "URL never entered history");

@@ -538,12 +538,12 @@ impl Renderer {
     #[must_use]
     pub fn link_target(&mut self, cell: (u16, u16)) -> Option<String> {
         if self.hover_link.is_some_and(|link| {
-            link.kind == detect::LinkKind::Path && self.link_span_contains_cell(link, cell)
+            link.kind() == detect::LinkKind::Path && self.link_span_contains_cell(link, cell)
         }) {
             // Output can arrive between the frame that painted the underline and the
             // mouse-down event. Re-read text/cwd on the rare click path so a stale span
             // can never open the target that used to occupy these cells.
-            if self.current_path_fingerprint(cell) != self.path_scan_fingerprint {
+            if self.current_path_fingerprint(cell) != self.path_scan.fingerprint() {
                 return None;
             }
             return self.hover_target.clone();
@@ -627,8 +627,7 @@ impl Renderer {
             if let Some(resolver) = &mut self.path_link_resolver {
                 resolver.cancel();
             }
-            self.path_scan_boundary = None;
-            self.path_scan_fingerprint = None;
+            self.path_scan.clear();
             // Clicks re-resolve explicit and plain URLs synchronously, so retaining a
             // second owned URI here would allocate on every forced hover refresh.
             self.hover_target = None;
@@ -642,17 +641,17 @@ impl Renderer {
         let Some((boundary, cwd)) = self.path_context_at(cell) else {
             return self.clear_resolved_link(now);
         };
-        if !force && self.path_scan_boundary == Some(boundary) {
+        if !force && self.path_scan.boundary() == Some(boundary) {
             return false;
         }
         let Some(session) = self.session.as_ref() else {
             return self.clear_resolved_link(now);
         };
         let fingerprint = crate::path_link::fingerprint_at(session, cell.1, boundary, cwd);
-        if force && self.path_scan_fingerprint == Some(fingerprint) {
+        if force && self.path_scan.matches(boundary, fingerprint) {
             if self
                 .hover_link
-                .is_some_and(|link| link.kind == detect::LinkKind::Path)
+                .is_some_and(|link| link.kind() == detect::LinkKind::Path)
             {
                 self.paint_hover_link(self.hover_link);
                 self.pacer.note_activity(now);
@@ -679,8 +678,7 @@ impl Renderer {
         {
             return self.clear_resolved_link(now);
         }
-        self.path_scan_boundary = Some(boundary);
-        self.path_scan_fingerprint = Some(fingerprint);
+        self.path_scan.set(boundary, fingerprint);
         self.hover_target = None;
         if self.hover_link.is_some() {
             self.paint_hover_link(None);
@@ -720,8 +718,7 @@ impl Renderer {
         if let Some(resolver) = &mut self.path_link_resolver {
             resolver.cancel();
         }
-        self.path_scan_boundary = None;
-        self.path_scan_fingerprint = None;
+        self.path_scan.clear();
         self.hover_target = None;
         if self.hover_link.is_some() {
             self.paint_hover_link(None);
@@ -740,10 +737,10 @@ impl Renderer {
         let top_line = self.viewport_top_line();
         let session = self.session.as_ref()?;
         if let Some((line, col, len, _)) = session.link_span_at(cell.0, cell.1) {
-            return Some(detect::LinkSpan {
-                match_: crate::search::Match { line, col, len },
-                kind: detect::LinkKind::Url,
-            });
+            return Some(detect::LinkSpan::new(
+                crate::search::Match { line, col, len },
+                detect::LinkKind::Url,
+            ));
         }
         detect::url_span_at(
             session,
@@ -766,7 +763,7 @@ impl Renderer {
             && self
                 .hover_cell
                 .and_then(|cell| self.current_path_fingerprint(cell))
-                != self.path_scan_fingerprint
+                != self.path_scan.fingerprint()
         {
             // The PTY changed this row after the worker request but before its answer.
             // `refresh_link_hover` will issue the request for the replacement content.
@@ -821,7 +818,7 @@ impl Renderer {
         let mut dirty_ranges: [Option<(u16, u16)>; 2] = [None, None];
         for (index, (link, on)) in [(previous, false), (next, true)].into_iter().enumerate() {
             let Some(link) = link else { continue };
-            super::for_each_match_run(link.match_, top_line, rows, cols, |row, col, len| {
+            super::for_each_match_run(link.match_(), top_line, rows, cols, |row, col, len| {
                 detect::mark_hover_link(
                     cells,
                     cols,
@@ -829,7 +826,7 @@ impl Renderer {
                         row,
                         first_col: col,
                         last_col: col + len - 1,
-                        kind: link.kind,
+                        kind: link.kind(),
                     },
                     session,
                     on,

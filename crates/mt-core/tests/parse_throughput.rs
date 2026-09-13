@@ -141,7 +141,7 @@ use mt_core::Term;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The recorded stand: viewport 200×50, 10 000 lines of history.
 const COLS: u16 = 200;
@@ -156,6 +156,13 @@ const CHUNK: usize = 64 * 1024;
 /// call". It is this row's call: raised here, and the effect measured back to back rather
 /// than assumed. See the header's "best-of-5 against best-of-6" paragraph.
 const RUNS: u32 = 6;
+/// A fresh `cargo test` process can begin in a transient post-build machine state. Six roughly
+/// 7 ms samples did not outlive that state: the whole-stream lane read slow while the
+/// immediately-following chunked lane and process rerun were warm. Prime with the same corpus
+/// outside every timer so the unchanged best-of-six measures steady parser work. Sustained
+/// throughput below the unchanged 160 MB/s limit still affects every sample and fails the gate;
+/// this warmup neither measures cold-start latency nor identifies the transient's root cause.
+const WARMUP_MIN: Duration = Duration::from_millis(250);
 /// `size_of::<screen::Cell>()`. Named because it is read in two places — the control's own
 /// shape assert and the bandwidth line — and it was the second of those that let the
 /// control drift a whole field away from the cell without anything going red (R2y-02).
@@ -242,6 +249,24 @@ fn best_of<F: FnMut()>(mut run: F) -> f64 {
         best = best.min(started.elapsed().as_secs_f64());
     }
     best
+}
+
+fn warm_for<F: FnMut()>(minimum: Duration, mut run: F) -> u32 {
+    let started = Instant::now();
+    let mut passes = 0;
+    while passes < RUNS || started.elapsed() < minimum {
+        run();
+        passes += 1;
+    }
+    passes
+}
+
+fn warm_parser(stream: &[u8]) -> u32 {
+    warm_for(WARMUP_MIN, || {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(stream, 0);
+        std::hint::black_box(term);
+    })
 }
 
 /// Allocations made by one pass, not by the best of N — the count is deterministic where the
@@ -404,6 +429,11 @@ fn the_stand_keeps_the_conditions_the_recorded_numbers_were_taken_under() {
         "the parse stand's conditions moved — every MB/s figure taken under the old ones is \
          no longer comparable to a fresh run; re-measure (R2) before trusting either"
     );
+    assert_eq!(
+        WARMUP_MIN,
+        Duration::from_millis(250),
+        "the post-build preconditioning window moved; revalidate a fresh-compile first run"
+    );
 
     let stream = build_output();
     assert_eq!(
@@ -422,6 +452,20 @@ fn the_stand_keeps_the_conditions_the_recorded_numbers_were_taken_under() {
 }
 
 #[test]
+fn warmup_policy_requires_both_the_run_count_and_elapsed_window() {
+    let mut calls = 0;
+    let passes = warm_for(Duration::ZERO, || calls += 1);
+    assert_eq!(passes, RUNS);
+    assert_eq!(calls, RUNS);
+
+    let minimum = Duration::from_millis(1);
+    let started = Instant::now();
+    let passes = warm_for(minimum, || std::hint::black_box(()));
+    assert!(passes >= RUNS);
+    assert!(started.elapsed() >= minimum);
+}
+
+#[test]
 #[ignore = "measurement: run with --release, see this file's header"]
 fn parser_throughput() {
     require_release();
@@ -435,6 +479,11 @@ fn parser_throughput() {
     println!(
         "corpus {} bytes over {lines} lines, grid {COLS}x{ROWS}",
         stream.len()
+    );
+    let warmup_passes = warm_parser(&stream);
+    println!(
+        "warmup {warmup_passes} passes over the fixed corpus (minimum {} ms)",
+        WARMUP_MIN.as_millis()
     );
 
     let whole = best_of(|| {

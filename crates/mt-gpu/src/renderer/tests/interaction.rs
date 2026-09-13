@@ -486,7 +486,7 @@ fn a_stationary_url_hover_is_recomputed_through_renderer_resize() {
 
     assert!(renderer.set_link_hover(Some((1, 0)), 0.0));
     let before = renderer.hover_link.expect("wide hover has no span");
-    assert_eq!(before.match_.len, url.len() as u32);
+    assert_eq!(before.match_().len, url.len() as u32);
     assert_eq!(renderer.flag_rows.span(), Some((0, 0)));
 
     // No second pointer sample: `hover_cell` must drive the post-reflow refresh.
@@ -501,7 +501,7 @@ fn a_stationary_url_hover_is_recomputed_through_renderer_resize() {
         renderer.hover_target.is_none(),
         "forced hover refresh allocated and retained a URL target"
     );
-    assert_eq!(after.match_.len, url.len() as u32);
+    assert_eq!(after.match_().len, url.len() as u32);
     assert_eq!(
         after, before,
         "reflow must preserve the logical span while changing its viewport projection"
@@ -738,7 +738,14 @@ fn path_hover_rejects_remote_context_and_a_stale_click() {
         renderer.viewport_top_line(),
     ));
     renderer.hover_target = Some("/tmp/Cargo.toml".to_owned());
-    renderer.path_scan_fingerprint = renderer.current_path_fingerprint((3, 0));
+    let boundary = renderer
+        .path_scan_at((3, 0))
+        .map(|(scan, _)| scan.boundary)
+        .expect("local path fixture has no boundary");
+    let fingerprint = renderer
+        .current_path_fingerprint((3, 0))
+        .expect("local path fixture has no fingerprint");
+    renderer.path_scan.set(boundary, fingerprint);
     assert_eq!(
         renderer.link_target((3, 0)).as_deref(),
         Some("/tmp/Cargo.toml")
@@ -753,6 +760,34 @@ fn path_hover_rejects_remote_context_and_a_stale_click() {
         .term_mut()
         .advance(b"\r\x1b[2Knot-a-file", 0);
     assert_eq!(renderer.link_target((3, 0)), None);
+}
+
+#[test]
+fn path_scan_identity_uses_the_boundary_as_its_only_validity_bit() {
+    assert_eq!(std::mem::size_of::<super::super::PathScanIdentity>(), 16);
+
+    let first = (2, 4, 8);
+    let second = (3, 4, 8);
+    let mut identity = super::super::PathScanIdentity::default();
+    assert_eq!(identity.boundary(), None);
+    assert_eq!(identity.fingerprint(), None);
+
+    // Zero is a valid hash value, not a sentinel. A different exact boundary must never
+    // reuse the state even if its hash collides with the retained fingerprint.
+    identity.set(first, 0);
+    assert_eq!(identity.boundary(), Some(first));
+    assert_eq!(identity.fingerprint(), Some(0));
+    assert!(identity.matches(first, 0));
+    assert!(!identity.matches(second, 0));
+    assert!(!identity.matches(first, 1));
+
+    identity.clear();
+    assert_eq!(identity.boundary(), None);
+    assert_eq!(identity.fingerprint(), None);
+    assert!(!identity.matches(first, 0));
+
+    identity.set(second, u64::MAX);
+    assert!(identity.matches(second, u64::MAX));
 }
 
 /// B4, end to end: an OSC 8 hyperlink is clickable and hoverable.
