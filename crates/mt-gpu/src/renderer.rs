@@ -2145,6 +2145,8 @@ mod setup;
 
 #[path = "renderer/session.rs"]
 mod session;
+#[cfg(debug_assertions)]
+pub use session::InitialSessionSpawnGate;
 pub use session::PendingSession;
 
 mod dock_selection;

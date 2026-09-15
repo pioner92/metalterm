@@ -31,6 +31,170 @@ fn a_selected_tab_waits_for_real_geometry_before_restoring_its_drawable() {
     assert_eq!(drawable_residency_action(false, false, false), KeepResident);
 }
 
+fn begin_retirement_attempt(
+    state: crate::view::lifecycle::SuspendedDrawableRetirement,
+    source: u64,
+) -> (crate::view::lifecycle::SuspendedDrawableRetirement, u64) {
+    use crate::view::lifecycle::RetirementUpdate;
+
+    let (state, update) = state.begin_update(source);
+    let RetirementUpdate::Attempt { generation } = update else {
+        panic!("expected a current retirement attempt, got {update:?}");
+    };
+    (state, generation)
+}
+
+#[test]
+fn hidden_drawable_retirement_submits_at_most_the_three_layer_pool_slots() {
+    use crate::view::lifecycle::{RetirementUpdate, SuspendedDrawableRetirement};
+
+    let mut state = SuspendedDrawableRetirement::new().arm(11, 4.0);
+    for expected_remaining in [2, 1, 0] {
+        let (next, token) = begin_retirement_attempt(state, 11);
+        assert_eq!(next.remaining, expected_remaining);
+        let (next, stop) = next.finish_update(token, true);
+        assert_eq!(stop, expected_remaining == 0);
+        state = next;
+    }
+    assert_eq!(state.submitted, 3);
+    assert!(!state.active());
+    assert_eq!(
+        state.begin_update(11).1,
+        RetirementUpdate::Inactive,
+        "a fourth callback must return to ordinary suspended handling"
+    );
+}
+
+#[test]
+fn a_stale_source_cannot_spend_the_current_retirement_budget() {
+    use crate::view::lifecycle::{RetirementUpdate, SuspendedDrawableRetirement};
+
+    let state = SuspendedDrawableRetirement::new().arm(21, 8.0);
+    let (unchanged, update) = state.begin_update(20);
+    assert_eq!(update, RetirementUpdate::StaleSource);
+    assert_eq!(unchanged, state);
+
+    let moved = state.retarget(22);
+    assert_ne!(moved.generation, state.generation);
+    assert_eq!(moved.remaining, state.remaining);
+    assert_eq!(moved.source_generation, 22);
+    assert_eq!(moved.begin_update(21).1, RetirementUpdate::StaleSource);
+}
+
+#[test]
+fn a_retirement_update_queued_before_restore_never_reaches_full_size_rendering() {
+    use crate::view::lifecycle::{RetirementUpdate, SuspendedDrawableRetirement};
+
+    let canceled = SuspendedDrawableRetirement::new().arm(25, 10.0).cancel();
+    assert_eq!(
+        canceled.route_update(false, false, 26).1,
+        RetirementUpdate::StaleSource,
+        "source identity must be checked before the restored-pane branch"
+    );
+    assert_eq!(
+        canceled.route_update(true, false, 26).1,
+        RetirementUpdate::Frame,
+        "only the current full-size source may reach ordinary rendering"
+    );
+    assert_eq!(
+        canceled.route_update(true, true, 26).1,
+        RetirementUpdate::Inactive,
+        "a dormant hidden pane never renders an ordinary frame"
+    );
+}
+
+#[test]
+fn rebind_invalidates_an_attempt_token_without_resetting_the_three_attempt_bound() {
+    use crate::view::lifecycle::SuspendedDrawableRetirement;
+
+    let armed = SuspendedDrawableRetirement::new().arm(31, 12.0);
+    let (begun, old_token) = begin_retirement_attempt(armed, 31);
+    let moved = begun.retarget(32);
+    let (unchanged, stop) = moved.finish_update(old_token, true);
+    assert!(!stop);
+    assert_eq!(unchanged, moved);
+    assert_eq!(unchanged.remaining, 2);
+    assert_eq!(unchanged.submitted, 0);
+
+    let (begun, new_token) = begin_retirement_attempt(unchanged, 32);
+    let (continued, stop) = begun.finish_update(new_token, true);
+    assert!(!stop);
+    assert_eq!(continued.remaining, 1);
+    assert_eq!(continued.submitted, 1);
+}
+
+#[test]
+fn a_bad_drawable_or_encoder_failure_stops_instead_of_retrying() {
+    use crate::view::lifecycle::{RetirementUpdate, SuspendedDrawableRetirement};
+
+    let state = SuspendedDrawableRetirement::new().arm(41, 16.0);
+    let (state, first) = begin_retirement_attempt(state, 41);
+    let (state, stop) = state.finish_update(first, true);
+    assert!(!stop);
+    assert_eq!(state.submitted, 1);
+
+    // `false` is shared by the wrong-size, command-buffer and encoder failure paths.
+    // The negative control matters: treating it as success would leave `submitted == 2`.
+    let (state, failed) = begin_retirement_attempt(state, 41);
+    let (state, stop) = state.finish_update(failed, false);
+    assert!(stop);
+    assert_eq!(state.submitted, 1);
+    assert_eq!(state.remaining, 0);
+    assert_eq!(state.begin_update(41).1, RetirementUpdate::Inactive);
+}
+
+#[test]
+fn restore_or_close_cancels_before_zero_one_or_three_completed_updates() {
+    use crate::view::lifecycle::{RetirementUpdate, SuspendedDrawableRetirement};
+
+    for completed in [0, 1, 3] {
+        let mut state = SuspendedDrawableRetirement::new().arm(51, 20.0);
+        for _ in 0..completed {
+            let (begun, token) = begin_retirement_attempt(state, 51);
+            let (next, _) = begun.finish_update(token, true);
+            state = next;
+        }
+        let generation = state.generation;
+        let canceled = state.cancel();
+        assert!(!canceled.active());
+        assert_eq!(canceled.remaining, 0);
+        assert_eq!(canceled.submitted, completed);
+        assert_ne!(canceled.generation, generation);
+        assert_eq!(
+            canceled.begin_update(51).1,
+            RetirementUpdate::Inactive,
+            "a queued callback cannot revive cancellation after {completed} updates"
+        );
+    }
+}
+
+#[test]
+fn retirement_deadline_is_inclusive_and_only_applies_while_active() {
+    use crate::view::lifecycle::SuspendedDrawableRetirement;
+
+    let state = SuspendedDrawableRetirement::new().arm(61, 100.0);
+    assert!(!state.expired(state.deadline - 0.001));
+    assert!(state.expired(state.deadline));
+    assert!(!state.cancel().expired(f64::MAX));
+}
+
+#[test]
+fn retirement_cadence_ignores_a_one_hertz_user_frame_cap() {
+    assert_eq!(
+        crate::view::input::display_link_frame_rate_range(60.0, None, false),
+        (30.0, 60.0, 60.0)
+    );
+    let ordinary = crate::view::input::display_link_frame_rate_range(120.0, Some(1.0), false);
+    let retirement = crate::view::input::display_link_frame_rate_range(120.0, Some(1.0), true);
+    assert_eq!(ordinary, (1.0, 1.0, 1.0));
+    assert_eq!(retirement, (30.0, 60.0, 60.0));
+    assert_eq!(
+        crate::view::input::display_link_frame_rate_range(24.0, None, true),
+        (24.0, 24.0, 24.0),
+        "retirement cannot request more than the owning display"
+    );
+}
+
 /// A swallowed panic that logs only its callback name is a bug report with the
 /// evidence removed.
 #[test]

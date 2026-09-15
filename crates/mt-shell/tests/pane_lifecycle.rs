@@ -217,6 +217,7 @@ fn main() {
 
     let renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("no renderer");
     let first = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
+    first.set_window_display_id_for_test(41);
     first.start_display_link();
     let before_window_link = first.display_link_lifecycle_for_test();
     mt_shell::window_background::install(&window, &first, mtm);
@@ -262,6 +263,34 @@ fn main() {
         after_redundant_start == before_redundant_start,
         format!("{before_redundant_start:?} -> {after_redundant_start:?}"),
     );
+
+    // Moving a selected tab root between two already-existing windows does not move
+    // either NSWindow and therefore need not produce NSWindowDidChangeScreenNotification.
+    // Model that view-owned boundary directly: attachment to the same display is quiet;
+    // attachment to a different display replaces exactly one clock and preserves its
+    // paused state. The override keeps this deterministic on single-display CI hosts.
+    let after_initial_display = first.display_link_lifecycle_for_test();
+    first.set_display_link_paused_for_test(true);
+    first.reconcile_window_display_for_test();
+    let after_same_display = first.display_link_lifecycle_for_test();
+    first.set_window_display_id_for_test(42);
+    first.reconcile_window_display_for_test();
+    let after_cross_display = first.display_link_lifecycle_for_test();
+    let cross_display_paused = first.display_link_paused_for_test();
+    expect(
+        "a cross-window display change rebinds once without same-display churn",
+        after_initial_display.0.is_some()
+            && after_same_display == after_initial_display
+            && after_cross_display.0.is_some()
+            && after_cross_display.0 != after_same_display.0
+            && exactly_one_delivery(after_same_display.1, after_cross_display.1)
+            && cross_display_paused == Some(true),
+        format!(
+            "lifecycle {after_initial_display:?} -> {after_same_display:?} -> \
+             {after_cross_display:?}, paused={cross_display_paused:?}"
+        ),
+    );
+    first.set_display_link_paused_for_test(false);
 
     // `viewDidMoveToWindow` may register the same view repeatedly during pane surgery.
     // Deliberately replay that path twice; one notification must still mean one rebind.
@@ -316,6 +345,7 @@ fn main() {
 
     let before_screen = first.resize_snapshot();
     let before_screen_lifecycle = first.display_link_lifecycle_for_test();
+    first.set_window_display_id_for_test(43);
     unsafe {
         NSNotificationCenter::defaultCenter().postNotificationName_object(
             NSWindowDidChangeScreenNotification,

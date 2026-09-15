@@ -41,6 +41,8 @@ pub use hud::{FrameStats, Hud};
 pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use mt_core::{Button, MouseEvent, MouseModifiers};
 pub use overlay::{Key, KeyOutcome, Kind as OverlayKind, Mods, Overlay, ShellAction};
+#[cfg(debug_assertions)]
+pub use renderer::InitialSessionSpawnGate;
 pub use renderer::{
     PendingSession, Present, PromptClickCandidate, Renderer, RendererError, ResizeState,
     SecondaryClickAction, SelectionMove, rgb_bytes, srgb_to_linear, theme_bg_srgb,

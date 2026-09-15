@@ -187,10 +187,8 @@ mod tests {
         NSPasteboardItem, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardWriting,
     };
 
-    fn scratch() -> Retained<NSPasteboard> {
-        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
-        pasteboard.clearContents();
-        pasteboard
+    fn scratch() -> crate::pasteboard::test_support::ScratchPasteboard {
+        crate::pasteboard::test_support::scratch_pasteboard()
     }
 
     fn item(
@@ -206,7 +204,10 @@ mod tests {
         pasteboard: &NSPasteboard,
         items: &[Retained<ProtocolObject<dyn NSPasteboardWriting>>],
     ) {
-        pasteboard.writeObjects(&NSArray::from_retained_slice(items));
+        crate::pasteboard::test_support::write_objects(
+            pasteboard,
+            &NSArray::from_retained_slice(items),
+        );
     }
 
     #[test]

@@ -734,11 +734,47 @@ pub(crate) fn can_split(window: &NSWindow, pane: &TerminalView) -> bool {
 /// creation at the boundary is preferable to accepting a live state that cannot be
 /// archived at all on the next quit/update.
 pub(crate) fn can_add_tab(window: &NSWindow, root: &NSView) -> bool {
-    let mut added = 0usize;
-    if !count_live_panes(root, 0, &mut added) || added == 0 {
+    can_admit_live_tab(window, root, false)
+}
+
+/// Cheap admission for the ordinary one-pane New Tab path. This runs before renderer,
+/// view, session or PTY construction, and is also the shared enabled state for the
+/// custom plus control and the File menu.
+pub(crate) fn can_add_single_pane_tab(window: &NSWindow) -> bool {
+    let existing_tabs = crate::window_background::tab_count(window);
+    if existing_tabs >= MAX_TABS {
         return false;
     }
-    within_add_capacity(crate::window_background::tab_pane_count(window), added)
+    within_tab_capacity(
+        existing_tabs,
+        crate::window_background::tab_pane_count(window),
+        1,
+        1,
+    )
+}
+
+/// Validates the complete moved live tree before a cross-window transfer extracts it.
+/// A seeded detach destination already reserves the tab identity but owns no panes, so
+/// replacing that placeholder adds only the moved panes.
+pub(crate) fn can_admit_live_tab(window: &NSWindow, root: &NSView, seeded: bool) -> bool {
+    let existing_tabs = crate::window_background::tab_count(window);
+    let added_tabs = usize::from(!seeded);
+    if existing_tabs
+        .checked_add(added_tabs)
+        .is_none_or(|tabs| tabs > MAX_TABS)
+    {
+        return false;
+    }
+    let mut added_panes = 0usize;
+    if !count_live_panes(root, 0, &mut added_panes) || added_panes == 0 {
+        return false;
+    }
+    within_tab_capacity(
+        existing_tabs,
+        crate::window_background::tab_pane_count(window),
+        added_tabs,
+        added_panes,
+    )
 }
 
 fn count_live_panes(view: &NSView, depth: usize, panes: &mut usize) -> bool {
@@ -761,6 +797,19 @@ fn within_add_capacity(existing: usize, added: usize) -> bool {
         && existing
             .checked_add(added)
             .is_some_and(|total| total <= MAX_PANES)
+}
+
+fn within_tab_capacity(
+    existing_tabs: usize,
+    existing_panes: usize,
+    added_tabs: usize,
+    added_panes: usize,
+) -> bool {
+    added_panes > 0
+        && existing_tabs
+            .checked_add(added_tabs)
+            .is_some_and(|tabs| tabs <= MAX_TABS)
+        && within_add_capacity(existing_panes, added_panes)
 }
 
 fn within_split_capacity(panes: usize, pane_depth: usize) -> bool {
@@ -802,6 +851,7 @@ mod tests {
         LEGACY_VERSION, LayoutNode, MAGIC, MAX_CWD_BYTES, MAX_DEPTH, MAX_PANES, MAX_RATIO,
         MAX_STATE_BYTES, MAX_SURFACE_BYTES, MIN_RATIO, TABS_VERSION, TabState, VERSION,
         WindowArchive, WindowState, within_add_capacity, within_split_capacity,
+        within_tab_capacity,
     };
     use mt_core::{RestorationSurface, StaticGrid};
 
@@ -1201,6 +1251,29 @@ mod tests {
         assert!(within_add_capacity(MAX_PANES - 1, 1));
         assert!(!within_add_capacity(MAX_PANES, 1));
         assert!(!within_add_capacity(0, 0));
+    }
+
+    #[test]
+    fn tab_admission_covers_transfer_and_seeded_detach_boundaries() {
+        assert!(within_tab_capacity(
+            super::MAX_TABS - 1,
+            MAX_PANES - 1,
+            1,
+            1,
+        ));
+        assert!(!within_tab_capacity(super::MAX_TABS, MAX_PANES - 1, 1, 1,));
+        assert!(!within_tab_capacity(1, MAX_PANES - 1, 1, 2));
+        assert!(within_tab_capacity(1, MAX_PANES - 2, 1, 2));
+
+        // A detach destination already contains one identity-only seed. Replacing it
+        // adds no tab order entry, but the full moved split still consumes pane budget.
+        assert!(within_tab_capacity(1, 0, 0, MAX_PANES));
+        assert!(!within_tab_capacity(1, 1, 0, MAX_PANES));
+
+        // Invalid or overflowing arithmetic must fail closed before source extraction.
+        assert!(!within_tab_capacity(0, 0, 1, 0));
+        assert!(!within_tab_capacity(usize::MAX, 0, 1, 1));
+        assert!(!within_tab_capacity(0, usize::MAX, 1, 1));
     }
 
     #[test]

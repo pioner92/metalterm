@@ -140,7 +140,12 @@ or buffer-export code.
 
 Build and launch an isolated native agent instance. `agent-run` creates fresh settings for
 every process, refuses a live socket, removes a stale socket, and verifies the new process by
-PID and instance nonce before returning:
+PID and instance nonce before returning. By default, new Agent windows use a compact
+640×360-point content area at the bottom-right of their display and launch without taking
+keyboard focus. This keeps routine functional checks out of the middle of the desktop.
+Pass `--full-size` for geometry/resize/overflow coverage at the normal window size and
+`--focus` for tests that require foreground keyboard or mouse interaction. Detached windows
+retain their source geometry and drag placement. These options affect only the Agent app:
 
 ```bash
 agent_dir=$(mktemp -d /private/tmp/metalterm-agent.XXXXXX)
@@ -164,11 +169,23 @@ cargo xtask appctl shutdown
 rmdir "$agent_dir"
 ```
 
+Window size, display scale, visibility, and focus affect GPU memory and presentation.
+Do not use compact Agent runs as performance evidence. Memory, startup, frame-pacing, and
+latency gates must use the production artifact and their standard workload geometry;
+minimizing or hiding those windows would change what is measured. Offscreen AppKit
+fixtures remain offscreen, and geometry-specific test dimensions remain explicit.
+
 Without `--pane ID`, commands target the current first responder and then fall back to the
 first live pane. `snapshot` reports window/focus state, dimensions, drawable and viewport,
 terminal and session grids, cursor, modes, scrollback, selection, cwd, shell readiness,
 the current OSC 133 semantic phase and command IDs, frame counters, and visible or complete
-buffer text. Buffer export is capped and reports `buffer_truncated` rather than allowing an
+buffer text. `window_frame_points` and `screen_frame_points` are `[x, y, width, height]` in
+the global Cocoa display coordinate system, whose origin is at the bottom-left. For a
+screenshot cropped to that screen, convert the window origin to top-left coordinates with
+`x = window_x - screen_x` and
+`y = screen_y + screen_height - (window_y + window_height)`. The screen's full frame is
+reported because it defines this conversion; its Dock/menu-bar-adjusted `visibleFrame` is
+not needed. Buffer export is capped and reports `buffer_truncated` rather than allowing an
 unbounded response. `wait-pane`, `wait-prompt`, and `wait-grid` poll only the state they need;
 `wait-prompt` means the shell is currently in its input phase. `wait-buffer TEXT` waits for a
 new occurrence and, after bridge input in an integrated shell, searches only a new command's

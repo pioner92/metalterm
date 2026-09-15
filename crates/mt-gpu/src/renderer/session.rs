@@ -35,6 +35,142 @@ type PendingSessionCallback = Box<dyn FnOnce() + Send + 'static>;
 
 static TAB_TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct InitialSessionSpawnGateState {
+    blocked: bool,
+    arrivals: u64,
+    completions: u64,
+}
+
+#[cfg(debug_assertions)]
+fn initial_session_spawn_gate() -> &'static (
+    std::sync::Mutex<InitialSessionSpawnGateState>,
+    std::sync::Condvar,
+) {
+    static GATE: std::sync::OnceLock<(
+        std::sync::Mutex<InitialSessionSpawnGateState>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(InitialSessionSpawnGateState::default()),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+/// Debug-only deterministic barrier immediately before an asynchronous initial session
+/// resolves its CWD and forks. A harness owns one gate at a time and Drop always releases
+/// every arrived worker, including while unwinding an assertion.
+#[cfg(debug_assertions)]
+pub struct InitialSessionSpawnGate {
+    arrival_before: u64,
+    completion_before: u64,
+    released: bool,
+}
+
+#[cfg(debug_assertions)]
+impl InitialSessionSpawnGate {
+    pub fn arm() -> Self {
+        let (lock, _) = initial_session_spawn_gate();
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!state.blocked, "initial-session spawn gate already armed");
+        state.blocked = true;
+        Self {
+            arrival_before: state.arrivals,
+            completion_before: state.completions,
+            released: false,
+        }
+    }
+
+    pub fn wait_until_blocked(&self, timeout: std::time::Duration) -> bool {
+        let (lock, condition) = initial_session_spawn_gate();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if state.arrivals > self.arrival_before {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let waited = condition
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = waited.0;
+            if waited.1.timed_out() && state.arrivals <= self.arrival_before {
+                return false;
+            }
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        let (lock, condition) = initial_session_spawn_gate();
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.blocked = false;
+        self.released = true;
+        condition.notify_all();
+    }
+
+    pub fn wait_until_completed(&self, timeout: std::time::Duration) -> bool {
+        let (lock, condition) = initial_session_spawn_gate();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if state.completions > self.completion_before {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let waited = condition
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = waited.0;
+            if waited.1.timed_out() && state.completions <= self.completion_before {
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for InitialSessionSpawnGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(debug_assertions)]
+fn wait_at_initial_session_spawn_gate() {
+    let (lock, condition) = initial_session_spawn_gate();
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !state.blocked {
+        return;
+    }
+    state.arrivals = state.arrivals.saturating_add(1);
+    condition.notify_all();
+    while state.blocked {
+        state = condition
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+#[cfg(debug_assertions)]
+fn note_initial_session_spawn_completed() {
+    let (lock, condition) = initial_session_spawn_gate();
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.completions = state.completions.saturating_add(1);
+    condition.notify_all();
+}
+
 #[derive(Default)]
 struct PendingSessionCompletion {
     completed: std::sync::atomic::AtomicBool,
@@ -741,6 +877,8 @@ impl Renderer {
         let completion = std::sync::Arc::new(PendingSessionCompletion::default());
         let worker_completion = std::sync::Arc::clone(&completion);
         let worker = move || {
+            #[cfg(debug_assertions)]
+            wait_at_initial_session_spawn_gate();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(started) = trace_started {
                     eprintln!(
@@ -767,6 +905,8 @@ impl Renderer {
             });
             let _ = sender.send(result);
             worker_completion.complete();
+            #[cfg(debug_assertions)]
+            note_initial_session_spawn_completed();
         };
         // `Session::spawn_in` performs bounded blocking work around forkpty/exec. Putting
         // those calls on libdispatch's shared global queue can exhaust its cooperative

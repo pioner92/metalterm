@@ -73,6 +73,10 @@ pub struct LayoutInput {
     pub window_width: f64,
     pub ui_scale: f64,
     pub backing_scale: f64,
+    /// Actual host-view height in points. `None` keeps the standard visible-strip band.
+    /// The shell supplies this when a clean single-session header uses a shorter band, so
+    /// drawing, hit testing, accessibility and drag previews share the view's real bounds.
+    pub band_height: Option<f64>,
     /// Space reserved before the strip, e.g. for traffic lights.
     pub leading_reserved_width: f64,
     /// Space reserved after the drag region, e.g. for window-level controls.
@@ -91,6 +95,7 @@ impl Default for LayoutInput {
             window_width: 800.0,
             ui_scale: 1.0,
             backing_scale: 2.0,
+            band_height: None,
             leading_reserved_width: 0.0,
             trailing_reserved_width: 0.0,
             show_tabs: true,
@@ -176,7 +181,13 @@ impl TabLayout {
         let width = non_negative(input.window_width);
         let leading = non_negative(input.leading_reserved_width).min(width);
         let trailing = non_negative(input.trailing_reserved_width).min((width - leading).max(0.0));
-        let band_height = device_round(BAND_HEIGHT * u, self.scale);
+        let band_height = input
+            .band_height
+            .filter(|height| height.is_finite() && *height >= 0.0)
+            .map_or_else(
+                || device_round(BAND_HEIGHT * u, self.scale),
+                |height| device_round(height, self.scale),
+            );
         self.tab_height = device_round(TAB_HEIGHT * u, self.scale).min(band_height);
         self.band_rect = Rect {
             x: 0.0,
@@ -658,6 +669,7 @@ mod tests {
             window_width: width,
             ui_scale: u,
             backing_scale: scale,
+            band_height: None,
             leading_reserved_width: 80.0,
             trailing_reserved_width: 0.0,
             show_tabs: true,
@@ -685,6 +697,7 @@ mod tests {
             window_width: leading + available + controls,
             ui_scale: u,
             backing_scale: scale,
+            band_height: None,
             leading_reserved_width: leading,
             trailing_reserved_width: 0.0,
             show_tabs: true,
@@ -711,6 +724,26 @@ mod tests {
                     1.0
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compact_host_height_bounds_transient_tab_actions_and_hairline() {
+        for backing in [1.0, 2.0] {
+            let mut compact = input(800.0, 1.0, backing);
+            compact.band_height = Some(33.6);
+            let mut layout = TabLayout::new();
+            layout.rebuild(compact, &tabs(1), 0.0);
+
+            let expected = (33.6 * backing).round() / backing;
+            assert_eq!(layout.band_rect().height, expected);
+            assert_eq!(layout.tabs()[0].rect.y, 0.0);
+            assert_eq!(layout.tabs()[0].rect.height, expected);
+            assert_eq!(layout.plus_rect().y, 0.0);
+            assert_eq!(layout.plus_rect().height, expected);
+            assert!(layout.tabs()[0].rect.bottom() <= expected);
+            assert!(layout.plus_rect().bottom() <= expected);
+            assert_eq!((expected - layout.hairline_y()) * backing, 1.0);
         }
     }
 

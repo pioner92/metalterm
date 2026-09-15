@@ -270,6 +270,7 @@ impl TerminalView {
         let inherited = self.session_cwd();
         second.start_clock_in(inherited.as_deref().map(std::path::Path::new));
         second.start_display_link();
+        crate::window_background::sync_new_tab_admission(&window);
         if !focus_invalidated {
             crate::app::invalidate_window_restoration(&window);
         }
@@ -476,6 +477,7 @@ impl TerminalView {
             }
         }
 
+        crate::window_background::sync_new_tab_admission(&window);
         crate::app::invalidate_window_restoration(&window);
 
         // Not `drop`: this is a method on the object being released, and the run loop is

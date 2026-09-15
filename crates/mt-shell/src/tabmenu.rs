@@ -100,14 +100,46 @@ pub(crate) struct MoveTarget {
     pub(crate) title: String,
 }
 
-/// Lists every compatible destination window for the selected tab: live terminal
-/// windows except the source itself, newest-first by z-order with a stable fallback.
+/// Whether the Window-menu command can produce a picker now. This shares the same source,
+/// sheet and live-window checks as picker construction without allocating titles or a target
+/// list during AppKit validation.
+pub(crate) fn has_move_tab_destination(mtm: MainThreadMarker, source: &NSWindow) -> bool {
+    if crate::close::confirmation_pending() || source.attachedSheet().is_some() {
+        return false;
+    }
+    let Some(id) = crate::window_background::selected_tab_id(source) else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.orderedWindows()
+        .iter()
+        .any(|window| is_move_target(source, id, &window))
+        || crate::app::terminal_windows_newest_first()
+            .into_iter()
+            .any(|window| is_move_target(source, id, &window))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn has_move_tab_destination_for_probe(mtm: MainThreadMarker, source: &NSWindow) -> bool {
+    has_move_tab_destination(mtm, source)
+}
+
+/// Lists every compatible destination window for the selected tab: live terminal windows
+/// except the source itself, with neither side underneath a sheet, newest-first by z-order
+/// with a stable fallback.
 pub(crate) fn move_targets(mtm: MainThreadMarker, source: &NSWindow) -> Vec<MoveTarget> {
+    if crate::close::confirmation_pending() || source.attachedSheet().is_some() {
+        return Vec::new();
+    }
+    let Some(id) = crate::window_background::selected_tab_id(source) else {
+        return Vec::new();
+    };
     let app = NSApplication::sharedApplication(mtm);
     let mut targets = Vec::new();
     let mut seen = Vec::new();
     for window in app.orderedWindows().iter() {
-        if std::ptr::eq(&*window, source) || !is_live_terminal_window(&window) {
+        if !is_move_target(source, id, &window) {
             continue;
         }
         let number = window.windowNumber();
@@ -122,7 +154,7 @@ pub(crate) fn move_targets(mtm: MainThreadMarker, source: &NSWindow) -> Vec<Move
     }
     crate::app::terminal_windows_newest_first()
         .into_iter()
-        .filter(|window| !std::ptr::eq(&**window, source))
+        .filter(|window| is_move_target(source, id, window))
         .for_each(|window| {
             let number = window.windowNumber();
             if !seen.contains(&number) {
@@ -134,6 +166,13 @@ pub(crate) fn move_targets(mtm: MainThreadMarker, source: &NSWindow) -> Vec<Move
             }
         });
     targets
+}
+
+fn is_move_target(source: &NSWindow, id: crate::tab_model::TabId, window: &NSWindow) -> bool {
+    !std::ptr::eq(source, window)
+        && window.attachedSheet().is_none()
+        && is_live_terminal_window(window)
+        && crate::window_background::can_transfer_tab(source, id, window)
 }
 
 fn is_live_terminal_window(window: &NSWindow) -> bool {

@@ -12,8 +12,8 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationDidFinishRestoringWindowsNotification, NSApplicationLaunchIsDefaultLaunchKey,
     NSApplicationLaunchUserNotificationKey, NSApplicationTerminateReply, NSMenu, NSScreen,
-    NSSplitView, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowButton,
-    NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
+    NSSplitView, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowRestoration,
+    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSBundle, NSCoder, NSDictionary, NSError, NSNotification,
@@ -1409,6 +1409,8 @@ fn open_initial_window(mtm: MainThreadMarker) {
     if !center_on_requested_screen_for_bring_up(&window, mtm) && !restored {
         window.center();
     }
+    #[cfg(feature = "agent-bridge")]
+    crate::agent_bridge::place_compact_window(&window, mtm);
     let activate_after_restart = std::env::args_os().any(|arg| arg == "--mt-restart-activate");
     if no_focus_automation() {
         // Ordering without activation leaves keyboard focus with the application the
@@ -1758,37 +1760,6 @@ pub(crate) fn window_restoration_enabled() -> bool {
     RESTORATION_ENABLED.get()
 }
 
-/// Nudges the three native traffic lights to sit centred in the rendered titlebar band
-/// instead of where AppKit puts them by default. Measured on a live window
-/// (`standardWindowButton:` → `frame()`): each button is 14×14 pt at `x = 9, 32, 55`, `y`
-/// 9 pt below the window's top edge — off centre for this app's band, which system
-/// defaults are not obliged to match since most titlebars are not this short. Warp's own
-/// spacing (screenshot, `S8`) also wants the group 6 pt further from the left edge.
-///
-/// A one-time reposition after installing the permanent content view is enough: that is
-/// AppKit's last hidden titlebar-layout boundary, and the group then stays pinned to the
-/// titlebar's top-left corner through ordinary window resizes.
-pub(crate) fn reposition_traffic_lights(window: &NSWindow) {
-    const DX: f64 = 6.0;
-    const BUTTON_POINTS: f64 = 14.0;
-    const DEFAULT_TOP_OFFSET: f64 = 9.0;
-    // The custom window-owned header is the alignment authority now. A live `ui_zoom`
-    // change is not tracked here; the buttons are positioned once, after content install.
-    let band_points = mt_gpu::tab_layout::BAND_HEIGHT * crate::settings_ui::zoom();
-    let centred_top_offset = (band_points - BUTTON_POINTS) / 2.0;
-    let dy = DEFAULT_TOP_OFFSET - centred_top_offset;
-    for kind in [
-        NSWindowButton::CloseButton,
-        NSWindowButton::MiniaturizeButton,
-        NSWindowButton::ZoomButton,
-    ] {
-        if let Some(button) = window.standardWindowButton(kind) {
-            let origin = button.frame().origin;
-            button.setFrameOrigin(NSPoint::new(origin.x + DX, origin.y + dy));
-        }
-    }
-}
-
 /// Builds a window, and reports whether it took its geometry from a saved frame.
 ///
 /// `remember` is false for a tab: it takes its parent's geometry, so a saved frame of its
@@ -2019,22 +1990,22 @@ enum TabDirectory<'a> {
 }
 
 pub(crate) fn open_tab(parent: &NSWindow) {
-    if crate::close::confirmation_pending() || parent.attachedSheet().is_some() {
-        return;
-    }
     let _ = open_tab_starting(parent, TabDirectory::Inherit);
 }
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn open_tab_for_probe(parent: &NSWindow) -> bool {
-    if crate::close::confirmation_pending() || parent.attachedSheet().is_some() {
-        return false;
-    }
     open_tab_starting(parent, TabDirectory::Inherit)
 }
 
 fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
+    // Admission precedes CWD discovery and every renderer/view/session allocation. The
+    // append path checks again at the ownership boundary, but a rejected Command-T must
+    // remain a genuinely cheap no-op.
+    if !can_open_tab_in(parent) {
+        return false;
+    }
     let mut trace = TabOpenTrace::begin();
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
@@ -2161,6 +2132,46 @@ fn tab_parent_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     })
 }
 
+/// Exact per-window admission used by the custom plus control and the creation path.
+#[must_use]
+pub(crate) fn can_open_tab_in(parent: &NSWindow) -> bool {
+    !crate::close::confirmation_pending()
+        && parent.attachedSheet().is_none()
+        && live_terminal_window(parent)
+        && crate::window_restore::can_add_single_pane_tab(parent)
+}
+
+/// Whether the frontmost terminal can accept New Tab. Menu validation calls this same
+/// preflight, so Command-T is disabled at the restoration boundary before dispatch.
+#[must_use]
+pub(crate) fn can_open_tab() -> bool {
+    MainThreadMarker::new()
+        .and_then(tab_parent_window)
+        .as_deref()
+        .is_some_and(can_open_tab_in)
+}
+
+/// Refreshes every live header after an application-modal or window sheet edge.
+/// This allocates only for those rare UI transitions; ordinary tab and pane mutations
+/// call the single-window refresh directly.
+pub(crate) fn sync_new_tab_admission_for_all_windows() {
+    let mut windows: Vec<Retained<NSWindow>> = Vec::new();
+    LIVE_VIEWS.with_borrow(|views| {
+        for view in views {
+            if let Some(window) = view.window()
+                && !windows
+                    .iter()
+                    .any(|existing| std::ptr::eq(&**existing, &*window))
+            {
+                windows.push(window);
+            }
+        }
+    });
+    for window in windows {
+        crate::window_background::sync_new_tab_admission(&window);
+    }
+}
+
 /// Opens a menu-driven tab in the terminal that originated the action when AppKit supplies
 /// one, otherwise in the frontmost terminal window.
 ///
@@ -2279,6 +2290,8 @@ fn open_window_starting(
     if !restored {
         window.center();
     }
+    #[cfg(feature = "agent-bridge")]
+    crate::agent_bridge::place_compact_window(&window, mtm);
     window.makeKeyAndOrderFront(None);
     let _ = view.present_initial_frame();
     let pending = if let Some(directory) = directory {

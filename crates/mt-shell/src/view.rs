@@ -7,16 +7,16 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
-    NSEventPhase, NSEventType, NSMenu, NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL,
-    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSplitView,
-    NSTextInputClient, NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
-    NSWindowDidChangeScreenNotification, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceScreensDidWakeNotification,
+    NSEventPhase, NSEventType, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardType,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSSplitView, NSTextInputClient, NSTextInputContextKeyboardSelectionDidChangeNotification,
+    NSView, NSWindow, NSWindowDidChangeScreenNotification, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_core_graphics::{
     CGColor, CGColorSpace, CGEventSource, CGEventSourceStateID, kCGColorSpaceSRGB,
@@ -322,6 +322,16 @@ pub struct Ivars {
     sized: Cell<bool>,
     /// Whether an unselected custom tab is held at a 1x1 drawable with no display source.
     drawable_suspended: Cell<bool>,
+    /// Bounded state for retiring full-size drawable-pool entries after a custom tab
+    /// becomes inactive. The existing display source owns every drawable acquisition.
+    drawable_retirement: Cell<lifecycle::SuspendedDrawableRetirement>,
+    /// Identity of the currently retained display source. A new generation prevents an
+    /// update queued by a replaced source from consuming the successor's retirement.
+    display_link_generation: Cell<u64>,
+    #[cfg(debug_assertions)]
+    retirement_total_attempts: Cell<u64>,
+    #[cfg(debug_assertions)]
+    pending_retirement_pump_callbacks: Cell<u64>,
     /// Set before teardown invalidates callbacks and closes the PTY. Retained closed
     /// NSWindows keep their view hierarchy, so `window().is_some()` is not a liveness test.
     runtime_torn_down: Cell<bool>,
@@ -329,6 +339,11 @@ pub struct Ivars {
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,
     link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+    /// CoreGraphics display identifier resolved from the `NSScreen` that owned the layer
+    /// when `link` was created. A pane can move between two existing windows without
+    /// either window posting `NSWindowDidChangeScreenNotification`, so the view-move edge
+    /// compares this identity before deciding whether its display-bound clock is stale.
+    display_link_display: Cell<u32>,
     /// Coalesces zero-delay restarts while Core Animation republishes the stable layer.
     display_link_resume_armed: Cell<bool>,
     /// One-shot liveness check for a display link recreated on a restored tab layer.
@@ -353,6 +368,9 @@ pub struct Ivars {
     window_key_override: Cell<Option<bool>>,
     #[cfg(debug_assertions)]
     window_visible_override: Cell<Option<bool>>,
+    /// Deterministic display identity for lifecycle tests on single-display hosts.
+    #[cfg(debug_assertions)]
+    window_display_override: Cell<Option<u32>>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
     link_down_for_resize: Cell<bool>,
@@ -1765,9 +1783,7 @@ define_class!(
                 self.ivars().renderer.borrow_mut().set_live_resizing(true);
                 self.cancel_display_link_activation_checks();
                 // Suspend periodic frames while resize owns transactional presentation.
-                if let Some(link) = self.ivars().link.borrow_mut().take() {
-                    link.invalidate();
-                }
+                self.invalidate_display_link();
                 // Even an activation restart queued before this callback now belongs to
                 // the resize transaction. Mark ownership unconditionally so that deferred
                 // callback cannot create a competing source in the same run-loop turn.
@@ -1822,6 +1838,7 @@ define_class!(
                 self.sync_window_appearance(dark);
                 self.sync_resize_increments();
                 self.observe_window();
+                self.rebind_display_link_if_display_changed();
                 // On the broadcast list for as long as it is on screen, so a settings
                 // change made in another window reaches this terminal at once — and off it
                 // the moment it is not. The list holds a strong reference, so registering
@@ -1856,7 +1873,7 @@ define_class!(
                     self.ivars().screen_change_notifications.get() + 1,
                 );
                 self.sync_window_state();
-                self.rebind_display_link();
+                self.rebind_display_link_if_display_changed();
             });
         }
 
@@ -2182,6 +2199,37 @@ define_class!(
             });
         }
 
+        /// Makes Window ▸ Tab Bar reflect the focused window instead of letting a fixed
+        /// `Show` label invert hidden state. The move command uses the same admission check
+        /// as its picker so a menu item cannot be enabled without a destination.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> Bool {
+            guard_with("validateMenuItem:", Bool::NO, || {
+                let Some(action) = item.action() else {
+                    return Bool::YES;
+                };
+                if action == sel!(toggleTabBar:) {
+                    return Bool::new(
+                        self.window().is_some_and(|window| {
+                            crate::window_background::validate_single_tab_visibility_menu_item(
+                                &window, item,
+                            )
+                        }),
+                    );
+                }
+                if action == sel!(moveTabToWindow:) {
+                    return Bool::new(
+                        MainThreadMarker::new().is_some_and(|mtm| {
+                            self.window().is_some_and(|window| {
+                                crate::tabmenu::has_move_tab_destination(mtm, &window)
+                            })
+                        }),
+                    );
+                }
+                Bool::YES
+            })
+        }
+
         /// The hidden single-tab state has no pointer affordance in the header. Keep its
         /// per-window reveal command on the focused pane's responder path so Window ▸
         /// Show Tab Bar is enabled without changing the global setting.
@@ -2261,10 +2309,14 @@ define_class!(
         #[unsafe(method(metalDisplayLink:needsUpdate:))]
         fn metal_display_link_needs_update(
             &self,
-            _link: &CAMetalDisplayLink,
+            link: &CAMetalDisplayLink,
             update: &CAMetalDisplayLinkUpdate,
         ) {
-            guard("metalDisplayLink:needsUpdate:", || self.on_frame(update));
+            guard("metalDisplayLink:needsUpdate:", || {
+                if !self.submit_suspended_retirement_update(link, update) {
+                    self.on_frame(update);
+                }
+            });
         }
     }
 

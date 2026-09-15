@@ -23,6 +23,147 @@ pub(super) enum DrawableResidencyAction {
     Restore,
 }
 
+const SUSPENDED_RETIREMENT_UPDATES: u8 = MAX_DRAWABLE_COUNT as u8;
+const SUSPENDED_RETIREMENT_TIMEOUT_SECONDS: f64 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SuspendedDrawableRetirement {
+    pub(super) generation: u64,
+    pub(super) source_generation: u64,
+    pub(super) remaining: u8,
+    pub(super) submitted: u8,
+    pub(super) deadline: f64,
+}
+
+impl SuspendedDrawableRetirement {
+    pub(super) const fn new() -> Self {
+        Self {
+            generation: 0,
+            source_generation: 0,
+            remaining: 0,
+            submitted: 0,
+            deadline: 0.0,
+        }
+    }
+
+    fn next_generation(self) -> u64 {
+        self.generation.wrapping_add(1).max(1)
+    }
+
+    pub(super) fn active(self) -> bool {
+        self.source_generation != 0
+    }
+
+    pub(super) fn arm(self, source_generation: u64, now: f64) -> Self {
+        debug_assert_ne!(source_generation, 0);
+        Self {
+            generation: self.next_generation(),
+            source_generation,
+            remaining: SUSPENDED_RETIREMENT_UPDATES,
+            submitted: 0,
+            deadline: now + SUSPENDED_RETIREMENT_TIMEOUT_SECONDS,
+        }
+    }
+
+    /// Moves an in-progress retirement to a replacement display source while preserving
+    /// the global three-attempt bound. Bumping the operation generation makes completion
+    /// of any re-entrant work begun by the predecessor harmless.
+    pub(super) fn retarget(self, source_generation: u64) -> Self {
+        if !self.active() {
+            return self;
+        }
+        Self {
+            generation: self.next_generation(),
+            source_generation,
+            ..self
+        }
+    }
+
+    /// Invalidates every token issued by this operation. Keep `submitted` as the final
+    /// observable result for debug integration tests; the next arm resets it.
+    pub(super) fn cancel(self) -> Self {
+        Self {
+            generation: self.next_generation(),
+            source_generation: 0,
+            remaining: 0,
+            deadline: 0.0,
+            ..self
+        }
+    }
+
+    pub(super) fn begin_update(self, source_generation: u64) -> (Self, RetirementUpdate) {
+        if !self.active() || self.remaining == 0 {
+            return (self, RetirementUpdate::Inactive);
+        }
+        if source_generation != self.source_generation {
+            return (self, RetirementUpdate::StaleSource);
+        }
+        (
+            Self {
+                remaining: self.remaining - 1,
+                ..self
+            },
+            RetirementUpdate::Attempt {
+                generation: self.generation,
+            },
+        )
+    }
+
+    /// Classifies the delegate callback before it can reach ordinary rendering. Source
+    /// identity comes first: a 1x1 update queued before restore or rebind must be dropped,
+    /// even though the pane is full-size and renderable by the time it is delivered.
+    pub(super) fn route_update(
+        self,
+        source_is_current: bool,
+        drawable_suspended: bool,
+        source_generation: u64,
+    ) -> (Self, RetirementUpdate) {
+        if !source_is_current {
+            return (self, RetirementUpdate::StaleSource);
+        }
+        if !drawable_suspended {
+            return (self, RetirementUpdate::Frame);
+        }
+        self.begin_update(source_generation)
+    }
+
+    pub(super) fn finish_update(self, generation: u64, submitted: bool) -> (Self, bool) {
+        if generation != self.generation {
+            return (self, false);
+        }
+        let next = Self {
+            submitted: self.submitted.saturating_add(u8::from(submitted)),
+            ..self
+        };
+        if submitted && next.remaining != 0 {
+            (next, false)
+        } else {
+            // Failure is fail-stop; success stops after exactly the third attempt.
+            (
+                Self {
+                    source_generation: 0,
+                    remaining: 0,
+                    deadline: 0.0,
+                    ..next
+                },
+                true,
+            )
+        }
+    }
+
+    pub(super) fn expired(self, now: f64) -> bool {
+        self.active() && now >= self.deadline
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RetirementUpdate {
+    Frame,
+    Inactive,
+    StaleSource,
+    Attempt { generation: u64 },
+}
+
 /// Decides the custom-tab drawable transition without touching AppKit.
 ///
 /// In particular, a selected tab whose layout is temporarily empty must remain
@@ -103,10 +244,10 @@ impl TerminalView {
     /// Gives a discrete split-layout transaction temporary ownership of drawable
     /// acquisition. Returns whether a running link has to be restored afterwards.
     pub(super) fn suspend_display_link_for_split_resize(&self) -> bool {
-        let Some(link) = self.ivars().link.borrow_mut().take() else {
+        if self.ivars().link.borrow().is_none() {
             return false;
-        };
-        link.invalidate();
+        }
+        self.invalidate_display_link();
         true
     }
 
@@ -194,9 +335,16 @@ impl TerminalView {
             last_timestamp: Cell::new(0.0),
             sized: Cell::new(false),
             drawable_suspended: Cell::new(false),
+            drawable_retirement: Cell::new(SuspendedDrawableRetirement::new()),
+            display_link_generation: Cell::new(0),
+            #[cfg(debug_assertions)]
+            retirement_total_attempts: Cell::new(0),
+            #[cfg(debug_assertions)]
+            pending_retirement_pump_callbacks: Cell::new(0),
             runtime_torn_down: Cell::new(false),
             layer_bg: Cell::new(None),
             link: RefCell::new(None),
+            display_link_display: Cell::new(0),
             display_link_resume_armed: Cell::new(false),
             display_link_verify_armed: Cell::new(false),
             display_link_verify_on_visibility: Cell::new(false),
@@ -213,6 +361,8 @@ impl TerminalView {
             window_key_override: Cell::new(None),
             #[cfg(debug_assertions)]
             window_visible_override: Cell::new(None),
+            #[cfg(debug_assertions)]
+            window_display_override: Cell::new(None),
             link_down_for_resize: Cell::new(false),
             ticks: Cell::new(0),
             submitted: Cell::new(0),
@@ -350,10 +500,49 @@ impl TerminalView {
             .map(|link| link.isPaused())
     }
 
+    /// Sets the current source's pause bit so rebind tests can prove that clock
+    /// replacement preserves presentation ownership.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_display_link_paused_for_test(&self, paused: bool) {
+        self.set_display_link_paused(paused);
+    }
+
     /// Reports whether this pane currently owns a presentation source.
     #[doc(hidden)]
     pub fn display_link_resident_for_test(&self) -> bool {
         self.ivars().link.borrow().is_some()
+    }
+
+    /// Reports bounded hidden-drawable retirement state as
+    /// `(active, remaining, submitted, total_attempts, generation)`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn drawable_retirement_for_test(&self) -> (bool, u8, u8, u64, u64) {
+        let iv = self.ivars();
+        let state = iv.drawable_retirement.get();
+        (
+            state.active(),
+            state.remaining,
+            state.submitted,
+            iv.retirement_total_attempts.get(),
+            state.generation,
+        )
+    }
+
+    /// Forces the same fail-stop deadline branch used by the model pump.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn expire_drawable_retirement_for_test(&self) {
+        let iv = self.ivars();
+        let state = iv.drawable_retirement.get();
+        if state.active() {
+            iv.drawable_retirement.set(SuspendedDrawableRetirement {
+                deadline: 0.0,
+                ..state
+            });
+        }
+        self.cancel_expired_suspended_retirement();
     }
 
     /// Reports whether the next-run-loop activation restart is queued.
@@ -391,6 +580,21 @@ impl TerminalView {
     #[doc(hidden)]
     pub fn set_window_visible_for_test(&self, visible: bool) {
         self.ivars().window_visible_override.set(Some(visible));
+    }
+
+    /// Overrides `NSScreenNumber` so lifecycle tests can model a pane moving between two
+    /// displays without requiring a particular monitor arrangement on the test host.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_window_display_id_for_test(&self, display: u32) {
+        self.ivars().window_display_override.set(Some(display));
+    }
+
+    /// Runs the same display-identity reconciliation as `viewDidMoveToWindow`.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn reconcile_window_display_for_test(&self) {
+        self.rebind_display_link_if_display_changed();
     }
 
     /// Reports whether AppKit currently attaches this pane's full presentation layer.
@@ -937,9 +1141,10 @@ impl TerminalView {
     /// Keeps only the selected custom tab actively presenting at full drawable size.
     ///
     /// Hidden roots and their last layer-managed contents remain attached so PTY/model and
-    /// compositing identity stay intact. Their clocks stop, renderer fences are released,
-    /// and the next drawable allocation is held at 1x1. Selecting the tab restores the
-    /// real pixel size before the pacer is woken by `sync_window_state`.
+    /// compositing identity stay intact. Renderer fences are released, the existing clock
+    /// rotates at most three 1x1 pool entries and then stops, and future drawable allocation
+    /// stays at 1x1. Selecting the tab restores the real pixel size before the pacer is
+    /// woken by `sync_window_state`.
     /// Returns the exact transition so callers seed only a newly restored layer.
     pub(super) fn sync_drawable_residency(&self, window: &NSWindow) -> DrawableResidencyAction {
         let unselected = !crate::window_background::is_selected_tab_view(self);
@@ -952,8 +1157,13 @@ impl TerminalView {
             iv.drawable_suspended.get(),
             full_size.width >= 1.0 && full_size.height >= 1.0,
         );
+        let keep_retirement_source = unselected
+            && iv.link.borrow().is_some()
+            && (matches!(action, DrawableResidencyAction::Suspend)
+                || iv.drawable_retirement.get().active());
 
-        // Stop and release the source before changing the hidden layer.
+        // Stop and release the source before changing the hidden layer unless this exact
+        // suspension transition still needs its bounded 1x1 retirement callbacks.
         // CAMetalDisplayLink acquires the drawable carried by its update before calling
         // our delegate, so returning early from `on_frame` cannot prevent that
         // acquisition. Keeping even a paused source alive also keeps Core Animation's
@@ -961,6 +1171,13 @@ impl TerminalView {
         // after its full drawable size has been restored.
         if unselected {
             self.cancel_display_link_activation_checks();
+            if !keep_retirement_source {
+                self.invalidate_display_link();
+            }
+        } else if matches!(action, DrawableResidencyAction::Restore) {
+            // Invalidate the hidden generation before restoring drawable size. Delegate
+            // callbacks and this transition share the main run loop, so after this call
+            // no stale `1x1` retirement commit can be enqueued behind the restore frame.
             self.invalidate_display_link();
         }
         if matches!(action, DrawableResidencyAction::Suspend) {
@@ -1005,12 +1222,126 @@ impl TerminalView {
             iv.layer_bg.set(None);
         }
         CATransaction::commit();
+        if matches!(action, DrawableResidencyAction::Suspend) && keep_retirement_source {
+            iv.drawable_retirement.set(
+                iv.drawable_retirement
+                    .get()
+                    .arm(iv.display_link_generation.get(), current_time()),
+            );
+            // The existing 20 Hz model pump is also the fail-stop watchdog. This adds no
+            // timer and bounds a source even if Core Animation suppresses every update
+            // after the wrapper becomes hidden.
+            // A prior window-state transition may have paused the existing source. The
+            // update callback owns drawable acquisition, so unpausing does not introduce
+            // an application-side `nextDrawable` wait on this thread.
+            self.sync_frame_rate_range();
+            self.set_display_link_paused(false);
+            // A pane whose first PTY worker is still pending does not yet own the normal
+            // model pump. The same bounded pump callback supplies retirement's fail-stop
+            // deadline and stops itself as soon as that retirement ends.
+            self.start_model_pump();
+        }
         if matches!(action, DrawableResidencyAction::Restore)
             && let Some(theme_bg) = self.theme_background()
         {
             self.sync_layer_background(theme_bg);
         }
         action
+    }
+
+    /// Bounded drawable-pool rotation using display-link-owned updates.
+    ///
+    /// The update already contains its drawable when the delegate begins. This path
+    /// therefore cannot enter `CAMetalLayer::nextDrawable`, which is the blocking call
+    /// that made the synchronous three-surface experiment unsuitable for production.
+    pub(super) fn submit_suspended_retirement_update(
+        &self,
+        link: &CAMetalDisplayLink,
+        update: &CAMetalDisplayLinkUpdate,
+    ) -> bool {
+        use objc2_metal::{
+            MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction,
+            MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
+        };
+        use objc2_quartz_core::CAMetalDrawable;
+
+        let iv = self.ivars();
+        let source_is_current = iv
+            .link
+            .borrow()
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, link));
+        let state = iv.drawable_retirement.get();
+        let (state, update_action) = state.route_update(
+            source_is_current,
+            iv.drawable_suspended.get(),
+            iv.display_link_generation.get(),
+        );
+        iv.drawable_retirement.set(state);
+        let generation = match update_action {
+            RetirementUpdate::Frame => return false,
+            RetirementUpdate::Inactive => return true,
+            RetirementUpdate::StaleSource => return true,
+            RetirementUpdate::Attempt { generation } => generation,
+        };
+        #[cfg(debug_assertions)]
+        iv.retirement_total_attempts
+            .set(iv.retirement_total_attempts.get().saturating_add(1));
+
+        // Consume the attempt before any fallible Objective-C work. A bad-sized update or
+        // allocation failure terminates retirement instead of becoming a retry loop.
+        let drawable = update.drawable();
+        let texture = drawable.texture();
+        let width = texture.width();
+        let height = texture.height();
+        let submitted = if width == 1 && height == 1 {
+            let queue = iv.renderer.borrow().gpu().queue.clone();
+            if let Some(buffer) = queue.commandBuffer() {
+                let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+                let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                attachment.setTexture(Some(&texture));
+                attachment.setLoadAction(MTLLoadAction::Clear);
+                attachment.setStoreAction(MTLStoreAction::Store);
+                attachment.setClearColor(MTLClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 0.0,
+                });
+                if let Some(encoder) = buffer.renderCommandEncoderWithDescriptor(&pass) {
+                    encoder.endEncoding();
+                    buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
+                    buffer.commit();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let (state, should_stop) = iv
+            .drawable_retirement
+            .get()
+            .finish_update(generation, submitted);
+        iv.drawable_retirement.set(state);
+        if should_stop {
+            self.invalidate_display_link();
+        }
+        true
+    }
+
+    /// Cancels a retirement source when hidden-layer updates were suppressed.
+    /// Called by the already-running model pump; no new timer or polling source exists.
+    pub(super) fn cancel_expired_suspended_retirement(&self) {
+        let iv = self.ivars();
+        if !iv.drawable_retirement.get().expired(current_time()) {
+            return;
+        }
+        self.invalidate_display_link();
     }
 
     /// Resumes presentation after the selected tab has regained a full drawable.
@@ -1102,7 +1433,10 @@ impl TerminalView {
     /// Take the retain out of the `RefCell` before Objective-C messaging: framework code
     /// may turn the main run loop, but any callback then observes that no link is owned.
     pub(super) fn invalidate_display_link(&self) {
-        let link = self.ivars().link.borrow_mut().take();
+        let iv = self.ivars();
+        iv.drawable_retirement
+            .set(iv.drawable_retirement.get().cancel());
+        let link = iv.link.borrow_mut().take();
         if let Some(link) = link {
             link.setPaused(true);
             link.invalidate();

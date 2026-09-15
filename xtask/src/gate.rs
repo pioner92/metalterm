@@ -191,7 +191,9 @@ const STEPS: &[Step] = &[
         what: "background AppKit windows, panes, selectors, close sheets and restoration",
         needs: &[Cap::Gpu, Cap::Shell],
         cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --test tab_title \
-              --test close_confirmation --test window_restoration --test nushell_e2e --no-fail-fast -- --nocapture",
+              --test close_confirmation --test window_restoration --test nushell_e2e \
+              --test retirement_lifecycle --test pending_tab_lifecycle --test native_drag_end \
+              --no-fail-fast -- --nocapture",
     },
     Step {
         // A unit test can pin drawable ownership and pool depth, but only a visible,

@@ -135,7 +135,9 @@ fn main() -> ExitCode {
             eprintln!("usage: cargo xtask bundle [--release] [--native]");
             eprintln!("       cargo xtask run [--release]");
             eprintln!("       cargo xtask agent-bundle [--release]");
-            eprintln!("       cargo xtask agent-run [--release] [--socket PATH]");
+            eprintln!(
+                "       cargo xtask agent-run [--release] [--socket PATH] [--full-size] [--focus]"
+            );
             eprintln!("       cargo xtask appctl --socket PATH COMMAND [ARGS]");
             eprintln!("       cargo xtask stress --combined [--mb N] [--seconds N]");
             eprintln!("       cargo xtask gate --list");
@@ -1720,6 +1722,13 @@ fn launch_agent(app: &Path, args: &[String]) -> Result<(), String> {
     let stdout_path = runtime.join("stdout.log");
     let stderr_path = runtime.join("stderr.log");
     match Command::new("open")
+        // Launch Services activates even before applicationDidFinishLaunching unless
+        // explicitly asked to launch in the background. The app-side flag alone is late.
+        .args(if args.iter().any(|arg| arg == "--focus") {
+            &[][..]
+        } else {
+            &["-g"][..]
+        })
         .arg("-n")
         .arg("--stdout")
         .arg(&stdout_path)
@@ -1729,6 +1738,24 @@ fn launch_agent(app: &Path, args: &[String]) -> Result<(), String> {
         .arg(format!("XDG_CONFIG_HOME={}", state.display()))
         .arg("--env")
         .arg("MT_FORCE_ACTIVE=1")
+        .arg("--env")
+        .arg(format!(
+            "MT_AGENT_COMPACT_WINDOW={}",
+            if args.iter().any(|arg| arg == "--full-size") {
+                "0"
+            } else {
+                "1"
+            }
+        ))
+        .arg("--env")
+        .arg(format!(
+            "MT_TEST_NO_FOCUS={}",
+            if args.iter().any(|arg| arg == "--focus") {
+                "0"
+            } else {
+                "1"
+            }
+        ))
         .arg("--env")
         .arg(format!("MT_AGENT_INSTANCE={instance}"))
         .arg("--env")

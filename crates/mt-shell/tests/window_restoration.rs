@@ -91,6 +91,51 @@ fn ratio(split: &NSSplitView) -> f64 {
 }
 
 #[cfg(debug_assertions)]
+const COMPACT_HEADER_LOGICAL_HEIGHT: f64 = 33.6;
+#[cfg(debug_assertions)]
+const EXPANDED_HEADER_LOGICAL_HEIGHT: f64 = 45.0;
+
+#[cfg(debug_assertions)]
+fn assert_header_partition(window: &NSWindow, base_height: f64, label: &str) {
+    let content = window.contentView().expect("window content view");
+    let header = mt_shell::window_background::tab_header_view_for_probe(window)
+        .expect("window-owned tab header");
+    let pane = mt_shell::window_background::pane_root(window).expect("selected pane root");
+    let bounds = content.bounds();
+    let header_frame = header.frame();
+    let pane_frame = pane.frame();
+    let zoom = mt_gpu::settings_store::shared()
+        .borrow()
+        .get(mt_core::Field::UiZoom)
+        .as_float()
+        .unwrap_or(1.0);
+    let backing_scale = window.backingScaleFactor().max(1.0);
+    let expected_height = (base_height * zoom * backing_scale).round() / backing_scale;
+    let epsilon = 0.000_1;
+    let near = |actual: f64, expected: f64| (actual - expected).abs() <= epsilon;
+
+    assert!(
+        near(header_frame.size.height, expected_height)
+            && near(header_frame.origin.x, bounds.origin.x)
+            && near(header_frame.size.width, bounds.size.width)
+            && near(pane_frame.origin.x, bounds.origin.x)
+            && near(pane_frame.origin.y, bounds.origin.y)
+            && near(pane_frame.size.width, bounds.size.width)
+            && near(
+                pane_frame.origin.y + pane_frame.size.height,
+                header_frame.origin.y
+            )
+            && near(
+                header_frame.origin.y + header_frame.size.height,
+                bounds.origin.y + bounds.size.height
+            ),
+        "{label}: header/pane must partition the captured content bounds without a gap or overlap; \
+         header={header_frame:?}, pane={pane_frame:?}, bounds={bounds:?}, zoom={zoom}, \
+         backing_scale={backing_scale}, expected_height={expected_height}"
+    );
+}
+
+#[cfg(debug_assertions)]
 fn mouse_event(event_type: NSEventType, window: &NSWindow, location: NSPoint) -> Retained<NSEvent> {
     NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         event_type,
@@ -228,6 +273,7 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    mt_shell::settings_ui::write_always_show_tabs_for_probe(false);
     let mut failures = Vec::new();
     let mut expect = |name: &str, ok: bool, detail: String| {
         println!("{} {name}: {detail}", if ok { "ok  " } else { "FAIL" });
@@ -418,6 +464,11 @@ fn main() {
         "metalterm-terminal-27",
     )
     .expect("old archive fallback window");
+    assert_header_partition(
+        &missing,
+        COMPACT_HEADER_LOGICAL_HEIGHT,
+        "restored one-pane fallback",
+    );
     let missing_pane = assert_single_pane_fallback(&missing);
     expect(
         "an old archive without terminal state restores one focused pane",
@@ -568,6 +619,11 @@ fn main() {
         "the restoration callback leaves window ordering and Spaces placement to AppKit",
         !restored.isVisible(),
         format!("visible {}", restored.isVisible()),
+    );
+    assert_header_partition(
+        &restored,
+        COMPACT_HEADER_LOGICAL_HEIGHT,
+        "restored single-tab split tree",
     );
     let restored_root = mt_shell::window_background::pane_root(&restored).expect("pane root");
     let mut restored_panes = Vec::new();
@@ -723,6 +779,11 @@ fn main() {
         "metalterm-terminal-39",
     )
     .expect("multi-tab restored window");
+    assert_header_partition(
+        &multi_restored,
+        EXPANDED_HEADER_LOGICAL_HEIGHT,
+        "restored multi-tab selected tree",
+    );
     let multi_header = mt_shell::window_background::tab_header_snapshot(&multi_restored);
     let mut selected_panes = Vec::new();
     let mut selected_splits = Vec::new();

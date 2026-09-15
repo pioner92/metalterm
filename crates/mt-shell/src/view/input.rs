@@ -388,6 +388,10 @@ struct PendingInitialSession {
     tab_open_started: Option<std::time::Instant>,
 }
 
+#[cfg(debug_assertions)]
+static INITIAL_SESSION_ADOPTION_CALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn pending_session_key(view: &TerminalView) -> usize {
     std::ptr::from_ref(view).addr()
 }
@@ -420,6 +424,8 @@ fn replace_pending_session(
 }
 
 fn adopt_initial_session_for_key(key: usize) {
+    #[cfg(debug_assertions)]
+    INITIAL_SESSION_ADOPTION_CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let view = PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
         pending
             .iter()
@@ -471,6 +477,24 @@ pub(super) fn mouse_device_coordinates(x: f64, y: f64, bounds_height: f64, scale
 pub(super) fn rounded_grid_mouse_pixel(position: f64, origin: f64) -> Option<u32> {
     let pixel = (position - origin).round();
     (pixel.is_finite() && pixel >= 0.0 && pixel <= f64::from(u32::MAX)).then_some(pixel as u32)
+}
+
+/// Resolves the requested display-link range without touching AppKit.
+///
+/// Retirement ignores a user's steady-state frame cap because it owns at most three
+/// tiny updates and must release the source promptly even when ordinary rendering is
+/// intentionally capped at 1 Hz.
+pub(super) fn display_link_frame_rate_range(
+    panel: f32,
+    frame_cap: Option<f32>,
+    retiring: bool,
+) -> (f32, f32, f32) {
+    let refresh = if retiring {
+        panel.min(60.0)
+    } else {
+        frame_cap.map_or(panel, |cap| cap.min(panel))
+    };
+    (30.0_f32.min(refresh), refresh, refresh)
 }
 
 impl TerminalView {
@@ -1713,6 +1737,22 @@ impl TerminalView {
         has_pending_initial_session(self)
     }
 
+    /// Counts main-run-loop delivery of asynchronous initial-session completion callbacks.
+    /// Tests use the delta to distinguish a dropped late result from a callback that never
+    /// ran; release builds contain neither the counter nor this accessor.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn initial_session_adoption_callbacks_for_probe() -> u64 {
+        INITIAL_SESSION_ADOPTION_CALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts bounded watchdog callbacks while the first PTY worker is pending.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn pending_retirement_pump_callbacks_for_probe(&self) -> u64 {
+        self.ivars().pending_retirement_pump_callbacks.get()
+    }
+
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn install_restoration_surface_for_probe(&self, surface: mt_core::RestorationSurface) {
@@ -1796,7 +1836,7 @@ impl TerminalView {
     /// is fully offscreen; without this, a hidden `yes` fills the bounded queue and
     /// blocks the child indefinitely. At 20 Hz the worst-case parser budget is 4% of
     /// one core under a flood, and an idle tick is just a lock/atomic check.
-    fn start_model_pump(&self) {
+    pub(super) fn start_model_pump(&self) {
         if self.ivars().model_pump_started.replace(true) {
             return;
         }
@@ -1819,6 +1859,28 @@ impl TerminalView {
         // detached so a closed terminal can deallocate and drop its Session/PTY.
         if !self.ivars().model_pump_started.get() || self.window().is_none() {
             self.ivars().model_pump_started.set(false);
+            return;
+        }
+        self.cancel_expired_suspended_retirement();
+        // Most panes already own a Session, so avoid the TLS registry lookup on their
+        // permanent 20 Hz path. A pending first session has no model to poll yet: this
+        // temporary pump exists only to enforce hidden retirement's deadline and must
+        // stop instead of advancing UI/settings/title work forever while a worker stalls.
+        let initial_session_pending = !self.ivars().renderer.borrow().startup_session_attached()
+            && has_pending_initial_session(self);
+        if initial_session_pending {
+            #[cfg(debug_assertions)]
+            self.ivars().pending_retirement_pump_callbacks.set(
+                self.ivars()
+                    .pending_retirement_pump_callbacks
+                    .get()
+                    .saturating_add(1),
+            );
+            if self.ivars().drawable_retirement.get().active() {
+                self.schedule_model_pump();
+            } else {
+                self.ivars().model_pump_started.set(false);
+            }
             return;
         }
         // The pane count is read before the borrow: `panes_in_tab` walks the view tree,
@@ -1912,6 +1974,10 @@ impl TerminalView {
     /// has a screen — it can bind to no display and never fire. Measured: 0 ticks in
     /// 6 s.
     pub fn start_display_link(&self) {
+        self.start_display_link_with_pause(None);
+    }
+
+    fn start_display_link_with_pause(&self, paused: Option<bool>) {
         let iv = self.ivars();
         if iv.link.borrow().is_some() || self.window().is_none() {
             return;
@@ -1935,10 +2001,63 @@ impl TerminalView {
         // CAMetalDisplayLink prepares its update's drawable before the delegate callback,
         // so the callback's `drawable_suspended` guard is too late to keep a hidden layer
         // from waiting for a drawable on this main run loop.
-        link.setPaused(iv.drawable_suspended.get());
+        let next_source_generation = iv.display_link_generation.get().wrapping_add(1).max(1);
+        iv.display_link_generation.set(next_source_generation);
+        if iv.drawable_retirement.get().active() {
+            iv.drawable_retirement.set(
+                iv.drawable_retirement
+                    .get()
+                    .retarget(next_source_generation),
+            );
+        }
+        link.setPaused(
+            !iv.drawable_retirement.get().active()
+                && paused.unwrap_or_else(|| iv.drawable_suspended.get()),
+        );
         *iv.link.borrow_mut() = Some(link.clone());
+        iv.display_link_display
+            .set(self.window_display_id().unwrap_or_default());
         self.sync_frame_rate_range();
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    }
+
+    /// The stable CoreGraphics identifier behind the pane's current `NSScreen`.
+    ///
+    /// Window object identity is insufficient here: AppKit may vend replacement
+    /// `NSScreen` objects after display reconfiguration even when the physical display did
+    /// not change. `NSScreenNumber` is the display ID used by Core Animation's display
+    /// routing and therefore the identity relevant to `CAMetalDisplayLink`.
+    fn window_display_id(&self) -> Option<u32> {
+        #[cfg(debug_assertions)]
+        if let Some(display) = self.ivars().window_display_override.get() {
+            return Some(display);
+        }
+        let screen = self.window()?.screen()?;
+        // `deviceDescription` is an AppKit dictionary whose documented
+        // `NSScreenNumber` value is an NSNumber carrying the CGDirectDisplayID. These
+        // selectors are available with NSScreen itself; spelling them here avoids pulling
+        // the broad NSGraphics binding surface into this crate.
+        let description: Retained<AnyObject> = unsafe { msg_send![&*screen, deviceDescription] };
+        let key = objc2_foundation::ns_string!("NSScreenNumber");
+        let number: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*description, objectForKey: key] };
+        number.map(|number| unsafe { msg_send![&*number, unsignedIntValue] })
+    }
+
+    /// Rebinds only when the pane crossed a real display boundary.
+    ///
+    /// `viewDidMoveToWindow` also fires for temporary removal, same-window pane surgery,
+    /// and repeated attachment callbacks. A missing destination screen is not a boundary;
+    /// the later attachment/screen notification will resolve it. This keeps those common
+    /// edges from resetting a healthy presentation clock.
+    pub(super) fn rebind_display_link_if_display_changed(&self) {
+        if self.ivars().link.borrow().is_none() {
+            return;
+        }
+        let current = self.window_display_id();
+        if current.is_some_and(|display| display != self.ivars().display_link_display.get()) {
+            self.rebind_display_link();
+        }
     }
 
     /// Replaces a presentation clock whose layer-to-display binding may be stale.
@@ -1952,6 +2071,7 @@ impl TerminalView {
         let Some(link) = iv.link.borrow_mut().take() else {
             return;
         };
+        let was_paused = link.isPaused();
 
         let now = current_time();
         // The next update uses this same Core Animation clock. Without resetting the
@@ -1966,7 +2086,7 @@ impl TerminalView {
         // the old source. There is no run-loop turn between these calls, so only the new
         // link can request a drawable. Removing the sole link first makes a later link on
         // the same CAMetalLayer intermittently silent after repeated rebinds.
-        self.start_display_link();
+        self.start_display_link_with_pause(Some(was_paused));
         link.invalidate();
     }
 
@@ -1986,18 +2106,24 @@ impl TerminalView {
         if panel <= 0.0 {
             return;
         }
+        if self.ivars().drawable_retirement.get().active() {
+            let (minimum, maximum, preferred) = display_link_frame_rate_range(panel, None, true);
+            link.setPreferredFrameRateRange(CAFrameRateRange {
+                minimum,
+                maximum,
+                preferred,
+            });
+            return;
+        }
         // §8's Frame cap: `display` follows the panel, which is the default; a number
         // asks for that rate and never for more than the panel can give.
-        let refresh = self
-            .ivars()
-            .renderer
-            .borrow()
-            .frame_cap
-            .map_or(panel, |cap| cap.min(panel));
+        let frame_cap = self.ivars().renderer.borrow().frame_cap;
+        let (minimum, maximum, preferred) = display_link_frame_rate_range(panel, frame_cap, false);
+        let refresh = preferred;
         link.setPreferredFrameRateRange(CAFrameRateRange {
-            minimum: 30.0_f32.min(refresh),
-            maximum: refresh,
-            preferred: refresh,
+            minimum,
+            maximum,
+            preferred,
         });
         if self.ivars().last_refresh.replace(refresh) != refresh {
             eprintln!("mt-shell: display link asking for up to {refresh} Hz");
@@ -2246,9 +2372,7 @@ impl TerminalView {
         // requests before invalidating the live source; their latches are a second
         // fail-closed guard if framework delivery was already dequeued.
         self.cancel_display_link_activation_checks();
-        if let Some(link) = iv.link.borrow_mut().take() {
-            link.invalidate();
-        }
+        self.invalidate_display_link();
         unsafe {
             NSWorkspace::sharedWorkspace()
                 .notificationCenter()
@@ -2810,7 +2934,10 @@ mod repeat_tests {
         }
 
         assert!(rendered.is_empty());
-        assert_eq!(deletions, EDITING_COMMANDS.iter().map(|c| c.len()).sum());
+        assert_eq!(
+            deletions,
+            EDITING_COMMANDS.iter().map(|c| c.len()).sum::<usize>()
+        );
         assert_eq!(suggestions, ["git st", "cargo cl", "docker co"]);
         assert_eq!(
             latency_autorun_event(cycle_len, true),

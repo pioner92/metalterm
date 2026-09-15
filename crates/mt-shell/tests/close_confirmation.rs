@@ -26,7 +26,10 @@ fn make_window(mtm: MainThreadMarker, title: &str) -> Retained<NSWindow> {
         mtm,
         NSRect::new(
             NSPoint::new(-12_000.0, -12_000.0),
-            NSSize::new(900.0, 600.0),
+            // This suite asserts close-policy and sheet ownership only. Keep its many
+            // concurrently retained fixtures compact without changing any resize/grid
+            // workload that belongs to the geometry suites.
+            NSSize::new(400.0, 240.0),
         ),
         NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable

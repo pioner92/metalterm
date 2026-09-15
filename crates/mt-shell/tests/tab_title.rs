@@ -6,16 +6,17 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use objc2::Message;
 use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSSplitView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTabbingMode, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventType, NSMenuItem, NSSplitView, NSWindow,
+    NSWindowButton, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility, NSWorkspace,
     NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSNotFound, NSObjectProtocol, NSPoint, NSRange, NSRect, NSRunLoop,
-    NSSize, NSString,
+    MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSDictionary, NSNotFound, NSObjectProtocol,
+    NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -51,6 +52,26 @@ fn make_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
             | NSWindowStyleMask::Resizable
             | NSWindowStyleMask::FullSizeContentView,
     ));
+    window.setFrameOrigin(NSPoint::new(-9000.0, -9000.0));
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    unsafe { window.setReleasedWhenClosed(false) };
+    window
+}
+
+fn make_production_style_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {
+    let window = Retained::into_super(mt_shell::tabwindow::TerminalWindow::new(
+        mtm,
+        frame,
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView,
+    ));
+    window.setFrameOrigin(frame.origin);
+    window.setTitle(&NSString::from_str("Metalterm"));
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     unsafe { window.setReleasedWhenClosed(false) };
     window
@@ -183,6 +204,249 @@ fn traffic_light_frames(window: &NSWindow) -> Vec<[f64; 4]> {
     .collect()
 }
 
+#[derive(Debug, Clone)]
+struct TrafficLightGeometry {
+    stage: String,
+    visible: bool,
+    app_active: bool,
+    key_window: bool,
+    window_frame: [f64; 4],
+    button_local: Vec<[f64; 4]>,
+    button_window: Vec<[f64; 4]>,
+    button_screen: Vec<[f64; 4]>,
+    ancestor_local_and_window: Vec<(usize, [f64; 4], [f64; 4])>,
+}
+
+fn rect_points(rect: NSRect) -> [f64; 4] {
+    [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
+}
+
+fn traffic_light_geometry(
+    app: &NSApplication,
+    window: &NSWindow,
+    stage: impl Into<String>,
+) -> TrafficLightGeometry {
+    let mut button_local = Vec::with_capacity(3);
+    let mut button_window = Vec::with_capacity(3);
+    let mut button_screen = Vec::with_capacity(3);
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        let Some(button) = window.standardWindowButton(kind) else {
+            continue;
+        };
+        let in_window = button.convertRect_toView(button.bounds(), None);
+        button_local.push(rect_points(button.frame()));
+        button_window.push(rect_points(in_window));
+        button_screen.push(rect_points(window.convertRectToScreen(in_window)));
+    }
+
+    let mut ancestor_local_and_window = Vec::new();
+    let mut ancestor = window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .and_then(|button| unsafe { button.superview() });
+    while let Some(view) = ancestor {
+        ancestor_local_and_window.push((
+            Retained::as_ptr(&view) as usize,
+            rect_points(view.frame()),
+            rect_points(view.convertRect_toView(view.bounds(), None)),
+        ));
+        ancestor = unsafe { view.superview() };
+    }
+
+    TrafficLightGeometry {
+        stage: stage.into(),
+        visible: window.isVisible(),
+        app_active: app.isActive(),
+        key_window: window.isKeyWindow(),
+        window_frame: rect_points(window.frame()),
+        button_local,
+        button_window,
+        button_screen,
+        ancestor_local_and_window,
+    }
+}
+
+fn traffic_lights_relative_to_window_top(sample: &TrafficLightGeometry) -> Vec<[f64; 4]> {
+    sample
+        .button_window
+        .iter()
+        .map(|frame| {
+            [
+                frame[0],
+                sample.window_frame[3] - frame[1] - frame[3],
+                frame[2],
+                frame[3],
+            ]
+        })
+        .collect()
+}
+
+fn same_window_button_geometry(left: &TrafficLightGeometry, right: &TrafficLightGeometry) -> bool {
+    let left = traffic_lights_relative_to_window_top(left);
+    let right = traffic_lights_relative_to_window_top(right);
+    left.len() == 3
+        && right.len() == 3
+        && left.iter().zip(&right).all(|(left, right)| {
+            left.iter()
+                .zip(right)
+                .all(|(left, right)| (left - right).abs() <= 1e-6)
+        })
+}
+
+fn traffic_light_geometry_is_complete(sample: &TrafficLightGeometry) -> bool {
+    !sample.stage.is_empty()
+        && sample.window_frame.iter().all(|value| value.is_finite())
+        && sample.button_local.len() == 3
+        && sample.button_window.len() == 3
+        && sample.button_screen.len() == 3
+        && !sample.ancestor_local_and_window.is_empty()
+        && sample
+            .button_local
+            .iter()
+            .chain(&sample.button_window)
+            .chain(&sample.button_screen)
+            .flatten()
+            .all(|value| value.is_finite())
+        && sample
+            .ancestor_local_and_window
+            .iter()
+            .all(|(_, local, window)| local.iter().chain(window).all(|value| value.is_finite()))
+}
+
+fn traffic_light_geometry_detail(
+    stable: bool,
+    local_before: &[[f64; 4]],
+    local_after: &[[f64; 4]],
+    samples: &[TrafficLightGeometry],
+) -> String {
+    if stable {
+        return format!(
+            "samples={}, reference_left_top={:?}, last_left_top={:?}",
+            samples.len(),
+            samples.first().map(traffic_lights_relative_to_window_top),
+            samples.last().map(traffic_lights_relative_to_window_top),
+        );
+    }
+    format!("local_before={local_before:?}, local_after={local_after:?}, trace={samples:#?}")
+}
+
+fn drain_appkit_events_for_geometry(
+    app: &NSApplication,
+    window: &NSWindow,
+    cycle: usize,
+    samples: &mut Vec<TrafficLightGeometry>,
+) {
+    for event_index in 0..32 {
+        let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&NSDate::distantPast()),
+            unsafe { NSDefaultRunLoopMode },
+            true,
+        ) else {
+            break;
+        };
+        samples.push(traffic_light_geometry(
+            app,
+            window,
+            format!("cycle-{cycle}-event-{event_index}-before-send"),
+        ));
+        app.sendEvent(&event);
+        samples.push(traffic_light_geometry(
+            app,
+            window,
+            format!("cycle-{cycle}-event-{event_index}-after-send"),
+        ));
+    }
+    samples.push(traffic_light_geometry(
+        app,
+        window,
+        format!("cycle-{cycle}-before-update-windows"),
+    ));
+    app.updateWindows();
+    samples.push(traffic_light_geometry(
+        app,
+        window,
+        format!("cycle-{cycle}-after-update-windows"),
+    ));
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct HeaderGeometry {
+    outer: NSRect,
+    header: NSRect,
+    band_height_milli: i64,
+    pane: NSRect,
+    settings: NSRect,
+    lights: Vec<[f64; 4]>,
+}
+
+fn header_geometry(window: &NSWindow, pane: &TerminalView) -> HeaderGeometry {
+    let header =
+        mt_shell::window_background::tab_header_view_for_probe(window).expect("installed header");
+    let content = window.contentView().expect("window content");
+    let settings = header
+        .subviews()
+        .iter()
+        .find_map(|view| {
+            let button = view.downcast_ref::<objc2_app_kit::NSButton>()?;
+            (button.tag() == -2 && !button.isHidden())
+                .then(|| button.convertRect_toView(button.bounds(), None))
+        })
+        .expect("visible Settings hit target");
+    let app = NSApplication::sharedApplication(window.mtm());
+    HeaderGeometry {
+        outer: window.frame(),
+        header: header.frame(),
+        band_height_milli: mt_shell::window_background::tab_header_snapshot(window)
+            .band_height_milli,
+        pane: pane.convertRect_toView(pane.bounds(), Some(&content)),
+        settings,
+        lights: traffic_lights_relative_to_window_top(&traffic_light_geometry(
+            &app,
+            window,
+            "header-transition",
+        )),
+    }
+}
+
+fn header_partition_matches(
+    window: &NSWindow,
+    geometry: &HeaderGeometry,
+    expanded: bool,
+    zoom: f64,
+) -> bool {
+    let scale = window.backingScaleFactor().max(1.0);
+    let expected = ((if expanded { 45.0 } else { 33.6 }) * zoom * scale).round() / scale;
+    let bounds = window.contentView().expect("content").bounds();
+    (geometry.header.size.height - expected).abs() < 1e-6
+        && (geometry.band_height_milli as f64 / 1000.0 - expected).abs() < 1e-6
+        && geometry.header.origin.x == bounds.origin.x
+        && geometry.header.size.width == bounds.size.width
+        && geometry.pane.origin == bounds.origin
+        && geometry.pane.size.width == bounds.size.width
+        && (geometry.pane.origin.y + geometry.pane.size.height - geometry.header.origin.y).abs()
+            < 1e-6
+        && (geometry.header.origin.y + geometry.header.size.height
+            - bounds.origin.y
+            - bounds.size.height)
+            .abs()
+            < 1e-6
+}
+
+fn fixed_header_controls(before: &HeaderGeometry, after: &HeaderGeometry) -> bool {
+    before.outer == after.outer
+        && before.settings == after.settings
+        && before.lights == after.lights
+}
+
 fn collect_panes(view: &objc2_app_kit::NSView, out: &mut Vec<Retained<TerminalView>>) {
     if let Some(pane) = view.downcast_ref::<TerminalView>() {
         out.push(pane.retain());
@@ -211,7 +475,20 @@ fn main() {
     mt_gpu::settings_store::replace_for_tests(settings);
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    let traffic_geometry_onscreen =
+        std::env::var_os("MT_TAB_TITLE_TRAFFIC_GEOMETRY_ONSCREEN").is_some();
+    let traffic_geometry_activate =
+        std::env::var_os("MT_TAB_TITLE_TRAFFIC_GEOMETRY_ACTIVATE").is_some();
+    let traffic_geometry_resize =
+        std::env::var_os("MT_TAB_TITLE_TRAFFIC_GEOMETRY_RESIZE").is_some();
+    let traffic_geometry_only =
+        traffic_geometry_onscreen || traffic_geometry_activate || traffic_geometry_resize;
+    if traffic_geometry_activate {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        app.finishLaunching();
+    } else {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    }
     let ctx = GpuContext::new(DRAWABLE_FORMAT).expect("no Metal device");
 
     let dir_one = scratch("one");
@@ -225,18 +502,133 @@ fn main() {
         .to_string_lossy()
         .into_owned();
 
-    let window = make_window(mtm);
+    let initial_frame = if traffic_geometry_only && !traffic_geometry_resize {
+        NSRect::new(NSPoint::ZERO, NSSize::new(640.0, 360.0))
+    } else {
+        NSRect::new(NSPoint::new(-9000.0, -9000.0), NSSize::new(900.0, 600.0))
+    };
+    let window = make_production_style_window(mtm, initial_frame);
+    let initial_offscreen_origin = window.frame().origin;
+    let mut traffic_geometry = vec![traffic_light_geometry(&app, &window, "allocated")];
     window.setTitle(&NSString::from_str(&name_one));
     let frame = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
     let pane_one = make_pane(mtm, &ctx, frame);
     mt_shell::window_background::install(&window, &pane_one, mtm);
+    traffic_geometry.push(traffic_light_geometry(&app, &window, "content-installed"));
     window.makeFirstResponder(Some(&pane_one));
+    if traffic_geometry_resize {
+        window.setContentSize(NSSize::new(640.0, 360.0));
+        traffic_geometry.push(traffic_light_geometry(
+            &app,
+            &window,
+            "content-resized-hidden",
+        ));
+        app.updateWindows();
+        traffic_geometry.push(traffic_light_geometry(
+            &app,
+            &window,
+            "content-resized-update-windows",
+        ));
+    }
+    window.center();
+    traffic_geometry.push(traffic_light_geometry(&app, &window, "centered-hidden"));
+    if !traffic_geometry_only {
+        window.setFrameOrigin(initial_offscreen_origin);
+    }
+    traffic_geometry.push(traffic_light_geometry(
+        &app,
+        &window,
+        "ready-to-order-hidden",
+    ));
     let traffic_before_order = traffic_light_frames(&window);
     let hidden_until_final_geometry = !window.isVisible();
     window.makeKeyAndOrderFront(None);
+    traffic_geometry.push(traffic_light_geometry(&app, &window, "ordered-immediate"));
+    if traffic_geometry_activate {
+        app.activate();
+        traffic_geometry.push(traffic_light_geometry(&app, &window, "activated-immediate"));
+    }
     start_pane(&pane_one, &dir_one);
-    pump(0.1);
+    for update in 0..24 {
+        if traffic_geometry_only {
+            drain_appkit_events_for_geometry(&app, &window, update, &mut traffic_geometry);
+        }
+        pump(1.0 / 240.0);
+        traffic_geometry.push(traffic_light_geometry(
+            &app,
+            &window,
+            format!("ordered-update-{update}"),
+        ));
+    }
+    if traffic_geometry_resize {
+        window.setContentSize(NSSize::new(700.0, 400.0));
+        traffic_geometry.push(traffic_light_geometry(
+            &app,
+            &window,
+            "content-resized-visible",
+        ));
+        app.updateWindows();
+        traffic_geometry.push(traffic_light_geometry(
+            &app,
+            &window,
+            "content-resized-visible-update-windows",
+        ));
+        drain_appkit_events_for_geometry(&app, &window, 24, &mut traffic_geometry);
+        pump(1.0 / 240.0);
+        traffic_geometry.push(traffic_light_geometry(
+            &app,
+            &window,
+            "content-resized-visible-update",
+        ));
+    }
     let traffic_after_order = traffic_light_frames(&window);
+    let ordered_sample = traffic_geometry
+        .iter()
+        .position(|sample| sample.stage == "ordered-immediate")
+        .expect("ordered traffic-light sample");
+    let traffic_geometry_stable = hidden_until_final_geometry
+        && traffic_geometry[..ordered_sample]
+            .iter()
+            .all(|sample| !sample.visible)
+        && traffic_geometry[ordered_sample..]
+            .iter()
+            .all(|sample| sample.visible)
+        && traffic_geometry
+            .iter()
+            .all(traffic_light_geometry_is_complete)
+        && (!traffic_geometry_activate
+            || traffic_geometry
+                .iter()
+                .any(|sample| sample.app_active && sample.key_window))
+        && traffic_geometry
+            .iter()
+            .all(|sample| same_window_button_geometry(&traffic_geometry[0], sample));
+    let traffic_geometry_report = traffic_light_geometry_detail(
+        traffic_geometry_stable,
+        &traffic_before_order,
+        &traffic_after_order,
+        &traffic_geometry,
+    );
+    if traffic_geometry_only {
+        println!(
+            "{} sampled startup window-space traffic-light geometry: {traffic_geometry_report}",
+            if traffic_geometry_stable {
+                "ok  "
+            } else {
+                "FAIL"
+            },
+        );
+        window.close();
+        app.updateWindows();
+        pump(0.05);
+        let _ = std::fs::remove_dir_all(&dir_one);
+        let _ = std::fs::remove_dir_all(&dir_two);
+        let _ = std::fs::remove_dir_all(&dir_three);
+        if !traffic_geometry_stable {
+            std::process::exit(1);
+        }
+        return;
+    }
     let original_drawable_layer = pane_one.drawable_layer_identity_for_test();
 
     let pane_two = make_pane(mtm, &ctx, frame);
@@ -261,13 +653,9 @@ fn main() {
     };
 
     expect(
-        "the first visible startup frame already has final traffic-light geometry",
-        hidden_until_final_geometry
-            && traffic_before_order.len() == 3
-            && traffic_after_order == traffic_before_order,
-        format!(
-            "hidden={hidden_until_final_geometry}, before={traffic_before_order:?}, after={traffic_after_order:?}"
-        ),
+        "sampled startup and resize points preserve native traffic-light geometry",
+        traffic_geometry_stable,
+        traffic_geometry_report,
     );
 
     let header = mt_shell::window_background::tab_header_snapshot(&window);
@@ -781,19 +1169,52 @@ fn main() {
     let clean_frame = NSRect::new(NSPoint::ZERO, clean_window.contentLayoutRect().size);
     let clean_pane = make_pane(mtm, &ctx, clean_frame);
     mt_shell::window_background::install(&clean_window, &clean_pane, mtm);
+    let clean_before_order = header_geometry(&clean_window, &clean_pane);
     clean_window.makeKeyAndOrderFront(None);
+    clean_window.makeFirstResponder(Some(&clean_pane));
+    start_pane(&clean_pane, &dir_one);
+    pump_until(5.0, || clean_pane.resize_snapshot().session_grid.is_some());
     let clean_bounds = clean_pane.bounds();
+    let clean_compact = header_geometry(&clean_window, &clean_pane);
     let clean_default = mt_shell::window_background::tab_header_snapshot(&clean_window);
     let clean_default_ax =
         mt_shell::window_background::accessibility_tab_controls_for_probe(&clean_window);
     mt_shell::settings_ui::write_always_show_tabs_for_probe(true);
     let clean_always = mt_shell::window_background::tab_header_snapshot(&clean_window);
+    let clean_expanded = header_geometry(&clean_window, &clean_pane);
+    let expanded_grid = clean_pane.resize_snapshot();
     let clean_always_ax =
         mt_shell::window_background::accessibility_tab_controls_for_probe(&clean_window);
     mt_shell::settings_ui::write_always_show_tabs_for_probe(false);
     let clean_restored = mt_shell::window_background::tab_header_snapshot(&clean_window);
+    let clean_returned = header_geometry(&clean_window, &clean_pane);
+    let restored_grid = clean_pane.resize_snapshot();
     expect(
-        "one session defaults to a clean draggable header and always-show toggles live without resizing content",
+        "single-tab header height is final before order and settings changes preserve native controls and the PTY grid",
+        clean_before_order.header == clean_compact.header
+            && clean_before_order.pane == clean_compact.pane
+            && clean_before_order.settings == clean_compact.settings
+            && clean_before_order.lights == clean_compact.lights
+            && header_partition_matches(&clean_window, &clean_compact, false, 1.0)
+            && header_partition_matches(&clean_window, &clean_expanded, true, 1.0)
+            && header_partition_matches(&clean_window, &clean_returned, false, 1.0)
+            && fixed_header_controls(&clean_compact, &clean_expanded)
+            && clean_returned == clean_compact
+            && expanded_grid.session_grid == Some(expanded_grid.grid)
+            && restored_grid.session_grid == Some(restored_grid.grid)
+            && clean_window.firstResponder().is_some_and(|r| {
+                std::ptr::eq::<objc2::runtime::AnyObject>(r.as_ref(), clean_pane.as_ref())
+            }),
+        format!(
+            "before_order={clean_before_order:?}, compact={clean_compact:?}, expanded={clean_expanded:?}, returned={clean_returned:?}, grid={:?}/{:?} -> {:?}/{:?}",
+            expanded_grid.grid,
+            expanded_grid.session_grid,
+            restored_grid.grid,
+            restored_grid.session_grid
+        ),
+    );
+    expect(
+        "one session defaults to a compact draggable header and always-show restores expanded controls",
         clean_default.count == 1
             && clean_default.tab_widths_milli.is_empty()
             && clean_default.plus_rect_milli.2 == 0
@@ -821,6 +1242,80 @@ fn main() {
             "default={clean_default:?}/{clean_default_ax:?}, always={clean_always:?}/{clean_always_ax:?}, restored={clean_restored:?}, bounds={clean_bounds:?}->{:?}",
             clean_pane.bounds()
         ),
+    );
+    let clean_header = mt_shell::window_background::tab_header_view_for_probe(&clean_window)
+        .expect("compact header");
+    clean_header.setNeedsDisplay(false);
+    assert!(mt_shell::window_background::set_external_drop_preview_for_probe(&clean_window, true));
+    let preview_invalidated = clean_header.needsDisplay();
+    let preview_geometry = header_geometry(&clean_window, &clean_pane);
+    let preview = mt_shell::window_background::tab_header_snapshot(&clean_window);
+    assert!(mt_shell::window_background::set_external_drop_preview_for_probe(&clean_window, false));
+    expect(
+        "external drop preview fits the compact band without resizing the window or terminal",
+        preview_invalidated
+            && preview_geometry == clean_compact
+            && preview.tab_widths_milli.len() == 1
+            && preview.tab_height_milli <= preview.band_height_milli
+            && preview.plus_rect_milli.1 >= 0
+            && preview.plus_rect_milli.1 + preview.plus_rect_milli.3 <= preview.band_height_milli
+            && header_geometry(&clean_window, &clean_pane) == clean_compact
+            && mt_shell::window_background::tab_header_snapshot(&clean_window)
+                .tab_widths_milli
+                .is_empty(),
+        format!("preview={preview:?}, geometry={preview_geometry:?}"),
+    );
+    let mut clean_cycles_ok = true;
+    for cycle in 0..6 {
+        let clean_second = make_pane(mtm, &ctx, clean_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &clean_window,
+            &clean_second,
+            mtm,
+            "compact-cycle"
+        ));
+        let expanded = header_geometry(&clean_window, &clean_second);
+        clean_cycles_ok &= header_partition_matches(&clean_window, &expanded, true, 1.0)
+            && fixed_header_controls(&clean_compact, &expanded)
+            && mt_shell::window_background::tab_count(&clean_window) == 2;
+        assert!(mt_shell::window_background::close_tab_for_probe(
+            &clean_window,
+            1
+        ));
+        let compact = header_geometry(&clean_window, &clean_pane);
+        let grid = clean_pane.resize_snapshot();
+        clean_cycles_ok &= compact == clean_compact
+            && mt_shell::window_background::tab_count(&clean_window) == 1
+            && grid.session_grid == Some(grid.grid)
+            && clean_window.firstResponder().is_some_and(|r| {
+                std::ptr::eq::<objc2::runtime::AnyObject>(r.as_ref(), clean_pane.as_ref())
+            });
+        assert!(
+            clean_cycles_ok,
+            "compact cycle {cycle}: expanded={expanded:?}, returned={compact:?}"
+        );
+    }
+    expect(
+        "repeated 1-to-2-to-1 transitions preserve outer geometry, controls, focus and the live grid",
+        clean_cycles_ok,
+        format!("compact={clean_compact:?}"),
+    );
+    let mut zoom_geometry_ok = true;
+    for zoom in [0.9, 1.3, 1.0] {
+        mt_shell::settings_ui::write_ui_scale_for_probe(zoom);
+        let compact = header_geometry(&clean_window, &clean_pane);
+        mt_shell::settings_ui::write_always_show_tabs_for_probe(true);
+        let expanded = header_geometry(&clean_window, &clean_pane);
+        zoom_geometry_ok &= header_partition_matches(&clean_window, &compact, false, zoom)
+            && header_partition_matches(&clean_window, &expanded, true, zoom)
+            && fixed_header_controls(&compact, &expanded);
+        mt_shell::settings_ui::write_always_show_tabs_for_probe(false);
+        zoom_geometry_ok &= header_geometry(&clean_window, &clean_pane) == compact;
+    }
+    expect(
+        "compact and expanded headers stay pixel-aligned at minimum, maximum and default UI scale",
+        zoom_geometry_ok,
+        format!("returned={:?}", header_geometry(&clean_window, &clean_pane)),
     );
     clean_window.close();
     expect(
@@ -1019,6 +1514,7 @@ fn main() {
         let _: () = objc2::msg_send![&*occluded_verify_b, resumeDisplayLinkAfterTabActivation];
     }
     let occluded_verifier_was_armed = occluded_verify_b.display_link_verify_armed_for_test();
+    occluded_verify_b.set_window_visible_for_test(false);
     occluded_verify_window.orderOut(None);
     pump(0.2);
     let occluded_verifier_stopped = !occluded_verify_b.display_link_verify_armed_for_test();
@@ -1949,6 +2445,171 @@ fn main() {
         "drag-c",
     ));
     pump(0.25);
+    assert!(mt_shell::window_background::set_tab_title_for_probe(
+        &drag_window,
+        1,
+        "L",
+    ));
+    pump_until(1.0, || {
+        mt_shell::window_background::tab_header_snapshot(&drag_window).labels[1] == "L"
+    });
+    let (native_preview, native_preview_caption) =
+        mt_shell::window_background::native_tab_drag_preview_for_probe(&drag_window, 1)
+            .expect("render native tab drag preview");
+    let native_preview_size = native_preview.size();
+    let native_preview_tiff = native_preview
+        .TIFFRepresentation()
+        .expect("encode native tab drag preview TIFF");
+    let native_preview_bitmap =
+        NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &native_preview_tiff)
+            .expect("decode native tab drag preview bitmap");
+    let native_preview_bytes = usize::try_from(native_preview_bitmap.bytesPerRow())
+        .ok()
+        .and_then(|row| {
+            usize::try_from(native_preview_bitmap.pixelsHigh())
+                .ok()
+                .and_then(|height| row.checked_mul(height))
+        })
+        .unwrap_or(0);
+    let native_preview_data = native_preview_bitmap.bitmapData();
+    let native_preview_pixels = if native_preview_data.is_null() || native_preview_bytes == 0 {
+        None
+    } else {
+        Some(unsafe {
+            std::slice::from_raw_parts(native_preview_data.cast_const(), native_preview_bytes)
+        })
+    };
+    let native_preview_nonempty =
+        native_preview_pixels.is_some_and(|pixels| pixels.iter().any(|channel| *channel != 0));
+    let preview_width = usize::try_from(native_preview_bitmap.pixelsWide()).unwrap_or(0);
+    let preview_height = usize::try_from(native_preview_bitmap.pixelsHigh()).unwrap_or(0);
+    let preview_row_bytes = usize::try_from(native_preview_bitmap.bytesPerRow()).unwrap_or(0);
+    let preview_samples = usize::try_from(native_preview_bitmap.samplesPerPixel()).unwrap_or(0);
+    let preview_pixel = |x: usize, y: usize| {
+        let pixels = native_preview_pixels?;
+        let start = y
+            .checked_mul(preview_row_bytes)?
+            .checked_add(x.checked_mul(preview_samples)?)?;
+        let end = start.checked_add(preview_samples)?.min(pixels.len());
+        (x < preview_width && y < preview_height && start < end).then_some(&pixels[start..end])
+    };
+    let far_body_pixel_nonempty = (|| {
+        preview_pixel(
+            preview_width.saturating_mul(3) / 4,
+            preview_height.saturating_mul(3) / 4,
+        )
+        .map(|pixel| pixel.iter().any(|channel| *channel != 0))
+    })()
+    .unwrap_or(false);
+    let transparent_corners = preview_pixel(0, 0)
+        .is_some_and(|pixel| pixel.iter().all(|channel| *channel == 0))
+        && preview_pixel(
+            preview_width.saturating_sub(1),
+            preview_height.saturating_sub(1),
+        )
+        .is_some_and(|pixel| pixel.iter().all(|channel| *channel == 0));
+
+    // The test title is an asymmetric `L`. Find the full-width accent row, then require
+    // the wider foot of the glyph to face that row. This catches a vertically mirrored
+    // CoreText draw without baking one platform-specific antialiasing bitmap into the test.
+    let scale_x = preview_width as f64 / native_preview_size.width;
+    let scale_y = preview_height as f64 / native_preview_size.height;
+    let caption_x0 = (native_preview_caption.origin.x * scale_x).round() as usize;
+    let caption_x1 = ((native_preview_caption.origin.x + native_preview_caption.size.width)
+        * scale_x)
+        .round() as usize;
+    let caption_y0 = (native_preview_caption.origin.y * scale_y).round() as usize;
+    let caption_y1 = ((native_preview_caption.origin.y + native_preview_caption.size.height)
+        * scale_y)
+        .round() as usize;
+    let background = preview_pixel(
+        caption_x0 + (caption_x1.saturating_sub(caption_x0) / 10),
+        caption_y0 + (caption_y1.saturating_sub(caption_y0) / 2),
+    )
+    .unwrap_or(&[]);
+    let differs_from_background = |pixel: &[u8]| {
+        pixel
+            .iter()
+            .zip(background)
+            .take(3)
+            .any(|(channel, base)| channel.abs_diff(*base) > 24)
+    };
+    let inner_x0 = caption_x0 + caption_x1.saturating_sub(caption_x0) / 4;
+    let inner_x1 = caption_x1 - caption_x1.saturating_sub(caption_x0) / 4;
+    let row_ink: Vec<usize> = (caption_y0..caption_y1)
+        .map(|y| {
+            (inner_x0..inner_x1)
+                .filter(|x| preview_pixel(*x, y).is_some_and(differs_from_background))
+                .count()
+        })
+        .collect();
+    let accent_row = row_ink
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, count)| *count)
+        .map_or(0, |(row, _)| row);
+    let glyph_rows: Vec<(usize, usize)> = row_ink
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, count)| *count > 0 && *count < inner_x1.saturating_sub(inner_x0) / 2)
+        .collect();
+    let upright_l =
+        glyph_rows
+            .first()
+            .zip(glyph_rows.last())
+            .is_some_and(|((first_row, _), (last_row, _))| {
+                let span = last_row.saturating_sub(*first_row) + 1;
+                let third = (span / 3).max(1);
+                let first_ink: usize = row_ink[*first_row..(*first_row + third).min(row_ink.len())]
+                    .iter()
+                    .sum();
+                let last_start = (last_row + 1).saturating_sub(third);
+                let last_ink: usize = row_ink[last_start..=(*last_row).min(row_ink.len() - 1)]
+                    .iter()
+                    .sum();
+                if accent_row > (*first_row + *last_row) / 2 {
+                    last_ink > first_ink
+                } else {
+                    first_ink > last_ink
+                }
+            });
+    let drag_window_size = drag_window.frame().size;
+    expect(
+        "the shipped native drag renderer produces a bounded nonempty bitmap",
+        native_preview_size.width > 0.0
+            && native_preview_size.height > 0.0
+            && native_preview_size.width < drag_window_size.width
+            && native_preview_size.height < drag_window_size.height
+            && native_preview_bitmap.pixelsWide() > 0
+            && native_preview_bitmap.pixelsHigh() > 0
+            && native_preview_nonempty
+            && far_body_pixel_nonempty
+            && transparent_corners
+            && upright_l,
+        format!(
+            "points={native_preview_size:?}, pixels={}x{}, bytes={native_preview_bytes}, nonempty={native_preview_nonempty}, far_body={far_body_pixel_nonempty}, transparent_corners={transparent_corners}, upright_l={upright_l}, accent_row={accent_row}, glyph_rows={glyph_rows:?}",
+            native_preview_bitmap.pixelsWide(),
+            native_preview_bitmap.pixelsHigh(),
+        ),
+    );
+    if let Some(path) = std::env::var_os("MT_TAB_DRAG_PREVIEW_PNG") {
+        let properties = NSDictionary::new();
+        let png = unsafe {
+            native_preview_bitmap
+                .representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+        }
+        .expect("encode native tab drag preview PNG");
+        assert!(png.writeToFile_atomically(&NSString::from_str(&path.to_string_lossy()), true,));
+    }
+    assert!(mt_shell::window_background::set_tab_title_for_probe(
+        &drag_window,
+        1,
+        "drag-b",
+    ));
+    pump_until(1.0, || {
+        mt_shell::window_background::tab_header_snapshot(&drag_window).labels[1] == "drag-b"
+    });
     let point_a = mt_shell::window_background::tab_drag_point_for_probe(&drag_window, 0)
         .expect("drag tab A centre");
     let point_b = mt_shell::window_background::tab_drag_point_for_probe(&drag_window, 1)
@@ -2276,6 +2937,108 @@ fn main() {
         reselected.selected == Some(0) && reselected.scroll_offset_milli == 0,
         format!("header={reselected:?}"),
     );
+
+    // Reuse the already-large overflow fixture to exercise the restoration capacity
+    // boundary without adding a second 64-renderer setup to this integration test.
+    while mt_shell::window_background::tab_count(&overflow_window) < 63 {
+        let index = mt_shell::window_background::tab_count(&overflow_window);
+        let pane = make_pane(mtm, &ctx, overflow_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &overflow_window,
+            &pane,
+            mtm,
+            &format!("capacity-{index}"),
+        ));
+        overflow_panes.push(pane);
+    }
+    let transfer_source = make_window(mtm);
+    let transfer_source_frame =
+        NSRect::new(NSPoint::ZERO, transfer_source.contentLayoutRect().size);
+    let transfer_source_first = make_pane(mtm, &ctx, transfer_source_frame);
+    mt_shell::window_background::install(&transfer_source, &transfer_source_first, mtm);
+    transfer_source.makeFirstResponder(Some(&transfer_source_first));
+    transfer_source.makeKeyAndOrderFront(None);
+    transfer_source_first.split_right_for_probe();
+    pump_until(5.0, || {
+        mt_shell::window_background::tab_pane_count_for_probe(&transfer_source) == 2
+    });
+    let source_link_before =
+        mt_shell::window_background::tab_deep_link_for_probe(&transfer_source, 0)
+            .expect("capacity source deep link");
+    let destination_before = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    let transfer_source_second = transfer_source
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .expect("new split pane is first responder");
+    let source_panes_before = [transfer_source_first.clone(), transfer_source_second];
+    let rejected = mt_shell::window_background::transfer_tab_id_for_probe(
+        &transfer_source,
+        0,
+        &overflow_window,
+        usize::MAX,
+    );
+    let destination_after_reject =
+        mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    expect(
+        "a split transfer that would exceed 64 panes rejects before extraction",
+        !rejected
+            && mt_shell::window_background::tab_count(&transfer_source) == 1
+            && mt_shell::window_background::tab_deep_link_for_probe(&transfer_source, 0).as_deref()
+                == Some(source_link_before.as_str())
+            && destination_after_reject.count == destination_before.count
+            && destination_after_reject.labels == destination_before.labels
+            && destination_after_reject.selected == destination_before.selected
+            && mt_shell::window_background::tab_pane_count_for_probe(&transfer_source) == 2
+            && source_panes_before.iter().all(|pane| {
+                pane.window()
+                    .is_some_and(|owner| owner.windowNumber() == transfer_source.windowNumber())
+            }),
+        format!(
+            "rejected={rejected}, source_link={:?}, destination_count={}, source_panes={}",
+            mt_shell::window_background::tab_deep_link_for_probe(&transfer_source, 0),
+            mt_shell::window_background::tab_count(&overflow_window),
+            mt_shell::window_background::tab_pane_count_for_probe(&transfer_source),
+        ),
+    );
+
+    // Free exactly one destination pane. The same moved split now lands on the exact
+    // pane limit, after which visual, pointer/Command-T and native AX admission agree.
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &overflow_window,
+        0,
+    ));
+    assert!(mt_shell::window_background::transfer_tab_id_for_probe(
+        &transfer_source,
+        0,
+        &overflow_window,
+        usize::MAX,
+    ));
+    pump(0.2);
+    let at_capacity_count = mt_shell::window_background::tab_count(&overflow_window);
+    let at_capacity_admission =
+        mt_shell::window_background::new_tab_admission_for_probe(&overflow_window);
+    let ax_attempt = mt_shell::window_background::perform_accessibility_tab_action_for_probe(
+        &overflow_window,
+        at_capacity_count,
+    );
+    let command_attempt = mt_shell::app::open_tab_for_probe(&overflow_window);
+    expect(
+        "an exact-limit transfer succeeds and disables New Tab visually and through AX",
+        at_capacity_count == 63
+            && mt_shell::window_background::tab_pane_count_for_probe(&overflow_window) == 64
+            && at_capacity_admission == Some((false, Some(false)))
+            && ax_attempt
+            && !command_attempt
+            && mt_shell::window_background::tab_count(&overflow_window) == at_capacity_count
+            && source_panes_before.iter().all(|pane| {
+                pane.window()
+                    .is_some_and(|owner| owner.windowNumber() == overflow_window.windowNumber())
+            }),
+        format!(
+            "tabs={at_capacity_count}, panes={}, admission={at_capacity_admission:?}, ax_attempt={ax_attempt}, command_attempt={command_attempt}",
+            mt_shell::window_background::tab_pane_count_for_probe(&overflow_window),
+        ),
+    );
     overflow_window.close();
 
     // Incremental appends must initialize all geometry inputs, including the close-button
@@ -2313,6 +3076,100 @@ fn main() {
         format!("incremental={incremental_metrics:?}, rebuilt={rebuilt_metrics:?}"),
     );
     metric_window.close();
+
+    // The context item is validated from its captured stable ID each time AppKit updates
+    // the menu. A single tab has nothing else to close; modal and stale targets must not
+    // leave a destructive item enabled across a native menu-tracking boundary.
+    let context_validation_window = make_window(mtm);
+    let validation_frame = NSRect::new(
+        NSPoint::ZERO,
+        context_validation_window.contentLayoutRect().size,
+    );
+    let validation_a = make_pane(mtm, &ctx, validation_frame);
+    mt_shell::window_background::install(&context_validation_window, &validation_a, mtm);
+    context_validation_window.makeKeyAndOrderFront(None);
+    expect(
+        "Close Other Tabs is disabled when the captured tab is the only tab",
+        mt_shell::window_background::context_close_others_enabled_for_probe(
+            &context_validation_window,
+            0,
+            None,
+        ) == Some(false),
+        format!(
+            "count={}, enabled={:?}",
+            mt_shell::window_background::tab_count(&context_validation_window),
+            mt_shell::window_background::context_close_others_enabled_for_probe(
+                &context_validation_window,
+                0,
+                None,
+            )
+        ),
+    );
+    for label in ["validation-b", "validation-c"] {
+        let pane = make_pane(mtm, &ctx, validation_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &context_validation_window,
+            &pane,
+            mtm,
+            label,
+        ));
+    }
+    expect(
+        "Close Other Tabs is enabled for a live captured tab with neighbours",
+        mt_shell::window_background::context_close_others_enabled_for_probe(
+            &context_validation_window,
+            0,
+            None,
+        ) == Some(true),
+        format!(
+            "count={}, enabled={:?}",
+            mt_shell::window_background::tab_count(&context_validation_window),
+            mt_shell::window_background::context_close_others_enabled_for_probe(
+                &context_validation_window,
+                0,
+                None,
+            )
+        ),
+    );
+    let validation_sheet = make_window(mtm);
+    context_validation_window.beginSheet_completionHandler(&validation_sheet, None);
+    pump_until(0.5, || context_validation_window.attachedSheet().is_some());
+    expect(
+        "Close Other Tabs is disabled while the window owns a modal sheet",
+        context_validation_window.attachedSheet().is_some()
+            && mt_shell::window_background::context_close_others_enabled_for_probe(
+                &context_validation_window,
+                0,
+                None,
+            ) == Some(false),
+        format!(
+            "sheet={}, enabled={:?}",
+            context_validation_window.attachedSheet().is_some(),
+            mt_shell::window_background::context_close_others_enabled_for_probe(
+                &context_validation_window,
+                0,
+                None,
+            )
+        ),
+    );
+    context_validation_window.endSheet(&validation_sheet);
+    pump_until(0.5, || context_validation_window.attachedSheet().is_none());
+    validation_sheet.close();
+    let stale_close_others = mt_shell::window_background::context_close_others_enabled_for_probe(
+        &context_validation_window,
+        0,
+        Some(0),
+    );
+    expect(
+        "Close Other Tabs disables a captured ID that vanished while two tabs survive",
+        stale_close_others == Some(false)
+            && mt_shell::window_background::tab_count(&context_validation_window) == 2,
+        format!(
+            "count={}, enabled={stale_close_others:?}",
+            mt_shell::window_background::tab_count(&context_validation_window),
+        ),
+    );
+    context_validation_window.close();
 
     // Context-menu actions cross AppKit menu/alert tracking. Every item therefore carries
     // the clicked stable ID instead of consulting whichever tab happens to be selected
@@ -2853,14 +3710,28 @@ fn main() {
     mt_shell::window_background::install(&forced_window, &forced_pane, mtm);
     forced_window.makeKeyAndOrderFront(None);
     let forced_bounds = forced_pane.bounds();
-    mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window);
+    let forced_compact_geometry = header_geometry(&forced_window, &forced_pane);
+    assert!(mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window));
     let forced_visible = mt_shell::window_background::tab_header_snapshot(&forced_window);
+    let forced_expanded_geometry = header_geometry(&forced_window, &forced_pane);
     let forced_ax =
         mt_shell::window_background::accessibility_tab_controls_for_probe(&forced_window);
-    mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window);
+    assert!(mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window));
     let forced_hidden = mt_shell::window_background::tab_header_snapshot(&forced_window);
+    let forced_hidden_bounds = forced_pane.bounds();
+    let forced_second = make_pane(mtm, &ctx, forced_frame);
+    assert!(mt_shell::window_background::append_tab(
+        &forced_window,
+        &forced_second,
+        mtm,
+        "forced-second",
+    ));
+    let required_before = mt_shell::window_background::tab_header_snapshot(&forced_window);
+    let required_toggle =
+        mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window);
+    let required_after = mt_shell::window_background::tab_header_snapshot(&forced_window);
     expect(
-        "Window Show Tab Bar toggles retained single-tab geometry without resizing content",
+        "Window Tab Bar expands only an optional single-tab strip while preserving the outer window and controls",
         forced_visible.tab_widths_milli == [180_000]
             && forced_visible.plus_rect_milli.2 == 34_000
             && forced_ax
@@ -2871,13 +3742,73 @@ fn main() {
                     (-2, false, true),
                 ]
             && forced_hidden.tab_widths_milli.is_empty()
-            && forced_pane.bounds() == forced_bounds,
+            && !required_toggle
+            && required_before.count == 2
+            && required_after.count == 2
+            && !required_after.tab_widths_milli.is_empty()
+            && forced_hidden_bounds == forced_bounds
+            && header_partition_matches(&forced_window, &forced_expanded_geometry, true, 1.0)
+            && fixed_header_controls(&forced_compact_geometry, &forced_expanded_geometry),
         format!(
-            "visible={forced_visible:?}/{forced_ax:?}, hidden={forced_hidden:?}, bounds={forced_bounds:?}->{:?}",
-            forced_pane.bounds()
+            "visible={forced_visible:?}/{forced_ax:?}, hidden={forced_hidden:?}, required={required_before:?}->{required_after:?} ({required_toggle}), bounds={forced_bounds:?}->{forced_hidden_bounds:?}",
         ),
     );
     forced_window.close();
+
+    if let Some(detached) = detached.as_ref() {
+        detached.close();
+    }
+    window.close();
+    pump(0.1);
+
+    let move_source = make_window(mtm);
+    let move_source_frame = NSRect::new(NSPoint::ZERO, move_source.contentLayoutRect().size);
+    let move_source_pane = make_pane(mtm, &ctx, move_source_frame);
+    mt_shell::window_background::install(&move_source, &move_source_pane, mtm);
+    move_source.makeKeyAndOrderFront(None);
+    let native_minimize_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("Minimize"),
+            Some(objc2::sel!(performMiniaturize:)),
+            &NSString::from_str(""),
+        )
+    };
+    let native_minimize_enabled: objc2::runtime::Bool =
+        unsafe { objc2::msg_send![&*move_source, validateMenuItem: &*native_minimize_item] };
+    // Earlier fixture windows can remain retained after their local assertions. Close every
+    // other terminal now so this is a real no-destination guard, not an assumption about
+    // fixture teardown order.
+    for candidate in NSApplication::sharedApplication(mtm).windows() {
+        if !std::ptr::eq(&*candidate, &*move_source)
+            && mt_shell::window_background::tab_count(&candidate) > 0
+        {
+            candidate.close();
+        }
+    }
+    pump(0.1);
+    let move_available_without_destination =
+        mt_shell::tabmenu::has_move_tab_destination_for_probe(mtm, &move_source);
+    let move_destination = make_window(mtm);
+    let move_destination_frame =
+        NSRect::new(NSPoint::ZERO, move_destination.contentLayoutRect().size);
+    let move_destination_pane = make_pane(mtm, &ctx, move_destination_frame);
+    mt_shell::window_background::install(&move_destination, &move_destination_pane, mtm);
+    let compatible_move_destination =
+        mt_shell::tabmenu::has_move_tab_destination_for_probe(mtm, &move_source);
+    expect(
+        "Move Tab enables only with a compatible destination and native window validation survives",
+        !native_minimize_enabled.as_bool()
+            && !move_available_without_destination
+            && compatible_move_destination,
+        format!(
+            "native_minimize={}, no_destination={}, compatible_destination={compatible_move_destination}",
+            native_minimize_enabled.as_bool(),
+            !move_available_without_destination,
+        ),
+    );
+    move_destination.close();
+    move_source.close();
 
     expect(
         "custom-tab lifecycle raises nothing at the Objective-C boundary",
@@ -2885,11 +3816,6 @@ fn main() {
         format!("{} guard failures", guard_failures()),
     );
 
-    if let Some(detached) = detached {
-        detached.close();
-    }
-    window.close();
-    pump(0.1);
     let _ = std::fs::remove_dir_all(&dir_one);
     let _ = std::fs::remove_dir_all(&dir_two);
     let _ = std::fs::remove_dir_all(&dir_three);

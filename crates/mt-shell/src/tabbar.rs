@@ -9,17 +9,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityRadioButtonRole,
-    NSAccessibilityTabGroupRole, NSAttributedStringNSStringDrawing, NSBezierPath, NSButton,
-    NSColor, NSControlStateValueOn, NSDragOperation, NSDraggingContext, NSDraggingInfo,
-    NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
-    NSEventType, NSFocusRingType, NSFont, NSGraphicsContext, NSImage, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSMutableParagraphStyle, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString,
-    NSPasteboardWriting, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowStyleMask, NSWorkspace,
+    NSAccessibilityTabGroupRole, NSAttributedStringNSStringDrawing, NSBezierPath, NSBitmapImageRep,
+    NSButton, NSColor, NSControlStateValueOn, NSDeviceRGBColorSpace, NSDragOperation,
+    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSGraphicsContext,
+    NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPasteboard,
+    NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
 use objc2_foundation::{
@@ -39,8 +39,11 @@ use crate::tab_controller::TabController;
 use crate::tab_model::TabId;
 use crate::view::{guard, guard_with};
 
-/// The space occupied by the traffic lights after `app::reposition_traffic_lights`.
+/// The space reserved for AppKit's native traffic-light group.
 const TRAFFIC_LIGHTS_RESERVED_WIDTH: f64 = 78.0;
+/// The original one-session chrome height: one 28-point native hit target at the app's
+/// 1.2 base UI scale. The user UI zoom and backing-pixel rounding are applied below.
+const COMPACT_HEADER_HEIGHT: f64 = mt_gpu::grid::TITLEBAR_POINTS * UI_BASE_SCALE;
 const TAB_RADIUS: f64 = 11.0;
 const CLOSE_HIT_WIDTH: f64 = 28.0;
 const SETTINGS_GLYPH_SIZE: f64 = 24.0;
@@ -76,11 +79,84 @@ const AX_SETTINGS_TAG: isize = -2;
 const AX_OVERVIEW_TAG: isize = -3;
 const INTERNAL_TAB_DRAG_TYPE: &str = "com.metalterm.internal-tab-drag";
 const ESCAPE_KEY_CODE: u16 = 53;
+const DRAG_PREVIEW_MIN_WIDTH: f64 = 220.0;
+const DRAG_PREVIEW_MAX_WIDTH: f64 = 320.0;
+const DRAG_PREVIEW_MIN_HEIGHT: f64 = 128.0;
+const DRAG_PREVIEW_MAX_HEIGHT: f64 = 200.0;
+const DRAG_PREVIEW_WIDTH_FRACTION: f64 = 0.36;
+const DRAG_PREVIEW_INSET: f64 = 12.0;
+const DRAG_PREVIEW_TAB_TOP: f64 = 6.0;
+const DRAG_PREVIEW_RADIUS: f64 = 10.0;
+const DRAG_CANCEL_RETURN_EPSILON: f64 = 0.5;
 
 static NEXT_TAB_DRAG_NONCE: AtomicU64 = AtomicU64::new(1);
+static NEW_TAB_ADMISSION_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// One structural policy shared by the host height, visible controls and Accessibility.
+/// External drag preview is deliberately a separate presentation flag: hovering a compact
+/// one-session destination may reveal insertion geometry but must not resize its grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderVisibilityPolicy {
+    tab_count: usize,
+    always_show_tabs: bool,
+    force_show_tabs: bool,
+}
+
+impl HeaderVisibilityPolicy {
+    pub(crate) fn new(tab_count: usize, always_show_tabs: bool, force_show_tabs: bool) -> Self {
+        Self {
+            tab_count,
+            always_show_tabs,
+            force_show_tabs,
+        }
+    }
+
+    pub(crate) fn current(tab_count: usize, force_show_tabs: bool) -> Self {
+        Self::new(tab_count, always_show_tabs_setting(), force_show_tabs)
+    }
+
+    #[must_use]
+    pub(crate) fn tabs_visible(self) -> bool {
+        self.tab_count >= 2 || self.always_show_tabs || self.force_show_tabs
+    }
+
+    #[must_use]
+    pub(crate) fn tabs_visible_with_preview(self, external_drop_preview: bool) -> bool {
+        self.tabs_visible() || external_drop_preview
+    }
+
+    #[must_use]
+    pub(crate) fn tab_bar_required(self) -> bool {
+        self.tab_count != 1 || self.always_show_tabs
+    }
+
+    #[must_use]
+    pub(crate) fn desired_height(self, ui_zoom: f64, backing_scale: f64) -> f64 {
+        let scale = backing_scale.max(1.0);
+        let logical = if self.tabs_visible() {
+            BAND_HEIGHT
+        } else {
+            COMPACT_HEADER_HEIGHT
+        };
+        (logical * ui_zoom * scale).round() / scale
+    }
+}
+
+/// Invalidates cross-window admission caches after any discrete tab, pane or sheet edge.
+/// Pointer updates read this one atomic and only rescan live trees when it changed.
+pub(crate) fn advance_new_tab_admission_revision() {
+    NEW_TAB_ADMISSION_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn new_tab_admission_revision() -> u64 {
+    NEW_TAB_ADMISSION_REVISION.load(Ordering::Relaxed)
+}
 
 struct ActiveTabDrag {
     nonce: u64,
+    token: Retained<NSString>,
+    pasteboard_type: Retained<NSString>,
     source_window: Retained<NSWindow>,
     source_header: usize,
     id: TabId,
@@ -89,6 +165,134 @@ struct ActiveTabDrag {
     hovered_destination: Option<isize>,
     destination_attempted: bool,
     completed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NativeDragPreviewGeometry {
+    frame: NSRect,
+    caption: NSRect,
+    header: NSRect,
+    body: NSRect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDragEndAction {
+    Return,
+    MoveWindow,
+    Detach,
+}
+
+fn native_drag_preview_geometry(
+    tab: NSRect,
+    pointer: NSPoint,
+    source_window_size: objc2_foundation::NSSize,
+    zoom: f64,
+) -> NativeDragPreviewGeometry {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let source_width = source_window_size.width.max(1.0);
+    let width = (source_width * DRAG_PREVIEW_WIDTH_FRACTION)
+        .clamp(DRAG_PREVIEW_MIN_WIDTH * zoom, DRAG_PREVIEW_MAX_WIDTH * zoom);
+    let source_aspect = if source_window_size.width.is_finite()
+        && source_window_size.height.is_finite()
+        && source_window_size.width > 0.0
+        && source_window_size.height > 0.0
+    {
+        source_window_size.height / source_window_size.width
+    } else {
+        DRAG_PREVIEW_MIN_HEIGHT / DRAG_PREVIEW_MIN_WIDTH
+    };
+    let height = (width * source_aspect).clamp(
+        DRAG_PREVIEW_MIN_HEIGHT * zoom,
+        DRAG_PREVIEW_MAX_HEIGHT * zoom,
+    );
+    let inset = DRAG_PREVIEW_INSET * zoom;
+    let tab_top = DRAG_PREVIEW_TAB_TOP * zoom;
+    let caption_width = tab.size.width.min((width - 2.0 * inset).max(0.0));
+    let caption_height = tab.size.height.min((height - tab_top).max(0.0));
+    let caption = NSRect::new(
+        NSPoint::new(inset, tab_top),
+        objc2_foundation::NSSize::new(caption_width, caption_height),
+    );
+    let header_height = (caption.origin.y + caption.size.height + tab_top).min(height);
+    let header = NSRect::new(
+        NSPoint::ZERO,
+        objc2_foundation::NSSize::new(width, header_height),
+    );
+    let body = NSRect::new(
+        NSPoint::new(0.0, header_height),
+        objc2_foundation::NSSize::new(width, (height - header_height).max(0.0)),
+    );
+    let grab_x = if tab.size.width > 0.0 {
+        ((pointer.x - tab.origin.x) / tab.size.width).clamp(0.0, 1.0) * caption.size.width
+    } else {
+        0.0
+    };
+    let grab_y = if tab.size.height > 0.0 {
+        ((pointer.y - tab.origin.y) / tab.size.height).clamp(0.0, 1.0) * caption.size.height
+    } else {
+        0.0
+    };
+    NativeDragPreviewGeometry {
+        frame: NSRect::new(
+            NSPoint::new(
+                pointer.x - caption.origin.x - grab_x,
+                pointer.y - caption.origin.y - grab_y,
+            ),
+            objc2_foundation::NSSize::new(width, height),
+        ),
+        caption,
+        header,
+        body,
+    }
+}
+
+fn native_drag_displacement(start: NSPoint, end: NSPoint) -> Option<NSPoint> {
+    if !start.x.is_finite() || !start.y.is_finite() || !end.x.is_finite() || !end.y.is_finite() {
+        return None;
+    }
+    let delta = NSPoint::new(end.x - start.x, end.y - start.y);
+    if !delta.x.is_finite() || !delta.y.is_finite() {
+        return None;
+    }
+    (delta.x.abs().max(delta.y.abs()) > DRAG_CANCEL_RETURN_EPSILON).then_some(delta)
+}
+
+fn translated_native_drag_origin(origin: NSPoint, displacement: NSPoint) -> Option<NSPoint> {
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !displacement.x.is_finite()
+        || !displacement.y.is_finite()
+    {
+        return None;
+    }
+    let translated = NSPoint::new(origin.x + displacement.x, origin.y + displacement.y);
+    (translated.x.is_finite() && translated.y.is_finite()).then_some(translated)
+}
+
+fn native_drag_end_action(
+    already_handled: bool,
+    rejected_or_hovered: bool,
+    cancelled: bool,
+    source_available: bool,
+    source_tab_count: usize,
+    displacement: Option<NSPoint>,
+) -> NativeDragEndAction {
+    if already_handled
+        || rejected_or_hovered
+        || cancelled
+        || !source_available
+        || displacement.is_none()
+    {
+        NativeDragEndAction::Return
+    } else if source_tab_count <= 1 {
+        NativeDragEndAction::MoveWindow
+    } else {
+        NativeDragEndAction::Detach
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +346,7 @@ pub struct Ivars {
     animation_timer: RefCell<Option<Retained<NSTimer>>>,
     close_hovered: Cell<bool>,
     plus_hovered: Cell<bool>,
+    new_tab_enabled: Cell<bool>,
     overview_hovered: Cell<bool>,
     overview_menu_open: Cell<bool>,
     overview_menu: RefCell<Option<Retained<NSMenu>>>,
@@ -161,9 +366,11 @@ pub struct Ivars {
     overview_display_rect: Cell<mt_gpu::tab_layout::Rect>,
     pointer_close_width: Cell<Option<f64>>,
     layout_width: Cell<f64>,
+    layout_height: Cell<f64>,
     always_show_tabs: Cell<bool>,
     force_show_tabs: Cell<bool>,
     external_drop_insertion: Cell<Option<usize>>,
+    external_drop_admission: Cell<Option<(u64, u64, bool)>>,
     suppress_next_structure_animation: Cell<bool>,
     drag: Cell<Option<DragState>>,
     drag_mouse_down: RefCell<Option<Retained<NSEvent>>>,
@@ -673,6 +880,7 @@ define_class!(
         fn tab_dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
             guard("tab draggingExited:", || {
                 self.note_drag_over_destination(false);
+                self.ivars().external_drop_admission.set(None);
                 self.clear_external_drop_preview();
             });
         }
@@ -700,7 +908,10 @@ define_class!(
 
         #[unsafe(method(draggingEnded:))]
         fn tab_dragging_ended(&self, _sender: &ProtocolObject<dyn NSDraggingInfo>) {
-            guard("tab draggingEnded:", || self.clear_external_drop_preview());
+            guard("tab draggingEnded:", || {
+                self.ivars().external_drop_admission.set(None);
+                self.clear_external_drop_preview();
+            });
         }
 
         #[unsafe(method(wantsPeriodicDraggingUpdates))]
@@ -729,6 +940,9 @@ define_class!(
         fn accessibility_control_pressed(&self, sender: &NSButton) {
             guard("tab header accessibility press", || match sender.tag() {
                 AX_PLUS_TAG => {
+                    if !self.ivars().new_tab_enabled.get() {
+                        return;
+                    }
                     self.with_pressed_control(ControlKind::Plus, || {
                         if let Some(window) = self.window() {
                             crate::app::open_tab(&window);
@@ -806,13 +1020,21 @@ define_class!(
         #[unsafe(method(closeOtherContextTabs:))]
         fn close_other_context_tabs(&self, sender: &NSMenuItem) {
             guard("closeOtherContextTabs:", || {
-                let Some(id) = menu_item_tab_id(sender) else {
+                let Some((window, id)) = self.valid_close_other_context_tabs_target(sender) else {
                     return;
                 };
-                if let Some(window) = self.window() {
-                    crate::close::request_other_tabs_except(&window, id);
-                }
+                crate::close::request_other_tabs_except(&window, id);
             });
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> Bool {
+            guard_with("tab header validateMenuItem:", Bool::NO, || {
+                if item.action() == Some(sel!(closeOtherContextTabs:)) {
+                    return Bool::new(self.valid_close_other_context_tabs_target(item).is_some());
+                }
+                Bool::YES
+            })
         }
 
         #[unsafe(method(moveContextTabToWindow:))]
@@ -834,6 +1056,19 @@ define_class!(
 );
 
 impl TabHeaderView {
+    fn valid_close_other_context_tabs_target(
+        &self,
+        item: &NSMenuItem,
+    ) -> Option<(Retained<NSWindow>, TabId)> {
+        let id = menu_item_tab_id(item)?;
+        let window = self.window()?;
+        (!crate::close::confirmation_pending()
+            && window.attachedSheet().is_none()
+            && crate::window_background::tab_count(&window) > 1
+            && crate::window_background::contains_tab_id(&window, id))
+        .then_some((window, id))
+    }
+
     pub(crate) fn new(mtm: MainThreadMarker, frame: NSRect, theme: &Theme) -> Retained<Self> {
         let palette = Palette::for_theme(theme);
         let zoom = crate::settings_ui::zoom();
@@ -875,6 +1110,7 @@ impl TabHeaderView {
             animation_timer: RefCell::new(None),
             close_hovered: Cell::new(false),
             plus_hovered: Cell::new(false),
+            new_tab_enabled: Cell::new(true),
             overview_hovered: Cell::new(false),
             overview_menu_open: Cell::new(false),
             overview_menu: RefCell::new(None),
@@ -901,9 +1137,11 @@ impl TabHeaderView {
             }),
             pointer_close_width: Cell::new(None),
             layout_width: Cell::new(frame.size.width),
+            layout_height: Cell::new(frame.size.height),
             always_show_tabs: Cell::new(always_show_tabs_setting()),
             force_show_tabs: Cell::new(false),
             external_drop_insertion: Cell::new(None),
+            external_drop_admission: Cell::new(None),
             suppress_next_structure_animation: Cell::new(false),
             drag: Cell::new(None),
             drag_mouse_down: RefCell::new(None),
@@ -974,6 +1212,34 @@ impl TabHeaderView {
         self.setNeedsDisplay(true);
     }
 
+    /// Publishes one cached capacity edge. Pane/tab mutations refresh it explicitly, so
+    /// draw, hover, hit testing and accessibility never walk every retained pane.
+    pub(crate) fn set_new_tab_enabled(&self, enabled: bool) {
+        // A pane-count edge can change whether a multi-pane tab fits while the ordinary
+        // one-pane plus remains enabled. Force the next cross-window drag update to use
+        // the exact transfer preflight again even when this boolean itself did not move.
+        self.ivars().external_drop_admission.set(None);
+        if self.ivars().new_tab_enabled.replace(enabled) == enabled {
+            return;
+        }
+        if !enabled {
+            self.ivars().plus_hovered.set(false);
+            self.ivars().plus_hover_fade.set(Fade::OFF);
+            if self.ivars().pressed_control.get() == Some(ControlKind::Plus) {
+                self.ivars().pressed_control.set(None);
+            }
+        }
+        if let Some(button) = self
+            .ivars()
+            .accessibility_buttons
+            .borrow()
+            .get(self.ivars().labels.borrow().len())
+        {
+            sync_new_tab_button_enabled(button, enabled);
+        }
+        self.invalidate();
+    }
+
     /// Cancels only pointer-owned transient state when the window resigns key or closes.
     /// Selection/structure fades may finish normally, but no drag ghost or close hover can
     /// survive into the next activation.
@@ -1002,11 +1268,25 @@ impl TabHeaderView {
         ) else {
             return false;
         };
+        let pointer = self.convertPoint_fromView(event.locationInWindow(), None);
+        let preview = native_drag_preview_geometry(
+            rect,
+            pointer,
+            window.frame().size,
+            crate::settings_ui::zoom(),
+        );
+        let Some(image) = self.native_drag_preview(preview, source_index) else {
+            return false;
+        };
         let nonce = NEXT_TAB_DRAG_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+        let token = NSString::from_str(&format!("{nonce:016x}"));
+        let pasteboard_type = NSString::from_str(INTERNAL_TAB_DRAG_TYPE);
         let start_screen_point = window.convertPointToScreen(event.locationInWindow());
         ACTIVE_TAB_DRAG.with(|slot| {
             *slot.borrow_mut() = Some(ActiveTabDrag {
                 nonce,
+                token: token.clone(),
+                pasteboard_type: pasteboard_type.clone(),
                 source_window: window.clone(),
                 source_header: self as *const Self as usize,
                 id,
@@ -1018,22 +1298,13 @@ impl TabHeaderView {
             });
         });
         let pasteboard_item = NSPasteboardItem::new();
-        pasteboard_item.setString_forType(
-            &NSString::from_str(&format!("{nonce:016x}")),
-            &NSString::from_str(INTERNAL_TAB_DRAG_TYPE),
-        );
+        pasteboard_item.setString_forType(&token, &pasteboard_type);
         let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
             ProtocolObject::from_retained(pasteboard_item);
         let dragging_item =
             NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
-
-        let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
-        if let Some(rep) = self.bitmapImageRepForCachingDisplayInRect(rect) {
-            self.cacheDisplayInRect_toBitmapImageRep(rect, &rep);
-            image.addRepresentation(&rep);
-        }
         unsafe {
-            dragging_item.setDraggingFrame_contents(rect, Some(&image));
+            dragging_item.setDraggingFrame_contents(preview.frame, Some(&image));
         }
         let items = NSArray::from_retained_slice(&[dragging_item]);
         let session = self.beginDraggingSessionWithItems_event_source(
@@ -1043,6 +1314,124 @@ impl TabHeaderView {
         );
         session.setAnimatesToStartingPositionsOnCancelOrFail(true);
         true
+    }
+
+    /// Builds one bounded, theme-native window card for the AppKit drag session. It reuses
+    /// the already-shaped title run and never snapshots a terminal view or reads a Metal
+    /// drawable. AppKit retains this one image for the session; pointer updates do no work.
+    fn native_drag_preview(
+        &self,
+        geometry: NativeDragPreviewGeometry,
+        source_index: usize,
+    ) -> Option<Retained<NSImage>> {
+        let scale = window_scale(self).max(1.0);
+        let pixel_width = (geometry.frame.size.width * scale).ceil();
+        let pixel_height = (geometry.frame.size.height * scale).ceil();
+        if !pixel_width.is_finite()
+            || !pixel_height.is_finite()
+            || pixel_width < 1.0
+            || pixel_height < 1.0
+            || pixel_width > isize::MAX as f64
+            || pixel_height > isize::MAX as f64
+        {
+            return None;
+        }
+        let pixel_width = pixel_width as isize;
+        let pixel_height = pixel_height as isize;
+        let bytes_per_row = pixel_width.checked_mul(4)?;
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                pixel_width,
+                pixel_height,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                bytes_per_row,
+                32,
+            )
+        }?;
+        rep.setSize(geometry.frame.size);
+        let graphics = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&graphics));
+        let context = graphics.CGContext();
+        CGContext::translate_ctm(Some(&context), 0.0, geometry.frame.size.height);
+        CGContext::scale_ctm(Some(&context), 1.0, -1.0);
+        CGContext::clear_rect(
+            Some(&context),
+            NSRect::new(NSPoint::ZERO, geometry.frame.size),
+        );
+        let zoom = crate::settings_ui::zoom();
+        let outer = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            NSRect::new(NSPoint::ZERO, geometry.frame.size),
+            DRAG_PREVIEW_RADIUS * zoom,
+            DRAG_PREVIEW_RADIUS * zoom,
+        );
+        outer.addClip();
+
+        let palette = self.ivars().palette.borrow();
+        Palette::wash(&palette.bg, 0.94).setFill();
+        NSBezierPath::fillRect(geometry.body);
+        Palette::wash(&palette.bg_up, 0.98).setFill();
+        NSBezierPath::fillRect(geometry.header);
+        Palette::wash(&palette.tab_selected, 0.98).setFill();
+        fill_tab_shape(&context, geometry.caption, TAB_RADIUS * zoom);
+        palette.accent.setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(
+                geometry.caption.origin.x,
+                geometry.caption.origin.y + geometry.caption.size.height - 2.0 * zoom,
+            ),
+            objc2_foundation::NSSize::new(geometry.caption.size.width, 2.0 * zoom),
+        ));
+        if let Some(run) = self
+            .ivars()
+            .title_runs
+            .borrow_mut()
+            .get_mut(source_index)
+            .and_then(Option::as_mut)
+        {
+            let measured_width = self
+                .ivars()
+                .tab_inputs
+                .borrow()
+                .get(source_index)
+                .map_or(0.0, |input| input.label_width);
+            // The bitmap CGContext is manually flipped so the card geometry uses the
+            // header's top-left coordinates. Tell AppKit about that state while it draws
+            // the attributed title; otherwise CoreText applies its unflipped baseline
+            // convention and mirrors every glyph vertically.
+            let text_graphics =
+                NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, true);
+            NSGraphicsContext::saveGraphicsState_class();
+            NSGraphicsContext::setCurrentContext(Some(&text_graphics));
+            draw_tab_title(
+                run,
+                measured_width,
+                geometry.caption,
+                0.0,
+                &self.ivars().tab_font.borrow(),
+                &palette.fg,
+            );
+            NSGraphicsContext::restoreGraphicsState_class();
+        }
+        Palette::wash(&palette.line, 0.72).setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(0.0, geometry.body.origin.y),
+            objc2_foundation::NSSize::new(geometry.frame.size.width, 1.0 / window_scale(self)),
+        ));
+        Palette::wash(&palette.line2, 0.88).setStroke();
+        outer.setLineWidth(1.0 / window_scale(self));
+        outer.stroke();
+        NSGraphicsContext::restoreGraphicsState_class();
+
+        let image = NSImage::initWithSize(NSImage::alloc(), geometry.frame.size);
+        image.addRepresentation(&rep);
+        Some(image)
     }
 
     fn update_native_drag_start(&self, screen_point: NSPoint) {
@@ -1062,18 +1451,17 @@ impl TabHeaderView {
     ) -> Option<ValidatedTabDrag> {
         let dragging_source = sender.draggingSource()?;
         let source_pointer = &*dragging_source as *const AnyObject as usize;
-        let token = sender
-            .draggingPasteboard()
-            .stringForType(&NSString::from_str(INTERNAL_TAB_DRAG_TYPE))?
-            .to_string();
         ACTIVE_TAB_DRAG.with(|slot| {
             let active = slot.borrow();
             let active = active.as_ref()?;
+            let token = sender
+                .draggingPasteboard()
+                .stringForType(&active.pasteboard_type)?;
             if active.completed
                 || active.source_header != source_pointer
-                || token != format!("{:016x}", active.nonce)
+                || !token.isEqualToString(&active.token)
                 || !crate::app::live_terminal_window(&active.source_window)
-                || !crate::window_background::tab_ids(&active.source_window).contains(&active.id)
+                || !crate::window_background::contains_tab_id(&active.source_window, active.id)
             {
                 return None;
             }
@@ -1112,6 +1500,34 @@ impl TabHeaderView {
             return NSDragOperation::None;
         };
         self.note_drag_over_destination(true);
+        let same_window = std::ptr::eq(&*validated.source_window, &*window);
+        let admission_revision = new_tab_admission_revision();
+        let admitted = if same_window {
+            true
+        } else if let Some((nonce, revision, admitted)) = self.ivars().external_drop_admission.get()
+            && (nonce, revision) == (validated.nonce, admission_revision)
+        {
+            admitted
+        } else {
+            let admitted = crate::window_background::can_transfer_tab(
+                &validated.source_window,
+                validated.id,
+                &window,
+            );
+            self.ivars().external_drop_admission.set(Some((
+                validated.nonce,
+                admission_revision,
+                admitted,
+            )));
+            admitted
+        };
+        if !admitted {
+            // Keep the destination-hover marker so releasing over a full/incompatible
+            // window returns the tab to its source instead of turning that rejection
+            // into a tear-off. The cursor and insertion preview still reject the drop.
+            self.clear_external_drop_preview();
+            return NSDragOperation::None;
+        }
         let point = self.convertPoint_fromView(sender.draggingLocation(), None);
         if !NSPointInRect(point, self.bounds())
             || NSPointInRect(
@@ -1123,12 +1539,7 @@ impl TabHeaderView {
             return NSDragOperation::None;
         }
 
-        if self.ivars().external_drop_insertion.get().is_none() {
-            let anchor = self.scroll_anchor();
-            self.ivars().external_drop_insertion.set(Some(0));
-            self.rebuild_layout_geometry(&window, false, anchor);
-            self.reset_tab_structure_animation();
-        }
+        self.begin_external_drop_preview(&window);
         if point_in_half_open_rect(point, self.rendered_plus_rect())
             || point_in_half_open_rect(point, self.rendered_overview_rect())
         {
@@ -1157,8 +1568,19 @@ impl TabHeaderView {
 
         // Same-window re-entry is intentional: its drop path resolves to stable-ID
         // reorder. Cross-window destinations use the ownership transaction.
-        let _ = validated;
         NSDragOperation::Move
+    }
+
+    fn begin_external_drop_preview(&self, window: &NSWindow) {
+        if self.ivars().external_drop_insertion.get().is_some() {
+            return;
+        }
+        let anchor = self.scroll_anchor();
+        self.ivars().external_drop_insertion.set(Some(0));
+        self.rebuild_layout_geometry(window, false, anchor);
+        self.reset_tab_structure_animation();
+        self.sync_accessibility_controls();
+        self.invalidate();
     }
 
     fn perform_external_tab_drop(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
@@ -1183,8 +1605,8 @@ impl TabHeaderView {
 
         let same_window = std::ptr::eq(&*validated.source_window, &*destination);
         let moved = if same_window {
-            let ids = crate::window_background::tab_ids(&destination);
-            let Some(source) = ids.iter().position(|candidate| *candidate == validated.id) else {
+            let Some(source) = crate::window_background::tab_index(&destination, validated.id)
+            else {
                 ACTIVE_TAB_DRAG.with(|slot| {
                     if let Some(active) = slot.borrow_mut().as_mut()
                         && active.nonce == validated.nonce
@@ -1197,7 +1619,7 @@ impl TabHeaderView {
             let target = if source < insertion {
                 insertion.saturating_sub(1)
             } else {
-                insertion.min(ids.len().saturating_sub(1))
+                insertion.min(crate::window_background::tab_count(&destination).saturating_sub(1))
             };
             source == target
                 || crate::window_background::reorder_tab(&destination, source, insertion)
@@ -1231,8 +1653,22 @@ impl TabHeaderView {
             let anchor = self.scroll_anchor();
             self.rebuild_layout_geometry(&window, false, anchor);
             self.reset_tab_structure_animation();
+            self.sync_accessibility_controls();
         }
         self.invalidate();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_external_drop_preview_for_probe(&self, visible: bool) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        if visible {
+            self.begin_external_drop_preview(&window);
+        } else {
+            self.clear_external_drop_preview();
+        }
+        true
     }
 
     fn finish_native_tab_drag(&self, screen_point: NSPoint, operation: NSDragOperation) {
@@ -1252,32 +1688,35 @@ impl TabHeaderView {
         let Some(active) = active else {
             return;
         };
-        if active.completed
-            || operation.contains(NSDragOperation::Move)
-            || active.destination_attempted
-            || active.hovered_destination.is_some()
-            || current_event_is_escape()
-            || !crate::app::live_terminal_window(&active.source_window)
-            || !crate::window_background::tab_ids(&active.source_window).contains(&active.id)
-        {
+        let source_live = crate::app::live_terminal_window(&active.source_window);
+        let source_visible = active.source_window.isVisible();
+        let index = crate::window_background::tab_index(&active.source_window, active.id);
+        let source_available = source_live && source_visible && index.is_some();
+        let displacement = native_drag_displacement(active.start_screen_point, screen_point);
+        let action = native_drag_end_action(
+            active.completed || operation.contains(NSDragOperation::Move),
+            active.destination_attempted || active.hovered_destination.is_some(),
+            current_event_is_escape(),
+            source_available,
+            crate::window_background::tab_count(&active.source_window),
+            displacement,
+        );
+        if action == NativeDragEndAction::Return {
             return;
         }
-
-        let delta = NSPoint::new(
-            screen_point.x - active.start_screen_point.x,
-            screen_point.y - active.start_screen_point.y,
-        );
-        let new_origin = NSPoint::new(
-            active.source_window_origin.x + delta.x,
-            active.source_window_origin.y + delta.y,
-        );
-        let ids = crate::window_background::tab_ids(&active.source_window);
-        if ids.len() <= 1 {
+        let Some(delta) = displacement else {
+            return;
+        };
+        let Some(new_origin) = translated_native_drag_origin(active.source_window_origin, delta)
+        else {
+            return;
+        };
+        if action == NativeDragEndAction::MoveWindow {
             active.source_window.setFrameOrigin(new_origin);
             active.source_window.makeKeyAndOrderFront(None);
             return;
         }
-        let Some(index) = ids.iter().position(|candidate| *candidate == active.id) else {
+        let Some(index) = index else {
             return;
         };
         if let Some(window) = crate::app::detach_tab_to_new_window(&active.source_window, index) {
@@ -1401,6 +1840,19 @@ impl TabHeaderView {
     }
 
     #[cfg(debug_assertions)]
+    pub(crate) fn new_tab_admission_for_probe(&self) -> (bool, Option<bool>) {
+        let model_tabs = self.ivars().labels.borrow().len();
+        (
+            self.ivars().new_tab_enabled.get(),
+            self.ivars()
+                .accessibility_buttons
+                .borrow()
+                .get(model_tabs)
+                .map(|button| button.isEnabled()),
+        )
+    }
+
+    #[cfg(debug_assertions)]
     pub(crate) fn accessibility_frames_for_probe(
         &self,
     ) -> Vec<(isize, bool, (i64, i64, i64, i64))> {
@@ -1489,9 +1941,13 @@ impl TabHeaderView {
             return false;
         };
         let nonce = NEXT_TAB_DRAG_NONCE.fetch_add(1, Ordering::Relaxed).max(1);
+        let token = NSString::from_str(&format!("{nonce:016x}"));
+        let pasteboard_type = NSString::from_str(INTERNAL_TAB_DRAG_TYPE);
         ACTIVE_TAB_DRAG.with(|slot| {
             *slot.borrow_mut() = Some(ActiveTabDrag {
                 nonce,
+                token,
+                pasteboard_type,
                 source_window: window.clone(),
                 source_header: self as *const Self as usize,
                 id,
@@ -1514,6 +1970,35 @@ impl TabHeaderView {
     }
 
     #[cfg(debug_assertions)]
+    pub(crate) fn finish_native_drag_at_for_probe(
+        &self,
+        screen_point: NSPoint,
+        operation: NSDragOperation,
+        completed: bool,
+        destination_attempted: bool,
+        hovered_destination: Option<isize>,
+    ) -> bool {
+        let source_header = self as *const Self as usize;
+        let matched = ACTIVE_TAB_DRAG.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(active) = slot.as_mut() else {
+                return false;
+            };
+            if active.source_header != source_header {
+                return false;
+            }
+            active.completed = completed;
+            active.destination_attempted = destination_attempted;
+            active.hovered_destination = hovered_destination;
+            true
+        });
+        if matched {
+            self.finish_native_tab_drag(screen_point, operation);
+        }
+        matched
+    }
+
+    #[cfg(debug_assertions)]
     pub(crate) fn tab_center_in_window_for_probe(&self, index: usize) -> Option<NSPoint> {
         let rect = self.rendered_tab_rect(index)?;
         Some(self.convertPoint_toView(
@@ -1523,6 +2008,27 @@ impl TabHeaderView {
             ),
             None,
         ))
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn native_drag_preview_for_probe(
+        &self,
+        index: usize,
+    ) -> Option<(Retained<NSImage>, NSRect)> {
+        let window = self.window()?;
+        let tab = self.rendered_tab_rect(index)?;
+        let pointer = NSPoint::new(
+            tab.origin.x + tab.size.width / 2.0,
+            tab.origin.y + tab.size.height / 2.0,
+        );
+        let geometry = native_drag_preview_geometry(
+            tab,
+            pointer,
+            window.frame().size,
+            crate::settings_ui::zoom(),
+        );
+        self.native_drag_preview(geometry, index)
+            .map(|image| (image, geometry.caption))
     }
 
     #[cfg(debug_assertions)]
@@ -1726,6 +2232,36 @@ impl TabHeaderView {
         true
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn context_close_others_enabled_for_probe(
+        &self,
+        target_index: usize,
+        close_before_validation: Option<usize>,
+    ) -> Option<bool> {
+        let mtm = MainThreadMarker::new()?;
+        let id = self.ivars().tab_ids.borrow().get(target_index).copied()?;
+        let tag = isize::try_from(id.raw()).ok()?;
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(CLOSE_OTHER_TABS),
+                Some(sel!(closeOtherContextTabs:)),
+                &NSString::from_str(""),
+            )
+        };
+        item.setTag(tag);
+        unsafe { item.setTarget(Some(self.as_ref())) };
+        if let Some(close_index) = close_before_validation {
+            let window = self.window()?;
+            let close_id = crate::window_background::tab_id_at(&window, close_index)?;
+            if !crate::window_background::close_tab(&window, close_id) {
+                return None;
+            }
+        }
+        let enabled: Bool = unsafe { msg_send![self, validateMenuItem: &*item] };
+        Some(enabled.as_bool())
+    }
+
     /// Synchronizes from the single-window controller only when its discrete generation
     /// changes. Window layout may call this freely without allocating labels in idle.
     /// `controller_changed_forced` also rebuilds retained geometry for flag-only changes
@@ -1749,6 +2285,13 @@ impl TabHeaderView {
     pub(crate) fn controller_changed(&self, window: &NSWindow, controller: &TabController) {
         let generation = controller.generation();
         if self.ivars().model_generation.get() == generation {
+            let bounds = self.bounds();
+            if self.ivars().layout_width.get() != bounds.size.width
+                || self.ivars().layout_height.get() != bounds.size.height
+                || self.ivars().metrics_zoom.get() != crate::settings_ui::zoom()
+            {
+                self.rebuild_layout(window);
+            }
             return;
         }
         let now = Instant::now();
@@ -1933,17 +2476,14 @@ impl TabHeaderView {
         self.invalidate();
     }
 
-    #[must_use]
-    pub(crate) fn desired_height(window: &NSWindow) -> f64 {
-        let scale = window.backingScaleFactor().max(1.0);
-        (BAND_HEIGHT * crate::settings_ui::zoom() * scale).round() / scale
-    }
-
     fn rebuild_layout(&self, window: &NSWindow) {
+        let bounds = self.bounds();
         let width_changed =
-            self.ivars().layout_width.replace(self.bounds().size.width) != self.bounds().size.width;
+            self.ivars().layout_width.replace(bounds.size.width) != bounds.size.width;
+        let height_changed =
+            self.ivars().layout_height.replace(bounds.size.height) != bounds.size.height;
         let zoom_changed = self.ivars().metrics_zoom.get() != crate::settings_ui::zoom();
-        if width_changed || zoom_changed {
+        if width_changed || height_changed || zoom_changed {
             self.ivars().pointer_close_width.set(None);
         }
         self.rebuild_layout_geometry(window, true, None);
@@ -2004,6 +2544,9 @@ impl TabHeaderView {
         reveal_selected: bool,
         scroll_anchor: Option<(TabId, f64)>,
     ) {
+        let bounds = self.bounds();
+        self.ivars().layout_width.set(bounds.size.width);
+        self.ivars().layout_height.set(bounds.size.height);
         let now = Instant::now();
         self.advance_structure_animations(now);
         let (old_plus, old_overview) = {
@@ -2016,6 +2559,12 @@ impl TabHeaderView {
         let labels = self.ivars().labels.borrow();
         let mut tabs = self.ivars().tab_inputs.borrow_mut();
         let mut title_runs = self.ivars().title_runs.borrow_mut();
+        let visibility = HeaderVisibilityPolicy::new(
+            labels.len(),
+            self.ivars().always_show_tabs.get(),
+            self.ivars().force_show_tabs.get(),
+        );
+        let external_drop_preview = self.ivars().external_drop_insertion.get().is_some();
         let zoom_changed = self.ivars().metrics_zoom.replace(zoom) != zoom;
         let metrics_dirty = self.ivars().label_metrics_dirty.replace(false)
             || zoom_changed
@@ -2075,14 +2624,12 @@ impl TabHeaderView {
                 window_width: self.bounds().size.width,
                 ui_scale: zoom,
                 backing_scale: window.backingScaleFactor(),
+                band_height: Some(self.bounds().size.height),
                 leading_reserved_width: header_leading_reserved_width(
                     window.styleMask().contains(NSWindowStyleMask::FullScreen),
                 ),
                 trailing_reserved_width: SETTINGS_RESERVED_WIDTH * zoom,
-                show_tabs: labels.len() >= 2
-                    || self.ivars().always_show_tabs.get()
-                    || self.ivars().force_show_tabs.get()
-                    || self.ivars().external_drop_insertion.get().is_some(),
+                show_tabs: visibility.tabs_visible_with_preview(external_drop_preview),
                 fixed_tab_width: self.ivars().pointer_close_width.get(),
             },
             tabs.as_slice(),
@@ -2627,8 +3174,14 @@ impl TabHeaderView {
             ..plus_layout
         };
         if plus.width > 0.0 {
-            let plus_alpha = self.ivars().plus_hover_fade.get().value;
-            let plus_pressed = self.ivars().pressed_control.get() == Some(ControlKind::Plus);
+            let new_tab_enabled = self.ivars().new_tab_enabled.get();
+            let plus_alpha = if new_tab_enabled {
+                self.ivars().plus_hover_fade.get().value
+            } else {
+                0.0
+            };
+            let plus_pressed =
+                new_tab_enabled && self.ivars().pressed_control.get() == Some(ControlKind::Plus);
             if plus_alpha > 0.0 || plus_pressed {
                 control_fill(&palette, plus_alpha, plus_pressed).setFill();
                 fill_control_shape(&context, plus, zoom);
@@ -2639,7 +3192,7 @@ impl TabHeaderView {
                 plus,
                 PLUS_SYMBOL_SIZE * zoom,
                 plus_alpha.max(f64::from(plus_pressed)),
-                1.0,
+                if new_tab_enabled { 1.0 } else { 0.35 },
                 &palette.tab_text,
                 &palette.fg,
             );
@@ -2727,7 +3280,9 @@ impl TabHeaderView {
     }
 
     fn hit_at(&self, point: NSPoint) -> TabHit {
-        if point_in_half_open_rect(point, self.rendered_plus_rect()) {
+        if self.ivars().new_tab_enabled.get()
+            && point_in_half_open_rect(point, self.rendered_plus_rect())
+        {
             return TabHit::Plus;
         }
         if point_in_half_open_rect(point, self.rendered_overview_rect()) {
@@ -3895,10 +4450,12 @@ impl TabHeaderView {
     fn sync_accessibility_controls(&self) {
         let labels = self.ivars().labels.borrow();
         let selected = self.ivars().selected.get();
-        let tabs_visible = labels.len() >= 2
-            || self.ivars().always_show_tabs.get()
-            || self.ivars().force_show_tabs.get()
-            || self.ivars().external_drop_insertion.get().is_some();
+        let tabs_visible = HeaderVisibilityPolicy::new(
+            labels.len(),
+            self.ivars().always_show_tabs.get(),
+            self.ivars().force_show_tabs.get(),
+        )
+        .tabs_visible_with_preview(self.ivars().external_drop_insertion.get().is_some());
         let desired = labels.len() + 3;
         let mut buttons = self.ivars().accessibility_buttons.borrow_mut();
         let structure_changed = buttons.len() != desired;
@@ -3956,6 +4513,8 @@ impl TabHeaderView {
                 button.setToolTip(Some(&NSString::from_str(accessible_label)));
             }
             if structure_changed {
+                button.setEnabled(true);
+                button.setAccessibilityEnabled(true);
                 button.setTag(index as isize);
                 button.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
                 button.setAccessibilityHelp(Some(&NSString::from_str(&format!(
@@ -3978,8 +4537,13 @@ impl TabHeaderView {
         }
         if let Some(button) = buttons.get(labels.len()) {
             button.setHidden(!tabs_visible);
+            if structure_changed {
+                sync_new_tab_button_enabled(button, self.ivars().new_tab_enabled.get());
+            }
         }
         if structure_changed && let Some(button) = buttons.get(labels.len() + 1) {
+            button.setEnabled(true);
+            button.setAccessibilityEnabled(true);
             button.setTag(AX_OVERVIEW_TAG);
             button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
             button.setAccessibilityLabel(Some(&NSString::from_str("Show All Tabs")));
@@ -3995,6 +4559,8 @@ impl TabHeaderView {
             button.setHidden(!tabs_visible);
         }
         if structure_changed && let Some(button) = buttons.get(labels.len() + 2) {
+            button.setEnabled(true);
+            button.setAccessibilityEnabled(true);
             button.setTag(AX_SETTINGS_TAG);
             button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
             button.setAccessibilityLabel(Some(&NSString::from_str("Settings")));
@@ -4145,6 +4711,24 @@ fn ns_rect_milli(rect: NSRect) -> (i64, i64, i64, i64) {
 fn set_frame_if_changed(view: &NSView, frame: NSRect) {
     if view.frame() != frame {
         view.setFrame(frame);
+    }
+}
+
+fn sync_new_tab_button_enabled(button: &NSButton, enabled: bool) {
+    button.setEnabled(enabled);
+    button.setAccessibilityEnabled(enabled);
+    if enabled {
+        button.setAccessibilityHelp(Some(&NSString::from_str(
+            "Create a terminal tab in this window",
+        )));
+        button.setToolTip(Some(&NSString::from_str("New Tab (⌘T)")));
+    } else {
+        button.setAccessibilityHelp(Some(&NSString::from_str(
+            "New Tab is unavailable while this window cannot accept another tab",
+        )));
+        button.setToolTip(Some(&NSString::from_str(
+            "New Tab unavailable in this window",
+        )));
     }
 }
 
@@ -4372,7 +4956,7 @@ fn control_fill(palette: &Palette, hover: f64, pressed: bool) -> Retained<NSColo
     }
 }
 
-fn always_show_tabs_setting() -> bool {
+pub(crate) fn always_show_tabs_setting() -> bool {
     mt_gpu::settings_store::shared()
         .borrow()
         .get(mt_core::Field::WindowAlwaysShowTabs)
@@ -4604,6 +5188,26 @@ fn drag_target_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_visibility_alone_controls_header_height() {
+        let hidden = HeaderVisibilityPolicy::new(1, false, false);
+        assert!(!hidden.tabs_visible());
+        assert!(hidden.tabs_visible_with_preview(true));
+        assert_eq!(hidden.desired_height(1.0, 2.0), 33.5);
+
+        for shown in [
+            HeaderVisibilityPolicy::new(2, false, false),
+            HeaderVisibilityPolicy::new(1, true, false),
+            HeaderVisibilityPolicy::new(1, false, true),
+        ] {
+            assert!(shown.tabs_visible());
+            assert_eq!(shown.desired_height(1.0, 2.0), 45.0);
+        }
+
+        assert_eq!(hidden.desired_height(0.9, 2.0), 30.0);
+        assert_eq!(hidden.desired_height(1.3, 2.0), 43.5);
+    }
 
     #[test]
     fn accessibility_frames_exist_only_for_the_visible_strip_intersection() {
@@ -4947,6 +5551,114 @@ mod tests {
         assert!(!should_detach_tab(NSPoint::new(650.0, 33.0), strip, 24.0));
         assert!(should_detach_tab(NSPoint::new(704.0, 17.0), strip, 24.0));
         assert!(should_detach_tab(NSPoint::new(56.0, 17.0), strip, 24.0));
+    }
+
+    #[test]
+    fn native_drag_preview_is_bounded_and_preserves_the_grab_anchor() {
+        let tab = NSRect::new(
+            NSPoint::new(80.0, 0.0),
+            objc2_foundation::NSSize::new(180.0, 34.0),
+        );
+        let pointer = NSPoint::new(137.0, 17.0);
+        let compact = native_drag_preview_geometry(
+            tab,
+            pointer,
+            objc2_foundation::NSSize::new(640.0, 360.0),
+            1.0,
+        );
+        assert!((compact.frame.size.width - 230.4).abs() < 0.001);
+        assert!((compact.frame.size.height - 129.6).abs() < 0.001);
+        let grab_x = (pointer.x - tab.origin.x) / tab.size.width * compact.caption.size.width;
+        let grab_y = (pointer.y - tab.origin.y) / tab.size.height * compact.caption.size.height;
+        assert!(
+            (compact.frame.origin.x + compact.caption.origin.x + grab_x - pointer.x).abs() < 0.001
+        );
+        assert!(
+            (compact.frame.origin.y + compact.caption.origin.y + grab_y - pointer.y).abs() < 0.001
+        );
+
+        let small = native_drag_preview_geometry(
+            tab,
+            pointer,
+            objc2_foundation::NSSize::new(300.0, 200.0),
+            1.0,
+        );
+        assert!((small.frame.size.width - DRAG_PREVIEW_MIN_WIDTH).abs() < 0.001);
+        let tall = native_drag_preview_geometry(
+            tab,
+            pointer,
+            objc2_foundation::NSSize::new(2_000.0, 2_000.0),
+            1.0,
+        );
+        assert!((tall.frame.size.width - DRAG_PREVIEW_MAX_WIDTH).abs() < 0.001);
+        assert!((tall.frame.size.height - DRAG_PREVIEW_MAX_HEIGHT).abs() < 0.001);
+    }
+
+    #[test]
+    fn native_drag_finish_returns_for_cancel_rejection_and_stale_ownership() {
+        let moved = Some(NSPoint::new(30.0, -40.0));
+        let action = |already_handled, rejected_or_hovered, cancelled, source_available, delta| {
+            native_drag_end_action(
+                already_handled,
+                rejected_or_hovered,
+                cancelled,
+                source_available,
+                2,
+                delta,
+            )
+        };
+        assert_eq!(
+            action(true, false, false, true, moved),
+            NativeDragEndAction::Return
+        );
+        assert_eq!(
+            action(false, true, false, true, moved),
+            NativeDragEndAction::Return
+        );
+        assert_eq!(
+            action(false, false, true, true, moved),
+            NativeDragEndAction::Return
+        );
+        // Covers both a closed/hidden source and a stable TabId removed during tracking.
+        assert_eq!(
+            action(false, false, false, false, moved),
+            NativeDragEndAction::Return
+        );
+        // A rejected destination that disappears before `draggingExited:` retains its
+        // hover marker and therefore follows the same conservative return branch above.
+        assert_eq!(
+            action(false, true, false, true, moved),
+            NativeDragEndAction::Return
+        );
+        assert_eq!(
+            action(false, false, false, true, None),
+            NativeDragEndAction::Return
+        );
+        assert!(native_drag_displacement(NSPoint::ZERO, NSPoint::new(0.5, -0.5)).is_none());
+        assert!(native_drag_displacement(NSPoint::ZERO, NSPoint::new(f64::NAN, 12.0)).is_none());
+        assert!(
+            native_drag_displacement(NSPoint::new(-f64::MAX, 0.0), NSPoint::new(f64::MAX, 0.0),)
+                .is_none()
+        );
+        assert!(translated_native_drag_origin(
+            NSPoint::new(f64::MAX, 0.0),
+            NSPoint::new(f64::MAX, 1.0),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn native_drag_finish_moves_one_window_or_detaches_one_owned_tab() {
+        let displacement =
+            native_drag_displacement(NSPoint::new(100.0, 100.0), NSPoint::new(130.0, 60.0));
+        assert_eq!(
+            native_drag_end_action(false, false, false, true, 1, displacement),
+            NativeDragEndAction::MoveWindow
+        );
+        assert_eq!(
+            native_drag_end_action(false, false, false, true, 2, displacement),
+            NativeDragEndAction::Detach
+        );
     }
 
     #[test]

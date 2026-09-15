@@ -317,6 +317,76 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::ops::Deref;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSString};
+
+    static NEXT_PASTEBOARD: AtomicU64 = AtomicU64::new(0);
+
+    /// An isolated named pasteboard owned by one test fixture.
+    ///
+    /// `pasteboardWithUniqueName` can return the same name and object to concurrent Rust
+    /// test workers. An explicit process-local serial avoids that AppKit allocator race
+    /// without serializing otherwise independent tests or touching the general pasteboard.
+    pub(crate) struct ScratchPasteboard {
+        pasteboard: Retained<NSPasteboard>,
+    }
+
+    impl Deref for ScratchPasteboard {
+        type Target = NSPasteboard;
+
+        fn deref(&self) -> &Self::Target {
+            &self.pasteboard
+        }
+    }
+
+    impl ScratchPasteboard {
+        pub(crate) fn object_address(&self) -> usize {
+            Retained::as_ptr(&self.pasteboard) as usize
+        }
+    }
+
+    impl Drop for ScratchPasteboard {
+        fn drop(&mut self) {
+            self.pasteboard.clearContents();
+            // SAFETY: this fixture always creates a private named pasteboard, and no
+            // reference escapes its lifetime. Releasing it removes the server-side name.
+            unsafe {
+                let _: () = objc2::msg_send![&*self.pasteboard, releaseGlobally];
+            }
+        }
+    }
+
+    pub(crate) fn scratch_pasteboard() -> ScratchPasteboard {
+        let serial = NEXT_PASTEBOARD.fetch_add(1, Ordering::Relaxed);
+        let name = NSString::from_str(&format!(
+            "com.metalterm.tests.pasteboard.{}.{}",
+            std::process::id(),
+            serial
+        ));
+        let pasteboard = NSPasteboard::pasteboardWithName(&name);
+        pasteboard.clearContents();
+        ScratchPasteboard { pasteboard }
+    }
+
+    pub(crate) fn write_objects(
+        pasteboard: &NSPasteboard,
+        objects: &NSArray<ProtocolObject<dyn NSPasteboardWriting>>,
+    ) {
+        assert!(
+            pasteboard.writeObjects(objects),
+            "AppKit refused to write named pasteboard {}",
+            pasteboard.name().to_string()
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     fn prompt_paste(pb: &objc2_app_kit::NSPasteboard) -> Option<super::PromptPaste> {
         super::prompt_paste(pb, || crate::keys::ShellQuoting::BashZsh)
@@ -361,10 +431,8 @@ mod tests {
 
     /// A pasteboard of its own, so no test touches the user's clipboard and two can run at
     /// once.
-    fn scratch() -> Retained<NSPasteboard> {
-        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
-        pasteboard.clearContents();
-        pasteboard
+    fn scratch() -> super::test_support::ScratchPasteboard {
+        super::test_support::scratch_pasteboard()
     }
 
     fn item(
@@ -389,7 +457,126 @@ mod tests {
         pasteboard: &NSPasteboard,
         items: &[Retained<ProtocolObject<dyn NSPasteboardWriting>>],
     ) {
-        pasteboard.writeObjects(&NSArray::from_retained_slice(items));
+        super::test_support::write_objects(pasteboard, &NSArray::from_retained_slice(items));
+    }
+
+    /// Keep every board alive until all workers have written and read. This reproduces the
+    /// workload where AppKit's unique-name allocator returned one name and object to two
+    /// workers, and verifies the explicit test-fixture names remain isolated instead.
+    #[test]
+    fn unique_named_pasteboards_are_isolated_across_parallel_workers() {
+        const WORKERS: usize = 16;
+        const ROUNDS: usize = 16;
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let identities = std::sync::Arc::new(std::sync::Mutex::new(
+            (0..ROUNDS)
+                .map(|_| Vec::<(usize, String, usize)>::with_capacity(WORKERS))
+                .collect::<Vec<_>>(),
+        ));
+        let workers = (0..WORKERS)
+            .map(|worker| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let identities = std::sync::Arc::clone(&identities);
+                std::thread::spawn(move || {
+                    let mut observations = Vec::with_capacity(ROUNDS);
+                    for round in 0..ROUNDS {
+                        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let pasteboard = scratch();
+                            let name = pasteboard.name().to_string();
+                            let expected = format!("pasteboard-worker-{worker}-round-{round}");
+                            let objects =
+                                NSArray::from_retained_slice(&[item(string_type(), &expected)]);
+                            let wrote = pasteboard.writeObjects(&objects);
+                            let address = pasteboard.object_address();
+                            (pasteboard, name, address, expected, wrote)
+                        }));
+                        if let Ok((_, name, address, ..)) = &setup {
+                            identities.lock().unwrap()[round].push((
+                                worker,
+                                name.clone(),
+                                *address,
+                            ));
+                        }
+
+                        // Do not assert before every worker arrives: a write failure is
+                        // evidence this test must report, not a reason to strand peers in
+                        // the barrier forever.
+                        barrier.wait();
+                        let duplicate = {
+                            let identities = identities.lock().unwrap();
+                            let mut names = std::collections::HashSet::with_capacity(WORKERS);
+                            let mut addresses = std::collections::HashSet::with_capacity(WORKERS);
+                            identities[round].iter().any(|(_, name, address)| {
+                                !names.insert(name) || !addresses.insert(address)
+                            })
+                        };
+                        if duplicate && worker == 0 {
+                            eprintln!(
+                                "round {round} returned duplicate named pasteboards: {:?}",
+                                identities.lock().unwrap()[round]
+                            );
+                        }
+                        let actual = (!duplicate).then(|| {
+                            setup.as_ref().ok().map(|(pasteboard, ..)| {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    pasteboard
+                                        .stringForType(string_type())
+                                        .map(|value| value.to_string())
+                                }))
+                            })
+                        });
+                        barrier.wait();
+                        observations.push(match (setup, actual) {
+                            (Ok((_, name, address, expected, wrote)), Some(Some(Ok(actual)))) => {
+                                Ok((round, name, address, expected, wrote, Some(actual)))
+                            }
+                            (Err(_), _) => Err(format!(
+                                "worker {worker} round {round} panicked while creating or writing"
+                            )),
+                            (Ok(_), Some(Some(Err(_)))) => Err(format!(
+                                "worker {worker} round {round} panicked while reading"
+                            )),
+                            (Ok((_, name, address, expected, wrote)), None) => {
+                                Ok((round, name, address, expected, wrote, None))
+                            }
+                            (Ok(_), Some(None)) => {
+                                unreachable!("successful setup has a read result")
+                            }
+                        });
+                    }
+                    observations
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut names = std::collections::HashSet::with_capacity(WORKERS * ROUNDS);
+        let mut addresses_by_round = (0..ROUNDS)
+            .map(|_| std::collections::HashSet::with_capacity(WORKERS))
+            .collect::<Vec<_>>();
+        for (worker, handle) in workers.into_iter().enumerate() {
+            for observation in handle.join().expect("pasteboard worker panicked") {
+                let (round, name, address, expected, wrote, actual) =
+                    observation.unwrap_or_else(|failure| panic!("{failure}"));
+                assert!(
+                    wrote,
+                    "worker {worker} round {round} failed to write {name}"
+                );
+                assert_eq!(
+                    actual,
+                    Some(Some(expected)),
+                    "worker {worker} round {round} read another board through {name}"
+                );
+                assert!(
+                    names.insert(name.clone()),
+                    "worker {worker} round {round} reused named pasteboard {name}"
+                );
+                assert!(
+                    addresses_by_round[round].insert(address),
+                    "worker {worker} round {round} reused named pasteboard object {address:#x}"
+                );
+            }
+        }
     }
 
     fn file_url_type() -> &'static NSPasteboardType {

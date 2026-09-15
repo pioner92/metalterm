@@ -5,9 +5,11 @@
 //! settings window is not this subclass and receives none of these terminal actions.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSBackingStoreType, NSMenuItem, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+};
 use objc2_foundation::{MainThreadMarker, NSCoder, NSRect};
 
 use crate::view::{guard, guard_with};
@@ -88,9 +90,38 @@ define_class!(
             });
         }
 
+        /// Keeps Window-menu commands truthful when this window receives the action
+        /// directly rather than through a focused terminal pane.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> Bool {
+            guard_with("validateMenuItem:", Bool::NO, || {
+                let Some(action) = item.action() else {
+                    return Bool::YES;
+                };
+                if action == sel!(toggleTabBar:) {
+                    return Bool::new(
+                        crate::window_background::validate_single_tab_visibility_menu_item(
+                            self, item,
+                        ),
+                    );
+                }
+                if action == sel!(moveTabToWindow:) {
+                    return Bool::new(
+                        MainThreadMarker::new().is_some_and(|mtm| {
+                            crate::tabmenu::has_move_tab_destination(mtm, self)
+                        }),
+                    );
+                }
+                // NSWindow implements NSMenuItemValidation for its standard Close,
+                // Minimize and Zoom actions. Do not make those items permanently enabled
+                // merely because this subclass validates the two custom tab commands.
+                unsafe { msg_send![super(self), validateMenuItem: item] }
+            })
+        }
+
         /// Per-window visible-tab toggle for the hidden single-tab header. Global
-        /// `Always show tabs` stays off; the flag only reveals this window's own strip
-        /// without changing the 45 pt header or the terminal grid.
+        /// `Always show tabs` stays off; the flag reveals this window's own strip and
+        /// synchronously repartitions its fixed outer content frame.
         #[unsafe(method(toggleTabBar:))]
         fn toggle_tab_bar(&self, _sender: Option<&AnyObject>) {
             guard("toggleTabBar:", || {

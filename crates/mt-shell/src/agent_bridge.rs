@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSScreen, NSWindow,
+};
 use objc2_foundation::{MainThreadMarker, NSNotFound, NSPoint, NSRange, NSSize, NSString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +37,30 @@ static ACTIVE_SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ACTIVE_RUNTIME: Mutex<Option<PathBuf>> = Mutex::new(None);
 static ACTION_BASELINES: Mutex<Vec<ActionBaseline>> = Mutex::new(Vec::new());
 static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Functional automation needs a real drawable, but usually not a full desktop-sized
+/// terminal. Apply this before ordering a new window so there is no large-window flash.
+/// This module is absent from production builds; performance gates keep their geometry.
+pub(crate) fn place_compact_window(window: &NSWindow, mtm: MainThreadMarker) {
+    if !std::env::var("MT_AGENT_COMPACT_WINDOW").is_ok_and(|value| value == "1") {
+        return;
+    }
+    let Some(screen) = window.screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+        return;
+    };
+    let visible = screen.visibleFrame();
+    let inset = 12.0;
+    let chrome = window.frame().size.height - window.contentLayoutRect().size.height;
+    window.setContentSize(NSSize::new(
+        640.0_f64.min((visible.size.width - 2.0 * inset).max(160.0)),
+        360.0_f64.min((visible.size.height - chrome - 2.0 * inset).max(120.0)),
+    ));
+    let frame = window.frame();
+    window.setFrameOrigin(NSPoint::new(
+        visible.origin.x + (visible.size.width - frame.size.width - inset).max(0.0),
+        visible.origin.y + inset,
+    ));
+}
 
 #[derive(Clone, Debug)]
 struct ActionBaseline {
@@ -178,6 +204,8 @@ enum WaitCondition {
 struct PaneSnapshot {
     pane_id: u64,
     window_number: Option<isize>,
+    window_frame_points: Option<[f64; 4]>,
+    screen_frame_points: Option<[f64; 4]>,
     window_key: bool,
     first_responder: bool,
     focused: bool,
@@ -836,6 +864,11 @@ fn snapshot(pane: &TerminalView, full_buffer: bool) -> PaneSnapshot {
     PaneSnapshot {
         pane_id: pane.agent_id(),
         window_number: window.as_ref().map(|window| window.windowNumber()),
+        window_frame_points: window.as_ref().map(|window| rect_points(window.frame())),
+        screen_frame_points: window
+            .as_ref()
+            .and_then(|window| window.screen())
+            .map(|screen| rect_points(screen.frame())),
         window_key,
         first_responder,
         focused: window_key && first_responder,
@@ -871,6 +904,15 @@ fn snapshot(pane: &TerminalView, full_buffer: bool) -> PaneSnapshot {
         submitted_frames: resize.submitted_frames,
         display_ticks: resize.display_ticks,
     }
+}
+
+fn rect_points(rect: objc2_foundation::NSRect) -> [f64; 4] {
+    [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
 }
 
 fn pane_is_first_responder(pane: &TerminalView) -> bool {

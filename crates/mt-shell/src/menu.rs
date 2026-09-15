@@ -22,20 +22,22 @@ use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 use crate::keys;
 use crate::view::{guard, guard_with};
 
-/// Resolves the three application-owned validation rules without constructing AppKit UI.
+/// Resolves application-owned validation rules without constructing AppKit UI.
 ///
 /// The closures are deliberately lazy. Validating an unrelated item must not load Sparkle,
 /// and validating Check for Updates must not inspect terminal windows. Besides avoiding work
 /// on every menu opening, this gives the routing contract a deterministic test seam.
 fn application_action_enabled(
     action: Option<Sel>,
+    can_open_tab: impl FnOnce() -> bool,
     has_terminal_window: impl FnOnce() -> bool,
     updater_can_check: impl FnOnce() -> bool,
     modal_actions_available: impl FnOnce() -> bool,
 ) -> bool {
     match action {
         Some(action) if action == sel!(newWindow:) => modal_actions_available(),
-        Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
+        Some(action) if action == sel!(newTab:) => modal_actions_available() && can_open_tab(),
+        Some(action) if action == sel!(closeAllWindows:) => {
             modal_actions_available() && has_terminal_window()
         }
         Some(action) if action == sel!(checkForUpdates:) => updater_can_check(),
@@ -142,10 +144,10 @@ define_class!(
             });
         }
 
-        /// Greys out New Tab when there is no terminal window left for a tab to join,
-        /// Close All Windows when there is nothing to close, and Check for Updates… when
-        /// this build has no updater behind it or Sparkle is already busy. Every other item
-        /// this target owns is unconditional.
+        /// Greys out New Tab unless the same capacity/sheet preflight its action uses will
+        /// admit a tab, Close All Windows when there is nothing to close, and Check for
+        /// Updates… when this build has no updater behind it or Sparkle is already busy.
+        /// Every other item this target owns is unconditional.
         ///
         /// Check for Updates… is the one place where greying out beats leaving enabled: an
         /// unbundled run has no framework to load and a build with no feed has nowhere to
@@ -165,6 +167,7 @@ define_class!(
             guard_with("validateMenuItem:", Bool::YES, || {
                 let enabled = application_action_enabled(
                     item.action(),
+                    crate::app::can_open_tab,
                     crate::app::has_terminal_window,
                     crate::updater::can_check_for_updates,
                     || !crate::close::confirmation_pending(),
@@ -1273,12 +1276,14 @@ mod tests {
     fn update_menu_validation_follows_only_sparkles_readiness() {
         assert!(application_action_enabled(
             Some(sel!(checkForUpdates:)),
+            || panic!("update validation must not inspect tab capacity"),
             || panic!("update validation must not inspect terminal windows"),
             || true,
             || panic!("update validation must not inspect modal state"),
         ));
         assert!(!application_action_enabled(
             Some(sel!(checkForUpdates:)),
+            || panic!("update validation must not inspect tab capacity"),
             || panic!("update validation must not inspect terminal windows"),
             || false,
             || panic!("update validation must not inspect modal state"),
@@ -1286,33 +1291,53 @@ mod tests {
     }
 
     #[test]
-    fn terminal_menu_validation_does_not_touch_the_updater() {
-        for action in [sel!(newTab:), sel!(closeAllWindows:)] {
-            assert!(application_action_enabled(
-                Some(action),
-                || true,
-                || panic!("terminal validation must not initialize Sparkle"),
-                || true,
-            ));
-            assert!(!application_action_enabled(
-                Some(action),
-                || false,
-                || panic!("terminal validation must not initialize Sparkle"),
-                || true,
-            ));
-        }
+    fn new_tab_validation_uses_admission_without_touching_other_services() {
+        assert!(application_action_enabled(
+            Some(sel!(newTab:)),
+            || true,
+            || panic!("New Tab validation must not inspect another terminal predicate"),
+            || panic!("New Tab validation must not initialize Sparkle"),
+            || true,
+        ));
+        assert!(!application_action_enabled(
+            Some(sel!(newTab:)),
+            || false,
+            || panic!("New Tab validation must not inspect another terminal predicate"),
+            || panic!("New Tab validation must not initialize Sparkle"),
+            || true,
+        ));
+    }
+
+    #[test]
+    fn close_all_validation_only_inspects_terminal_presence() {
+        assert!(application_action_enabled(
+            Some(sel!(closeAllWindows:)),
+            || panic!("Close All validation must not inspect tab capacity"),
+            || true,
+            || panic!("Close All validation must not initialize Sparkle"),
+            || true,
+        ));
+        assert!(!application_action_enabled(
+            Some(sel!(closeAllWindows:)),
+            || panic!("Close All validation must not inspect tab capacity"),
+            || false,
+            || panic!("Close All validation must not initialize Sparkle"),
+            || true,
+        ));
     }
 
     #[test]
     fn unrelated_menu_validation_is_unconditional_and_lazy() {
         assert!(application_action_enabled(
             Some(sel!(openSettings:)),
+            || panic!("an unrelated item must not inspect tab capacity"),
             || panic!("an unrelated item must not inspect terminal windows"),
             || panic!("an unrelated item must not initialize Sparkle"),
             || panic!("an unrelated item must not inspect modal state"),
         ));
         assert!(application_action_enabled(
             None,
+            || panic!("an item without an action must not inspect tab capacity"),
             || panic!("an item without an action must not inspect terminal windows"),
             || panic!("an item without an action must not initialize Sparkle"),
             || panic!("an item without an action must not inspect modal state"),
@@ -1324,6 +1349,7 @@ mod tests {
         for action in [sel!(newWindow:), sel!(newTab:), sel!(closeAllWindows:)] {
             assert!(!application_action_enabled(
                 Some(action),
+                || true,
                 || true,
                 || panic!("modal validation must not initialize Sparkle"),
                 || false,

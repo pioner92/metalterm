@@ -37,6 +37,14 @@ name = "pane_lifecycle"
 harness = false
 
 [[test]]
+name = "retirement_lifecycle"
+harness = false
+
+[[test]]
+name = "pending_tab_lifecycle"
+harness = false
+
+[[test]]
 name = "e2e"
 harness = false
 
@@ -50,6 +58,10 @@ harness = false
 
 [[test]]
 name = "tab_title"
+harness = false
+
+[[test]]
+name = "native_drag_end"
 harness = false
 
 [[test]]
