@@ -1,10 +1,8 @@
-//! Offscreen probe: can the app own the context menu that a right-click on a *native tab*
-//! puts up?
+//! Historical offscreen probe for the native-tab menu Metalterm no longer ships.
 //!
-//! The owner asked for a `Rename` entry in "the tab's context menu". The tab bar is
-//! AppKit's, not ours — `NSWindowTab` exposes `title`, `toolTip` and `accessoryView` and
-//! nothing about menus — so whether that entry is reachable at all is a measurement, not a
-//! design decision. What is measured:
+//! Custom tabs own their context menu directly. This executable remains as a comparison
+//! probe for AppKit behaviour and must not call the removed production native-strip API.
+//! It measures:
 //!
 //!   1. the titlebar view hierarchy a tab group actually builds, class by class;
 //!   2. what `menuForEvent:` on the tab-bar view returns for a right-click — i.e. the menu
@@ -241,9 +239,7 @@ fn enabled_check(mtm: MainThreadMarker) {
     b.makeKeyAndOrderFront(None);
     pump(0.8);
 
-    // `install` is crate-private; this is the same two calls it makes.
-    let titles = mt_shell::tabmenu::context_menu_titles(&b);
-    println!("== enabled: titles before install {titles:?}");
+    println!("== enabled: probing the untouched AppKit menu baseline");
 
     let Some(host) = a.tabGroup().and_then(|g| g.selectedWindow()) else {
         println!("== enabled: no host");

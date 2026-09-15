@@ -1072,6 +1072,28 @@ impl Renderer {
         self.timers[slot].resolve();
     }
 
+    /// Releases every completed frame retained by the per-slot reuse fence.
+    ///
+    /// A command buffer retains every resource encoded into it, including the
+    /// `CAMetalDrawable`. Keeping the last buffer in each slot is useful while a renderer
+    /// is active, but after a custom tab is hidden those otherwise keep three full-size
+    /// IOSurfaces resident even though its layer has already been reduced to `1x1`.
+    /// The display link must be paused by the caller before entering this method, so no
+    /// new frame can race the drain. At most the already-submitted frames are awaited.
+    pub fn release_in_flight_frames(&mut self) {
+        for slot in 0..self.in_flight.len() {
+            self.wait_for_slot(slot);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn retained_in_flight_frames_for_test(&self) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|frame| frame.is_some())
+            .count()
+    }
+
     pub fn note_dropped_drawable(&mut self) {
         self.dropped_drawables += 1;
     }

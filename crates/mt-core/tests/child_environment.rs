@@ -19,7 +19,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mt_core::{Pty, ShellSettings, WinSize, set_shell_settings};
+use mt_core::{Pty, ShellSettings, WinSize, default_theme, set_shell_settings};
 
 const SIZE: WinSize = WinSize {
     rows: 24,
@@ -44,6 +44,7 @@ const PLANTED: [(&str, &str); 9] = [
 
 /// The control: ordinary variables, one of them a hair away from a scrubbed name.
 const KEPT: [(&str, &str); 2] = [("LC_CTYPE", "mt-control"), ("EDITOR", "mt-control")];
+const TAB_URL: &str = "metalterm://tab/0123456789abcdef";
 
 /// A shell that reports its environment and then stays alive — reading a pty master after
 /// the last slave closes is an `EIO` on macOS, so a program that printed and exited would
@@ -58,6 +59,8 @@ fn write_probe_shell(dir: &Path) -> PathBuf {
     for (key, _) in PLANTED.iter().chain(KEPT.iter()) {
         script.push_str(&format!("printf ' {key}=[%s]' \"${key}\"\n"));
     }
+    script.push_str("printf ' METALTERM_TAB_URL=[%s]' \"${METALTERM_TAB_URL}\"\n");
+    script.push_str("printf ' PWD=[%s]' \"$(pwd -P)\"\n");
     script.push_str("printf ' TERM=[%s]\\n' \"$TERM\"\nsleep 30\n");
     file.write_all(script.as_bytes())
         .expect("could not write the probe shell");
@@ -98,6 +101,9 @@ fn another_terminals_leftovers_do_not_reach_the_child() {
     ));
     std::fs::create_dir_all(&root).expect("could not create the temp root");
     let probe = write_probe_shell(&root);
+    let exact_cwd = root.join("exact-cwd");
+    std::fs::create_dir(&exact_cwd).expect("could not create the exact child cwd");
+    let exact_cwd = std::fs::canonicalize(exact_cwd).expect("could not canonicalize child cwd");
 
     // SAFETY: single-threaded — this binary holds exactly one test, for this reason.
     unsafe {
@@ -105,12 +111,14 @@ fn another_terminals_leftovers_do_not_reach_the_child() {
             std::env::set_var(key, value);
         }
         std::env::set_var("SHELL", &probe);
+        std::env::set_var("METALTERM_TAB_URL", "metalterm://tab/inherited-wrong-value");
     }
     // §8's defaults, declared: this test is about the environment, and reading the
     // machine's `settings.toml` would make it depend on the developer's own config.
     set_shell_settings(ShellSettings::Defaults);
 
-    let pty = Pty::spawn(SIZE).expect("could not spawn the probe shell");
+    let pty = Pty::spawn_in_with_tab_url(SIZE, default_theme(), Some(&exact_cwd), Some(TAB_URL))
+        .expect("could not spawn the probe shell");
     let said = drain(&pty, Duration::from_secs(10));
     drop(pty);
     let _ = std::fs::remove_dir_all(&root);
@@ -131,6 +139,14 @@ fn another_terminals_leftovers_do_not_reach_the_child() {
             "{key} was scrubbed and should not have been; the pty said {said:?}"
         );
     }
+    assert!(
+        said.contains(&format!("METALTERM_TAB_URL=[{TAB_URL}]")),
+        "the explicit owning tab URL did not replace the inherited value; the pty said {said:?}"
+    );
+    assert!(
+        said.contains(&format!("PWD=[{}]", exact_cwd.display())),
+        "the exact requested cwd did not reach the child together with its tab URL; the pty said {said:?}"
+    );
     // The spawn is doing its own half of the job while it is at it: something has to be
     // set, or a child with an empty environment would pass every assertion above.
     assert!(

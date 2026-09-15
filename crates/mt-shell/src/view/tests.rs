@@ -147,7 +147,10 @@ use super::{
     wants_mouse_moved, window_is_opaque,
 };
 use super::{BellAction, bell_action};
-use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title};
+use super::{
+    DEFAULT_TITLE, TitleUpdate, folder_label, initial_directory_title, tab_title, title_update,
+    window_title,
+};
 use crate::keys::{Modifiers, vk};
 use mt_core::ChildExit;
 use mt_core::mouse::Tracking;

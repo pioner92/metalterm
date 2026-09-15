@@ -1,5 +1,67 @@
 use super::*;
 
+thread_local! {
+    /// Stack of synchronous hand-off slots for full-size presentation layers during
+    /// custom-tab selection. WindowServer retains published CAMetalLayer drawables even
+    /// after every application-side retain is dropped, so transferring the live layer is
+    /// the only way to keep tab count from becoming drawable-pool count.
+    ///
+    /// A stack makes a framework-driven reentrant selection independent from its caller.
+    /// Each scope is dropped at the end of that one selection transaction, so surplus
+    /// layers from asymmetric split trees cannot become a process-lifetime high-water
+    /// cache or leak between windows.
+    static PRESENTATION_LAYER_TRANSIT: RefCell<Vec<Vec<Retained<CAMetalLayer>>>> = const {
+        RefCell::new(Vec::new())
+    };
+}
+
+struct PresentationLayerTransitScope;
+
+impl PresentationLayerTransitScope {
+    fn enter() -> Self {
+        PRESENTATION_LAYER_TRANSIT.with(|scopes| scopes.borrow_mut().push(Vec::new()));
+        Self
+    }
+}
+
+impl Drop for PresentationLayerTransitScope {
+    fn drop(&mut self) {
+        PRESENTATION_LAYER_TRANSIT.with(|scopes| {
+            let removed = scopes.borrow_mut().pop();
+            debug_assert!(
+                removed.is_some(),
+                "presentation-layer scope must be balanced"
+            );
+        });
+    }
+}
+
+/// Bounds full-size drawable reuse to one synchronous custom-tab mutation.
+pub(crate) fn with_presentation_layer_transfer<R>(f: impl FnOnce() -> R) -> R {
+    let _scope = PresentationLayerTransitScope::enter();
+    f()
+}
+
+fn take_transferred_presentation_layer() -> Option<Retained<CAMetalLayer>> {
+    PRESENTATION_LAYER_TRANSIT.with(|scopes| scopes.borrow_mut().last_mut().and_then(Vec::pop))
+}
+
+fn offer_transferred_presentation_layer(layer: &CAMetalLayer) {
+    PRESENTATION_LAYER_TRANSIT.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut() {
+            scope.push(layer.retain());
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn presentation_layer_transit_snapshot_for_test() -> (usize, usize) {
+    PRESENTATION_LAYER_TRANSIT.with(|scopes| {
+        let scopes = scopes.borrow();
+        (scopes.len(), scopes.iter().map(Vec::len).sum())
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrawableResidencyAction {
     KeepResident,
@@ -8,7 +70,7 @@ pub(super) enum DrawableResidencyAction {
     Restore,
 }
 
-/// Decides the native-tab drawable transition without touching AppKit.
+/// Decides the custom-tab drawable transition without touching AppKit.
 ///
 /// In particular, a selected tab whose layout is temporarily empty must remain
 /// suspended. Clearing that state before a full-size drawable exists lets its display
@@ -73,7 +135,8 @@ impl TerminalView {
             crate::app::startup_mark("initial frame deferred by renderer");
             return false;
         };
-        let Some(drawable) = iv.layer.nextDrawable() else {
+        let layer = iv.layer.borrow().clone();
+        let Some(drawable) = layer.nextDrawable() else {
             crate::app::startup_mark("initial drawable unavailable");
             return false;
         };
@@ -98,7 +161,10 @@ impl TerminalView {
     /// changes this pane's bounds. This affects presentation only: the renderer keeps its
     /// ordinary discrete-resize reflow settle. The asynchronous path remains steady state.
     pub(super) fn set_split_resize_transactional(&self, transactional: bool) {
-        self.ivars().layer.setPresentsWithTransaction(transactional);
+        self.ivars()
+            .layer
+            .borrow()
+            .setPresentsWithTransaction(transactional);
     }
 
     /// Presents one already-resized frame while the display link is suspended.
@@ -127,7 +193,8 @@ impl TerminalView {
         let Some(cpu_start) = renderer.prepare_frame(now, 0.0) else {
             return false;
         };
-        let Some(drawable) = iv.layer.nextDrawable() else {
+        let layer = iv.layer.borrow().clone();
+        let Some(drawable) = layer.nextDrawable() else {
             return false;
         };
         renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
@@ -137,9 +204,11 @@ impl TerminalView {
 
     pub fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
-        configure_layer(&layer, &renderer.gpu().device);
+        let drawable_device = renderer.gpu().device.clone();
+        configure_layer(&layer, &drawable_device);
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            layer,
+            layer: RefCell::new(layer),
+            drawable_device,
             renderer: RefCell::new(renderer),
             pane_sequence: NEXT_PANE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             last_timestamp: Cell::new(0.0),
@@ -147,12 +216,15 @@ impl TerminalView {
             drawable_suspended: Cell::new(false),
             layer_bg: Cell::new(None),
             link: RefCell::new(None),
+            display_link_resume_armed: Cell::new(false),
             #[cfg(debug_assertions)]
             display_link_rebinds: Cell::new(0),
             #[cfg(debug_assertions)]
             screen_change_notifications: Cell::new(0),
             #[cfg(debug_assertions)]
             screen_wake_notifications: Cell::new(0),
+            #[cfg(debug_assertions)]
+            window_key_override: Cell::new(None),
             link_down_for_resize: Cell::new(false),
             ticks: Cell::new(0),
             submitted: Cell::new(0),
@@ -248,6 +320,14 @@ impl TerminalView {
         renderer.pacer.set_key(true);
     }
 
+    /// Makes an offscreen fixture publish terminal focus without activating its process.
+    /// Production builds have no override storage or branch.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn force_window_key_for_test(&self) {
+        self.ivars().window_key_override.set(Some(true));
+    }
+
     /// Identifies the current presentation clock and its observer deliveries.
     #[doc(hidden)]
     pub fn display_link_lifecycle_for_test(&self) -> (Option<usize>, u64, u64, u64) {
@@ -259,12 +339,12 @@ impl TerminalView {
             .map(|link| Retained::as_ptr(link) as usize);
         #[cfg(debug_assertions)]
         {
-            return (
+            (
                 identity,
                 iv.display_link_rebinds.get(),
                 iv.screen_change_notifications.get(),
                 iv.screen_wake_notifications.get(),
-            );
+            )
         }
         #[cfg(not(debug_assertions))]
         {
@@ -280,6 +360,69 @@ impl TerminalView {
             .borrow()
             .as_ref()
             .map(|link| link.isPaused())
+    }
+
+    /// Reports whether this pane currently owns a presentation source.
+    #[doc(hidden)]
+    pub fn display_link_resident_for_test(&self) -> bool {
+        self.ivars().link.borrow().is_some()
+    }
+
+    /// Reports whether the next-run-loop activation restart is queued.
+    #[doc(hidden)]
+    pub fn display_link_resume_armed_for_test(&self) -> bool {
+        self.ivars().display_link_resume_armed.get()
+    }
+
+    /// Reports whether AppKit currently attaches this pane's Metal layer to the tree.
+    #[doc(hidden)]
+    pub fn drawable_layer_attached_for_test(&self) -> bool {
+        self.wantsLayer() && self.layer().is_some()
+    }
+
+    /// Identity of the CAMetalLayer retained by this pane.
+    #[doc(hidden)]
+    pub fn drawable_layer_identity_for_test(&self) -> usize {
+        Retained::as_ptr(&self.ivars().layer.borrow()) as usize
+    }
+
+    /// Reports the compositing contract carried by the current CAMetalLayer.
+    #[doc(hidden)]
+    pub fn drawable_layer_opaque_for_test(&self) -> bool {
+        self.ivars().layer.borrow().isOpaque()
+    }
+
+    /// Reports the current layer background alpha without materializing a drawable.
+    #[doc(hidden)]
+    pub fn drawable_layer_background_alpha_for_test(&self) -> Option<f64> {
+        self.ivars()
+            .layer
+            .borrow()
+            .backgroundColor()
+            .map(|color| CGColor::alpha(Some(&color)))
+    }
+
+    /// Makes a newly constructed pane eligible to receive the current tab's live layer.
+    ///
+    /// This runs before the pane joins a window. Marking it suspended is essential: its
+    /// first AppKit layout must take the layer placed in `PRESENTATION_LAYER_TRANSIT`
+    /// instead of treating its never-presented constructor layer as already resident.
+    pub(crate) fn prepare_for_custom_tab_attachment(&self) {
+        let iv = self.ivars();
+        if iv.drawable_suspended.replace(true) {
+            return;
+        }
+        self.invalidate_display_link();
+        iv.renderer.borrow_mut().release_in_flight_frames();
+        self.setLayer(None);
+        self.setWantsLayer(false);
+        let dormant = CAMetalLayer::new();
+        configure_layer(&dormant, &iv.drawable_device);
+        dormant.setOpaque(window_is_opaque(iv.window_opacity.get()));
+        dormant.setDrawableSize(NSSize::new(1.0, 1.0));
+        dormant.setDevice(None);
+        *iv.layer.borrow_mut() = dormant;
+        iv.layer_bg.set(None);
     }
 
     /// Re-runs the shipped registration path to prove selector observers do not stack.
@@ -304,7 +447,7 @@ impl TerminalView {
     pub fn resize_snapshot(&self) -> ResizeSnapshot {
         let iv = self.ivars();
         let bounds = self.bounds().size;
-        let drawable = iv.layer.drawableSize();
+        let drawable = iv.layer.borrow().drawableSize();
         let renderer = iv.renderer.borrow();
         let state = renderer.resize_state();
         let (scroll_position, content_origin_pixels, anchor_blank_pixels) =
@@ -537,7 +680,7 @@ impl TerminalView {
             0.0
         };
         let color = CGColor::new_srgb(r, g, b, a);
-        iv.layer.setBackgroundColor(Some(&color));
+        iv.layer.borrow().setBackgroundColor(Some(&color));
     }
 
     /// Applies the pane-owned half of `window.opacity`.
@@ -561,7 +704,7 @@ impl TerminalView {
         let iv = self.ivars();
         let opacity_changed = iv.window_opacity.replace(opacity) != opacity;
         if opacity_changed {
-            iv.layer.setOpaque(window_is_opaque(opacity));
+            iv.layer.borrow().setOpaque(window_is_opaque(opacity));
             iv.layer_bg.set(None);
         }
         if let Some(theme_bg) = self.theme_background() {
@@ -575,10 +718,10 @@ impl TerminalView {
     /// Makes AppKit chrome follow the terminal palette, not the macOS-wide appearance.
     ///
     /// Metal renders the terminal itself and already takes its colours from `Renderer::theme`,
-    /// but native tabs, traffic lights, and titlebar accessories are AppKit views. Pinning the
-    /// owning terminal window to Aqua or Dark Aqua makes those two surfaces agree. The cache is
-    /// keyed by the window pointer as well as the dark bit: a pane can move to another window,
-    /// whose inherited appearance may be different even when its theme is not.
+    /// but custom tabs, traffic lights, and titlebar accessories are AppKit views. Pinning
+    /// the owning terminal window to Aqua or Dark Aqua makes those two surfaces agree. The
+    /// cache is keyed by the window pointer as well as the dark bit: a pane can move to
+    /// another window, whose inherited appearance may differ even when its theme does not.
     pub(super) fn sync_window_appearance(&self, dark: bool) {
         let Some(window) = self.window() else { return };
         let key = (Retained::as_ptr(&window) as usize, dark);
@@ -682,8 +825,9 @@ impl TerminalView {
         // an implicit animation.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        iv.layer.setContentsScale(scale);
-        iv.layer.setDrawableSize(if iv.drawable_suspended.get() {
+        let layer = iv.layer.borrow().clone();
+        layer.setContentsScale(scale);
+        layer.setDrawableSize(if iv.drawable_suspended.get() {
             NSSize::new(1.0, 1.0)
         } else {
             px
@@ -730,27 +874,23 @@ impl TerminalView {
         // legitimately absent and `start_display_link` must not run until the window has
         // a screen, or it binds to no display and never fires (see its own note).
         if !self.inLiveResize() && iv.link_down_for_resize.replace(false) {
-            iv.layer.setPresentsWithTransaction(false);
+            iv.layer.borrow().setPresentsWithTransaction(false);
             self.start_display_link();
         }
         if drawable_ready {
-            self.set_display_link_paused(false);
+            self.resume_display_link();
         }
     }
 
-    /// Keeps only the selected member of a native tab group GPU-resident.
+    /// Keeps only the selected custom tab GPU-resident.
     ///
-    /// AppKit models every tab as a complete `NSWindow`. Without an explicit residency
-    /// policy, each hidden window's `CAMetalLayer` retains two full-size IOSurfaces even
-    /// though only its terminal model and PTY need to remain live. Shrinking the backing
+    /// Hidden roots remain attached so their PTY/model lifecycle stays intact, but each
+    /// `CAMetalLayer` would otherwise retain full-size IOSurfaces. Shrinking the backing
     /// store does not resize or reflow the renderer; selecting the tab restores the real
     /// pixel size before the pacer is woken by `sync_window_state`.
     /// Returns `true` only when the layer is full-sized and its clock may be resumed.
     pub(super) fn sync_drawable_residency(&self, window: &NSWindow) -> bool {
-        let unselected = window
-            .tabGroup()
-            .and_then(|group| group.selectedWindow())
-            .is_some_and(|selected| !std::ptr::eq(&*selected, window));
+        let unselected = !crate::window_background::is_selected_tab_view(self);
         let iv = self.ivars();
         let scale = window.backingScaleFactor();
         let bounds = self.bounds().size;
@@ -761,13 +901,23 @@ impl TerminalView {
             full_size.width >= 1.0 && full_size.height >= 1.0,
         );
 
-        // Stop the source before changing the hidden layer. CAMetalDisplayLink acquires
-        // the drawable carried by its update before calling our delegate, so returning
-        // early from `on_frame` cannot prevent that acquisition from blocking this main
-        // run loop. `setPaused:` preserves the link's display binding and avoids the
-        // invalidate/recreate hazards exercised by screen-wake and live-resize tests.
+        // Stop and release the source before changing the hidden layer.
+        // CAMetalDisplayLink acquires the drawable carried by its update before calling
+        // our delegate, so returning early from `on_frame` cannot prevent that
+        // acquisition. Keeping even a paused source alive also keeps Core Animation's
+        // full-size IOSurface pool resident (about 40 MiB per tab on a 2x viewport).
+        // A selected tab recreates one source after its device and full drawable size
+        // have been restored.
         if unselected {
-            self.set_display_link_paused(true);
+            self.invalidate_display_link();
+        }
+        if matches!(action, DrawableResidencyAction::Suspend) {
+            // Completed command buffers retain the full-size drawables they encoded.
+            // Once the clock is paused they have no reuse value until this tab becomes
+            // selected again, so drop those fences before shrinking the layer. This is
+            // the difference between one 1x1 backing store and three parked viewport-
+            // sized IOSurfaces per hidden tab.
+            iv.renderer.borrow_mut().release_in_flight_frames();
         }
         let size = match action {
             DrawableResidencyAction::KeepResident => return true,
@@ -785,13 +935,109 @@ impl TerminalView {
         };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        iv.layer.setContentsScale(scale);
-        iv.layer.setDrawableSize(size);
+        let layer = if matches!(action, DrawableResidencyAction::Restore) {
+            take_transferred_presentation_layer().map_or_else(
+                || iv.layer.borrow().clone(),
+                |live| {
+                    *iv.layer.borrow_mut() = live.clone();
+                    live
+                },
+            )
+        } else {
+            iv.layer.borrow().clone()
+        };
+        layer.setContentsScale(scale);
+        if matches!(action, DrawableResidencyAction::Restore) {
+            layer.setDevice(Some(&iv.drawable_device));
+            // A fresh CAMetalLayer defaults to opaque even though an NSView does not.
+            // Layer replacement and cross-pane transfer therefore have to reapply the
+            // receiving pane's cached compositing contract unconditionally; the ordinary
+            // opacity sync intentionally skips unchanged values.
+            layer.setOpaque(window_is_opaque(iv.window_opacity.get()));
+            iv.layer_bg.set(None);
+        }
+        layer.setDrawableSize(size);
+        if matches!(action, DrawableResidencyAction::Suspend) {
+            // `drawableSize = 1x1` controls the next pool, but Core Animation may keep
+            // the last presented viewport surface as the layer's current contents.
+            // Removing the device is CAMetalLayer's resource-release boundary; the
+            // renderer and its shared GpuContext stay alive and selection restores this
+            // same device before asking for another drawable.
+            layer.setDevice(None);
+            // `isHidden` alone leaves a layer-hosting NSView in the Core Animation tree.
+            // Detaching that backing layer is what lets WindowServer release the last
+            // presented IOSurface while the NSView (and therefore its tab/session/window
+            // identity) remains attached to the single-window view hierarchy.
+            // `wantsLayer = false` alone lets NSView cache the old backing layer. Clear
+            // that independent retain explicitly before dropping our own ivar retain.
+            self.setLayer(None);
+            self.setWantsLayer(false);
+            let dormant = CAMetalLayer::new();
+            configure_layer(&dormant, &iv.drawable_device);
+            dormant.setOpaque(window_is_opaque(iv.window_opacity.get()));
+            dormant.setContentsScale(scale);
+            dormant.setDrawableSize(NSSize::new(1.0, 1.0));
+            dormant.setDevice(None);
+            *iv.layer.borrow_mut() = dormant;
+            iv.layer_bg.set(None);
+            offer_transferred_presentation_layer(&layer);
+        } else if matches!(action, DrawableResidencyAction::Restore) {
+            // AppKit may cache the old backing layer across wantsLayer=false/true instead
+            // of asking `makeBackingLayer` again. Install the exact replacement retained
+            // in our ivars; otherwise the display link would target a layer that is not
+            // in the window and could never tick.
+            self.setWantsLayer(true);
+            let backing: Retained<CALayer> = layer.clone().into_super();
+            self.setLayer(Some(&backing));
+        }
         CATransaction::commit();
+        if matches!(action, DrawableResidencyAction::Restore)
+            && let Some(theme_bg) = self.theme_background()
+        {
+            self.sync_layer_background(theme_bg);
+        }
         matches!(action, DrawableResidencyAction::Restore)
     }
 
-    /// Reconciles the native-tab presentation clock without replacing it.
+    /// Resumes presentation after the selected tab has regained a full drawable.
+    pub(super) fn resume_display_link(&self) {
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() {
+            self.set_display_link_paused(false);
+            return;
+        }
+        // A replacement layer is only *queued* into the Core Animation tree by
+        // `setWantsLayer(true)`. CAMetalDisplayLink binds to the layer's current display
+        // at initialization, so creating it in this same call stack can bind to no
+        // display and stay silent forever. A zero-delay selector runs on the next main
+        // run-loop turn, after AppKit commits the attachment. Coalesce resize and window
+        // state callbacks into one restart.
+        if iv.display_link_resume_armed.replace(true) {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(resumeDisplayLinkAfterTabActivation),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.0,
+            ];
+        }
+    }
+
+    /// Drops a hidden tab's presentation source and its retained drawable pool.
+    ///
+    /// Take the retain out of the `RefCell` before Objective-C messaging: framework code
+    /// may turn the main run loop, but any callback then observes that no link is owned.
+    pub(super) fn invalidate_display_link(&self) {
+        let link = self.ivars().link.borrow_mut().take();
+        if let Some(link) = link {
+            link.setPaused(true);
+            link.invalidate();
+        }
+    }
+
+    /// Reconciles the selected tab's existing presentation clock without replacing it.
     ///
     /// The link is retained outside the `RefCell` borrow before sending Objective-C
     /// messages, keeping this helper safe if framework code ever turns the run loop.
@@ -802,6 +1048,21 @@ impl TerminalView {
         {
             link.setPaused(paused);
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn retained_in_flight_frames_for_test(&self) -> usize {
+        self.ivars()
+            .renderer
+            .borrow()
+            .retained_in_flight_frames_for_test()
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn drawable_device_resident_for_test(&self) -> bool {
+        self.ivars().layer.borrow().device().is_some()
     }
 
     /// Current AppKit-owned strip over the full-size content view, in window points.
@@ -817,5 +1078,42 @@ impl TerminalView {
         let bounds = content.bounds();
         let content = content.convertRect_toView(bounds, None);
         content_layout_top_inset(content, window.contentLayoutRect())
+    }
+}
+
+#[cfg(test)]
+mod presentation_layer_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn nested_transfer_scopes_are_isolated_and_balanced() {
+        assert_eq!(presentation_layer_transit_snapshot_for_test(), (0, 0));
+        let outer = CAMetalLayer::new();
+        let identity = Retained::as_ptr(&outer) as usize;
+        with_presentation_layer_transfer(|| {
+            offer_transferred_presentation_layer(&outer);
+            assert_eq!(presentation_layer_transit_snapshot_for_test(), (1, 1));
+            with_presentation_layer_transfer(|| {
+                assert!(take_transferred_presentation_layer().is_none());
+                assert_eq!(presentation_layer_transit_snapshot_for_test(), (2, 1));
+            });
+            let recovered = take_transferred_presentation_layer().expect("outer layer");
+            assert_eq!(Retained::as_ptr(&recovered) as usize, identity);
+            assert_eq!(presentation_layer_transit_snapshot_for_test(), (1, 0));
+        });
+        assert_eq!(presentation_layer_transit_snapshot_for_test(), (0, 0));
+    }
+
+    #[test]
+    fn a_panicking_transfer_scope_releases_its_layers_and_depth() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_presentation_layer_transfer(|| {
+                let layer = CAMetalLayer::new();
+                offer_transferred_presentation_layer(&layer);
+                panic!("abort transfer");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(presentation_layer_transit_snapshot_for_test(), (0, 0));
     }
 }

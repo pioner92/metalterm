@@ -1,10 +1,10 @@
 //! Compact, bounded terminal-window state layered on top of AppKit restoration.
 //!
-//! AppKit owns the window frame, native-tab membership, ordering, launch snapshot and Space.
-//! This module adds the terminal-specific pieces it cannot infer: pane tree, divider ratios,
-//! focus, local working directories, and a bounded visual surface shown while each fresh
-//! shell starts. It is encoded only when AppKit asks and decoded only during launch; no
-//! input, parser or PTY hot path reads it.
+//! AppKit owns the window frame, ordering, launch snapshot and Space. This module adds the
+//! terminal-specific pieces it cannot infer: custom-tab order/selection, pane trees,
+//! divider ratios, focus, local working directories, and a bounded visual surface shown
+//! while each fresh shell starts. It is encoded only when AppKit asks and decoded only
+//! during launch; no input, parser or PTY hot path reads it.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -20,17 +20,33 @@ const STATE_KEY: &str = "MTTerminalWindowState";
 const MAGIC: &[u8; 4] = b"MTRS";
 const LEGACY_VERSION: u8 = 1;
 const VERSION: u8 = 2;
+const TABS_VERSION: u8 = 3;
 const MAX_STATE_BYTES: usize = 768 * 1024;
 const MAX_SURFACE_BYTES: usize = 192 * 1024;
 pub(crate) const MAX_PANES: usize = 64;
 pub(crate) const MAX_DEPTH: usize = 32;
 const MAX_CWD_BYTES: usize = 4096;
+const MAX_TITLE_BYTES: usize = 4096;
+const MAX_TABS: usize = 64;
 const MIN_RATIO: f64 = 0.01;
 const MAX_RATIO: f64 = 0.99;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WindowState {
     pub(crate) root: LayoutNode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TabState {
+    pub(crate) title: String,
+    pub(crate) rename: Option<String>,
+    pub(crate) root: LayoutNode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WindowArchive {
+    pub(crate) tabs: Vec<TabState>,
+    pub(crate) selected: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +142,214 @@ impl WindowState {
             return None;
         }
         Some(Self { root })
+    }
+}
+
+impl WindowArchive {
+    pub(crate) fn single() -> Self {
+        Self {
+            tabs: vec![TabState {
+                title: String::new(),
+                rename: None,
+                root: WindowState::single().root,
+            }],
+            selected: 0,
+        }
+    }
+
+    fn encode(&self) -> Option<Vec<u8>> {
+        if self.tabs.is_empty() || self.tabs.len() > MAX_TABS || self.selected >= self.tabs.len() {
+            return None;
+        }
+        let mut total_panes = 0usize;
+        let mut encoded = Vec::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let title = restorable_title(&tab.title).unwrap_or("");
+            let rename = tab.rename.as_deref().and_then(restorable_title);
+            let mut metadata = Vec::with_capacity(title.len() + rename.map_or(0, str::len) + 5);
+            // Titles are presentation metadata, never a reason to discard the terminal
+            // tree. OSC titles are externally supplied and a very long title (or an
+            // embedded NUL) must degrade to the normal empty/folder label while the
+            // sessions, split geometry, and selection still restore.
+            encode_string(title, &mut metadata)?;
+            match rename {
+                Some(rename) => {
+                    metadata.push(1);
+                    encode_string(rename, &mut metadata)?;
+                }
+                None => metadata.push(0),
+            }
+            let state = WindowState {
+                root: tab.root.clone(),
+            };
+            let pane_count = count_panes(&state.root)?;
+            total_panes = total_panes.checked_add(pane_count)?;
+            if total_panes > MAX_PANES {
+                return None;
+            }
+            let full = state.encode()?;
+            let structural = WindowState {
+                root: without_surfaces(&state.root),
+            }
+            .encode()?;
+            encoded.push((metadata, structural, full));
+        }
+        let header_len = MAGIC.len() + 1 + 2 + 2;
+        let mut remaining_structural =
+            encoded
+                .iter()
+                .try_fold(0usize, |sum, (meta, structural, _)| {
+                    sum.checked_add(meta.len())?
+                        .checked_add(4)?
+                        .checked_add(structural.len())
+                })?;
+        if header_len.checked_add(remaining_structural)? > MAX_STATE_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(MAX_STATE_BYTES.min(header_len + remaining_structural));
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(TABS_VERSION);
+        bytes.extend_from_slice(&u16::try_from(self.tabs.len()).ok()?.to_le_bytes());
+        bytes.extend_from_slice(&u16::try_from(self.selected).ok()?.to_le_bytes());
+        for (metadata, structural, full) in encoded {
+            let structural_entry = metadata.len() + 4 + structural.len();
+            remaining_structural -= structural_entry;
+            let payload = if bytes
+                .len()
+                .checked_add(metadata.len() + 4 + full.len())?
+                .checked_add(remaining_structural)?
+                <= MAX_STATE_BYTES
+            {
+                full
+            } else {
+                structural
+            };
+            bytes.extend_from_slice(&metadata);
+            bytes.extend_from_slice(&u32::try_from(payload.len()).ok()?.to_le_bytes());
+            bytes.extend_from_slice(&payload);
+        }
+        Some(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_STATE_BYTES || bytes.get(..4)? != MAGIC {
+            return None;
+        }
+        match *bytes.get(4)? {
+            LEGACY_VERSION | VERSION => {
+                let state = WindowState::decode(bytes)?;
+                Some(Self {
+                    tabs: vec![TabState {
+                        title: String::new(),
+                        rename: None,
+                        root: state.root,
+                    }],
+                    selected: 0,
+                })
+            }
+            TABS_VERSION => {
+                let mut reader = Reader::new(&bytes[5..]);
+                let count = usize::from(reader.u16()?);
+                let selected = usize::from(reader.u16()?);
+                if count == 0 || count > MAX_TABS || selected >= count {
+                    return None;
+                }
+                let mut tabs = Vec::with_capacity(count);
+                let mut total_panes = 0usize;
+                for _ in 0..count {
+                    // Presentation metadata is not authoritative for terminal lifetime.
+                    // A malformed OSC title in an otherwise structurally valid archive
+                    // degrades to the untitled/folder fallback instead of discarding every
+                    // session and split stored after it.
+                    let title = decode_restorable_title(&mut reader)?.unwrap_or_default();
+                    let rename = match reader.u8()? {
+                        0 => None,
+                        1 => decode_restorable_title(&mut reader)?,
+                        _ => return None,
+                    };
+                    let len = usize::try_from(reader.u32()?).ok()?;
+                    let state = WindowState::decode(reader.take(len)?)?;
+                    total_panes = total_panes.checked_add(count_panes(&state.root)?)?;
+                    if total_panes > MAX_PANES {
+                        return None;
+                    }
+                    tabs.push(TabState {
+                        title,
+                        rename,
+                        root: state.root,
+                    });
+                }
+                reader.is_empty().then_some(Self { tabs, selected })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn encode_string(value: &str, out: &mut Vec<u8>) -> Option<()> {
+    if value.len() > MAX_TITLE_BYTES || value.as_bytes().contains(&0) {
+        return None;
+    }
+    out.extend_from_slice(&u16::try_from(value.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+    Some(())
+}
+
+fn restorable_title(value: &str) -> Option<&str> {
+    (value.len() <= MAX_TITLE_BYTES && !value.as_bytes().contains(&0)).then_some(value)
+}
+
+/// Copies presentation metadata only after enforcing the archive boundary. Capture runs
+/// on AppKit's main thread, so an untrusted multi-megabyte OSC title must not be duplicated
+/// merely to be discarded by [`WindowArchive::encode`] one call later.
+pub(crate) fn restorable_title_owned(value: &str) -> Option<String> {
+    restorable_title(value).map(str::to_owned)
+}
+
+fn decode_restorable_title(reader: &mut Reader<'_>) -> Option<Option<String>> {
+    let len = usize::from(reader.u16()?);
+    let bytes = reader.take(len)?;
+    let value = (len <= MAX_TITLE_BYTES)
+        .then(|| std::str::from_utf8(bytes).ok())
+        .flatten()
+        .filter(|value| !value.as_bytes().contains(&0))
+        .map(str::to_owned);
+    Some(value)
+}
+
+fn count_panes(node: &LayoutNode) -> Option<usize> {
+    match node {
+        LayoutNode::Pane { .. } => Some(1),
+        LayoutNode::Split { first, second, .. } => {
+            count_panes(first)?.checked_add(count_panes(second)?)
+        }
+    }
+}
+
+fn without_surfaces(node: &LayoutNode) -> LayoutNode {
+    match node {
+        LayoutNode::Pane {
+            cwd,
+            focused,
+            maximized,
+            ..
+        } => LayoutNode::Pane {
+            cwd: cwd.clone(),
+            surface: None,
+            focused: *focused,
+            maximized: *maximized,
+        },
+        LayoutNode::Split {
+            vertical,
+            ratio,
+            first,
+            second,
+        } => LayoutNode::Split {
+            vertical: *vertical,
+            ratio: *ratio,
+            first: Box::new(without_surfaces(first)),
+            second: Box::new(without_surfaces(second)),
+        },
     }
 }
 
@@ -360,7 +584,7 @@ pub(crate) fn encode_window(window: &NSWindow, coder: &NSCoder) {
 }
 
 /// Decodes a bounded payload. Old archives and malformed future data fall back to one pane.
-pub(crate) fn decode_window(coder: &NSCoder) -> Option<WindowState> {
+pub(crate) fn decode_window(coder: &NSCoder) -> Option<WindowArchive> {
     let key = NSString::from_str(STATE_KEY);
     // A legacy AppKit archive has no private key. More importantly, do not turn absence
     // into a top-level decoding error on the NSCoder AppKit still owns.
@@ -375,15 +599,38 @@ pub(crate) fn decode_window(coder: &NSCoder) -> Option<WindowState> {
         unsafe { coder.decodeTopLevelObjectOfClass_forKey_error(NSData::class(), &key) }.ok()?;
     let data = object.downcast::<NSData>().ok()?;
     // SAFETY: `data` is retained and immutable for the lifetime of the returned slice.
-    WindowState::decode(unsafe { data.as_bytes_unchecked() })
+    WindowArchive::decode(unsafe { data.as_bytes_unchecked() })
 }
 
-fn capture_window(window: &NSWindow) -> Option<WindowState> {
-    let root = crate::window_background::pane_root(window)?;
-    let maximized = find_maximized(&root);
-    let mut limits = Limits::default();
-    let root = capture_node(&root, maximized.as_deref(), 0, &mut limits)?;
-    Some(WindowState { root })
+fn capture_window(window: &NSWindow) -> Option<WindowArchive> {
+    let snapshots = crate::window_background::tab_state_snapshots(window);
+    if snapshots.is_empty() || snapshots.len() > MAX_TABS {
+        return None;
+    }
+    let selected = snapshots.iter().position(|tab| tab.selected)?;
+    let mut total_panes = 0usize;
+    let mut tabs = Vec::with_capacity(snapshots.len());
+    for tab in snapshots {
+        let maximized = find_maximized(&tab.pane_root);
+        let mut limits = Limits::default();
+        let root = capture_node(
+            &tab.pane_root,
+            maximized.as_deref(),
+            tab.focus.as_deref(),
+            0,
+            &mut limits,
+        )?;
+        total_panes = total_panes.checked_add(limits.panes)?;
+        if total_panes > MAX_PANES {
+            return None;
+        }
+        tabs.push(TabState {
+            title: tab.title,
+            rename: tab.rename,
+            root,
+        });
+    }
+    Some(WindowArchive { tabs, selected })
 }
 
 fn find_maximized(view: &NSView) -> Option<Retained<TerminalView>> {
@@ -400,6 +647,7 @@ fn find_maximized(view: &NSView) -> Option<Retained<TerminalView>> {
 fn capture_node(
     view: &NSView,
     maximized: Option<&TerminalView>,
+    focused: Option<&NSView>,
     depth: usize,
     limits: &mut Limits,
 ) -> Option<LayoutNode> {
@@ -411,7 +659,10 @@ fn capture_node(
         if limits.panes > MAX_PANES {
             return None;
         }
-        let focused = pane.is_key_pane();
+        let focused = focused.is_some_and(|candidate| {
+            let pane: &NSView = pane;
+            std::ptr::eq(candidate, pane)
+        });
         let is_maximized = maximized.is_some_and(|candidate| std::ptr::eq(candidate, pane));
         limits.focused += usize::from(focused);
         limits.maximized += usize::from(is_maximized);
@@ -438,8 +689,14 @@ fn capture_node(
     Some(LayoutNode::Split {
         vertical: split.isVertical(),
         ratio,
-        first: Box::new(capture_node(&first, maximized, depth + 1, limits)?),
-        second: Box::new(capture_node(&second, maximized, depth + 1, limits)?),
+        first: Box::new(capture_node(&first, maximized, focused, depth + 1, limits)?),
+        second: Box::new(capture_node(
+            &second,
+            maximized,
+            focused,
+            depth + 1,
+            limits,
+        )?),
     })
 }
 
@@ -461,7 +718,7 @@ fn visible_ratio(split: &NSSplitView) -> Option<f64> {
 /// structural bounds. This is called only by the explicit split action, never by input,
 /// parsing, layout, or drawing.
 pub(crate) fn can_split(window: &NSWindow, pane: &TerminalView) -> bool {
-    let Some(root) = crate::window_background::pane_root(window) else {
+    let Some(root) = crate::window_background::tab_pane_root(pane) else {
         return false;
     };
     let mut panes = 0usize;
@@ -469,7 +726,41 @@ pub(crate) fn can_split(window: &NSWindow, pane: &TerminalView) -> bool {
     if !live_layout_stats(&root, pane, 0, &mut panes, &mut wanted_depth) {
         return false;
     }
-    wanted_depth.is_some_and(|depth| within_split_capacity(panes, depth))
+    let total_panes = crate::window_background::tab_pane_count(window);
+    wanted_depth.is_some_and(|depth| within_split_capacity(total_panes, depth))
+}
+
+/// New tabs and splits share the restoration-wide pane budget. Refusing one discrete
+/// creation at the boundary is preferable to accepting a live state that cannot be
+/// archived at all on the next quit/update.
+pub(crate) fn can_add_tab(window: &NSWindow, root: &NSView) -> bool {
+    let mut added = 0usize;
+    if !count_live_panes(root, 0, &mut added) || added == 0 {
+        return false;
+    }
+    within_add_capacity(crate::window_background::tab_pane_count(window), added)
+}
+
+fn count_live_panes(view: &NSView, depth: usize, panes: &mut usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    if view.downcast_ref::<TerminalView>().is_some() {
+        *panes = panes.saturating_add(1);
+        return *panes <= MAX_PANES;
+    }
+    let children = view.subviews();
+    !children.is_empty()
+        && children
+            .iter()
+            .all(|child| count_live_panes(&child, depth + 1, panes))
+}
+
+fn within_add_capacity(existing: usize, added: usize) -> bool {
+    added > 0
+        && existing
+            .checked_add(added)
+            .is_some_and(|total| total <= MAX_PANES)
 }
 
 fn within_split_capacity(panes: usize, pane_depth: usize) -> bool {
@@ -509,7 +800,8 @@ fn live_layout_stats(
 mod tests {
     use super::{
         LEGACY_VERSION, LayoutNode, MAGIC, MAX_CWD_BYTES, MAX_DEPTH, MAX_PANES, MAX_RATIO,
-        MAX_STATE_BYTES, MAX_SURFACE_BYTES, MIN_RATIO, VERSION, WindowState, within_split_capacity,
+        MAX_STATE_BYTES, MAX_SURFACE_BYTES, MIN_RATIO, TABS_VERSION, TabState, VERSION,
+        WindowArchive, WindowState, within_add_capacity, within_split_capacity,
     };
     use mt_core::{RestorationSurface, StaticGrid};
 
@@ -804,6 +1096,83 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_tab_titles_cannot_discard_restorable_sessions() {
+        for title in ["x".repeat(super::MAX_TITLE_BYTES + 1), "bad\0title".into()] {
+            let archive = WindowArchive {
+                tabs: vec![TabState {
+                    title: title.clone(),
+                    rename: Some(title),
+                    root: pane(Some("/tmp/keep-me"), true, false),
+                }],
+                selected: 0,
+            };
+            let decoded = WindowArchive::decode(
+                &archive
+                    .encode()
+                    .expect("presentation metadata must not drop layout"),
+            )
+            .expect("sanitized archive");
+            assert_eq!(decoded.tabs[0].title, "");
+            assert_eq!(decoded.tabs[0].rename, None);
+            assert_eq!(
+                decoded.tabs[0].root,
+                pane(Some("/tmp/keep-me"), true, false)
+            );
+        }
+    }
+
+    #[test]
+    fn title_copy_boundary_rejects_untrusted_metadata_before_allocation() {
+        let exact = "x".repeat(super::MAX_TITLE_BYTES);
+        let oversized = "x".repeat(super::MAX_TITLE_BYTES + 1);
+        let copied = super::restorable_title_owned(&exact).expect("boundary title");
+        assert_eq!(copied.len(), super::MAX_TITLE_BYTES);
+        assert!(super::restorable_title_owned(&oversized).is_none());
+        assert!(super::restorable_title_owned("bad\0title").is_none());
+    }
+
+    #[test]
+    fn malformed_decoded_titles_degrade_without_discarding_structural_state() {
+        let archive = WindowArchive {
+            tabs: vec![TabState {
+                title: "shell-title".into(),
+                rename: Some("pinned-rename".into()),
+                root: pane(Some("/tmp/keep-structure"), true, false),
+            }],
+            selected: 0,
+        };
+        let valid = archive.encode().expect("valid v3 archive");
+
+        let mut invalid_title = valid.clone();
+        let title_at = invalid_title
+            .windows(b"shell-title".len())
+            .position(|window| window == b"shell-title")
+            .expect("title bytes");
+        invalid_title[title_at] = 0xff;
+        let decoded = WindowArchive::decode(&invalid_title).expect("layout survives bad title");
+        assert_eq!(decoded.tabs[0].title, "");
+        assert_eq!(decoded.tabs[0].rename.as_deref(), Some("pinned-rename"));
+        assert_eq!(
+            decoded.tabs[0].root,
+            pane(Some("/tmp/keep-structure"), true, false)
+        );
+
+        let mut invalid_rename = valid;
+        let rename_at = invalid_rename
+            .windows(b"pinned-rename".len())
+            .position(|window| window == b"pinned-rename")
+            .expect("rename bytes");
+        invalid_rename[rename_at] = 0;
+        let decoded = WindowArchive::decode(&invalid_rename).expect("layout survives bad rename");
+        assert_eq!(decoded.tabs[0].title, "shell-title");
+        assert_eq!(decoded.tabs[0].rename, None);
+        assert_eq!(
+            decoded.tabs[0].root,
+            pane(Some("/tmp/keep-structure"), true, false)
+        );
+    }
+
+    #[test]
     fn boundary_values_and_absent_selection_round_trip() {
         let cwd = "x".repeat(MAX_CWD_BYTES);
         let state = WindowState {
@@ -829,5 +1198,85 @@ mod tests {
         assert!(within_split_capacity(MAX_PANES - 1, MAX_DEPTH - 1));
         assert!(!within_split_capacity(MAX_PANES, 0));
         assert!(!within_split_capacity(1, MAX_DEPTH));
+        assert!(within_add_capacity(MAX_PANES - 1, 1));
+        assert!(!within_add_capacity(MAX_PANES, 1));
+        assert!(!within_add_capacity(0, 0));
+    }
+
+    #[test]
+    fn custom_tab_order_selection_titles_and_per_tab_focus_round_trip() {
+        let archive = WindowArchive {
+            tabs: vec![
+                TabState {
+                    title: "/tmp/one".into(),
+                    rename: Some("build".into()),
+                    root: pane(Some("/tmp/one"), true, false),
+                },
+                TabState {
+                    title: "/tmp/two".into(),
+                    rename: None,
+                    root: LayoutNode::Split {
+                        vertical: true,
+                        ratio: 0.42,
+                        first: Box::new(pane(None, false, false)),
+                        second: Box::new(pane(Some("/tmp/two"), true, true)),
+                    },
+                },
+            ],
+            selected: 1,
+        };
+        let bytes = archive.encode().expect("multi-tab archive");
+        assert_eq!(bytes[4], TABS_VERSION);
+        assert_eq!(WindowArchive::decode(&bytes), Some(archive));
+    }
+
+    #[test]
+    fn legacy_single_tab_archives_migrate_without_native_tab_state() {
+        for bytes in [
+            WindowState {
+                root: pane(Some("/tmp/v2"), true, false),
+            }
+            .encode()
+            .unwrap(),
+            raw_legacy_archive(raw_pane(1, b"/tmp/v1")),
+        ] {
+            let archive = WindowArchive::decode(&bytes).expect("legacy migration");
+            assert_eq!(archive.tabs.len(), 1);
+            assert_eq!(archive.selected, 0);
+            assert!(archive.tabs[0].title.is_empty());
+            assert!(archive.tabs[0].rename.is_none());
+        }
+    }
+
+    #[test]
+    fn multi_tab_archive_rejects_empty_out_of_range_and_global_pane_overflow() {
+        assert!(
+            WindowArchive {
+                tabs: Vec::new(),
+                selected: 0
+            }
+            .encode()
+            .is_none()
+        );
+        assert!(
+            WindowArchive {
+                tabs: vec![TabState {
+                    title: String::new(),
+                    rename: None,
+                    root: pane(None, true, false),
+                }],
+                selected: 1,
+            }
+            .encode()
+            .is_none()
+        );
+        let tabs = (0..=MAX_PANES)
+            .map(|_| TabState {
+                title: String::new(),
+                rename: None,
+                root: pane(None, true, false),
+            })
+            .collect();
+        assert!(WindowArchive { tabs, selected: 0 }.encode().is_none());
     }
 }

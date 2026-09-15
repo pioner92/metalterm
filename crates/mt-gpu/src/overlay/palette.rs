@@ -936,6 +936,13 @@ fn catalogue() -> Vec<Command> {
             Action::Shell(ShellAction::PreviousTab),
         ),
         command(
+            "session.show_all_tabs",
+            Scope::Session,
+            "show all tabs",
+            Some("\u{2318}\u{21e7}\\"),
+            Action::Shell(ShellAction::ShowAllTabs),
+        ),
+        command(
             "session.scroll_bottom",
             Scope::Session,
             "jump to the bottom",

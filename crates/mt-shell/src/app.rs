@@ -13,19 +13,18 @@ use objc2_app_kit::{
     NSApplicationDidFinishRestoringWindowsNotification, NSApplicationLaunchIsDefaultLaunchKey,
     NSApplicationLaunchUserNotificationKey, NSApplicationTerminateReply, NSMenu, NSScreen,
     NSSplitView, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowButton,
-    NSWindowOrderingMode, NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode,
-    NSWindowTitleVisibility,
+    NSWindowRestoration, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSCoder, NSDictionary, NSError, NSNotification,
-    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
+    MainThreadMarker, NSArray, NSBundle, NSCoder, NSDictionary, NSError, NSNotification,
+    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 
 use crate::split::PaneSplitView;
 use crate::view::{TerminalView, guard, guard_with};
-use crate::window_restore::{LayoutNode, WindowState};
+use crate::window_restore::{LayoutNode, WindowArchive};
 
 /// Default window size. The handoff's prototype frame is 1240×772 (README, "The two
 /// surfaces"); in the real app this is just the initial size of a normal resizable
@@ -128,6 +127,16 @@ define_class!(
             });
         }
 
+        /// Handles an event-only deep link from another application. There is no socket,
+        /// listener, timer, or registry: Launch Services delivers the request and the cold
+        /// path scans only the live AppKit windows once.
+        #[unsafe(method(application:openURLs:))]
+        fn application_open_urls(&self, app: &NSApplication, urls: &NSArray<NSURL>) {
+            guard("application:openURLs:", || {
+                handle_open_urls(app, urls);
+            });
+        }
+
         /// Requests secure decoding for AppKit's archive and Metalterm's bounded `NSData`
         /// payload. The custom payload contains no Objective-C object graph of its own.
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
@@ -190,7 +199,7 @@ define_class!(
 
     unsafe impl NSWindowRestoration for AppDelegate {
         /// Recreates one terminal container for AppKit, then lets AppKit apply the decoded
-        /// frame, tab group, ordering, and Space. The PTY is deliberately a fresh shell.
+        /// frame, ordering, and Space. The PTY is deliberately a fresh shell.
         #[unsafe(method(restoreWindowWithIdentifier:state:completionHandler:))]
         unsafe fn restore_window(
             identifier: &NSString,
@@ -294,6 +303,102 @@ define_class!(
     }
 );
 
+fn tab_id_from_open_url(value: &NSString) -> Option<crate::tab_model::TabId> {
+    // Reject adversarial/accidental oversized Apple Events before copying their NSString
+    // into a Rust allocation on the main thread. Canonical links are ASCII, so UTF-16
+    // length must match byte length exactly before the strict byte parser runs.
+    if value.length() != crate::tab_model::TAB_DEEP_LINK_LEN {
+        return None;
+    }
+    crate::tab_model::TabId::from_deep_link(&value.to_string())
+}
+
+/// Focuses one exact live identity across all terminal windows. This is deliberately O(W)
+/// only on an external open event; normal rendering, input, title and tab paths pay zero.
+fn focus_live_tab(app: &NSApplication, id: crate::tab_model::TabId) -> bool {
+    // `Rename Tab…` uses `NSAlert::runModal`, which owns a nested application run loop
+    // rather than an attached sheet. Never move the key window or responder underneath it.
+    if !deep_link_request_available(app.modalWindow().is_some()) {
+        return false;
+    }
+    for window in app.windows() {
+        // A retained-but-closed window must never be resurrected by a stale URL. Likewise,
+        // do not disturb responder state underneath an attached confirmation/rename sheet;
+        // the caller can retry after modal UI completes.
+        if !deep_link_target_available(
+            live_terminal_window(&window),
+            window.attachedSheet().is_some(),
+        ) {
+            continue;
+        }
+        if !crate::window_background::select_tab_id(&window, id) {
+            continue;
+        }
+        app.unhide(None);
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        window.makeKeyAndOrderFront(None);
+        app.activate();
+        return true;
+    }
+    false
+}
+
+const fn deep_link_request_available(has_application_modal: bool) -> bool {
+    !has_application_modal
+}
+
+const fn deep_link_target_available(is_live_terminal: bool, has_sheet: bool) -> bool {
+    is_live_terminal && !has_sheet
+}
+
+/// App hiding orders its windows offscreen, so `NSWindow::isVisible` cannot distinguish a
+/// hidden live terminal from a retained window that already closed. The live-pane registry
+/// has exactly that lifecycle: every pane registers after joining a window and unregisters
+/// from `windowWillClose:` before a retained closed window can receive another URL.
+fn live_terminal_window(window: &NSWindow) -> bool {
+    LIVE_VIEWS.with_borrow(|views| {
+        views.iter().any(|view| {
+            view.window()
+                .is_some_and(|owner| std::ptr::eq(&*owner, window))
+        })
+    })
+}
+
+/// Applies one Launch Services batch in order and stops at the first live target. Invalid
+/// and stale URLs are deliberately skipped, never reinterpreted as a mutable tab index.
+fn handle_open_urls(app: &NSApplication, urls: &NSArray<NSURL>) -> bool {
+    for url in urls.iter() {
+        let Some(value) = url.absoluteString() else {
+            continue;
+        };
+        let Some(id) = tab_id_from_open_url(&value) else {
+            continue;
+        };
+        if focus_live_tab(app, id) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn focus_tab_deep_link_for_probe(app: &NSApplication, value: &str) -> bool {
+    crate::tab_model::TabId::from_deep_link(value).is_some_and(|id| focus_live_tab(app, id))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn deliver_open_urls_for_probe(app: &NSApplication, values: &[&str]) -> bool {
+    let urls = values
+        .iter()
+        .filter_map(|value| NSURL::URLWithString(&NSString::from_str(value)))
+        .collect::<Vec<_>>();
+    handle_open_urls(app, &NSArray::from_retained_slice(&urls))
+}
+
 /// Arms the updater's background schedule to start once the terminal is on screen.
 ///
 /// `updater::start` reaches `NSBundle::load` for `Sparkle.framework`, and a `dlopen` of a
@@ -373,8 +478,8 @@ thread_local! {
     static TAB_GATE_AUTORUN_REMAINING: Cell<usize> = const { Cell::new(0) };
     static TAB_GATE_AUTORUN_STARTED: Cell<bool> = const { Cell::new(false) };
 
-    /// Native tab groups retain their windows in AppKit, but keeping explicit Rust
-    /// owners makes the lifetime unambiguous across the FFI boundary.
+    /// Explicit Rust owners keep independent terminal-window lifetime unambiguous across
+    /// the FFI boundary.
     static EXTRA_WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
 
     /// Working directories waiting for the next-turn restored-pane start. Entries exist
@@ -404,11 +509,10 @@ thread_local! {
     /// underline anywhere in the process — and the pane that lit it is not always the pane
     /// that sees ⌘ come back up, because `flagsChanged:` reaches only the keyboard's pane.
     ///
-    /// The window identity is load-bearing for native tabs. Every tab is a retained
-    /// `NSWindow` whose 20 Hz model pump keeps running while hidden. A hidden tab observes
-    /// that it is not key and asks to clear *its* hover; without the owner window that
-    /// request clears the selected tab's hover instead, producing a 20 Hz underline/cursor
-    /// flicker.
+    /// Window plus stable custom-tab identity is load-bearing. Every hidden tab's 20 Hz
+    /// model pump keeps running. A hidden tab can therefore ask to clear *its* hover;
+    /// without both owner identities that request clears the selected tab's hover instead,
+    /// producing a 20 Hz underline/cursor flicker.
     static HOVER_PANE: RefCell<Option<HoverOwner>> = const { RefCell::new(None) };
 
     /// Set by `applicationDidFinishLaunching:` before launch policy is evaluated. The
@@ -669,7 +773,8 @@ fn restored_view_is_live(view: &TerminalView) -> bool {
     {
         return false;
     }
-    crate::window_background::pane_root(&window).is_some_and(|root| view_tree_contains(&root, view))
+    crate::window_background::tab_pane_root(view)
+        .is_some_and(|root| view_tree_contains(&root, view))
 }
 
 /// Cancels launch-only restoration state for a pane that closed before its next-turn
@@ -737,6 +842,9 @@ fn apply_restored_layout(view: &TerminalView) {
         Some(entries.swap_remove(index).1)
     });
     let Some(layout) = layout else { return };
+    if let Some(window) = view.window() {
+        crate::window_background::layout_all_tabs_for_restoration(&window);
+    }
     // Pre-order: an inner split has no final length until every ancestor has its own.
     for (split, ratio) in layout.splits {
         let bounds = split.bounds();
@@ -751,7 +859,7 @@ fn apply_restored_layout(view: &TerminalView) {
             split.layoutSubtreeIfNeeded();
         }
     }
-    if let Some(maximized) = layout.maximized {
+    for maximized in layout.maximized {
         maximized.maximize_from_restoration();
     }
 }
@@ -974,6 +1082,7 @@ pub(crate) fn agent_views() -> Vec<Retained<TerminalView>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HoverOwnerKey {
     window: usize,
+    tab: Option<crate::tab_model::TabId>,
     pane: usize,
 }
 
@@ -993,19 +1102,18 @@ enum HoverOwnerUpdate {
 /// A positive claim follows the one process-wide pointer and may replace an owner in any
 /// window. A clear is narrower: it may release only an owner in the caller's own window.
 /// That distinction lets a real key/modifier transition put its hover out without giving
-/// an unselected native tab's maintenance pump authority over the selected tab.
+/// an unselected custom tab's maintenance pump authority over the selected tab.
 fn hover_owner_update(
     current: Option<HoverOwnerKey>,
     caller_window: usize,
-    next_pane: Option<usize>,
+    caller_tab: Option<crate::tab_model::TabId>,
+    next: Option<HoverOwnerKey>,
 ) -> HoverOwnerUpdate {
-    let next = next_pane.map(|pane| HoverOwnerKey {
-        window: caller_window,
-        pane,
-    });
     match (current, next) {
         (old, new) if old == new => HoverOwnerUpdate::Keep,
-        (Some(owner), None) if owner.window != caller_window => HoverOwnerUpdate::Keep,
+        (Some(owner), None) if owner.window != caller_window || owner.tab != caller_tab => {
+            HoverOwnerUpdate::Keep
+        }
         (_, new) => HoverOwnerUpdate::Set(new),
     }
 }
@@ -1017,11 +1125,11 @@ fn hover_owner_update(
 /// reason: clearing reaches into a renderer and into AppKit's cursor, and none of that
 /// may run while this cell is borrowed.
 ///
-/// `window` scopes a negative claim. This is intentionally the caller's window rather
-/// than one recovered from `pane`: on a clear there is no pane, and that missing identity
-/// was what let a hidden native tab clear another tab's live hover.
+/// `caller` scopes a negative claim by both window and stable custom `TabId`. On a clear
+/// there is no target pane, so recovering scope from `pane` would let a hidden tab in the
+/// same window extinguish the selected tab's live hover.
 pub(crate) fn claim_link_hover(
-    window: &NSWindow,
+    caller: &TerminalView,
     pane: Option<&TerminalView>,
 ) -> Option<Retained<TerminalView>> {
     HOVER_PANE.with_borrow_mut(|slot| {
@@ -1030,12 +1138,21 @@ pub(crate) fn claim_link_hover(
         if slot.is_none() && pane.is_none() {
             return None;
         }
-        let caller_window = std::ptr::from_ref(window).addr();
-        let next_pane = pane.map(|pane| std::ptr::from_ref(pane).addr());
+        let window = caller.window()?;
+        let caller_window = std::ptr::from_ref(&*window).addr();
+        let caller_tab = crate::window_background::tab_id_for_view(caller);
+        let next = pane.map(|pane| HoverOwnerKey {
+            window: pane
+                .window()
+                .map_or(caller_window, |window| std::ptr::from_ref(&*window).addr()),
+            tab: crate::window_background::tab_id_for_view(pane),
+            pane: std::ptr::from_ref(pane).addr(),
+        });
         let update = hover_owner_update(
             slot.as_ref().map(|owner| owner.key),
             caller_window,
-            next_pane,
+            caller_tab,
+            next,
         );
         let HoverOwnerUpdate::Set(next) = update else {
             return None;
@@ -1090,6 +1207,7 @@ pub(crate) fn broadcast_update_available(available: bool) {
     for view in views {
         view.set_update_available(available);
     }
+    crate::window_background::repaint_tab_header_update_badges();
     crate::settings_ui::repaint_update_available();
 }
 
@@ -1632,12 +1750,9 @@ fn reposition_traffic_lights(window: &NSWindow) {
     const DX: f64 = 6.0;
     const BUTTON_POINTS: f64 = 14.0;
     const DEFAULT_TOP_OFFSET: f64 = 9.0;
-    // `TITLEBAR_POINTS` alone undercounts the rendered band: the chrome draws at
-    // `UI_BASE_SCALE` (1.2×) regardless of the user's own zoom, so the rule under the
-    // fill sits at `28 * 1.2 = 33.6 pt`, not 28 — confirmed against a live window, pixel
-    // row by pixel row, not just this arithmetic. A live `ui_zoom` change is not tracked
-    // here; the buttons are positioned once, at window creation.
-    let band_points = mt_gpu::grid::TITLEBAR_POINTS * mt_gpu::grid::UI_BASE_SCALE;
+    // The custom window-owned header is the alignment authority now. A live `ui_zoom`
+    // change is not tracked here; the buttons are positioned once, at window creation.
+    let band_points = mt_gpu::tab_layout::BAND_HEIGHT * crate::settings_ui::zoom();
     let centred_top_offset = (band_points - BUTTON_POINTS) / 2.0;
     let dy = DEFAULT_TOP_OFFSET - centred_top_offset;
     for kind in [
@@ -1696,8 +1811,9 @@ fn make_window(
     startup_mark("window titlebar configured");
     reposition_traffic_lights(&window);
     startup_mark("traffic lights positioned");
-    window.setTabbingMode(NSWindowTabbingMode::Preferred);
-    window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
+    // Terminal tabs are owned by WindowContentView. Opt out before the window is shown so
+    // AppKit never creates a native strip or silently merges independent Cmd-N windows.
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     window.setMinSize(NSSize::new(400.0, 240.0));
     unsafe { window.setReleasedWhenClosed(false) };
     startup_mark("window behavior configured");
@@ -1745,7 +1861,7 @@ struct BuiltLayout {
 
 struct RestoredLayout {
     splits: Vec<(Retained<NSSplitView>, f64)>,
-    maximized: Option<Retained<TerminalView>>,
+    maximized: Vec<Retained<TerminalView>>,
 }
 
 fn build_restored_layout(
@@ -1823,18 +1939,47 @@ fn restore_terminal_window(identifier: &NSString, coder: &NSCoder) -> Option<Res
     let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
     let (window, _) = make_window(mtm, frame, false, Some(identifier));
-    let state = crate::window_restore::decode_window(coder).unwrap_or_else(WindowState::single);
+    let state = crate::window_restore::decode_window(coder).unwrap_or_else(WindowArchive::single);
     let content = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
-    let built = build_restored_layout(&state.root, mtm, content, &ctx, scale).or_else(|| {
-        build_restored_layout(&WindowState::single().root, mtm, content, &ctx, scale)
-    })?;
-    crate::window_background::install(&window, &built.root, mtm);
-    let focus = built
-        .panes
-        .iter()
-        .find(|pane| pane.focused)
-        .or_else(|| built.panes.first())?;
-    window.makeFirstResponder(Some(&focus.view));
+    let mut installs = Vec::with_capacity(state.tabs.len());
+    let mut panes = Vec::new();
+    let mut splits = Vec::new();
+    let mut maximized = Vec::new();
+    for (index, tab) in state.tabs.iter().enumerate() {
+        let built = build_restored_layout(&tab.root, mtm, content, &ctx, scale)?;
+        let focus = built
+            .panes
+            .iter()
+            .find(|pane| pane.focused)
+            .or_else(|| built.panes.first())?
+            .view
+            .clone();
+        let focus: Retained<NSView> = Retained::into_super(focus);
+        let selected = index == state.selected;
+        panes.extend(built.panes.into_iter().map(|mut pane| {
+            pane.focused &= selected;
+            pane
+        }));
+        splits.extend(built.splits);
+        if let Some(pane) = built.maximized {
+            maximized.push(pane);
+        }
+        installs.push(crate::window_background::RestoredTabInstall {
+            root: built.root,
+            title: tab.title.clone(),
+            rename: tab.rename.clone(),
+            focus: Some(focus),
+        });
+    }
+    crate::window_background::install_restored_tabs(&window, installs, state.selected, mtm)?;
+    if let Some(label) = state
+        .tabs
+        .get(state.selected)
+        .map(|tab| tab.rename.as_deref().unwrap_or(&tab.title))
+        && !label.is_empty()
+    {
+        window.setTitle(&NSString::from_str(label));
+    }
     // The bounded visible surface remains while every restored pane's fresh shell starts;
     // it is not a PTY/process checkpoint and yields atomically at the first real glyph.
     // Shell dispatch waits until AppKit applies the archived frame and screen rather than
@@ -1842,14 +1987,12 @@ fn restore_terminal_window(identifier: &NSString, coder: &NSCoder) -> Option<Res
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
     Some(RestoredTerminal {
         window,
-        panes: built.panes,
-        layout: RestoredLayout {
-            splits: built.splits,
-            maximized: built.maximized,
-        },
+        panes,
+        layout: RestoredLayout { splits, maximized },
     })
 }
 
+#[derive(Clone, Copy)]
 enum TabDirectory<'a> {
     Inherit,
     Exact(&'a std::path::Path),
@@ -1857,6 +2000,12 @@ enum TabDirectory<'a> {
 
 pub(crate) fn open_tab(parent: &NSWindow) {
     let _ = open_tab_starting(parent, TabDirectory::Inherit);
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn open_tab_for_probe(parent: &NSWindow) -> bool {
+    open_tab_starting(parent, TabDirectory::Inherit)
 }
 
 fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
@@ -1880,6 +2029,11 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
                 .map(std::path::PathBuf::from)
         })
         .flatten();
+    let initial_directory = match directory {
+        TabDirectory::Inherit => inherited.as_deref(),
+        TabDirectory::Exact(directory) => Some(directory),
+    };
+    let initial_title = crate::view::initial_directory_title(initial_directory);
     let renderer = match Renderer::new(ctx, parent.backingScaleFactor()) {
         Ok(renderer) => renderer,
         Err(error) => {
@@ -1890,22 +2044,22 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
     if let Some(trace) = trace.as_mut() {
         trace.mark("renderer ready");
     }
-    let frame = parent.frame();
-    // A tab takes its parent's geometry, so it claims no saved-frame slot at all.
-    let (window, _restored) = make_window(mtm, frame, false, None);
-    let view = TerminalView::new(mtm, window.contentLayoutRect(), renderer);
-    crate::window_background::install(&window, &view, mtm);
-    if let Some(trace) = trace.as_mut() {
-        trace.mark("window and terminal view ready");
+    let frame = crate::window_background::tab_content_rect(parent)
+        .unwrap_or_else(|| NSRect::new(NSPoint::ZERO, parent.contentLayoutRect().size));
+    let view = TerminalView::new(mtm, frame, renderer);
+    if !crate::window_background::append_tab(parent, &view, mtm, &initial_title) {
+        return false;
     }
-    window.makeFirstResponder(Some(&view));
-    parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
     if let Some(trace) = trace.as_mut() {
-        trace.mark("window joined native tab group");
+        trace.mark("terminal view joined single-window controller");
     }
-    // Joining the native group establishes its real content layout. Dispatch the shell
-    // from that exact grid now, while AppKit is still selecting/ordering the new member:
-    // fork/exec and the native tab transition then overlap instead of forming two serial
+    parent.makeFirstResponder(Some(&view));
+    if let Some(trace) = trace.as_mut() {
+        trace.mark("custom tab selected");
+    }
+    // Joining the custom controller establishes its real content layout. Dispatch the shell
+    // from that exact grid now, while the header is still selecting the new member:
+    // fork/exec and the tab transition then overlap instead of forming two serial
     // waits. `present_initial_frame` below deliberately does not poll PTY output, so the
     // worker can finish without competing for renderer state.
     let pending = match directory {
@@ -1915,13 +2069,13 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
     if let Some(trace) = trace.as_mut() {
         trace.mark("PTY session spawn dispatched");
     }
-    window.makeKeyAndOrderFront(None);
+    parent.makeKeyAndOrderFront(None);
     if let Some(trace) = trace.as_mut() {
         trace.mark("tab ordered front");
     }
     // The tab is already visible: submit its themed frame while the worker owns every
     // filesystem, shell-integration, fork/exec and I/O-thread setup step. This mirrors the
-    // cold-window path and keeps even a pathological spawn from making the native tab
+    // cold-window path and keeps even a pathological spawn from making the custom tab
     // switch feel hung.
     let _ = view.present_initial_frame();
     if let Some(trace) = trace.as_mut() {
@@ -1940,38 +2094,72 @@ fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) -> bool {
     if let Some(trace) = trace.as_mut() {
         trace.mark("display link started; request returned");
     }
-    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
     true
 }
 
 /// The window a menu-driven "New Tab" should join.
 ///
 /// The key/main window is not enough by itself: opening Settings makes *it* main, and a
-/// terminal tab has no business joining the settings window's (nonexistent) tab group.
-/// The main window counts only when it is itself a terminal; otherwise this falls back to
-/// any still-registered terminal view, which is what makes `⌘T` keep working from the menu
-/// once Settings has taken main-window status.
+/// terminal tab has no business joining that panel. The main window counts only when it is
+/// itself a terminal; otherwise AppKit's front-to-back window order finds the terminal the
+/// user most recently had in front. Falling back to the first registered pane would choose
+/// the oldest arbitrary window after Settings takes main-window status.
 fn tab_parent_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     let app = NSApplication::sharedApplication(mtm);
+    if let Some(key) = app.keyWindow()
+        && live_terminal_window(&key)
+    {
+        return Some(key);
+    }
     if let Some(main) = app.mainWindow()
-        && LIVE_VIEWS.with_borrow(|views| {
-            views.iter().any(|view| {
-                view.window()
-                    .is_some_and(|window| std::ptr::eq(&*window, &*main))
-            })
-        })
+        && live_terminal_window(&main)
     {
         return Some(main);
     }
-    LIVE_VIEWS.with_borrow(|views| views.iter().find_map(|view| view.window()))
+    if let Some(ordered) = app
+        .orderedWindows()
+        .iter()
+        .find(|window| live_terminal_window(window))
+    {
+        return Some(ordered);
+    }
+    // AppKit may omit every terminal from orderedWindows while the application is hidden.
+    // The lifecycle registry excludes retained closed windows, and newest-first is the
+    // least surprising deterministic fallback when no z-order exists.
+    LIVE_VIEWS.with_borrow(|views| {
+        views
+            .iter()
+            .rev()
+            .filter_map(|view| view.window())
+            .find(|window| live_terminal_window(window))
+    })
 }
 
-/// `⌘T` and the New Tab menu item share this: unlike the view's own `keyDown:` copy, the
-/// menu item has no `self.window()` to start from, so it has to find one.
-pub(crate) fn open_tab_in_frontmost(mtm: MainThreadMarker) {
+/// Opens a menu-driven tab in the terminal that originated the action when AppKit supplies
+/// one, otherwise in the frontmost terminal window.
+///
+/// `NSMenuItem` is the sender for an ordinary menu/key-equivalent dispatch and therefore
+/// needs the frontmost fallback. Programmatic target/action delivery may preserve the
+/// originating `TerminalView`; honoring it avoids silently attaching a session to another
+/// live window when the application is inactive and consequently has no key window.
+pub(crate) fn open_tab_from_sender_or_frontmost(sender: Option<&AnyObject>, mtm: MainThreadMarker) {
+    if let Some(parent) = sender
+        .and_then(|sender| sender.downcast_ref::<TerminalView>())
+        .and_then(|view| view.window())
+        .filter(|window| live_terminal_window(window))
+    {
+        open_tab(&parent);
+        return;
+    }
     if let Some(parent) = tab_parent_window(mtm) {
         open_tab(&parent);
     }
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn tab_parent_window_number_for_probe(mtm: MainThreadMarker) -> Option<isize> {
+    tab_parent_window(mtm).map(|window| window.windowNumber())
 }
 
 /// Whether a terminal window exists to receive a new tab. Backs the New Tab menu item's
@@ -1989,6 +2177,46 @@ pub(crate) fn has_terminal_window() -> bool {
 /// it down. Works with zero windows on screen, since nothing here reads an existing window.
 pub(crate) fn open_window(mtm: MainThreadMarker) {
     let _ = open_window_starting(mtm, None);
+}
+
+/// Moves one existing custom tab into a new independent terminal window.
+///
+/// The destination window is allocated before the source controller is mutated, then the
+/// existing tab wrapper is adopted verbatim. This is a view/window ownership transaction,
+/// not a new terminal launch: PTYs, scrollback, split trees, and renderers remain alive.
+pub(crate) fn detach_tab_to_new_window(
+    parent: &NSWindow,
+    index: usize,
+) -> Option<Retained<NSWindow>> {
+    if crate::window_background::tab_count(parent) <= 1 {
+        return None;
+    }
+    let mtm = MainThreadMarker::new()?;
+    let source_frame = parent.frame();
+    let (window, _) = make_window(mtm, source_frame, true, None);
+    // A detached tab starts exactly over its source window. The continuing native window
+    // drag applies the pointer delta from there, while the assigned autosave name still
+    // remembers wherever the user finally drops it.
+    window.setFrame_display(source_frame, false);
+    let Some(record) = crate::window_background::take_tab_for_detach(parent, index) else {
+        window.close();
+        return None;
+    };
+    let label = record.label().to_owned();
+    crate::window_background::install_detached(&window, record, mtm);
+    window.setTitle(&NSString::from_str(&label));
+    invalidate_window_restoration(parent);
+    invalidate_window_restoration(&window);
+    window.makeKeyAndOrderFront(None);
+    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window.clone()));
+    Some(window)
+}
+
+/// Debug-only bridge for the AppKit lifecycle probe. It invokes the shipped transaction.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn detach_tab_for_probe(parent: &NSWindow, index: usize) -> Option<Retained<NSWindow>> {
+    detach_tab_to_new_window(parent, index)
 }
 
 fn open_window_starting(
@@ -2012,16 +2240,7 @@ fn open_window_starting(
     if !restored {
         window.center();
     }
-    // `make_window` leaves every window in `.preferred` tabbing mode, which is right for a
-    // window `open_tab` is about to fold into a group deliberately, but wrong for this one:
-    // shown as-is, AppKit auto-merges it into whatever other `metalterm-terminal` window is
-    // already on screen, turning "New Window" into a second tab of it instead of a window
-    // of its own — reproduced by hand, this is not a hypothetical. Disallowing tabbing for
-    // the show and restoring `.preferred` right after opts this one presentation out of the
-    // automatic merge without leaving the window unable to receive a tab afterward.
-    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     window.makeKeyAndOrderFront(None);
-    window.setTabbingMode(NSWindowTabbingMode::Preferred);
     let _ = view.present_initial_frame();
     let pending = if let Some(directory) = directory {
         view.spawn_initial_session_async_at(directory)
@@ -2038,7 +2257,7 @@ fn open_window_starting(
 
 /// Opens every directory from one Finder Service request.
 ///
-/// With an existing terminal, every destination joins its native tab group. On a cold
+/// With an existing terminal, every destination joins its custom tab controller. On a cold
 /// Service launch there is deliberately no bootstrap window, so the first destination
 /// becomes a window and the remainder become tabs in it. The explicit path route bypasses
 /// the ordinary new-tab working-directory policy.
@@ -2289,9 +2508,11 @@ mod tests {
     use super::{
         APPLE_PRESS_AND_HOLD_ENABLED, AppDelegate, HoverOwnerKey, HoverOwnerUpdate,
         INITIAL_WINDOW_SCHEDULED, InitialWindowSchedule, LAUNCH_CONTEXT, LaunchContext,
-        QUIT_ALWAYS_KEEPS_WINDOWS, RESTORATION_ENABLED, RESTORATION_FINISHED, hover_owner_update,
+        QUIT_ALWAYS_KEEPS_WINDOWS, RESTORATION_ENABLED, RESTORATION_FINISHED,
+        deep_link_request_available, deep_link_target_available, hover_owner_update,
         initial_window_schedule, restoration_identifier, restoration_session_allowed,
-        restoration_slot, sync_quit_restoration_policy_in, terminal_keyboard_defaults,
+        restoration_slot, sync_quit_restoration_policy_in, tab_id_from_open_url,
+        terminal_keyboard_defaults,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -2303,48 +2524,60 @@ mod tests {
         NSDictionary, NSError, NSKeyedArchiver, NSNumber, NSString, NSUserDefaults,
     };
 
-    fn hover_key(window: usize, pane: usize) -> HoverOwnerKey {
-        HoverOwnerKey { window, pane }
+    fn hover_key(window: usize, tab: crate::tab_model::TabId, pane: usize) -> HoverOwnerKey {
+        HoverOwnerKey {
+            window,
+            tab: Some(tab),
+            pane,
+        }
     }
 
     #[test]
     fn hover_owner_transition_matrix_preserves_single_pointer_ownership() {
-        let first = hover_key(1, 10);
-        let sibling = hover_key(1, 11);
-        let other_window = hover_key(2, 20);
+        let mut tabs = crate::tab_model::TabOrder::new();
+        let tab = tabs.push_selected();
+        let other_tab = tabs.push_selected();
+        let first = hover_key(1, tab, 10);
+        let sibling = hover_key(1, tab, 11);
+        let other_window = hover_key(2, other_tab, 20);
         let cases = [
             (
                 "first positive claim",
                 None,
                 1,
-                Some(10),
+                Some(tab),
+                Some(first),
                 HoverOwnerUpdate::Set(Some(first)),
             ),
             (
                 "repeated claim by the owner",
                 Some(first),
                 1,
-                Some(10),
+                Some(tab),
+                Some(first),
                 HoverOwnerUpdate::Keep,
             ),
             (
                 "pointer moves to a sibling split",
                 Some(first),
                 1,
-                Some(11),
+                Some(tab),
+                Some(sibling),
                 HoverOwnerUpdate::Set(Some(sibling)),
             ),
             (
                 "pointer moves to another window",
                 Some(first),
                 2,
-                Some(20),
+                Some(other_tab),
+                Some(other_window),
                 HoverOwnerUpdate::Set(Some(other_window)),
             ),
             (
                 "owning window clears its hover",
                 Some(first),
                 1,
+                Some(tab),
                 None,
                 HoverOwnerUpdate::Set(None),
             ),
@@ -2352,6 +2585,7 @@ mod tests {
                 "foreign window cannot clear the owner",
                 Some(first),
                 2,
+                Some(other_tab),
                 None,
                 HoverOwnerUpdate::Keep,
             ),
@@ -2359,14 +2593,15 @@ mod tests {
                 "empty registry ignores redundant clear",
                 None,
                 1,
+                Some(tab),
                 None,
                 HoverOwnerUpdate::Keep,
             ),
         ];
 
-        for (name, current, caller_window, next_pane, expected) in cases {
+        for (name, current, caller_window, caller_tab, next, expected) in cases {
             assert_eq!(
-                hover_owner_update(current, caller_window, next_pane),
+                hover_owner_update(current, caller_window, caller_tab, next),
                 expected,
                 "{name}"
             );
@@ -2374,16 +2609,19 @@ mod tests {
     }
 
     #[test]
-    fn hidden_native_tab_pump_cannot_clear_selected_tabs_hover() {
-        let selected = hover_key(1, 10);
+    fn hidden_custom_tab_pump_cannot_clear_selected_tabs_hover() {
+        let mut tabs = crate::tab_model::TabOrder::new();
+        let selected_tab = tabs.push_selected();
+        let hidden_tab = tabs.push_selected();
+        let selected = hover_key(1, selected_tab, 10);
 
         assert_eq!(
-            hover_owner_update(Some(selected), 2, None),
+            hover_owner_update(Some(selected), 1, Some(hidden_tab), None),
             HoverOwnerUpdate::Keep,
-            "the hidden tab's 20 Hz pump has no authority over another window"
+            "the hidden tab's 20 Hz pump has no authority over another tab in the same window"
         );
         assert_eq!(
-            hover_owner_update(Some(selected), 1, None),
+            hover_owner_update(Some(selected), 1, Some(selected_tab), None),
             HoverOwnerUpdate::Set(None),
             "the selected tab must still clear immediately when Command is released"
         );
@@ -2622,6 +2860,25 @@ mod tests {
                 .instance_method(sel!(startRestoredDisplayLink:))
                 .is_some()
         );
+        assert!(class.instance_method(sel!(application:openURLs:)).is_some());
+    }
+
+    #[test]
+    fn deep_links_never_resurrect_closed_windows_or_cross_modal_ui() {
+        assert!(deep_link_request_available(false));
+        assert!(!deep_link_request_available(true));
+        assert!(deep_link_target_available(true, false));
+        assert!(!deep_link_target_available(false, false));
+        assert!(!deep_link_target_available(true, true));
+        assert!(!deep_link_target_available(false, true));
+    }
+
+    #[test]
+    fn open_url_rejects_oversized_input_before_the_strict_decoder() {
+        let canonical = NSString::from_str("metalterm://tab/0000000000001234");
+        assert_eq!(tab_id_from_open_url(&canonical).unwrap().raw(), 0x1234);
+        let oversized = NSString::from_str(&format!("metalterm://tab/{}", "a".repeat(1024 * 1024)));
+        assert_eq!(tab_id_from_open_url(&oversized), None);
     }
 
     #[test]

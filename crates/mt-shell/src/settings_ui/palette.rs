@@ -15,6 +15,19 @@ use mt_core::Theme;
 pub(crate) struct Palette {
     pub bg: Retained<NSColor>,
     pub bg_up: Retained<NSColor>,
+    pub bg1: Retained<NSColor>,
+    /// Tab-only interaction tiers, derived once on theme change rather than per paint.
+    pub tab_hover: Retained<NSColor>,
+    pub tab_selected: Retained<NSColor>,
+    pub control_hover: Retained<NSColor>,
+    /// Steady-state header inks. Retaining them avoids allocating equivalent NSColors
+    /// for every tab on each short animation frame elsewhere in the header.
+    pub tab_text: Retained<NSColor>,
+    /// Six immutable overflow-fade alpha steps, built once per theme instead of allocating
+    /// twelve equivalent `NSColor`s on every animated header paint.
+    pub tab_overflow_fades: [Retained<NSColor>; 6],
+    pub settings_text: Retained<NSColor>,
+    pub settings_hover_text: Retained<NSColor>,
     pub fg: Retained<NSColor>,
     pub accent: Retained<NSColor>,
     pub line: Retained<NSColor>,
@@ -83,10 +96,34 @@ pub(crate) fn bitmap(
 impl Palette {
     #[must_use]
     pub fn for_theme(theme: &Theme) -> Self {
+        let bg = colour(theme.bg);
+        let bg_up = colour(theme.bg_up());
+        let bg1 = colour(theme.bg1());
+        let fg = colour(theme.fg);
+        let tab_selected = if theme.is_dark() {
+            Self::mix(&bg1, &fg, 0.08)
+        } else {
+            Self::mix(&bg1, &bg_up, 0.35)
+        };
+        let tab_hover = Self::mix(&bg1, &tab_selected, 0.45);
+        let control_hover = Self::mix(&bg1, &fg, 0.16);
+        let tab_text = fg.colorWithAlphaComponent(0.55);
+        let tab_overflow_fades =
+            std::array::from_fn(|step| bg_up.colorWithAlphaComponent((step + 1) as f64 / 6.0));
+        let settings_text = fg.colorWithAlphaComponent(0.34);
+        let settings_hover_text = fg.colorWithAlphaComponent(0.72);
         Self {
-            bg: colour(theme.bg),
-            bg_up: colour(theme.bg_up()),
-            fg: colour(theme.fg),
+            bg,
+            bg_up,
+            bg1,
+            tab_hover,
+            tab_selected,
+            control_hover,
+            tab_text,
+            tab_overflow_fades,
+            settings_text,
+            settings_hover_text,
+            fg,
             accent: colour(theme.accent),
             line: colour(theme.line()),
             line2: colour(theme.line2()),

@@ -1,34 +1,21 @@
-//! What a tab is called, end to end, in a real tab group.
+//! End-to-end custom-tab ownership in one real AppKit window.
 //!
-//! Two claims, neither of which a unit test can reach:
-//!
-//!   1. **A tab wears the folder its shell is in.** `window_title`'s folder tier is unit
-//!      tested, but nothing there proves the string ever arrives: it has to come out of a
-//!      real zsh's OSC 7, through the session, through the 20 Hz model pump, onto an
-//!      `NSWindow`. Every link in that is AppKit or a pty.
-//!   2. **`Rename Tab…` is on the tab's context menu, and a rename sticks.** The menu
-//!      belongs to a private `NSTabBar` and only exists once a group does, so a test that
-//!      does not build a window cannot see it at all. The pin is the harder half: the model
-//!      pump keeps setting the *window's* title 20 times a second, and the whole design
-//!      rests on that not touching the tab's own label.
-//!
-//! `harness = false` for the reason `pane_lifecycle` gives: AppKit is main-thread only and
-//! libtest runs each `#[test]` on a spawned thread. Windows are parked far off screen under
-//! `Prohibited` activation policy, so nothing appears and nothing is typed anywhere.
+//! `harness = false`: AppKit is main-thread only, while libtest would run tests on worker
+//! threads. The window is parked offscreen under a prohibited activation policy.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use objc2::Message;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
-    NSWorkspace, NSWorkspaceScreensDidWakeNotification,
+    NSSplitView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTabbingMode, NSWorkspace,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSNotFound, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRange,
-    NSRect, NSRunLoop, NSSize, NSString,
+    MainThreadMarker, NSDate, NSNotFound, NSObjectProtocol, NSPoint, NSRange, NSRect, NSRunLoop,
+    NSSize, NSString,
 };
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
@@ -39,14 +26,7 @@ fn pump(seconds: f64) {
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
 }
 
-fn exactly_one_delivery(before: u64, after: u64) -> bool {
-    !cfg!(debug_assertions) || after == before + 1
-}
-
-/// Pumps until `done` or `limit` seconds have gone by. The shell has to start, load the
-/// integration and print a prompt before OSC 7 exists at all; a fixed sleep either flakes or
-/// wastes seconds on every run.
-fn pump_until(limit: f64, done: impl Fn() -> bool) {
+fn pump_until(limit: f64, mut done: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(limit);
     while std::time::Instant::now() < deadline {
         if done() {
@@ -56,101 +36,102 @@ fn pump_until(limit: f64, done: impl Fn() -> bool) {
     }
 }
 
-/// A directory with a name no other thing on the machine has, so a tab reading it proves the
-/// string came from *this* shell.
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mt-tab-title-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
 }
 
-/// A window shaped like `app::make_window`'s — the tabbing identifier and style mask are
-/// what decide whether a group forms at all.
-fn make_window(mtm: MainThreadMarker, title: &str) -> Retained<NSWindow> {
-    let size = NSSize::new(900.0, 600.0);
-    // The shipped class, not a bare `NSWindow`: the menu item's action is delivered to the
-    // window, so a plain one would leave the item grey — which is the bug this now guards.
+fn make_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let window = Retained::into_super(mt_shell::tabwindow::TerminalWindow::new(
         mtm,
-        NSRect::new(NSPoint::new(-9000.0, -9000.0), size),
+        NSRect::new(NSPoint::new(-9000.0, -9000.0), NSSize::new(900.0, 600.0)),
         NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Resizable
             | NSWindowStyleMask::FullSizeContentView,
     ));
-    window.setTitle(&NSString::from_str(title));
-    window.setTabbingMode(NSWindowTabbingMode::Preferred);
-    window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     unsafe { window.setReleasedWhenClosed(false) };
     window
 }
 
-fn install_pane(
-    mtm: MainThreadMarker,
-    ctx: &std::rc::Rc<GpuContext>,
-    window: &NSWindow,
-    cwd: &Path,
-) -> Retained<TerminalView> {
-    let renderer = Renderer::new(std::rc::Rc::clone(ctx), 2.0).expect("no renderer");
-    let size = window.contentLayoutRect().size;
-    let view = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
-    mt_shell::window_background::install(window, &view, mtm);
-    window.makeFirstResponder(Some(&view));
-    window.makeKeyAndOrderFront(None);
-    view.start_clock_in(Some(cwd));
-    view.start_display_link();
-    view
+fn make_pane(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, frame: NSRect) -> Retained<TerminalView> {
+    let renderer = Renderer::new(Rc::clone(ctx), 2.0).expect("no renderer");
+    TerminalView::new(mtm, frame, renderer)
 }
 
-/// A key event delivered only to this process. `performKeyEquivalent:` is the shipped
-/// route for `⌘1`…`⌘9`; nothing is posted to the window server.
+fn start_pane(pane: &TerminalView, cwd: &Path) {
+    pane.start_clock_in(Some(cwd));
+    pane.start_display_link();
+}
+
 fn send_command_digit(window: &NSWindow, digit: &str, key_code: u16) -> bool {
     let text = NSString::from_str(digit);
-    let Some(event) =
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,
-            NSPoint::ZERO,
-            NSEventModifierFlags::Command,
-            0.0,
-            window.windowNumber(),
-            None,
-            &text,
-            &text,
-            false,
-            key_code,
-        )
-    else {
+    let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        NSEventModifierFlags::Command,
+        0.0,
+        window.windowNumber(),
+        None,
+        &text,
+        &text,
+        false,
+        key_code,
+    ) else {
         return false;
     };
     window.performKeyEquivalent(&event)
 }
 
-fn is_selected(group_window: &NSWindow, expected: &NSWindow) -> bool {
-    group_window
-        .tabGroup()
-        .and_then(|group| group.selectedWindow())
-        .is_some_and(|selected| std::ptr::eq(&*selected, expected))
+fn mouse_event(
+    window: &NSWindow,
+    event_type: NSEventType,
+    location: NSPoint,
+    event_number: isize,
+) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        event_type,
+        location,
+        NSEventModifierFlags::empty(),
+        0.0,
+        window.windowNumber(),
+        None,
+        event_number,
+        1,
+        1.0,
+    )
+    .expect("mouse event")
 }
 
-fn post_window_state_changed(window: &NSWindow) {
+fn send_mouse(view: &objc2_app_kit::NSView, event_type: NSEventType, event: &NSEvent) {
     unsafe {
-        NSNotificationCenter::defaultCenter().postNotificationName_object(
-            &NSString::from_str("NSWindowDidChangeOcclusionStateNotification"),
-            Some(window.as_ref()),
-        );
+        match event_type {
+            NSEventType::LeftMouseDown => {
+                let _: () = objc2::msg_send![view, mouseDown: event];
+            }
+            NSEventType::LeftMouseDragged => {
+                let _: () = objc2::msg_send![view, mouseDragged: event];
+            }
+            NSEventType::LeftMouseUp => {
+                let _: () = objc2::msg_send![view, mouseUp: event];
+            }
+            _ => panic!("unsupported mouse event {event_type:?}"),
+        }
     }
 }
 
-/// Sends committed text only to this test process's terminal input client.
 fn insert_text(pane: &TerminalView, text: &str) {
     let text = NSString::from_str(text);
+    let replacement = NSRange::new(NSNotFound as usize, 0);
     unsafe {
-        let _: () = msg_send![
-            pane,
-            insertText: &*text,
-            replacementRange: NSRange::new(NSNotFound as usize, 0)
-        ];
+        let _: () = objc2::msg_send![pane, insertText: &*text, replacementRange: replacement];
     }
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 fn traffic_lights_frontmost(window: &NSWindow) -> bool {
@@ -182,25 +163,26 @@ fn traffic_lights_frontmost(window: &NSWindow) -> bool {
         .is_some_and(|front| std::ptr::eq(&*front, &*branch))
 }
 
+fn collect_panes(view: &objc2_app_kit::NSView, out: &mut Vec<Retained<TerminalView>>) {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        out.push(pane.retain());
+        return;
+    }
+    for child in view.subviews() {
+        collect_panes(&child, out);
+    }
+}
+
 fn main() {
-    // `cargo nextest` asks every test binary for `--list --format terse` before running it
-    // and expects libtest's `<name>: test` lines back; without this the probe ran the whole
-    // suite and nextest refused the binary. The suite is one test to it, so it answers with
-    // one line — and with **nothing** when the probe carries `--ignored`, because that is
-    // the second probe nextest makes to learn which tests are `#[ignore]`d, and a suite that
-    // answers both is filed as ignored and silently skipped. `cargo test` never passes
-    // `--list` and is unaffected, and the filter arguments nextest passes afterwards
-    // (`--exact`, `--nocapture`) were always ignored.
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--list") {
-        if !args.iter().any(|a| a == "--ignored") {
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
             println!("tab_title: test");
         }
         return;
     }
+
     mt_core::set_shell_settings(mt_core::ShellSettings::Defaults);
-    // This suite exercises native tab routing without putting an interactive sheet in an
-    // offscreen test. The close-policy behaviour itself is covered by the unit and PTY tests.
     let mut settings = mt_core::settings::Settings::default();
     settings.set(
         mt_core::Field::WindowConfirmClose,
@@ -214,18 +196,38 @@ fn main() {
 
     let dir_one = scratch("one");
     let dir_two = scratch("two");
+    let dir_three = scratch("three");
     let name_one = dir_one.file_name().unwrap().to_string_lossy().into_owned();
     let name_two = dir_two.file_name().unwrap().to_string_lossy().into_owned();
+    let name_three = dir_three
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
 
-    let one = make_window(mtm, "tab-one");
-    let pane_one = install_pane(mtm, &ctx, &one, &dir_one);
+    let window = make_window(mtm);
+    window.setTitle(&NSString::from_str(&name_one));
+    let frame = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
+    let pane_one = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&window, &pane_one, mtm);
+    window.makeFirstResponder(Some(&pane_one));
+    window.makeKeyAndOrderFront(None);
+    start_pane(&pane_one, &dir_one);
+    let original_drawable_layer = pane_one.drawable_layer_identity_for_test();
 
-    let two = make_window(mtm, "tab-two");
-    one.addTabbedWindow_ordered(&two, NSWindowOrderingMode::Above);
-    let pane_two = install_pane(mtm, &ctx, &two, &dir_two);
-    pump(0.5);
+    let pane_two = make_pane(mtm, &ctx, frame);
+    assert!(mt_shell::window_background::append_tab(
+        &window, &pane_two, mtm, &name_two,
+    ));
+    let append_motion = mt_shell::window_background::tab_header_snapshot(&window);
+    window.makeFirstResponder(Some(&pane_two));
+    start_pane(&pane_two, &dir_two);
+    pump_until(10.0, || {
+        let header = mt_shell::window_background::tab_header_snapshot(&window);
+        header.labels == [name_one.as_str(), name_two.as_str()]
+    });
 
-    let mut problems: Vec<String> = Vec::new();
+    let mut problems = Vec::new();
     let mut expect = |what: &str, ok: bool, detail: String| {
         println!("{} {what}: {detail}", if ok { "ok  " } else { "FAIL" });
         if !ok {
@@ -233,47 +235,748 @@ fn main() {
         }
     };
 
-    // R9f-11: the arithmetic and claim were unit-tested, but no test had ever put two
-    // windows in a group, pressed the chord and read AppKit's selected window.
-    one.makeKeyAndOrderFront(None);
-    pump(0.2);
+    let header = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
-        "the first tab is selected before the chord",
-        is_selected(&one, &one),
-        format!("selectedWindow is first: {}", is_selected(&one, &one)),
+        "adding a tab animates its appearance and the plus-button displacement",
+        append_motion.motion_active
+            && append_motion.appearing_tabs == 1
+            && append_motion.plus_moving,
+        format!("motion={append_motion:?}"),
     );
     expect(
-        "the first tab keeps its traffic lights above the Metal content",
-        traffic_lights_frontmost(&one),
-        format!("titlebar frontmost={}", traffic_lights_frontmost(&one)),
-    );
-    let first_selected = pane_one.resize_snapshot();
-    let second_hidden = pane_two.resize_snapshot();
-    let initial_link_pause = (
-        pane_one.display_link_paused_for_test(),
-        pane_two.display_link_paused_for_test(),
-    );
-    expect(
-        "only the selected tab keeps a running full-size Metal drawable",
-        first_selected.drawable_pixels[0] > 1.0
-            && first_selected.drawable_pixels[1] > 1.0
-            && second_hidden.drawable_pixels == [1.0, 1.0]
-            && initial_link_pause == (Some(false), Some(true)),
+        "two custom tabs live under one stable NSWindow",
+        mt_shell::window_background::tab_count(&window) == 2
+            && window.tabGroup().is_none()
+            && !header.native_bar_visible
+            && header.count == 2
+            && header.labels == [name_one.as_str(), name_two.as_str()]
+            && header.selected == Some(1),
         format!(
-            "selected {:?}, hidden {:?}, paused {:?}",
-            first_selected.drawable_pixels, second_hidden.drawable_pixels, initial_link_pause
+            "window={}, count={}, native_group={}, header={header:?}",
+            window.windowNumber(),
+            mt_shell::window_background::tab_count(&window),
+            window.tabGroup().is_some(),
+        ),
+    );
+    expect(
+        "a newly appended tab receives the existing full-size CAMetalLayer",
+        pane_two.drawable_layer_identity_for_test() == original_drawable_layer
+            && pane_one.drawable_layer_identity_for_test() != original_drawable_layer,
+        format!(
+            "original={original_drawable_layer:#x}, selected={:#x}, hidden={:#x}",
+            pane_two.drawable_layer_identity_for_test(),
+            pane_one.drawable_layer_identity_for_test(),
+        ),
+    );
+    expect(
+        "traffic lights remain above the custom content tree",
+        traffic_lights_frontmost(&window),
+        format!("frontmost={}", traffic_lights_frontmost(&window)),
+    );
+    expect(
+        "the custom header never gives a tab press to AppKit's automatic window drag",
+        !header.automatic_window_drag,
+        format!("automatic_window_drag={}", header.automatic_window_drag),
+    );
+
+    // Let the append animation finish so its timer cannot be mistaken for the repaint caused
+    // by the theme broadcast. No tab/window action is sent between these two snapshots.
+    pump_until(2.0, || {
+        !mt_shell::window_background::tab_header_snapshot(&window).motion_active
+    });
+    let theme_before = mt_shell::window_background::tab_header_snapshot(&window);
+    let original_theme = theme_before.theme_key.expect("installed header theme");
+    let alternate_theme = if original_theme == "palenight" {
+        "metalterm"
+    } else {
+        "palenight"
+    };
+    let alternate_palette =
+        mt_gpu::settings_store::theme_by_key(alternate_theme).expect("built-in probe theme");
+    mt_shell::settings_ui::write_theme_for_probe(alternate_theme);
+    let theme_immediate = mt_shell::window_background::tab_header_snapshot(&window);
+    let pane_theme_immediate = pane_two
+        .pane_chrome()
+        .map(|chrome| chrome.theme.key)
+        .unwrap_or("<borrowed>");
+    let stored_theme_immediate = mt_gpu::settings_store::shared()
+        .borrow()
+        .get(mt_core::Field::Theme)
+        .as_text()
+        .unwrap_or("<invalid>")
+        .to_owned();
+    pump_until(2.0, || {
+        mt_shell::window_background::tab_header_snapshot(&window).draw_calls
+            > theme_before.draw_calls
+    });
+    let theme_painted = mt_shell::window_background::tab_header_snapshot(&window);
+    expect(
+        "a live theme change synchronously rethemes and schedules the custom header without interaction",
+        theme_immediate.theme_key == Some(alternate_theme)
+            && theme_immediate.palette_bg == Some(alternate_palette.bg)
+            && theme_immediate.palette_fg == Some(alternate_palette.fg)
+            && theme_immediate.palette_accent == Some(alternate_palette.accent)
+            && theme_immediate.title_measurements == theme_before.title_measurements
+            && theme_immediate.title_run_builds == theme_before.title_run_builds
+            && theme_painted.theme_key == Some(alternate_theme)
+            && theme_painted.draw_calls > theme_before.draw_calls,
+        format!(
+            "stored={stored_theme_immediate:?}, pane={pane_theme_immediate:?}, before={theme_before:?}, immediate={theme_immediate:?}, painted={theme_painted:?}"
         ),
     );
 
-    // Hidden native tabs keep their PTY/model pump but deliberately release their large
-    // drawable and pause their presentation clock. Wake recovery must replace both clocks
-    // without starting, allocating or presenting a full-size surface for the hidden member.
+    // Reloading an edited selected custom theme keeps both its key and background. The
+    // complete Theme must still cross the compact surface cache so foreground/accent
+    // changes reach the real AppKit palette. Re-broadcasting the unchanged result must be
+    // a no-op for the header.
+    const CUSTOM_THEME_KEY: &str = "custom:live-header-probe";
+    let custom_first = mt_core::Theme {
+        key: CUSTOM_THEME_KEY,
+        name: "Live header probe",
+        note: "first palette",
+        fg: 0x1234_56ff,
+        accent: 0x6543_21ff,
+        ..alternate_palette
+    };
+    let custom_second = mt_core::Theme {
+        note: "edited palette",
+        fg: 0xa1b2_c3ff,
+        accent: 0x0f1e_2dff,
+        ..custom_first
+    };
+    let custom_record = |theme: mt_core::Theme| mt_core::CustomTheme {
+        key: CUSTOM_THEME_KEY.to_owned(),
+        name: "Live header probe".to_owned(),
+        note: theme.note.to_owned(),
+        theme,
+        ansi: theme.ansi(),
+        source: PathBuf::from("live-header-probe.theme"),
+        format: mt_core::ThemeFormat::Ghostty,
+    };
+    mt_gpu::settings_store::replace_custom_themes_for_probe(vec![custom_record(custom_first)]);
+    mt_shell::settings_ui::write_theme_for_probe(CUSTOM_THEME_KEY);
+    pump_until(2.0, || {
+        mt_shell::window_background::tab_header_snapshot(&window).palette_fg
+            == Some(custom_first.fg)
+    });
+    let custom_first_painted = mt_shell::window_background::tab_header_snapshot(&window);
+    mt_gpu::settings_store::replace_custom_themes_for_probe(vec![custom_record(custom_second)]);
+    mt_shell::settings_ui::broadcast_theme_reload_for_probe();
+    let custom_reload_immediate = mt_shell::window_background::tab_header_snapshot(&window);
+    pump_until(2.0, || {
+        mt_shell::window_background::tab_header_snapshot(&window).draw_calls
+            > custom_first_painted.draw_calls
+    });
+    let custom_reload_painted = mt_shell::window_background::tab_header_snapshot(&window);
+    mt_shell::settings_ui::broadcast_theme_reload_for_probe();
+    let unchanged_reload = mt_shell::window_background::tab_header_snapshot(&window);
+    expect(
+        "same-key same-background custom theme reload updates actual header colours once",
+        custom_first.bg == custom_second.bg
+            && custom_reload_immediate.theme_key == Some(CUSTOM_THEME_KEY)
+            && custom_reload_immediate.palette_bg == Some(custom_second.bg)
+            && custom_reload_immediate.palette_fg == Some(custom_second.fg)
+            && custom_reload_immediate.palette_accent == Some(custom_second.accent)
+            && custom_reload_immediate.title_measurements
+                == custom_first_painted.title_measurements
+            && custom_reload_immediate.title_run_builds == custom_first_painted.title_run_builds
+            && custom_reload_painted.draw_calls > custom_first_painted.draw_calls
+            && unchanged_reload.palette_fg == Some(custom_second.fg)
+            && unchanged_reload.draw_calls == custom_reload_painted.draw_calls,
+        format!(
+            "first={custom_first_painted:?}, immediate={custom_reload_immediate:?}, painted={custom_reload_painted:?}, unchanged={unchanged_reload:?}"
+        ),
+    );
+    mt_shell::settings_ui::write_theme_for_probe(original_theme);
+    mt_gpu::settings_store::replace_custom_themes_for_probe(Vec::new());
+    pump_until(2.0, || {
+        mt_shell::window_background::tab_header_snapshot(&window).theme_key == Some(original_theme)
+    });
+    let two_tab_ax = mt_shell::window_background::accessibility_tab_controls_for_probe(&window);
+    expect(
+        "AX control reuse keeps both tabs, plus, and Settings visible while only overview is hidden",
+        two_tab_ax == [(0, false), (1, false), (-1, false), (-3, true), (-2, false)],
+        format!("controls={two_tab_ax:?}"),
+    );
+    expect(
+        "the focused pane exposes Window menu's Show All Tabs responder action",
+        pane_two.respondsToSelector(objc2::sel!(showAllTabs:)),
+        format!(
+            "responds={}",
+            pane_two.respondsToSelector(objc2::sel!(showAllTabs:))
+        ),
+    );
+    let ax_selected_first =
+        mt_shell::window_background::perform_accessibility_tab_action_for_probe(&window, 0);
+    let ax_first_state = mt_shell::window_background::tab_header_snapshot(&window);
+    let ax_selected_second =
+        mt_shell::window_background::perform_accessibility_tab_action_for_probe(&window, 1);
+    let ax_second_state = mt_shell::window_background::tab_header_snapshot(&window);
+    expect(
+        "accessibility tab controls dispatch through AppKit target/action",
+        ax_selected_first
+            && ax_first_state.selected == Some(0)
+            && ax_selected_second
+            && ax_second_state.selected == Some(1),
+        format!(
+            "first_action={ax_selected_first} first={:?}, second_action={ax_selected_second} second={:?}",
+            ax_first_state.selected, ax_second_state.selected,
+        ),
+    );
+
+    // The replacement layer is attached before its display link is created. Closing in
+    // that one-run-loop gap must cancel the retained selector instead of resurrecting a
+    // GPU presentation source on a retained closed NSWindow.
+    let immediate_close_window = make_window(mtm);
+    let immediate_close_a = make_pane(mtm, &ctx, frame);
+    let immediate_close_b = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&immediate_close_window, &immediate_close_a, mtm);
+    immediate_close_window.makeKeyAndOrderFront(None);
+    immediate_close_a.start_display_link();
+    assert!(mt_shell::window_background::append_tab(
+        &immediate_close_window,
+        &immediate_close_b,
+        mtm,
+        "pending-close",
+    ));
+    let resume_was_armed = immediate_close_b.display_link_resume_armed_for_test();
+    let ticks_before_close = immediate_close_b.resize_snapshot().display_ticks;
+    immediate_close_window.close();
+    pump(0.2);
+    expect(
+        "closing before deferred activation cannot resurrect a display link",
+        resume_was_armed
+            && !immediate_close_a.display_link_resident_for_test()
+            && !immediate_close_b.display_link_resident_for_test()
+            && !immediate_close_b.display_link_resume_armed_for_test()
+            && immediate_close_b.resize_snapshot().display_ticks == ticks_before_close,
+        format!(
+            "armed={resume_was_armed}, links={}/{}, still_armed={}, ticks={ticks_before_close}->{}",
+            immediate_close_a.display_link_resident_for_test(),
+            immediate_close_b.display_link_resident_for_test(),
+            immediate_close_b.display_link_resume_armed_for_test(),
+            immediate_close_b.resize_snapshot().display_ticks,
+        ),
+    );
+
+    // Live resize owns presentation transactionally. A queued tab-activation callback
+    // must not create a periodic source until the matching end selector restores it.
+    let resize_window = make_window(mtm);
+    let resize_a = make_pane(mtm, &ctx, frame);
+    let resize_b = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&resize_window, &resize_a, mtm);
+    resize_window.makeKeyAndOrderFront(None);
+    resize_a.start_display_link();
+    assert!(mt_shell::window_background::append_tab(
+        &resize_window,
+        &resize_b,
+        mtm,
+        "pending-resize",
+    ));
+    let resize_resume_was_armed = resize_b.display_link_resume_armed_for_test();
+    unsafe {
+        let _: () = objc2::msg_send![&*resize_b, viewWillStartLiveResize];
+    }
+    pump(0.1);
+    let stayed_down_during_resize = !resize_b.display_link_resident_for_test();
+    unsafe {
+        let _: () = objc2::msg_send![&*resize_b, viewDidEndLiveResize];
+    }
+    pump_until(2.0, || resize_b.display_link_resident_for_test());
+    expect(
+        "deferred tab activation yields display-link ownership to live resize",
+        resize_resume_was_armed
+            && stayed_down_during_resize
+            && resize_b.display_link_resident_for_test()
+            && resize_b.display_link_paused_for_test() == Some(false),
+        format!(
+            "armed={resize_resume_was_armed}, during_down={stayed_down_during_resize}, after_link={}, paused={:?}",
+            resize_b.display_link_resident_for_test(),
+            resize_b.display_link_paused_for_test(),
+        ),
+    );
+    resize_window.close();
+
+    // Detaching a hidden split restores its own dormant layers in a second window. Both
+    // panes must keep identity and translucent compositing; neither may borrow the source
+    // window's still-live layer or leave one split sibling suspended.
+    let hidden_detach_source = make_window(mtm);
+    let hidden_detach_a = make_pane(mtm, &ctx, frame);
+    let hidden_detach_b = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&hidden_detach_source, &hidden_detach_a, mtm);
+    hidden_detach_source.makeKeyAndOrderFront(None);
+    hidden_detach_a.start_display_link();
+    assert!(mt_shell::window_background::append_tab(
+        &hidden_detach_source,
+        &hidden_detach_b,
+        mtm,
+        "hidden-detach",
+    ));
+    pump_until(2.0, || hidden_detach_b.display_link_resident_for_test());
+    hidden_detach_b.split_right_for_probe();
+    pump(0.1);
+    let mut hidden_detach_panes = Vec::new();
+    if let Some(content) = hidden_detach_source.contentView() {
+        collect_panes(&content, &mut hidden_detach_panes);
+    }
+    let hidden_detach_peer = hidden_detach_panes
+        .iter()
+        .find(|pane| {
+            !std::ptr::eq(&***pane, &*hidden_detach_a) && !std::ptr::eq(&***pane, &*hidden_detach_b)
+        })
+        .cloned();
+    mt_gpu::settings_store::shared()
+        .borrow_mut()
+        .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.7));
+    hidden_detach_b.adopt_settings_for_test();
+    if let Some(peer) = hidden_detach_peer.as_ref() {
+        peer.adopt_settings_for_test();
+    }
+    assert!(mt_shell::window_background::select_tab(
+        &hidden_detach_source,
+        0,
+    ));
+    let detached_layer_ids = hidden_detach_peer.as_ref().map(|peer| {
+        [
+            hidden_detach_b.drawable_layer_identity_for_test(),
+            peer.drawable_layer_identity_for_test(),
+        ]
+    });
+    let hidden_detach_destination = mt_shell::app::detach_tab_for_probe(&hidden_detach_source, 1);
+    pump_until(2.0, || {
+        hidden_detach_b.display_link_resident_for_test()
+            && hidden_detach_peer
+                .as_ref()
+                .is_some_and(|peer| peer.display_link_resident_for_test())
+    });
+    let hidden_detach_ok = hidden_detach_destination
+        .as_ref()
+        .zip(hidden_detach_peer.as_ref())
+        .is_some_and(|(destination, peer)| {
+            let destination_number = destination.windowNumber();
+            let current_ids = [
+                hidden_detach_b.drawable_layer_identity_for_test(),
+                peer.drawable_layer_identity_for_test(),
+            ];
+            hidden_detach_a
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == hidden_detach_source.windowNumber())
+                && hidden_detach_b
+                    .window()
+                    .is_some_and(|owner| owner.windowNumber() == destination_number)
+                && peer
+                    .window()
+                    .is_some_and(|owner| owner.windowNumber() == destination_number)
+                && hidden_detach_b.display_link_resident_for_test()
+                && peer.display_link_resident_for_test()
+                && !hidden_detach_b.drawable_layer_opaque_for_test()
+                && !peer.drawable_layer_opaque_for_test()
+                && hidden_detach_b.drawable_layer_background_alpha_for_test() == Some(0.0)
+                && peer.drawable_layer_background_alpha_for_test() == Some(0.0)
+                && detached_layer_ids.is_some_and(|before| {
+                    before.iter().all(|id| current_ids.contains(id))
+                        && current_ids.iter().all(|id| before.contains(id))
+                })
+        });
+    expect(
+        "detaching a hidden translucent split restores both panes in only the new window",
+        hidden_detach_ok,
+        format!(
+            "destination={}, peer={}, owners={:?}/{:?}/{:?}, links={}/{}, opaque={}/{}, alpha={:?}/{:?}, ids={detached_layer_ids:?}->{:?}",
+            hidden_detach_destination.is_some(),
+            hidden_detach_peer.is_some(),
+            hidden_detach_a.window().map(|owner| owner.windowNumber()),
+            hidden_detach_b.window().map(|owner| owner.windowNumber()),
+            hidden_detach_peer
+                .as_ref()
+                .and_then(|peer| peer.window())
+                .map(|owner| owner.windowNumber()),
+            hidden_detach_b.display_link_resident_for_test(),
+            hidden_detach_peer
+                .as_ref()
+                .is_some_and(|peer| peer.display_link_resident_for_test()),
+            hidden_detach_b.drawable_layer_opaque_for_test(),
+            hidden_detach_peer
+                .as_ref()
+                .is_some_and(|peer| peer.drawable_layer_opaque_for_test()),
+            hidden_detach_b.drawable_layer_background_alpha_for_test(),
+            hidden_detach_peer
+                .as_ref()
+                .and_then(|peer| peer.drawable_layer_background_alpha_for_test()),
+            hidden_detach_peer.as_ref().map(|peer| [
+                hidden_detach_b.drawable_layer_identity_for_test(),
+                peer.drawable_layer_identity_for_test(),
+            ]),
+        ),
+    );
+    if let Some(destination) = hidden_detach_destination.as_ref() {
+        destination.close();
+    }
+    hidden_detach_source.close();
+    mt_gpu::settings_store::shared()
+        .borrow_mut()
+        .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(1.0));
+
+    // Cmd-T may arrive while a non-terminal Settings-style panel owns key/main. A retained
+    // closed terminal can still have a custom controller, so raw `app.windows()` order is
+    // not a liveness predicate and must not resurrect it.
+    let retained_closed = make_window(mtm);
+    let retained_closed_pane = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&retained_closed, &retained_closed_pane, mtm);
+    retained_closed.orderFront(None);
+    let live_front = make_window(mtm);
+    let live_front_pane = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&live_front, &live_front_pane, mtm);
+    live_front.orderFront(None);
+    retained_closed.close();
+    let settings_like_panel = make_window(mtm);
+    settings_like_panel.makeKeyAndOrderFront(None);
+    pump(0.1);
+    let resolved_parent = mt_shell::app::tab_parent_window_number_for_probe(mtm);
+    expect(
+        "menu New Tab ignores retained closed windows and resolves the frontmost live terminal",
+        resolved_parent == Some(live_front.windowNumber())
+            && !retained_closed.isVisible()
+            && live_front_pane.window().is_some(),
+        format!(
+            "resolved={resolved_parent:?}, live={}, retained_closed_visible={}",
+            live_front.windowNumber(),
+            retained_closed.isVisible(),
+        ),
+    );
+    settings_like_panel.close();
+    live_front.close();
+    window.makeKeyAndOrderFront(None);
+
+    let first_hidden = pane_one.resize_snapshot();
+    let second_selected = pane_two.resize_snapshot();
+    expect(
+        "only the selected custom tab owns a full drawable and running clock",
+        first_hidden.drawable_pixels == [1.0, 1.0]
+            && second_selected.drawable_pixels[0] > 1.0
+            && second_selected.drawable_pixels[1] > 1.0
+            && !pane_one.display_link_resident_for_test()
+            && pane_one.retained_in_flight_frames_for_test() == 0
+            && !pane_one.drawable_device_resident_for_test()
+            && !pane_one.drawable_layer_attached_for_test()
+            && pane_two.drawable_device_resident_for_test()
+            && pane_two.drawable_layer_attached_for_test()
+            && pane_two.display_link_resident_for_test()
+            && pane_two.display_link_paused_for_test() == Some(false),
+        format!(
+            "hidden {:?}/link={}/{} retained frames/device={}, selected {:?}/{:?}/link={}/device={}",
+            first_hidden.drawable_pixels,
+            pane_one.display_link_resident_for_test(),
+            pane_one.retained_in_flight_frames_for_test(),
+            pane_one.drawable_device_resident_for_test(),
+            second_selected.drawable_pixels,
+            pane_two.display_link_paused_for_test(),
+            pane_two.display_link_resident_for_test(),
+            pane_two.drawable_device_resident_for_test(),
+        ),
+    );
+
+    // Focus reporting is a PTY protocol, not merely an AppKit responder detail. A hidden
+    // custom tab shares the selected tab's key NSWindow, so the exact DECSET 1004 bytes
+    // prove selection is part of focus ownership and that the new responder is installed
+    // before its state is synchronized.
+    let focus_reports = dir_two.join("focus-reports.bin");
+    pane_two.force_window_key_for_test();
+    insert_text(
+        &pane_two,
+        &format!(
+            "stty raw -echo; printf '\\033[?1004h'; dd bs=1 count=9 of={} 2>/dev/null; stty sane\n",
+            shell_quote(&focus_reports),
+        ),
+    );
+    pump_until(5.0, || {
+        std::fs::metadata(&focus_reports).is_ok_and(|metadata| metadata.len() >= 3)
+    });
+    let focus_in_ready =
+        std::fs::metadata(&focus_reports).is_ok_and(|metadata| metadata.len() >= 3);
+    assert!(mt_shell::window_background::select_tab(&window, 0));
+    pump_until(5.0, || {
+        std::fs::metadata(&focus_reports).is_ok_and(|metadata| metadata.len() >= 6)
+    });
+    let focus_out_ready =
+        std::fs::metadata(&focus_reports).is_ok_and(|metadata| metadata.len() >= 6);
+    assert!(mt_shell::window_background::select_tab(&window, 1));
+    pump_until(5.0, || {
+        std::fs::metadata(&focus_reports).is_ok_and(|metadata| metadata.len() >= 9)
+    });
+    let focus_bytes = std::fs::read(&focus_reports).unwrap_or_default();
+    expect(
+        "DECSET 1004 follows custom-tab selection with exact focus-in/out ordering",
+        focus_in_ready && focus_out_ready && focus_bytes.as_slice() == b"\x1b[I\x1b[O\x1b[I",
+        format!("bytes={focus_bytes:?}"),
+    );
+
+    let shared_drawable_layer = pane_two.drawable_layer_identity_for_test();
+    let claimed = send_command_digit(&window, "1", 18);
+    pump(0.25);
+    let header = mt_shell::window_background::tab_header_snapshot(&window);
+    let first_selected = pane_one.resize_snapshot();
+    let second_hidden = pane_two.resize_snapshot();
+    expect(
+        "Command-1 switches the custom controller without changing NSWindow",
+        claimed
+            && header.selected == Some(0)
+            && pane_one
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == window.windowNumber())
+            && pane_two
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == window.windowNumber())
+            && first_selected.drawable_pixels[0] > 1.0
+            && second_hidden.drawable_pixels == [1.0, 1.0]
+            && pane_one.display_link_resident_for_test()
+            && pane_one.display_link_paused_for_test() == Some(false)
+            && !pane_two.display_link_resident_for_test()
+            && pane_two.retained_in_flight_frames_for_test() == 0
+            && pane_one.drawable_device_resident_for_test()
+            && pane_one.drawable_layer_attached_for_test()
+            && pane_one.drawable_layer_identity_for_test() == shared_drawable_layer
+            && !pane_two.drawable_device_resident_for_test()
+            && !pane_two.drawable_layer_attached_for_test(),
+        format!(
+            "claimed={claimed}, header={header:?}, drawables {:?}/{:?}, links={}/{}, selected paused={:?}, hidden retained={}, devices={}/{}, layers={}/{}",
+            first_selected.drawable_pixels,
+            second_hidden.drawable_pixels,
+            pane_one.display_link_resident_for_test(),
+            pane_two.display_link_resident_for_test(),
+            pane_one.display_link_paused_for_test(),
+            pane_two.retained_in_flight_frames_for_test(),
+            pane_one.drawable_device_resident_for_test(),
+            pane_two.drawable_device_resident_for_test(),
+            pane_one.drawable_layer_attached_for_test(),
+            pane_two.drawable_layer_attached_for_test(),
+        ),
+    );
+
+    let hidden_ticks = second_hidden.display_ticks;
+    pump(0.2);
+    let second_still_hidden = pane_two.resize_snapshot();
+    expect(
+        "the hidden custom tab emits no presentation ticks",
+        second_still_hidden.display_ticks == hidden_ticks
+            && !pane_two.display_link_resident_for_test(),
+        format!(
+            "ticks {hidden_ticks}->{}, link={}",
+            second_still_hidden.display_ticks,
+            pane_two.display_link_resident_for_test(),
+        ),
+    );
+
+    // Recreating a Metal display link after removing the sole source from a layer has
+    // historically been vulnerable to silently dead clocks. Exercise both directions
+    // repeatedly: exactly one source must exist, the selected pane must tick, and the
+    // hidden pane must remain completely presentation-free on every cycle.
+    let mut repeated_switches_ok = true;
+    for cycle in 0..8 {
+        let selected = cycle % 2;
+        let (selected_pane, hidden_pane) = if selected == 0 {
+            (&pane_one, &pane_two)
+        } else {
+            (&pane_two, &pane_one)
+        };
+        let before = selected_pane.resize_snapshot().display_ticks;
+        repeated_switches_ok &= mt_shell::window_background::select_tab(&window, selected);
+        pump_until(2.0, || {
+            selected_pane.resize_snapshot().display_ticks > before
+                && selected_pane.display_link_resident_for_test()
+                && selected_pane.display_link_paused_for_test() == Some(false)
+                && selected_pane.drawable_layer_identity_for_test() == shared_drawable_layer
+                && !hidden_pane.display_link_resident_for_test()
+                && hidden_pane.resize_snapshot().drawable_pixels == [1.0, 1.0]
+                && hidden_pane.retained_in_flight_frames_for_test() == 0
+        });
+        repeated_switches_ok &= selected_pane.resize_snapshot().display_ticks > before
+            && selected_pane.display_link_resident_for_test()
+            && selected_pane.drawable_layer_identity_for_test() == shared_drawable_layer
+            && !hidden_pane.display_link_resident_for_test();
+    }
+    repeated_switches_ok &= mt_shell::window_background::select_tab(&window, 0);
+    pump_until(2.0, || {
+        pane_one.display_link_resident_for_test()
+            && pane_one.display_link_paused_for_test() == Some(false)
+            && !pane_two.display_link_resident_for_test()
+    });
+    expect(
+        "repeated custom-tab switches recreate exactly one live display link",
+        repeated_switches_ok
+            && pane_one.display_link_resident_for_test()
+            && !pane_two.display_link_resident_for_test(),
+        format!(
+            "ok={repeated_switches_ok}, links={}/{}, ticks={}/{}",
+            pane_one.display_link_resident_for_test(),
+            pane_two.display_link_resident_for_test(),
+            pane_one.resize_snapshot().display_ticks,
+            pane_two.resize_snapshot().display_ticks,
+        ),
+    );
+
+    // A hidden native tab used to keep its own first responder because it was another
+    // NSWindow. In the custom architecture the retained focus identity must provide the
+    // equivalent title ownership without allowing that background tab to rename the one
+    // public window.
+    insert_text(&pane_two, "printf '\\033]2;hidden-updated\\007'\n");
+    pump_until(5.0, || {
+        mt_shell::window_background::tab_header_snapshot(&window)
+            .labels
+            .get(1)
+            .is_some_and(|label| label == "hidden-updated")
+    });
+    let hidden_title_header = mt_shell::window_background::tab_header_snapshot(&window);
+    expect(
+        "the remembered pane keeps a hidden tab title live without changing the NSWindow title",
+        hidden_title_header.labels.get(1).map(String::as_str) == Some("hidden-updated")
+            && window.title().to_string() == name_one,
+        format!(
+            "labels={:?}, window_title={}",
+            hidden_title_header.labels,
+            window.title()
+        ),
+    );
+
+    pane_one.split_right_for_probe();
+    pump(0.1);
+    let mut live_panes = Vec::new();
+    if let Some(content) = window.contentView() {
+        collect_panes(&content, &mut live_panes);
+    }
+    let split_peer = live_panes
+        .iter()
+        .find(|pane| !std::ptr::eq(&***pane, &*pane_one) && !std::ptr::eq(&***pane, &*pane_two))
+        .cloned();
+    mt_gpu::settings_store::shared()
+        .borrow_mut()
+        .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.7));
+    pane_one.adopt_settings_for_test();
+    pane_two.adopt_settings_for_test();
+    if let Some(peer) = split_peer.as_ref() {
+        peer.adopt_settings_for_test();
+    }
+    if let Some(peer) = split_peer.as_ref() {
+        window.makeFirstResponder(Some(peer));
+    }
+    assert!(mt_shell::window_background::select_tab(&window, 1));
+    pump_until(2.0, || {
+        pane_two.display_link_resident_for_test()
+            && !pane_one.display_link_resident_for_test()
+            && split_peer
+                .as_ref()
+                .is_some_and(|peer| !peer.display_link_resident_for_test())
+    });
+    let split_hidden_ok = split_peer.as_ref().is_some_and(|peer| {
+        pane_one.resize_snapshot().drawable_pixels == [1.0, 1.0]
+            && peer.resize_snapshot().drawable_pixels == [1.0, 1.0]
+            && !pane_one.drawable_device_resident_for_test()
+            && !peer.drawable_device_resident_for_test()
+            && !pane_one.drawable_layer_attached_for_test()
+            && !peer.drawable_layer_attached_for_test()
+            && pane_one.retained_in_flight_frames_for_test() == 0
+            && peer.retained_in_flight_frames_for_test() == 0
+            && !pane_one.drawable_layer_opaque_for_test()
+            && !peer.drawable_layer_opaque_for_test()
+            && mt_shell::view::presentation_layer_transit_snapshot_for_test() == (0, 0)
+    });
+    expect(
+        "every pane in a hidden split tab releases its presentation residency",
+        split_hidden_ok,
+        format!(
+            "hidden={:?}/{:?}, devices={}/{}, layers={}/{}, transit={:?}",
+            pane_one.resize_snapshot().drawable_pixels,
+            split_peer
+                .as_ref()
+                .map(|peer| peer.resize_snapshot().drawable_pixels),
+            pane_one.drawable_device_resident_for_test(),
+            split_peer
+                .as_ref()
+                .is_some_and(|peer| peer.drawable_device_resident_for_test()),
+            pane_one.drawable_layer_attached_for_test(),
+            split_peer
+                .as_ref()
+                .is_some_and(|peer| peer.drawable_layer_attached_for_test()),
+            mt_shell::view::presentation_layer_transit_snapshot_for_test(),
+        ),
+    );
+    let single_tab_layer = pane_two.drawable_layer_identity_for_test();
+    assert!(mt_shell::window_background::select_tab(&window, 0));
+    pump_until(2.0, || {
+        pane_one.display_link_resident_for_test()
+            && split_peer
+                .as_ref()
+                .is_some_and(|peer| peer.display_link_resident_for_test())
+            && !pane_two.display_link_resident_for_test()
+    });
+    let restored_focus = window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok());
+    let split_restored_ok = split_peer.as_ref().is_some_and(|peer| {
+        let first = pane_one.drawable_layer_identity_for_test();
+        let second = peer.drawable_layer_identity_for_test();
+        pane_one.resize_snapshot().drawable_pixels[0] > 1.0
+            && peer.resize_snapshot().drawable_pixels[0] > 1.0
+            && pane_one.display_link_resident_for_test()
+            && peer.display_link_resident_for_test()
+            && pane_one.drawable_device_resident_for_test()
+            && peer.drawable_device_resident_for_test()
+            && pane_one.drawable_layer_attached_for_test()
+            && peer.drawable_layer_attached_for_test()
+            && !pane_one.drawable_layer_opaque_for_test()
+            && !peer.drawable_layer_opaque_for_test()
+            && pane_one.drawable_layer_background_alpha_for_test() == Some(0.0)
+            && peer.drawable_layer_background_alpha_for_test() == Some(0.0)
+            && first != second
+            && (first == single_tab_layer || second == single_tab_layer)
+            && !pane_two.display_link_resident_for_test()
+            && mt_shell::view::presentation_layer_transit_snapshot_for_test() == (0, 0)
+    });
+    expect(
+        "restoring an asymmetric split reuses one live layer without leaking surplus transit",
+        split_restored_ok,
+        format!(
+            "drawables={:?}/{:?}, ids={}/{}, source={single_tab_layer}, links={}/{}/{}, transit={:?}",
+            pane_one.resize_snapshot().drawable_pixels,
+            split_peer
+                .as_ref()
+                .map(|peer| peer.resize_snapshot().drawable_pixels),
+            pane_one.drawable_layer_identity_for_test(),
+            split_peer
+                .as_ref()
+                .map_or(0, |peer| peer.drawable_layer_identity_for_test()),
+            pane_one.display_link_resident_for_test(),
+            split_peer
+                .as_ref()
+                .is_some_and(|peer| peer.display_link_resident_for_test()),
+            pane_two.display_link_resident_for_test(),
+            mt_shell::view::presentation_layer_transit_snapshot_for_test(),
+        ),
+    );
+    expect(
+        "switching tabs restores the exact focused split pane",
+        split_peer.as_ref().is_some_and(|peer| {
+            restored_focus
+                .as_ref()
+                .is_some_and(|focused| std::ptr::eq(&**focused, &**peer))
+        }),
+        format!(
+            "split_peer={}, restored={}",
+            split_peer.is_some(),
+            restored_focus.is_some()
+        ),
+    );
+    mt_gpu::settings_store::shared()
+        .borrow_mut()
+        .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(1.0));
+    pane_one.adopt_settings_for_test();
+    pane_two.adopt_settings_for_test();
+    if let Some(peer) = split_peer.as_ref() {
+        peer.adopt_settings_for_test();
+    }
+
     pane_one.force_active_for_test();
     pane_two.force_active_for_test();
-    let first_before_wake = pane_one.resize_snapshot();
-    let second_before_wake = pane_two.resize_snapshot();
-    let first_lifecycle_before = pane_one.display_link_lifecycle_for_test();
-    let second_lifecycle_before = pane_two.display_link_lifecycle_for_test();
     let workspace = NSWorkspace::sharedWorkspace();
     unsafe {
         workspace
@@ -281,453 +984,1100 @@ fn main() {
             .postNotificationName_object(NSWorkspaceScreensDidWakeNotification, None);
     }
     pump(0.2);
-    let first_after_wake = pane_one.resize_snapshot();
-    let second_after_wake = pane_two.resize_snapshot();
-    let first_lifecycle_after = pane_one.display_link_lifecycle_for_test();
-    let second_lifecycle_after = pane_two.display_link_lifecycle_for_test();
-    let pause_after_wake = (
-        pane_one.display_link_paused_for_test(),
-        pane_two.display_link_paused_for_test(),
-    );
-    let rebound_once = |before: (Option<usize>, u64, u64, u64),
-                        after: (Option<usize>, u64, u64, u64)| {
-        before.0.is_some()
-            && after.0.is_some()
-            && exactly_one_delivery(before.1, after.1)
-            && exactly_one_delivery(before.3, after.3)
-    };
     expect(
-        "display wake preserves hidden-tab drawable residency",
-        rebound_once(first_lifecycle_before, first_lifecycle_after)
-            && rebound_once(second_lifecycle_before, second_lifecycle_after)
-            && first_after_wake.display_ticks > first_before_wake.display_ticks
-            && second_after_wake.display_ticks == second_before_wake.display_ticks
-            && first_after_wake.submitted_frames > first_before_wake.submitted_frames
-            && second_after_wake.submitted_frames == second_before_wake.submitted_frames
-            && first_after_wake.drawable_pixels == first_before_wake.drawable_pixels
-            && second_after_wake.drawable_pixels == [1.0, 1.0]
-            && pause_after_wake == (Some(false), Some(true)),
+        "display wake does not reacquire the hidden tab's large drawable",
+        pane_two.resize_snapshot().drawable_pixels == [1.0, 1.0]
+            && !pane_two.display_link_resident_for_test(),
         format!(
-            "selected {:?}/{:?} frames {}->{}, hidden {:?}/{:?} frames {}->{}, \
-             ticks {}->{}, drawables {:?}/{:?}, paused {:?}",
-            first_lifecycle_before,
-            first_lifecycle_after,
-            first_before_wake.submitted_frames,
-            first_after_wake.submitted_frames,
-            second_lifecycle_before,
-            second_lifecycle_after,
-            second_before_wake.submitted_frames,
-            second_after_wake.submitted_frames,
-            second_before_wake.display_ticks,
-            second_after_wake.display_ticks,
-            first_after_wake.drawable_pixels,
-            second_after_wake.drawable_pixels,
-            pause_after_wake
-        ),
-    );
-    let claimed = send_command_digit(&one, "2", 19);
-    // Offscreen windows under Prohibited activation do not receive WindowServer
-    // occlusion transitions. Deliver the same notification production receives when a
-    // native tab changes so this fixture exercises the registered selector too.
-    post_window_state_changed(&one);
-    post_window_state_changed(&two);
-    pump(0.2);
-    expect(
-        "⌘2 selects the second tab",
-        claimed && is_selected(&one, &two),
-        format!(
-            "claimed={claimed}, second selected={}",
-            is_selected(&one, &two)
-        ),
-    );
-    expect(
-        "the selected second tab keeps its traffic lights above the Metal content",
-        traffic_lights_frontmost(&two),
-        format!("titlebar frontmost={}", traffic_lights_frontmost(&two)),
-    );
-    let first_hidden = pane_one.resize_snapshot();
-    let second_selected = pane_two.resize_snapshot();
-    let pause_after_switch = (
-        pane_one.display_link_paused_for_test(),
-        pane_two.display_link_paused_for_test(),
-    );
-    expect(
-        "switching tabs transfers drawable residency and the one running clock",
-        first_hidden.drawable_pixels == [1.0, 1.0]
-            && second_selected.drawable_pixels == first_selected.drawable_pixels
-            && first_hidden.session_grid == first_selected.session_grid
-            && second_selected.session_grid == second_hidden.session_grid
-            && pause_after_switch == (Some(true), Some(false)),
-        format!(
-            "first drawable {:?}, second drawable {:?}, grids {:?}/{:?}, paused {:?}",
-            first_hidden.drawable_pixels,
-            second_selected.drawable_pixels,
-            first_hidden.session_grid,
-            second_selected.session_grid,
-            pause_after_switch
-        ),
-    );
-    let first_hidden_ticks = first_hidden.display_ticks;
-    let second_selected_ticks = second_selected.display_ticks;
-    pump(0.2);
-    let first_still_hidden = pane_one.resize_snapshot();
-    let second_still_selected = pane_two.resize_snapshot();
-    expect(
-        "a hidden tab emits no display ticks while the selected tab keeps rendering",
-        first_still_hidden.display_ticks == first_hidden_ticks
-            && second_still_selected.display_ticks > second_selected_ticks,
-        format!(
-            "hidden ticks {}->{}, selected ticks {}->{}",
-            first_hidden_ticks,
-            first_still_hidden.display_ticks,
-            second_selected_ticks,
-            second_still_selected.display_ticks
-        ),
-    );
-    const HIDDEN_MODEL_MARKER: &str = "hidden-model-still-pumps";
-    insert_text(
-        &pane_one,
-        "printf '\\033[2J\\033[Hhidden-model-still-pumps'\r",
-    );
-    pump_until(3.0, || {
-        pane_one.buffer_occurrences_for_test(HIDDEN_MODEL_MARKER) > 0
-    });
-    let first_after_hidden_output = pane_one.resize_snapshot();
-    expect(
-        "a paused hidden tab still consumes PTY output without presentation ticks",
-        pane_one.buffer_occurrences_for_test(HIDDEN_MODEL_MARKER) > 0
-            && first_after_hidden_output.display_ticks == first_still_hidden.display_ticks
-            && pane_one.display_link_paused_for_test() == Some(true),
-        format!(
-            "marker={}, ticks {}->{}, paused {:?}",
-            pane_one.buffer_occurrences_for_test(HIDDEN_MODEL_MARKER),
-            first_still_hidden.display_ticks,
-            first_after_hidden_output.display_ticks,
-            pane_one.display_link_paused_for_test()
-        ),
-    );
-    let switched_back = send_command_digit(&two, "1", 18);
-    post_window_state_changed(&one);
-    post_window_state_changed(&two);
-    pump(0.2);
-    let first_restored = pane_one.resize_snapshot();
-    let pause_after_restore = (
-        pane_one.display_link_paused_for_test(),
-        pane_two.display_link_paused_for_test(),
-    );
-    expect(
-        "a suspended tab restores its exact drawable and display clock when selected again",
-        switched_back
-            && is_selected(&two, &one)
-            && first_restored.drawable_pixels == first_selected.drawable_pixels
-            && first_restored.display_ticks > first_after_hidden_output.display_ticks
-            && pause_after_restore == (Some(false), Some(true)),
-        format!(
-            "claimed={switched_back}, first selected={}, drawable {:?}, ticks {}->{}, paused {:?}",
-            is_selected(&two, &one),
-            first_restored.drawable_pixels,
-            first_after_hidden_output.display_ticks,
-            first_restored.display_ticks,
-            pause_after_restore
-        ),
-    );
-
-    // The website-only flicker was a native-tab ownership race: both retained windows
-    // keep their 20 Hz model pump, and the hidden one's `sync_mouse_moved_events` used to
-    // clear the selected window's process-wide hover. Put a real URL at a deterministic
-    // grid cell, then enter the same post-guard renderer/registry core as both production
-    // pointer paths. The activation guard has its own exhaustive truth-table test because
-    // Prohibited offscreen fixtures intentionally cannot become key windows.
-    const HOVER_URL: &str = "https://example.dev/x";
-    insert_text(
-        &pane_one,
-        "printf '\\033[2J\\033[Hsee https://example.dev/x'\r",
-    );
-    pump_until(3.0, || pane_one.buffer_occurrences_for_test(HOVER_URL) > 0);
-    let first_hover = pane_one.native_tab_link_hover_probe_for_test(&pane_two, (6, 0));
-    expect(
-        "a real link hover survives the hidden native tab's model pump and still clears",
-        first_hover == [true, true, true],
-        format!("acquired/survived/cleared={first_hover:?}"),
-    );
-
-    let switched_to_second = send_command_digit(&one, "2", 19);
-    post_window_state_changed(&one);
-    post_window_state_changed(&two);
-    insert_text(
-        &pane_two,
-        "printf '\\033[2J\\033[Hsee https://example.dev/x'\r",
-    );
-    pump_until(3.0, || pane_two.buffer_occurrences_for_test(HOVER_URL) > 0);
-    let second_hover = pane_two.native_tab_link_hover_probe_for_test(&pane_one, (6, 0));
-    expect(
-        "the same hover invariants hold after native-tab selection changes",
-        switched_to_second && is_selected(&one, &two) && second_hover == [true, true, true],
-        format!(
-            "switched={switched_to_second}, selected={}, acquired/survived/cleared={second_hover:?}",
-            is_selected(&one, &two),
-        ),
-    );
-
-    let _ = send_command_digit(&one, "2", 19);
-    post_window_state_changed(&one);
-    post_window_state_changed(&two);
-    pump(0.2);
-
-    // 1. The folder reaches the tab. Both windows, because only the *key* pane writes a
-    //    title and a tab that lost focus keeps the last one it set.
-    pump_until(10.0, || {
-        one.title().to_string() == name_one && two.title().to_string() == name_two
-    });
-    expect(
-        "the tab a shell started in wears that folder's name",
-        one.title().to_string() == name_one,
-        format!("{:?} (want {name_one:?})", one.title().to_string()),
-    );
-    expect(
-        "so does the second tab, with its own folder",
-        two.title().to_string() == name_two,
-        format!("{:?} (want {name_two:?})", two.title().to_string()),
-    );
-
-    // 2. The item is on the menu AppKit owns.
-    let titles = mt_shell::tabmenu::context_menu_titles(&two);
-    expect(
-        "Rename Tab… is on the tab's context menu",
-        titles.iter().any(|title| title == "Rename Tab…"),
-        format!("{titles:?}"),
-    );
-    // Installed on every focus change, so the guard against a second copy is not academic.
-    expect(
-        "installing it again adds nothing",
-        titles.iter().filter(|t| *t == "Rename Tab…").count() == 1,
-        format!(
-            "{} copies in {titles:?}",
-            titles.iter().filter(|t| *t == "Rename Tab…").count()
-        ),
-    );
-    expect(
-        "AppKit's own items are still there, and still first",
-        titles.first().map(String::as_str) == Some("Close Tab"),
-        format!("{titles:?}"),
-    );
-
-    expect(
-        "the menu validates its items, which is what decides enabled vs grey",
-        mt_shell::tabmenu::context_menu_validates(&two),
-        "autoenablesItems".to_string(),
-    );
-
-    expect(
-        "the item is enabled, not grey — the window must answer renameTab:",
-        mt_shell::tabmenu::rename_item_state(&two) == Some((true, true, true)),
-        format!(
-            "(has target, answers renameTab:, enabled) = {:?}",
-            mt_shell::tabmenu::rename_item_state(&two)
-        ),
-    );
-
-    // 3. The pin holds against the pump. `sync_window_title` is still setting the window's
-    //    title 20 times a second underneath this.
-    two.tab().setTitle(Some(&NSString::from_str("Some task")));
-    pump(0.6);
-    expect(
-        "a renamed tab keeps its name while the pump runs",
-        two.tab().title().to_string() == "Some task",
-        format!("{:?} (want \"Some task\")", two.tab().title().to_string()),
-    );
-    expect(
-        "and the window underneath still tracks the folder",
-        two.title().to_string() == name_two,
-        format!("{:?} (want {name_two:?})", two.title().to_string()),
-    );
-
-    // 4. Clearing it gives the tab back to the folder — the empty-name path, through the
-    //    same call the dialog's OK button makes. Whitespace counts as empty.
-    mt_shell::tabmenu::apply_rename(&two, "  Renamed again  ");
-    expect(
-        "a name is trimmed before it lands on the tab",
-        two.tab().title().to_string() == "Renamed again",
-        format!("{:?}", two.tab().title().to_string()),
-    );
-    mt_shell::tabmenu::apply_rename(&two, "   ");
-    pump(0.3);
-    expect(
-        "clearing the name hands the tab back to the folder",
-        two.tab().title().to_string() == name_two,
-        format!("{:?} (want {name_two:?})", two.tab().title().to_string()),
-    );
-
-    // 5. A second, independent group gets the item too. The menu belongs to the group, not
-    //    to the app — two groups, two `NSMenu`s (measured by `tab_menu_probe`) — so a cache
-    //    that merely remembered "this window is done" would leave the second group without
-    //    an item, and `Move Tab to New Window` on AppKit's own menu is how a user gets there.
-    let three = make_window(mtm, "tab-three");
-    // `open_window`'s trick: shown in `Preferred` mode with the same tabbing identifier,
-    // AppKit folds a new window straight into the existing group instead of starting one.
-    three.setTabbingMode(NSWindowTabbingMode::Disallowed);
-    let pane_three = install_pane(mtm, &ctx, &three, &dir_one);
-    three.setTabbingMode(NSWindowTabbingMode::Preferred);
-    pump(0.4);
-    let four = make_window(mtm, "tab-four");
-    three.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
-    let pane_four = install_pane(mtm, &ctx, &four, &dir_two);
-    pump(1.0);
-
-    let second_group = mt_shell::tabmenu::context_menu_titles(&four);
-    expect(
-        "a second, independent group is really a second group",
-        four.tabGroup().map(|g| g.windows().len()) == Some(2),
-        format!("{:?} windows", four.tabGroup().map(|g| g.windows().len())),
-    );
-    expect(
-        "the second group's own menu carries the item as well",
-        second_group.iter().filter(|t| *t == "Rename Tab…").count() == 1,
-        format!("{second_group:?}"),
-    );
-    if let Some(group) = four.tabGroup() {
-        group.setSelectedWindow(Some(&three));
-        post_window_state_changed(&three);
-        post_window_state_changed(&four);
-        pump(0.2);
-    }
-    expect(
-        "the unselected member of the second group also suspends its drawable and clock",
-        pane_three.resize_snapshot().drawable_pixels[0] > 1.0
-            && pane_four.resize_snapshot().drawable_pixels == [1.0, 1.0]
-            && pane_three.display_link_paused_for_test() == Some(false)
-            && pane_four.display_link_paused_for_test() == Some(true),
-        format!(
-            "selected {:?}, hidden {:?}, paused {:?}/{:?}",
-            pane_three.resize_snapshot().drawable_pixels,
-            pane_four.resize_snapshot().drawable_pixels,
-            pane_three.display_link_paused_for_test(),
-            pane_four.display_link_paused_for_test()
-        ),
-    );
-
-    // 6. Two windows that have *each* already been installed for, pulled out of their groups
-    //    and tabbed together, form a group whose menu is new and has no item on it. This is
-    //    the case that says the install must be remembered per *bar*, not per window: a cache
-    //    that only knew "this window is done" would skip both and leave the new group without
-    //    a rename. `Move Tab to New Window` on AppKit's own menu is how a user gets here.
-    if let (Some(group_one), Some(group_two)) = (two.tabGroup(), four.tabGroup()) {
-        group_one.removeWindow(&two);
-        group_two.removeWindow(&four);
-        post_window_state_changed(&four);
-        pump(0.5);
-        expect(
-            "moving a hidden tab to its own window restores its drawable and clock",
-            pane_four.resize_snapshot().drawable_pixels == first_selected.drawable_pixels
-                && pane_four.display_link_paused_for_test() == Some(false),
-            format!(
-                "detached {:?}, paused {:?}",
-                pane_four.resize_snapshot().drawable_pixels,
-                pane_four.display_link_paused_for_test()
-            ),
-        );
-        two.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
-        four.makeKeyAndOrderFront(None);
-        post_window_state_changed(&two);
-        post_window_state_changed(&four);
-        pump(1.0);
-    }
-    let regrouped = mt_shell::tabmenu::context_menu_titles(&four);
-    expect(
-        "regrouping two installed tabs selects one clock and pauses the other",
-        four.tabGroup().map(|g| g.windows().len()) == Some(2)
-            && pane_four.display_link_paused_for_test() == Some(false)
-            && pane_two.display_link_paused_for_test() == Some(true),
-        format!(
-            "{:?} windows, paused hidden {:?}, selected {:?}",
-            four.tabGroup().map(|g| g.windows().len()),
+            "drawable {:?}, link={}, paused {:?}",
+            pane_two.resize_snapshot().drawable_pixels,
+            pane_two.display_link_resident_for_test(),
             pane_two.display_link_paused_for_test(),
-            pane_four.display_link_paused_for_test()
-        ),
-    );
-    expect(
-        "and that new group's menu gets the item too",
-        regrouped.iter().filter(|t| *t == "Rename Tab…").count() == 1,
-        format!("{regrouped:?}"),
-    );
-
-    // AppKit owns this item and retargets it to the right-clicked tab's NSWindow. The
-    // shipped subclass must answer it directly so all other tabs are one atomic close,
-    // not a series of delegate callbacks that can be interrupted by one confirmation.
-    expect(
-        "the terminal window answers AppKit's Close Other Tabs action",
-        four.respondsToSelector(sel!(performCloseOtherTabs:)),
-        "respondsToSelector: performCloseOtherTabs:".to_string(),
-    );
-    if let Some(group) = four.tabGroup() {
-        group.setSelectedWindow(Some(&four));
-    }
-    let _: () = unsafe {
-        msg_send![
-            &*four,
-            performCloseOtherTabs: std::ptr::null::<AnyObject>()
-        ]
-    };
-    pump(0.5);
-    expect(
-        "Close Other Tabs preserves its target and closes the rest",
-        four.isVisible() && !two.isVisible(),
-        format!(
-            "target visible {}, other visible {}",
-            four.isVisible(),
-            two.isVisible()
         ),
     );
 
-    // Closing a native tabbed window makes AppKit ask every member window through its
-    // delegate. Reproduce those callbacks in one run-loop turn: neither tab may disappear
-    // early, and the delayed coordinator must eventually close the complete group.
-    let five = make_window(mtm, "tab-five");
-    five.setTabbingMode(NSWindowTabbingMode::Disallowed);
-    let _pane_five = install_pane(mtm, &ctx, &five, &dir_one);
-    five.setTabbingMode(NSWindowTabbingMode::Preferred);
-    let six = make_window(mtm, "tab-six");
-    five.addTabbedWindow_ordered(&six, NSWindowOrderingMode::Above);
-    let _pane_six = install_pane(mtm, &ctx, &six, &dir_two);
+    let background_was_only_pane = pane_two.is_only_pane_for_probe();
+    mt_shell::window_background::request_surface_close_for_probe(&pane_two);
+    pump(0.1);
+    let exact_background_close = mt_shell::window_background::tab_header_snapshot(&window);
+    expect(
+        "a background shell exit closes its own stable tab, never the selected tab",
+        background_was_only_pane
+            && mt_shell::window_background::tab_count(&window) == 1
+            && pane_two.window().is_none()
+            && pane_one.window().is_some()
+            && exact_background_close.selected == Some(0),
+        format!("header={exact_background_close:?}"),
+    );
+
+    let pane_two = make_pane(mtm, &ctx, frame);
+    assert!(mt_shell::window_background::append_tab(
+        &window, &pane_two, mtm, &name_two,
+    ));
+    window.makeFirstResponder(Some(&pane_two));
+    start_pane(&pane_two, &dir_two);
+    assert!(mt_shell::window_background::select_tab(&window, 0));
+
+    mt_shell::tabmenu::apply_rename(&window, "  Renamed tab  ");
     pump(0.3);
-    five.performClose(None);
-    six.performClose(None);
+    let renamed = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
-        "a grouped window close waits before destroying any tab",
-        five.isVisible() && six.isVisible(),
+        "rename is pinned to the selected custom tab",
+        renamed
+            .labels
+            .first()
+            .is_some_and(|label| label == "Renamed tab")
+            && window.title().to_string() == "Renamed tab",
         format!(
-            "first visible {}, second visible {}",
-            five.isVisible(),
-            six.isVisible()
+            "header={renamed:?}, window={:?}",
+            window.title().to_string()
         ),
     );
-    pump(0.5);
+    mt_shell::tabmenu::apply_rename(&window, "  ");
+    pump(0.3);
+    let restored = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
-        "the native close batch destroys the whole tab group atomically",
-        !five.isVisible() && !six.isVisible(),
+        "clearing a rename restores the live folder title",
+        restored
+            .labels
+            .first()
+            .is_some_and(|label| label == &name_one)
+            && window.title().to_string() == name_one,
         format!(
-            "first visible {}, second visible {}",
-            five.isVisible(),
-            six.isVisible()
+            "header={restored:?}, window={:?}",
+            window.title().to_string()
         ),
     );
 
+    let closing_layer_ids = split_peer.as_ref().map(|peer| {
+        [
+            pane_one.drawable_layer_identity_for_test(),
+            peer.drawable_layer_identity_for_test(),
+        ]
+    });
+    let closed = mt_shell::window_background::close_selected_tab(&window);
+    let close_motion = mt_shell::window_background::tab_header_snapshot(&window);
+    pump(0.2);
+    let after_close = mt_shell::window_background::tab_header_snapshot(&window);
+    let removed_from_window = pane_one.window().is_none();
     expect(
-        "none of it raised anything at the ObjC boundary",
+        "closing a tab animates survivors into the vacated slot",
+        close_motion.motion_active && close_motion.moving_tabs >= 1 && close_motion.plus_moving,
+        format!("motion={close_motion:?}"),
+    );
+    expect(
+        "closing the selected tab removes exactly one custom tab",
+        closed
+            && mt_shell::window_background::tab_count(&window) == 1
+            && after_close.labels == [name_two.as_str()]
+            && after_close.selected == Some(0)
+            && window.title().to_string() == name_two
+            && removed_from_window
+            && pane_two.resize_snapshot().drawable_pixels[0] > 1.0
+            && closing_layer_ids
+                .is_some_and(|ids| ids.contains(&pane_two.drawable_layer_identity_for_test()))
+            && mt_shell::view::presentation_layer_transit_snapshot_for_test() == (0, 0),
+        format!(
+            "closed={closed}, count={}, header={after_close:?}, removed={}, survivor={:?}, survivor_layer={}, closing_layers={closing_layer_ids:?}, transit={:?}",
+            mt_shell::window_background::tab_count(&window),
+            removed_from_window,
+            pane_two.resize_snapshot().drawable_pixels,
+            pane_two.drawable_layer_identity_for_test(),
+            mt_shell::view::presentation_layer_transit_snapshot_for_test(),
+        ),
+    );
+
+    let pane_three = make_pane(mtm, &ctx, frame);
+    pane_two.split_right_for_probe();
+    pump(0.1);
+    let hidden_split = unsafe { pane_two.superview() }
+        .and_then(|view| view.downcast::<NSSplitView>().ok())
+        .expect("survivor tab split");
+    hidden_split.setPosition_ofDividerAtIndex(180.0, 0);
+    hidden_split.layoutSubtreeIfNeeded();
+    let hidden_divider_before = hidden_split
+        .subviews()
+        .iter()
+        .next()
+        .expect("first hidden split pane")
+        .frame()
+        .size
+        .width;
+    assert!(mt_shell::window_background::append_tab(
+        &window,
+        &pane_three,
+        mtm,
+        &name_three,
+    ));
+    window.makeFirstResponder(Some(&pane_three));
+    start_pane(&pane_three, &dir_three);
+    pump_until(10.0, || pane_three.resize_snapshot().session_grid.is_some());
+    pane_three.split_right_for_probe();
+    pump(0.1);
+    pane_three.equalize_splits_for_probe();
+    pump(0.1);
+    let hidden_divider_after = hidden_split
+        .subviews()
+        .iter()
+        .next()
+        .expect("first hidden split pane")
+        .frame()
+        .size
+        .width;
+    expect(
+        "equalize in the selected tab cannot mutate a hidden tab's split tree",
+        (hidden_divider_after - hidden_divider_before).abs() < 0.01,
+        format!("hidden divider {hidden_divider_before}->{hidden_divider_after}"),
+    );
+    let session_grid_before_detach = pane_three.resize_snapshot().session_grid;
+    let detached = mt_shell::app::detach_tab_for_probe(&window, 1);
+    pump(0.3);
+    let detached_ok = detached.as_ref().is_some_and(|destination| {
+        mt_shell::window_background::tab_count(&window) == 1
+            && mt_shell::window_background::tab_count(destination) == 1
+            && window.tabGroup().is_none()
+            && destination.tabGroup().is_none()
+            && pane_two
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == window.windowNumber())
+            && pane_three
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == destination.windowNumber())
+            && pane_three.resize_snapshot().session_grid == session_grid_before_detach
+            && pane_three.display_link_paused_for_test() == Some(false)
+    });
+    expect(
+        "detaching moves the live tab into one independent NSWindow",
+        detached_ok,
+        detached.as_ref().map_or_else(
+            || String::from("destination was not created"),
+            |destination| {
+                format!(
+                    "source={} count={}, destination={} count={}, session {:?}->{:?}, paused={:?}",
+                    window.windowNumber(),
+                    mt_shell::window_background::tab_count(&window),
+                    destination.windowNumber(),
+                    mt_shell::window_background::tab_count(destination),
+                    session_grid_before_detach,
+                    pane_three.resize_snapshot().session_grid,
+                    pane_three.display_link_paused_for_test(),
+                )
+            },
+        ),
+    );
+
+    let pane_four = make_pane(mtm, &ctx, frame);
+    let pane_five = make_pane(mtm, &ctx, frame);
+    assert!(mt_shell::window_background::append_tab(
+        &window, &pane_four, mtm, "four",
+    ));
+    assert!(mt_shell::window_background::append_tab(
+        &window, &pane_five, mtm, "five",
+    ));
+    mt_shell::window_background::request_other_tabs_close_for_probe(&window);
+    pump(0.1);
+    expect(
+        "Close Other Tabs removes all non-selected tabs in one controller transaction",
+        mt_shell::window_background::tab_count(&window) == 1
+            && pane_two.window().is_none()
+            && pane_four.window().is_none()
+            && pane_five.window().is_some()
+            && mt_shell::window_background::tab_header_snapshot(&window).labels == ["five"],
+        format!(
+            "count={}, labels={:?}",
+            mt_shell::window_background::tab_count(&window),
+            mt_shell::window_background::tab_header_snapshot(&window).labels,
+        ),
+    );
+
+    // A background shell can exit between physical drag events. The gesture must be
+    // cancelled at that controller generation boundary; otherwise its old numeric source
+    // index can suddenly name another stable tab and reorder or detach the wrong session.
+    let drag_window = make_window(mtm);
+    drag_window.setTitle(&NSString::from_str("drag-a"));
+    let drag_frame = NSRect::new(NSPoint::ZERO, drag_window.contentLayoutRect().size);
+    let drag_a = make_pane(mtm, &ctx, drag_frame);
+    let drag_b = make_pane(mtm, &ctx, drag_frame);
+    let drag_c = make_pane(mtm, &ctx, drag_frame);
+    mt_shell::window_background::install(&drag_window, &drag_a, mtm);
+    drag_window.makeFirstResponder(Some(&drag_a));
+    drag_window.makeKeyAndOrderFront(None);
+    assert!(mt_shell::window_background::append_tab(
+        &drag_window,
+        &drag_b,
+        mtm,
+        "drag-b",
+    ));
+    assert!(mt_shell::window_background::append_tab(
+        &drag_window,
+        &drag_c,
+        mtm,
+        "drag-c",
+    ));
+    pump(0.25);
+    let point_a = mt_shell::window_background::tab_drag_point_for_probe(&drag_window, 0)
+        .expect("drag tab A centre");
+    let point_b = mt_shell::window_background::tab_drag_point_for_probe(&drag_window, 1)
+        .expect("drag tab B centre");
+    let drag_header_view = mt_shell::window_background::tab_header_view_for_probe(&drag_window)
+        .expect("custom tab header");
+
+    let down = mouse_event(&drag_window, NSEventType::LeftMouseDown, point_b, 9_991);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDown, &down);
+    let below_threshold = NSPoint::new(point_b.x + 3.0, point_b.y);
+    let dragged = mouse_event(
+        &drag_window,
+        NSEventType::LeftMouseDragged,
+        below_threshold,
+        9_992,
+    );
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDragged, &dragged);
+    let small_drag = mt_shell::window_background::tab_drag_snapshot_for_probe(&drag_window);
+    let up = mouse_event(
+        &drag_window,
+        NSEventType::LeftMouseUp,
+        below_threshold,
+        9_993,
+    );
+    send_mouse(&drag_header_view, NSEventType::LeftMouseUp, &up);
+    expect(
+        "a physical movement inside the four-point threshold remains a click, not a reorder",
+        small_drag == Some((1, 1, false))
+            && mt_shell::window_background::tab_header_snapshot(&drag_window).labels
+                == ["drag-a", "drag-b", "drag-c"],
+        format!("drag={small_drag:?}"),
+    );
+
+    let down = mouse_event(&drag_window, NSEventType::LeftMouseDown, point_b, 9_994);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDown, &down);
+    let left = mouse_event(&drag_window, NSEventType::LeftMouseDragged, point_a, 9_995);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDragged, &left);
+    let crossed_left = mt_shell::window_background::tab_drag_snapshot_for_probe(&drag_window);
+    let back = mouse_event(&drag_window, NSEventType::LeftMouseDragged, point_b, 9_996);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDragged, &back);
+    let crossed_back = mt_shell::window_background::tab_drag_snapshot_for_probe(&drag_window);
+    let up = mouse_event(&drag_window, NSEventType::LeftMouseUp, point_b, 9_997);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseUp, &up);
+    expect(
+        "crossing and recrossing a neighbour midpoint reverses the live preview before drop",
+        crossed_left == Some((1, 0, true))
+            && crossed_back == Some((1, 1, true))
+            && mt_shell::window_background::tab_header_snapshot(&drag_window).labels
+                == ["drag-a", "drag-b", "drag-c"],
+        format!("left={crossed_left:?}, back={crossed_back:?}"),
+    );
+
+    let down = mouse_event(&drag_window, NSEventType::LeftMouseDown, point_b, 10_001);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDown, &down);
+    let dragged = mouse_event(&drag_window, NSEventType::LeftMouseDragged, point_a, 10_002);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseDragged, &dragged);
+    let active_drag = mt_shell::window_background::tab_drag_snapshot_for_probe(&drag_window);
+    mt_shell::window_background::request_surface_close_for_probe(&drag_a);
+    let cancelled_drag = mt_shell::window_background::tab_drag_snapshot_for_probe(&drag_window);
+    let up = mouse_event(&drag_window, NSEventType::LeftMouseUp, point_a, 10_003);
+    send_mouse(&drag_header_view, NSEventType::LeftMouseUp, &up);
+    let drag_header = mt_shell::window_background::tab_header_snapshot(&drag_window);
+    expect(
+        "an external tab removal cancels an in-flight mouse drag without identity transfer",
+        active_drag == Some((1, 0, true))
+            && cancelled_drag.is_none()
+            && drag_a.window().is_none()
+            && drag_b.window().is_some()
+            && drag_c.window().is_some()
+            && drag_header.labels == ["drag-b", "drag-c"],
+        format!(
+            "active={active_drag:?}, cancelled={cancelled_drag:?}, labels={:?}",
+            drag_header.labels,
+        ),
+    );
+    drag_window.close();
+
+    let commit_drag_window = make_window(mtm);
+    commit_drag_window.setTitle(&NSString::from_str("commit-a"));
+    let commit_frame = NSRect::new(NSPoint::ZERO, commit_drag_window.contentLayoutRect().size);
+    let commit_a = make_pane(mtm, &ctx, commit_frame);
+    let commit_b = make_pane(mtm, &ctx, commit_frame);
+    let commit_c = make_pane(mtm, &ctx, commit_frame);
+    mt_shell::window_background::install(&commit_drag_window, &commit_a, mtm);
+    assert!(mt_shell::window_background::append_tab(
+        &commit_drag_window,
+        &commit_b,
+        mtm,
+        "commit-b",
+    ));
+    assert!(mt_shell::window_background::append_tab(
+        &commit_drag_window,
+        &commit_c,
+        mtm,
+        "commit-c",
+    ));
+    commit_drag_window.makeKeyAndOrderFront(None);
+    pump(0.25);
+    let first = mt_shell::window_background::tab_drag_point_for_probe(&commit_drag_window, 0)
+        .expect("first commit tab centre");
+    let last = mt_shell::window_background::tab_drag_point_for_probe(&commit_drag_window, 2)
+        .expect("last commit tab centre");
+    let header_view = mt_shell::window_background::tab_header_view_for_probe(&commit_drag_window)
+        .expect("commit custom tab header");
+    let window_number = commit_drag_window.windowNumber();
+    let down = mouse_event(
+        &commit_drag_window,
+        NSEventType::LeftMouseDown,
+        first,
+        10_011,
+    );
+    send_mouse(&header_view, NSEventType::LeftMouseDown, &down);
+    let dragged = mouse_event(
+        &commit_drag_window,
+        NSEventType::LeftMouseDragged,
+        last,
+        10_012,
+    );
+    send_mouse(&header_view, NSEventType::LeftMouseDragged, &dragged);
+    let preview = mt_shell::window_background::tab_drag_snapshot_for_probe(&commit_drag_window);
+    let up = mouse_event(&commit_drag_window, NSEventType::LeftMouseUp, last, 10_013);
+    send_mouse(&header_view, NSEventType::LeftMouseUp, &up);
+    let committed = mt_shell::window_background::tab_header_snapshot(&commit_drag_window);
+    expect(
+        "dropping the first tab at the last midpoint commits one stable-ID reorder in one NSWindow",
+        preview == Some((0, 2, true))
+            && committed.labels == ["commit-b", "commit-c", "commit-a"]
+            && committed.selected == Some(2)
+            && commit_drag_window.windowNumber() == window_number
+            && commit_drag_window.tabGroup().is_none(),
+        format!("preview={preview:?}, header={committed:?}"),
+    );
+    commit_drag_window.close();
+
+    // Overflow must remain useful at workstation-scale tab counts. The compact strip is
+    // intentionally only the local, visual switcher: a lazy native menu provides the full
+    // untruncated list, while title churn may update only the affected cached measurement.
+    let overflow_window = make_window(mtm);
+    overflow_window.setTitle(&NSString::from_str("overflow-0"));
+    let overflow_frame = NSRect::new(NSPoint::ZERO, overflow_window.contentLayoutRect().size);
+    let overflow_first = make_pane(mtm, &ctx, overflow_frame);
+    mt_shell::window_background::install(&overflow_window, &overflow_first, mtm);
+    overflow_window.makeFirstResponder(Some(&overflow_first));
+    overflow_window.makeKeyAndOrderFront(None);
+    let mut overflow_panes = vec![overflow_first];
+    for index in 1..50 {
+        let pane = make_pane(mtm, &ctx, overflow_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &overflow_window,
+            &pane,
+            mtm,
+            &format!("overflow-{index}"),
+        ));
+        overflow_panes.push(pane);
+    }
+    pump(0.25);
+    let overflow_initial = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    let header_view = mt_shell::window_background::tab_header_view_for_probe(&overflow_window)
+        .expect("custom header view");
+    for expected in 1..=4 {
+        header_view.setNeedsDisplay(true);
+        pump_until(0.5, || {
+            mt_shell::window_background::tab_header_snapshot(&overflow_window).draw_calls
+                >= overflow_initial.draw_calls + expected
+        });
+    }
+    let after_forced_redraws = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    let overflow_ax =
+        mt_shell::window_background::accessibility_tab_controls_for_probe(&overflow_window);
+    let visible_tab_controls = overflow_ax[..50]
+        .iter()
+        .filter(|(_, hidden)| !hidden)
+        .count();
+    expect(
+        "fifty tabs keep a bounded visible AX strip plus complete overflow navigation",
+        overflow_initial.count == 50
+            && overflow_initial.selected == Some(49)
+            && overflow_ax.len() == 53
+            && overflow_ax[..50]
+                .iter()
+                .enumerate()
+                .all(|(index, (tag, _))| *tag == index as isize)
+            && visible_tab_controls > 0
+            && visible_tab_controls < 50
+            && overflow_ax[49] == (49, false)
+            && overflow_ax[50..] == [(-1, false), (-3, false), (-2, false)]
+            && overflow_initial.title_run_builds == 50
+            && after_forced_redraws.title_run_builds == overflow_initial.title_run_builds
+            && after_forced_redraws.draw_calls >= overflow_initial.draw_calls + 4,
+        format!(
+            "header={overflow_initial:?}, after_redraws={after_forced_redraws:?}, visible_tabs={visible_tab_controls}, controls={overflow_ax:?}"
+        ),
+    );
+    let manual_offset = overflow_initial.max_scroll_milli as f64 / 3_000.0;
+    assert!(mt_shell::window_background::scroll_tabs_for_probe(
+        &overflow_window,
+        manual_offset,
+    ));
+    let before_title = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    assert!(mt_shell::window_background::set_tab_title_for_probe(
+        &overflow_window,
+        0,
+        "overflow-zero-with-a-much-longer-live-title",
+    ));
+    let after_title = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    expect(
+        "one background title update preserves the overflow viewport and remeasures one tab",
+        overflow_initial.overflow
+            && overflow_initial.title_measurements == overflow_initial.count as u64
+            && before_title.scroll_offset_milli > 0
+            && before_title.scroll_offset_milli < before_title.max_scroll_milli
+            && before_title.viewport_anchor == after_title.viewport_anchor
+            && before_title.title_run_builds == overflow_initial.title_run_builds
+            && after_title.scroll_offset_milli > before_title.scroll_offset_milli
+            && after_title.scroll_offset_milli > 0
+            && after_title.scroll_offset_milli < after_title.max_scroll_milli
+            && after_title.title_measurements == before_title.title_measurements + 1
+            && after_title.title_run_builds == before_title.title_run_builds + 1,
+        format!("before={before_title:?}, after={after_title:?}"),
+    );
+
+    let mut menu_landings = Vec::new();
+    for index in [0, 25, 49] {
+        assert!(
+            mt_shell::window_background::perform_all_tabs_menu_item_for_probe(
+                &overflow_window,
+                index,
+            )
+        );
+        let state = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+        let ax =
+            mt_shell::window_background::accessibility_tab_controls_for_probe(&overflow_window);
+        menu_landings.push((index, state.selected, ax[index].1));
+    }
+    expect(
+        "the all-tabs menu reaches the first, middle, and last of fifty tabs and reveals each",
+        menu_landings
+            == [
+                (0, Some(0), false),
+                (25, Some(25), false),
+                (49, Some(49), false),
+            ],
+        format!("landings={menu_landings:?}"),
+    );
+
+    assert!(
+        mt_shell::window_background::perform_all_tabs_menu_item_for_probe(&overflow_window, 3,)
+    );
+    let menu_selected = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    expect(
+        "the all-tabs menu selects from the full untruncated overflow list",
+        menu_selected.selected == Some(3)
+            && menu_selected.labels.get(3).map(String::as_str) == Some("overflow-3"),
+        format!("header={menu_selected:?}"),
+    );
+
+    assert!(
+        mt_shell::window_background::perform_stale_all_tabs_menu_item_for_probe(
+            &overflow_window,
+            7,
+            0,
+        )
+    );
+    let stable_menu_selection = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    expect(
+        "an open all-tabs menu keeps stable tab identity across an unrelated close",
+        stable_menu_selection.selected == Some(6)
+            && stable_menu_selection.labels.get(6).map(String::as_str) == Some("overflow-7"),
+        format!("header={stable_menu_selection:?}"),
+    );
+
+    let selected_before_stale_target = stable_menu_selection
+        .selected
+        .and_then(|index| stable_menu_selection.labels.get(index))
+        .cloned();
+    assert!(
+        mt_shell::window_background::perform_stale_all_tabs_menu_item_for_probe(
+            &overflow_window,
+            4,
+            4,
+        )
+    );
+    let missing_menu_target = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    let selected_after_stale_target = missing_menu_target
+        .selected
+        .and_then(|index| missing_menu_target.labels.get(index));
+    expect(
+        "a menu action for a tab closed while the menu was open cannot transfer to a neighbour",
+        !missing_menu_target
+            .labels
+            .iter()
+            .any(|label| label == "overflow-5")
+            && selected_after_stale_target == selected_before_stale_target.as_ref(),
+        format!(
+            "before={selected_before_stale_target:?}, selected={selected_after_stale_target:?}, labels={:?}",
+            missing_menu_target.labels,
+        ),
+    );
+
+    assert!(mt_shell::window_background::select_tab(&overflow_window, 0));
+    let at_start = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    assert!(mt_shell::window_background::scroll_tabs_for_probe(
+        &overflow_window,
+        at_start.max_scroll_milli as f64 / 1_000.0,
+    ));
+    assert!(mt_shell::window_background::select_tab(&overflow_window, 0));
+    let reselected = mt_shell::window_background::tab_header_snapshot(&overflow_window);
+    expect(
+        "reselecting the current tab reveals it after manual overflow scrolling",
+        reselected.selected == Some(0) && reselected.scroll_offset_milli == 0,
+        format!("header={reselected:?}"),
+    );
+    overflow_window.close();
+
+    // Incremental appends must initialize all geometry inputs, including the close-button
+    // reserve. Equal labels therefore stay exactly equal before and after a forced full
+    // metric rebuild, while the hot path still measures each new stable ID only once.
+    let metric_window = make_window(mtm);
+    metric_window.setTitle(&NSString::from_str("same-title"));
+    let metric_frame = NSRect::new(NSPoint::ZERO, metric_window.contentLayoutRect().size);
+    let metric_first = make_pane(mtm, &ctx, metric_frame);
+    mt_shell::window_background::install(&metric_window, &metric_first, mtm);
+    let mut metric_panes = vec![metric_first];
+    for _ in 1..12 {
+        let pane = make_pane(mtm, &ctx, metric_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &metric_window,
+            &pane,
+            mtm,
+            "same-title",
+        ));
+        metric_panes.push(pane);
+    }
+    let incremental_metrics = mt_shell::window_background::tab_header_snapshot(&metric_window);
+    assert!(mt_shell::window_background::force_full_tab_metric_rebuild_for_probe(&metric_window,));
+    let rebuilt_metrics = mt_shell::window_background::tab_header_snapshot(&metric_window);
+    expect(
+        "incremental tab metrics equal a full rebuild and reserve close space consistently",
+        incremental_metrics.title_measurements == 12
+            && incremental_metrics.tab_widths_milli.len() == 12
+            && incremental_metrics
+                .tab_widths_milli
+                .windows(2)
+                .all(|pair| pair[0] == pair[1])
+            && incremental_metrics.tab_widths_milli == rebuilt_metrics.tab_widths_milli
+            && rebuilt_metrics.title_measurements == incremental_metrics.title_measurements + 12,
+        format!("incremental={incremental_metrics:?}, rebuilt={rebuilt_metrics:?}"),
+    );
+    metric_window.close();
+
+    // Context-menu actions cross AppKit menu/alert tracking. Every item therefore carries
+    // the clicked stable ID instead of consulting whichever tab happens to be selected
+    // after the modal boundary.
+    let context_window = make_window(mtm);
+    context_window.setTitle(&NSString::from_str("context-0"));
+    let context_frame = NSRect::new(NSPoint::ZERO, context_window.contentLayoutRect().size);
+    let context_first = make_pane(mtm, &ctx, context_frame);
+    mt_shell::window_background::install(&context_window, &context_first, mtm);
+    context_window.makeFirstResponder(Some(&context_first));
+    context_window.makeKeyAndOrderFront(None);
+    let mut context_panes = vec![context_first];
+    for index in 1..4 {
+        let pane = make_pane(mtm, &ctx, context_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &context_window,
+            &pane,
+            mtm,
+            &format!("context-{index}"),
+        ));
+        context_panes.push(pane);
+    }
+    assert!(
+        mt_shell::window_background::rename_tab_after_selection_for_probe(
+            &context_window,
+            1,
+            3,
+            "captured-context-one",
+        )
+    );
+    let context_renamed = mt_shell::window_background::tab_header_snapshot(&context_window);
+    expect(
+        "rename keeps the clicked stable tab identity across a selection change",
+        context_renamed.selected == Some(3)
+            && context_renamed.labels.get(1).map(String::as_str) == Some("captured-context-one")
+            && context_renamed.labels.get(3).map(String::as_str) == Some("context-3"),
+        format!("header={context_renamed:?}"),
+    );
+    assert!(
+        mt_shell::window_background::perform_context_close_after_selection_for_probe(
+            &context_window,
+            1,
+            3,
+        )
+    );
+    let context_closed = mt_shell::window_background::tab_header_snapshot(&context_window);
+    expect(
+        "context Close Tab removes the clicked ID rather than the newly selected tab",
+        !context_closed
+            .labels
+            .iter()
+            .any(|label| label == "captured-context-one")
+            && context_closed
+                .labels
+                .iter()
+                .any(|label| label == "context-3")
+            && context_closed
+                .selected
+                .and_then(|index| context_closed.labels.get(index))
+                .map(String::as_str)
+                == Some("context-3"),
+        format!("header={context_closed:?}"),
+    );
+    assert!(
+        mt_shell::window_background::perform_stale_context_close_for_probe(&context_window, 0,)
+    );
+    let stale_context = mt_shell::window_background::tab_header_snapshot(&context_window);
+    expect(
+        "stale context Close Tab is a no-op and cannot close the remaining neighbour window",
+        stale_context.count == 2
+            && !stale_context
+                .labels
+                .iter()
+                .any(|label| label == "context-0")
+            && context_window.isVisible(),
+        format!(
+            "visible={}, header={stale_context:?}",
+            context_window.isVisible()
+        ),
+    );
+    assert!(
+        mt_shell::window_background::perform_context_close_others_after_selection_for_probe(
+            &context_window,
+            0,
+            1,
+        )
+    );
+    let context_others = mt_shell::window_background::tab_header_snapshot(&context_window);
+    expect(
+        "context Close Other Tabs preserves the clicked ID after selection changes",
+        context_others.count == 1 && context_others.labels == ["context-2"],
+        format!("header={context_others:?}"),
+    );
+    context_window.close();
+
+    // This is the dangerous last-tab edge: capture A from a two-tab menu, close A by an
+    // unrelated event, then deliver its stale action. B and its window must survive.
+    let stale_last_window = make_window(mtm);
+    stale_last_window.setTitle(&NSString::from_str("stale-a"));
+    let stale_last_frame = NSRect::new(NSPoint::ZERO, stale_last_window.contentLayoutRect().size);
+    let stale_last_a = make_pane(mtm, &ctx, stale_last_frame);
+    let stale_last_b = make_pane(mtm, &ctx, stale_last_frame);
+    mt_shell::window_background::install(&stale_last_window, &stale_last_a, mtm);
+    stale_last_window.makeKeyAndOrderFront(None);
+    assert!(mt_shell::window_background::append_tab(
+        &stale_last_window,
+        &stale_last_b,
+        mtm,
+        "stale-b",
+    ));
+    assert!(
+        mt_shell::window_background::perform_stale_context_close_for_probe(&stale_last_window, 0,)
+    );
+    let stale_last = mt_shell::window_background::tab_header_snapshot(&stale_last_window);
+    expect(
+        "a stale context action cannot close the last surviving neighbour",
+        stale_last.count == 1 && stale_last.labels == ["stale-b"] && stale_last_window.isVisible(),
+        format!(
+            "visible={}, header={stale_last:?}",
+            stale_last_window.isVisible()
+        ),
+    );
+    stale_last_window.close();
+
+    // Launch Services addresses a process-wide stable identity, never a mutable tab index
+    // or window title. A valid link selects its exact tab and frontmost window; malformed
+    // and stale links cannot transfer to a later neighbour.
+    let link_window = make_window(mtm);
+    link_window.setTitle(&NSString::from_str("link-a"));
+    let link_frame = NSRect::new(NSPoint::ZERO, link_window.contentLayoutRect().size);
+    let link_a = make_pane(mtm, &ctx, link_frame);
+    let link_b = make_pane(mtm, &ctx, link_frame);
+    let link_c = make_pane(mtm, &ctx, link_frame);
+    mt_shell::window_background::install(&link_window, &link_a, mtm);
+    link_window.makeKeyAndOrderFront(None);
+    assert!(mt_shell::window_background::append_tab(
+        &link_window,
+        &link_b,
+        mtm,
+        "link-b",
+    ));
+    assert!(mt_shell::window_background::append_tab(
+        &link_window,
+        &link_c,
+        mtm,
+        "link-c",
+    ));
+    let link_b_url = mt_shell::window_background::tab_deep_link_for_probe(&link_window, 1)
+        .expect("live tab deep link");
+    let link_a_url = mt_shell::window_background::tab_deep_link_for_probe(&link_window, 0)
+        .expect("live tab deep link");
+    let link_c_url = mt_shell::window_background::tab_deep_link_for_probe(&link_window, 2)
+        .expect("live tab deep link");
+    let decoy_window = make_window(mtm);
+    decoy_window.setTitle(&NSString::from_str("link-decoy"));
+    let decoy_pane = make_pane(mtm, &ctx, link_frame);
+    mt_shell::window_background::install(&decoy_window, &decoy_pane, mtm);
+    decoy_window.makeKeyAndOrderFront(None);
+    assert!(mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        &link_b_url,
+    ));
+    let linked = mt_shell::window_background::tab_header_snapshot(&link_window);
+    expect(
+        "a runtime deep link focuses the exact tab and its existing window",
+        linked.selected == Some(1) && link_window.isVisible(),
+        format!("visible={}, header={linked:?}", link_window.isVisible()),
+    );
+    assert!(mt_shell::window_background::reorder_tab_for_probe(
+        &link_window,
+        1,
+        0,
+    ));
+    assert!(mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        &link_b_url,
+    ));
+    let reordered_link = mt_shell::window_background::tab_header_snapshot(&link_window);
+    expect(
+        "a runtime deep link follows its stable identity across reorder",
+        reordered_link.selected == Some(0)
+            && reordered_link.labels.first().map(String::as_str) == Some("link-b"),
+        format!("header={reordered_link:?}"),
+    );
+    // `NSApplication::hide` orders live windows offscreen. `isVisible` alone therefore
+    // cannot distinguish that recoverable state from a retained window that has closed.
+    // `orderOut` exercises the same window state without hiding or activating another app.
+    link_window.orderOut(None);
+    assert!(!link_window.isVisible());
+    assert!(mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        &link_a_url,
+    ));
+    let restored_hidden_link = mt_shell::window_background::tab_header_snapshot(&link_window);
+    expect(
+        "a runtime deep link restores an offscreen but still-live terminal window",
+        link_window.isVisible()
+            && restored_hidden_link.selected == Some(1)
+            && restored_hidden_link.labels.get(1).map(String::as_str) == Some("link-a"),
+        format!(
+            "visible={}, header={restored_hidden_link:?}",
+            link_window.isVisible()
+        ),
+    );
+    let detached_link_window = mt_shell::app::detach_tab_for_probe(&link_window, 0)
+        .expect("detach linked tab into its own window");
+    detached_link_window.miniaturize(None);
+    assert!(mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        &link_b_url,
+    ));
+    let detached_link = mt_shell::window_background::tab_header_snapshot(&detached_link_window);
+    expect(
+        "a runtime deep link follows a detached tab and restores its minimized window",
+        detached_link.labels == ["link-b"]
+            && detached_link.selected == Some(0)
+            && !detached_link_window.isMiniaturized(),
+        format!(
+            "miniaturized={}, header={detached_link:?}",
+            detached_link_window.isMiniaturized()
+        ),
+    );
+    detached_link_window.close();
+    pump(0.05);
+    assert!(!mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        &link_b_url,
+    ));
+    assert!(!mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        "metalterm://tab/not-a-valid-id",
+    ));
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &link_window,
+        0,
+    ));
+    assert!(!mt_shell::app::focus_tab_deep_link_for_probe(
+        &app,
+        &link_a_url,
+    ));
+    let after_stale_link = mt_shell::window_background::tab_header_snapshot(&link_window);
+    expect(
+        "a stale runtime deep link cannot select the surviving neighbour",
+        after_stale_link.count == 1
+            && after_stale_link.labels == ["link-c"]
+            && after_stale_link.selected == Some(0),
+        format!("header={after_stale_link:?}"),
+    );
+    let link_d = make_pane(mtm, &ctx, link_frame);
+    assert!(mt_shell::window_background::append_tab(
+        &link_window,
+        &link_d,
+        mtm,
+        "link-d",
+    ));
+    assert!(mt_shell::app::deliver_open_urls_for_probe(
+        &app,
+        &[
+            "https://example.invalid/not-metalterm",
+            "metalterm://tab/not-a-valid-id",
+            &link_b_url,
+            &link_a_url,
+            &link_c_url,
+        ],
+    ));
+    let batch_link = mt_shell::window_background::tab_header_snapshot(&link_window);
+    expect(
+        "the Launch Services URL batch skips malformed and stale entries then selects the first live stable ID",
+        batch_link.labels == ["link-c", "link-d"] && batch_link.selected == Some(0),
+        format!("header={batch_link:?}"),
+    );
+    decoy_window.close();
+    link_window.close();
+
+    // The destination is deliberately a split tab whose remembered responder is its
+    // second pane. Sleeping without pumping the main run loop after selection proves the
+    // synchronous activation transaction restored that responder before reporting focus;
+    // a later 20 Hz model pump cannot make a wrongly ordered transaction pass.
+    let focus_window = make_window(mtm);
+    focus_window.setTitle(&NSString::from_str("focus-a"));
+    let focus_frame = NSRect::new(NSPoint::ZERO, focus_window.contentLayoutRect().size);
+    let focus_a = make_pane(mtm, &ctx, focus_frame);
+    let focus_b = make_pane(mtm, &ctx, focus_frame);
+    mt_shell::window_background::install(&focus_window, &focus_a, mtm);
+    focus_window.makeFirstResponder(Some(&focus_a));
+    focus_window.makeKeyAndOrderFront(None);
+    start_pane(&focus_a, &dir_one);
+    assert!(mt_shell::window_background::append_tab(
+        &focus_window,
+        &focus_b,
+        mtm,
+        "focus-b",
+    ));
+    focus_window.makeFirstResponder(Some(&focus_b));
+    start_pane(&focus_b, &dir_two);
+    focus_b.split_right_for_probe();
+    let mut focus_panes = Vec::new();
+    pump_until(10.0, || {
+        focus_panes.clear();
+        if let Some(content) = focus_window.contentView() {
+            collect_panes(&content, &mut focus_panes);
+        }
+        focus_panes.len() >= 3
+            && focus_panes
+                .iter()
+                .all(|pane| pane.resize_snapshot().session_grid.is_some())
+    });
+    let focus_peer = focus_panes
+        .iter()
+        .find(|pane| !std::ptr::eq(&***pane, &*focus_a) && !std::ptr::eq(&***pane, &*focus_b))
+        .cloned()
+        .expect("second pane in focus destination tab");
+    focus_window.makeFirstResponder(Some(&focus_peer));
+    focus_peer.force_window_key_for_test();
+    let split_focus_reports = dir_three.join("split-focus-reports.bin");
+    insert_text(
+        &focus_peer,
+        &format!(
+            "stty raw -echo; printf '\\033[?1004h'; dd bs=1 count=9 of={} 2>/dev/null; stty sane\n",
+            shell_quote(&split_focus_reports),
+        ),
+    );
+    pump_until(5.0, || {
+        std::fs::metadata(&split_focus_reports).is_ok_and(|metadata| metadata.len() >= 3)
+    });
+    assert!(mt_shell::window_background::select_tab(&focus_window, 0));
+    pump_until(5.0, || {
+        std::fs::metadata(&split_focus_reports).is_ok_and(|metadata| metadata.len() >= 6)
+    });
+    assert!(mt_shell::window_background::select_tab(&focus_window, 1));
+    let no_runloop_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < no_runloop_deadline
+        && !std::fs::metadata(&split_focus_reports).is_ok_and(|metadata| metadata.len() >= 9)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let split_focus_bytes = std::fs::read(&split_focus_reports).unwrap_or_default();
+    let split_focus_responder = focus_window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok());
+    expect(
+        "a split tab restores its remembered pane before synchronous focus-in reporting",
+        split_focus_bytes.as_slice() == b"\x1b[I\x1b[O\x1b[I"
+            && split_focus_responder
+                .as_ref()
+                .is_some_and(|pane| std::ptr::eq(&**pane, &*focus_peer)),
+        format!(
+            "bytes={split_focus_bytes:?}, restored_peer={}",
+            split_focus_responder
+                .as_ref()
+                .is_some_and(|pane| std::ptr::eq(&**pane, &*focus_peer)),
+        ),
+    );
+    focus_window.close();
+
+    // Exercise the exact asynchronous path used by the `+` button. The new custom tab must
+    // be born with its inherited folder label and immutable stable-ID environment, rather
+    // than briefly exposing the application name before the PTY reports its first title.
+    let plus_dir = std::fs::canonicalize(scratch("plus-env")).expect("canonical plus dir");
+    let plus_window = make_window(mtm);
+    let plus_frame = NSRect::new(NSPoint::ZERO, plus_window.contentLayoutRect().size);
+    let plus_parent = make_pane(mtm, &ctx, plus_frame);
+    mt_shell::window_background::install(&plus_window, &plus_parent, mtm);
+    plus_window.makeFirstResponder(Some(&plus_parent));
+    plus_window.makeKeyAndOrderFront(None);
+    plus_parent.start_clock_at(&plus_dir);
+    plus_parent.start_display_link();
+    pump_until(10.0, || {
+        plus_parent.resize_snapshot().session_grid.is_some()
+    });
+    insert_text(
+        &plus_parent,
+        "printf '\\033]7;file://localhost%s\\007' \"$PWD\"\n",
+    );
+    pump_until(5.0, || plus_parent.session_cwd().is_some());
+    assert_eq!(plus_parent.session_cwd().as_deref(), plus_dir.to_str());
+    assert!(mt_shell::app::open_tab_for_probe(&plus_window));
+    let immediate_plus_header = mt_shell::window_background::tab_header_snapshot(&plus_window);
+    let plus_child = plus_window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .expect("new + tab first responder");
+    let plus_tab_url = mt_shell::window_background::tab_deep_link_for_probe(&plus_window, 1)
+        .expect("new + tab URL");
+    let plus_name = plus_dir.file_name().unwrap().to_string_lossy();
+    expect(
+        "the + path creates the custom tab directly with its inherited folder label",
+        immediate_plus_header.count == 2
+            && immediate_plus_header.selected == Some(1)
+            && immediate_plus_header.labels.get(1).map(String::as_str) == Some(plus_name.as_ref())
+            && immediate_plus_header
+                .labels
+                .iter()
+                .all(|label| label != "Metalterm")
+            && !std::ptr::eq(&*plus_child, &*plus_parent),
+        format!("header={immediate_plus_header:?}"),
+    );
+    pump_until(10.0, || {
+        !plus_child.has_pending_initial_session_for_probe()
+            && plus_child.resize_snapshot().session_grid.is_some()
+    });
+    let plus_env_report = plus_dir.join("plus-env.txt");
+    insert_text(
+        &plus_child,
+        &format!(
+            "printf '%s|%s\\n' \"$PWD\" \"$METALTERM_TAB_URL\" > {}\n",
+            shell_quote(&plus_env_report),
+        ),
+    );
+    pump_until(5.0, || plus_env_report.exists());
+    let plus_env = std::fs::read_to_string(&plus_env_report).unwrap_or_default();
+    expect(
+        "the async + child inherits CWD and its own stable runtime tab URL atomically",
+        plus_env.trim() == format!("{}|{plus_tab_url}", plus_dir.display()),
+        format!(
+            "child={:?}, expected={}|{plus_tab_url}",
+            plus_env.trim(),
+            plus_dir.display(),
+        ),
+    );
+    plus_window.close();
+
+    // Exercise the public synchronous exact-directory entry point end to end. A lower-level
+    // PTY test pins environment scrubbing; this proves TerminalView resolves its owning
+    // custom TabId before handing both immutable spawn inputs through Renderer and Session.
+    let env_dir = std::fs::canonicalize(scratch("exact-env")).expect("canonical env dir");
+    let env_window = make_window(mtm);
+    let env_frame = NSRect::new(NSPoint::ZERO, env_window.contentLayoutRect().size);
+    let env_pane = make_pane(mtm, &ctx, env_frame);
+    mt_shell::window_background::install(&env_window, &env_pane, mtm);
+    env_window.makeFirstResponder(Some(&env_pane));
+    env_window.makeKeyAndOrderFront(None);
+    let env_tab_url = mt_shell::window_background::tab_deep_link_for_probe(&env_window, 0)
+        .expect("exact-cwd tab URL");
+    env_pane.start_clock_at(&env_dir);
+    env_pane.start_display_link();
+    pump_until(10.0, || env_pane.resize_snapshot().session_grid.is_some());
+    let exact_env_report = env_dir.join("exact-env.txt");
+    insert_text(
+        &env_pane,
+        &format!(
+            "printf '%s|%s\\n' \"$PWD\" \"$METALTERM_TAB_URL\" > {}\n",
+            shell_quote(&exact_env_report),
+        ),
+    );
+    pump_until(5.0, || exact_env_report.exists());
+    let exact_env = std::fs::read_to_string(&exact_env_report).unwrap_or_default();
+    expect(
+        "exact-CWD TerminalView spawn gives the child its owning runtime tab URL",
+        exact_env.trim() == format!("{}|{env_tab_url}", env_dir.display()),
+        format!(
+            "child={:?}, expected={}|{env_tab_url}",
+            exact_env.trim(),
+            env_dir.display()
+        ),
+    );
+
+    env_pane.split_right_for_probe();
+    let mut env_panes = Vec::new();
+    pump_until(10.0, || {
+        env_panes.clear();
+        if let Some(content) = env_window.contentView() {
+            collect_panes(&content, &mut env_panes);
+        }
+        env_panes.len() == 2
+            && env_panes
+                .iter()
+                .all(|pane| pane.resize_snapshot().session_grid.is_some())
+    });
+    let env_peer = env_panes
+        .iter()
+        .find(|pane| !std::ptr::eq(&***pane, &*env_pane))
+        .cloned()
+        .expect("split child in exact-CWD tab");
+    let split_env_report = env_dir.join("split-env.txt");
+    insert_text(
+        &env_peer,
+        &format!(
+            "printf '%s\\n' \"$METALTERM_TAB_URL\" > {}\n",
+            shell_quote(&split_env_report),
+        ),
+    );
+    pump_until(5.0, || split_env_report.exists());
+    let split_env = std::fs::read_to_string(&split_env_report).unwrap_or_default();
+    expect(
+        "every split child inherits the same owning runtime tab URL",
+        split_env.trim() == env_tab_url,
+        format!("child={:?}, expected={env_tab_url}", split_env.trim()),
+    );
+    env_window.close();
+
+    expect(
+        "custom-tab lifecycle raises nothing at the Objective-C boundary",
         guard_failures() == 0,
-        format!("{} guard failures (want 0)", guard_failures()),
+        format!("{} guard failures", guard_failures()),
     );
 
+    if let Some(detached) = detached {
+        detached.close();
+    }
+    window.close();
+    pump(0.1);
     let _ = std::fs::remove_dir_all(&dir_one);
     let _ = std::fs::remove_dir_all(&dir_two);
+    let _ = std::fs::remove_dir_all(&dir_three);
+    let _ = std::fs::remove_dir_all(&plus_dir);
+    let _ = std::fs::remove_dir_all(&env_dir);
 
-    if problems.is_empty() {
-        println!("\ntab title: the folder arrives, the item installs, the rename holds");
-    } else {
+    if !problems.is_empty() {
         eprintln!("\ntab title: {} failed", problems.len());
-        for problem in &problems {
+        for problem in problems {
             eprintln!("  - {problem}");
         }
         std::process::exit(1);
     }
+    println!("\ntab title: custom single-window lifecycle passed");
 }

@@ -172,14 +172,39 @@ fn trigger_for_view(view: &TerminalView) -> Option<Trigger> {
     }
 }
 
+fn trigger_for_panes(panes: &[Retained<TerminalView>], tab_count: usize) -> Option<Trigger> {
+    for pane in panes {
+        let mode = pane.confirm_close_mode();
+        match mode {
+            None => return Some(Trigger::Process(mt_core::CloseRisk::UnknownAlive)),
+            Some(mt_core::settings::ConfirmCloseMode::Never) => continue,
+            Some(mt_core::settings::ConfirmCloseMode::Always) => return Some(Trigger::Always),
+            Some(mt_core::settings::ConfirmCloseMode::Running) if tab_count > 1 => {
+                return Some(Trigger::MultipleTabs(tab_count));
+            }
+            Some(mt_core::settings::ConfirmCloseMode::Running) => {}
+        }
+        let risk = pane.close_risk();
+        if risk != mt_core::CloseRisk::Safe {
+            return Some(Trigger::Process(risk));
+        }
+    }
+    None
+}
+
 pub(crate) fn request_surface(view: &TerminalView) {
     let Some(window) = view.window() else { return };
     let only_pane = view.is_only_pane();
+    // Resolve the stable identity before a confirmation sheet can suspend this action.
+    // A background tab's shell may exit while another tab is selected; closing "selected"
+    // here would destroy the user's foreground session instead of the pane that exited.
+    let custom_tab = only_pane
+        .then(|| crate::window_background::tab_id_for_view(view))
+        .flatten();
+    let closes_one_of_many_tabs =
+        custom_tab.is_some() && crate::window_background::tab_count(&window) > 1;
     let kind = if only_pane {
-        if window
-            .tabGroup()
-            .is_some_and(|group| group.windows().len() > 1)
-        {
+        if closes_one_of_many_tabs {
             Kind::Tab
         } else {
             Kind::Window
@@ -192,7 +217,9 @@ pub(crate) fn request_surface(view: &TerminalView) {
         let view = view.retain();
         let window = window.clone();
         move || {
-            if only_pane {
+            if let Some(id) = custom_tab {
+                let _ = crate::window_background::close_authorized_tab(&window, id);
+            } else if only_pane {
                 window.close();
             } else {
                 let _ = view.close_pane();
@@ -209,15 +236,46 @@ pub(crate) fn request_surface(view: &TerminalView) {
 }
 
 pub(crate) fn request_tab(window: &NSWindow) {
-    let kind = if window
-        .tabGroup()
-        .is_some_and(|group| group.windows().len() > 1)
-    {
-        Kind::Tab
-    } else {
-        Kind::Window
+    let Some(id) = crate::window_background::selected_tab_id(window) else {
+        return;
     };
-    request_windows(window, vec![window.retain()], kind, 0);
+    request_tab_id(window, id);
+}
+
+/// Requests closure of the tab currently occupying `index`, but converts the mutable
+/// visual index to a stable identity before any confirmation sheet can suspend the action.
+pub(crate) fn request_tab_at(window: &NSWindow, index: usize) {
+    let Some(id) = crate::window_background::tab_id_at(window, index) else {
+        return;
+    };
+    request_tab_id(window, id);
+}
+
+pub(crate) fn request_tab_id(window: &NSWindow, id: crate::tab_model::TabId) {
+    // A context-menu item can outlive its clicked tab while AppKit tracks the menu. Check
+    // identity before the one-tab shortcut; otherwise stale A with only B remaining would
+    // incorrectly close B's whole window.
+    if !crate::window_background::tab_ids(window).contains(&id) {
+        return;
+    }
+    let kind = if crate::window_background::tab_count(window) <= 1 {
+        Kind::Window
+    } else {
+        Kind::Tab
+    };
+    let panes = crate::window_background::tab_panes(window, id);
+    let trigger = panes.iter().find_map(|pane| trigger_for_view(pane));
+    let target = window.retain();
+    let close = move || {
+        let _ = crate::window_background::close_authorized_tab(&target, id);
+    };
+    if let Some(trigger) = trigger {
+        if let Some(mtm) = MainThreadMarker::new() {
+            confirm(mtm, window, kind, trigger, close);
+        }
+    } else {
+        close();
+    }
 }
 
 /// AppKit can ask every `NSWindow` in a native tab group to close for one red-button
@@ -271,7 +329,10 @@ pub(crate) fn window_should_close(window: &NSWindow) -> bool {
 }
 
 fn request_single_native_window(window: &NSWindow) -> bool {
-    let Some((anchor, trigger)) = crate::app::first_close_trigger(Some(&[window.retain()]), 0)
+    let custom_tabs = crate::window_background::tab_count(window);
+    let multiple_tabs = if custom_tabs > 1 { custom_tabs } else { 0 };
+    let Some((anchor, trigger)) =
+        crate::app::first_close_trigger(Some(&[window.retain()]), multiple_tabs)
     else {
         // Let AppKit finish the `windowShouldClose:` path already in progress. Calling
         // `close` here would recursively enter the same delegate callback.
@@ -331,6 +392,48 @@ pub(crate) fn resolve_native_tab_group_close(resolver: &NSWindow) {
 }
 
 pub(crate) fn request_other_tabs(window: &NSWindow) {
+    let custom_count = crate::window_background::tab_count(window);
+    if custom_count > 1 {
+        let Some(selected) = crate::window_background::selected_tab_id(window) else {
+            return;
+        };
+        request_other_tabs_except(window, selected);
+        return;
+    }
+    request_other_tabs_native(window);
+}
+
+pub(crate) fn request_other_tabs_except(window: &NSWindow, keep: crate::tab_model::TabId) {
+    let custom_count = crate::window_background::tab_count(window);
+    if custom_count > 1 {
+        let live = crate::window_background::tab_ids(window);
+        if !live.contains(&keep) {
+            return;
+        }
+        let ids: Vec<_> = crate::window_background::tab_ids(window)
+            .into_iter()
+            .filter(|id| *id != keep)
+            .collect();
+        let panes: Vec<_> = ids
+            .iter()
+            .flat_map(|id| crate::window_background::tab_panes(window, *id))
+            .collect();
+        let trigger = trigger_for_panes(&panes, ids.len());
+        let target = window.retain();
+        let close = move || {
+            let _ = crate::window_background::close_authorized_tabs(&target, &ids);
+        };
+        if let Some(trigger) = trigger {
+            if let Some(mtm) = MainThreadMarker::new() {
+                confirm(mtm, window, Kind::OtherTabs, trigger, close);
+            }
+        } else {
+            close();
+        }
+    }
+}
+
+fn request_other_tabs_native(window: &NSWindow) {
     let Some(group) = window.tabGroup() else {
         return;
     };
@@ -357,7 +460,14 @@ pub(crate) fn request_window_group(window: &NSWindow) {
         .tabGroup()
         .and_then(|group| group.selectedWindow())
         .unwrap_or_else(|| window.retain());
-    let multiple_tabs = if windows.len() > 1 { windows.len() } else { 0 };
+    let custom_tabs = crate::window_background::tab_count(window);
+    let multiple_tabs = if custom_tabs > 1 {
+        custom_tabs
+    } else if windows.len() > 1 {
+        windows.len()
+    } else {
+        0
+    };
     request_windows(&anchor, windows, Kind::Window, multiple_tabs);
 }
 

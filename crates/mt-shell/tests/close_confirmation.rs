@@ -56,6 +56,24 @@ fn install_pane(
     view
 }
 
+fn append_pane(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+    window: &NSWindow,
+    title: &str,
+) -> Retained<TerminalView> {
+    let renderer = Renderer::new(std::rc::Rc::clone(ctx), 2.0).expect("renderer");
+    let size = window.contentLayoutRect().size;
+    let view = TerminalView::new(mtm, NSRect::new(NSPoint::ZERO, size), renderer);
+    assert!(mt_shell::window_background::append_tab(
+        window, &view, mtm, title,
+    ));
+    window.makeFirstResponder(Some(&view));
+    view.start_clock();
+    view.start_display_link();
+    view
+}
+
 fn finish_sheet(window: &NSWindow, response: isize) -> bool {
     let Some(sheet) = window.attachedSheet() else {
         return false;
@@ -201,6 +219,218 @@ fn main() {
             tab_two.isVisible()
         ),
     );
+
+    // A custom-tab confirmation is authorized for one stable identity, but the tab set
+    // can change while the sheet is open. If the target becomes the sole survivor, the
+    // authorization must close its window; if the target itself vanished, it must never
+    // transfer to the remaining tab.
+    let mut always = mt_core::settings::Settings::default();
+    always.set(
+        mt_core::Field::WindowConfirmClose,
+        &mt_core::Value::Text(String::from("always")),
+    );
+    mt_gpu::settings_store::replace_for_tests(always);
+
+    let duplicate_request = make_window(mtm, "duplicate-request");
+    duplicate_request.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let duplicate_a = install_pane(mtm, &ctx, &duplicate_request);
+    let duplicate_b = append_pane(mtm, &ctx, &duplicate_request, "duplicate-b");
+    mt_shell::window_background::request_tab_close_for_probe(&duplicate_request, 0);
+    pump(0.25);
+    let first_sheet = duplicate_request.attachedSheet();
+    mt_shell::window_background::request_tab_close_for_probe(&duplicate_request, 0);
+    mt_shell::window_background::request_tab_close_for_probe(&duplicate_request, 1);
+    pump(0.25);
+    let still_one_sheet = first_sheet.as_ref().is_some_and(|first| {
+        duplicate_request
+            .attachedSheet()
+            .as_ref()
+            .is_some_and(|current| std::ptr::eq(&**first, &**current))
+    });
+    let duplicate_cancelled = finish_sheet(&duplicate_request, NSAlertSecondButtonReturn);
+    expect(
+        "duplicate close requests reuse one sheet and Cancel preserves every stable tab",
+        still_one_sheet
+            && duplicate_cancelled
+            && duplicate_request.attachedSheet().is_none()
+            && duplicate_request.isVisible()
+            && mt_shell::window_background::tab_count(&duplicate_request) == 2
+            && duplicate_a.window().is_some()
+            && duplicate_b.window().is_some(),
+        format!(
+            "same_sheet={still_one_sheet}, cancelled={duplicate_cancelled}, visible={}, count={}",
+            duplicate_request.isVisible(),
+            mt_shell::window_background::tab_count(&duplicate_request),
+        ),
+    );
+    duplicate_request.close();
+
+    let sole_gains_neighbour = make_window(mtm, "sole-gains-neighbour");
+    sole_gains_neighbour.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let sole_gains_a = install_pane(mtm, &ctx, &sole_gains_neighbour);
+    mt_shell::window_background::request_tab_close_for_probe(&sole_gains_neighbour, 0);
+    pump(0.25);
+    let sole_gains_sheet = sole_gains_neighbour.attachedSheet().is_some();
+    let sole_gains_b = append_pane(mtm, &ctx, &sole_gains_neighbour, "later-b");
+    let sole_gains_confirmed = finish_sheet(&sole_gains_neighbour, NSAlertFirstButtonReturn);
+    pump(0.25);
+    expect(
+        "a sole-tab confirmation keeps its stable scope when a new tab appears",
+        sole_gains_sheet
+            && sole_gains_confirmed
+            && sole_gains_a.window().is_none()
+            && sole_gains_b.window().is_some()
+            && sole_gains_neighbour.isVisible()
+            && mt_shell::window_background::tab_count(&sole_gains_neighbour) == 1,
+        format!(
+            "sheet={sole_gains_sheet}, confirmed={sole_gains_confirmed}, visible={}, count={}",
+            sole_gains_neighbour.isVisible(),
+            mt_shell::window_background::tab_count(&sole_gains_neighbour),
+        ),
+    );
+    sole_gains_neighbour.close();
+
+    let stale_sole = make_window(mtm, "stale-sole");
+    stale_sole.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let stale_sole_a = install_pane(mtm, &ctx, &stale_sole);
+    mt_shell::window_background::request_tab_close_for_probe(&stale_sole, 0);
+    pump(0.25);
+    let stale_sole_sheet = stale_sole.attachedSheet().is_some();
+    let stale_sole_b = append_pane(mtm, &ctx, &stale_sole, "later-survivor");
+    let stale_sole_target_closed = mt_shell::window_background::close_tab_for_probe(&stale_sole, 0);
+    let stale_sole_confirmed = finish_sheet(&stale_sole, NSAlertFirstButtonReturn);
+    pump(0.25);
+    expect(
+        "a vanished sole-tab target cannot transfer its confirmation to a later tab",
+        stale_sole_sheet
+            && stale_sole_target_closed
+            && stale_sole_confirmed
+            && stale_sole_a.window().is_none()
+            && stale_sole_b.window().is_some()
+            && stale_sole.isVisible()
+            && mt_shell::window_background::tab_count(&stale_sole) == 1,
+        format!(
+            "sheet={stale_sole_sheet}, target_closed={stale_sole_target_closed}, confirmed={stale_sole_confirmed}, visible={}, count={}",
+            stale_sole.isVisible(),
+            mt_shell::window_background::tab_count(&stale_sole),
+        ),
+    );
+    stale_sole.close();
+
+    let sole_target = make_window(mtm, "sole-target");
+    sole_target.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let _sole_a = install_pane(mtm, &ctx, &sole_target);
+    let sole_b = append_pane(mtm, &ctx, &sole_target, "sole-neighbour");
+    mt_shell::window_background::request_tab_close_for_probe(&sole_target, 0);
+    pump(0.25);
+    let sole_sheet = sole_target.attachedSheet().is_some();
+    let neighbour_closed = mt_shell::window_background::close_tab_for_probe(&sole_target, 1);
+    let sole_confirmed = finish_sheet(&sole_target, NSAlertFirstButtonReturn);
+    pump(0.25);
+    expect(
+        "an authorized tab close closes the window when its last neighbour disappears",
+        sole_sheet
+            && neighbour_closed
+            && sole_b.window().is_none()
+            && sole_confirmed
+            && !sole_target.isVisible(),
+        format!(
+            "sheet={sole_sheet}, neighbour_closed={neighbour_closed}, confirmed={sole_confirmed}, visible={}, count={}",
+            sole_target.isVisible(),
+            mt_shell::window_background::tab_count(&sole_target),
+        ),
+    );
+
+    let vanished_target = make_window(mtm, "vanished-target");
+    vanished_target.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let vanished_a = install_pane(mtm, &ctx, &vanished_target);
+    let vanished_b = append_pane(mtm, &ctx, &vanished_target, "survivor");
+    mt_shell::window_background::request_tab_close_for_probe(&vanished_target, 0);
+    pump(0.25);
+    let vanished_sheet = vanished_target.attachedSheet().is_some();
+    let target_closed = mt_shell::window_background::close_tab_for_probe(&vanished_target, 0);
+    let vanished_confirmed = finish_sheet(&vanished_target, NSAlertFirstButtonReturn);
+    pump(0.25);
+    expect(
+        "a vanished confirmed target cannot transfer its close to the survivor",
+        vanished_sheet
+            && target_closed
+            && vanished_a.window().is_none()
+            && vanished_confirmed
+            && vanished_target.isVisible()
+            && mt_shell::window_background::tab_count(&vanished_target) == 1
+            && vanished_b.window().is_some(),
+        format!(
+            "sheet={vanished_sheet}, target_closed={target_closed}, confirmed={vanished_confirmed}, visible={}, count={}",
+            vanished_target.isVisible(),
+            mt_shell::window_background::tab_count(&vanished_target),
+        ),
+    );
+    vanished_target.close();
+
+    let batch_last = make_window(mtm, "batch-selected");
+    batch_last.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let batch_a = install_pane(mtm, &ctx, &batch_last);
+    let _batch_b = append_pane(mtm, &ctx, &batch_last, "batch-b");
+    let _batch_c = append_pane(mtm, &ctx, &batch_last, "batch-c");
+    assert!(mt_shell::window_background::select_tab(&batch_last, 0));
+    mt_shell::window_background::request_other_tabs_close_for_probe(&batch_last);
+    pump(0.25);
+    let batch_sheet = batch_last.attachedSheet().is_some();
+    let selected_closed = mt_shell::window_background::close_tab_for_probe(&batch_last, 0);
+    let batch_confirmed = finish_sheet(&batch_last, NSAlertFirstButtonReturn);
+    pump(0.25);
+    expect(
+        "an authorized Close Other Tabs batch closes all captured last survivors",
+        batch_sheet
+            && selected_closed
+            && batch_a.window().is_none()
+            && batch_confirmed
+            && !batch_last.isVisible(),
+        format!(
+            "sheet={batch_sheet}, selected_closed={selected_closed}, confirmed={batch_confirmed}, visible={}, count={}",
+            batch_last.isVisible(),
+            mt_shell::window_background::tab_count(&batch_last),
+        ),
+    );
+
+    let later_tab = make_window(mtm, "batch-keep-a");
+    later_tab.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let later_a = install_pane(mtm, &ctx, &later_tab);
+    let later_b = append_pane(mtm, &ctx, &later_tab, "batch-remove-b");
+    let later_c = append_pane(mtm, &ctx, &later_tab, "batch-remove-c");
+    assert!(mt_shell::window_background::select_tab(&later_tab, 0));
+    mt_shell::window_background::request_other_tabs_close_for_probe(&later_tab);
+    pump(0.25);
+    let later_sheet = later_tab.attachedSheet().is_some();
+    let later_d = append_pane(mtm, &ctx, &later_tab, "batch-new-d");
+    let later_confirmed = finish_sheet(&later_tab, NSAlertFirstButtonReturn);
+    pump(0.25);
+    let later_header = mt_shell::window_background::tab_header_snapshot(&later_tab);
+    expect(
+        "Close Other Tabs never consumes a tab created after its confirmation opened",
+        later_sheet
+            && later_confirmed
+            && later_tab.isVisible()
+            && mt_shell::window_background::tab_count(&later_tab) == 2
+            && later_b.window().is_none()
+            && later_c.window().is_none()
+            && later_a
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == later_tab.windowNumber())
+            && later_d.window().is_some()
+            && later_d
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == later_tab.windowNumber()),
+        format!(
+            "sheet={later_sheet}, confirmed={later_confirmed}, visible={}, count={}, labels={:?}",
+            later_tab.isVisible(),
+            mt_shell::window_background::tab_count(&later_tab),
+            later_header.labels,
+        ),
+    );
+    later_tab.close();
+
     expect(
         "all close callbacks stayed inside the Objective-C guard",
         guard_failures() == 0,

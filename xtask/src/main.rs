@@ -253,6 +253,15 @@ fn bundle(release: bool, kind: BundleKind, flavor: BundleFlavor) -> Result<PathB
         verify_universal_bundle(&app, app_name)?;
     }
 
+    // The distributed executable does not need its local symbol table at runtime. Preserve
+    // it first in a sibling dSYM for Instruments/crash symbolication, then strip only local
+    // symbols from the app before signing. Native `run --release` builds stay unstripped
+    // for an ordinary local debugger/profiler cycle.
+    if release && kind == BundleKind::Universal && flavor == BundleFlavor::Production {
+        prepare_distribution_symbols(&root, &bundled_exe, &executables)?;
+        verify_universal_binary(&bundled_exe)?;
+    }
+
     sign(&app, &root)?;
     verify_bundle_signature(&app)?;
 
@@ -262,6 +271,136 @@ fn bundle(release: bool, kind: BundleKind, flavor: BundleFlavor) -> Result<PathB
     };
     println!("xtask: bundled {} ({build}, {architecture})", app.display());
     Ok(app)
+}
+
+fn prepare_distribution_symbols(
+    root: &Path,
+    binary: &Path,
+    architecture_binaries: &[PathBuf],
+) -> Result<(), String> {
+    if architecture_binaries.len() != UNIVERSAL_TARGETS.len() {
+        return Err(format!(
+            "release symbols need {} architecture binaries, got {}",
+            UNIVERSAL_TARGETS.len(),
+            architecture_binaries.len()
+        ));
+    }
+    let dsym = root.join("dist").join(format!("{APP_NAME}.app.dSYM"));
+    if dsym.exists() {
+        fs::remove_dir_all(&dsym)
+            .map_err(|error| format!("clearing {}: {error}", dsym.display()))?;
+    }
+    let dwarf_dir = dsym.join("Contents/Resources/DWARF");
+    fs::create_dir_all(&dwarf_dir)
+        .map_err(|error| format!("creating {}: {error}", dwarf_dir.display()))?;
+    let architecture_dwarfs = architecture_binaries
+        .iter()
+        .map(|executable| {
+            let name = executable
+                .file_name()
+                .ok_or_else(|| format!("binary has no file name: {}", executable.display()))?;
+            let source = executable.with_file_name(format!("{}.dSYM", name.to_string_lossy()));
+            find_dsym_binary(&source)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let dwarf = dwarf_dir.join(APP_NAME);
+    run(
+        "lipo",
+        &[
+            "-create".as_ref(),
+            architecture_dwarfs[0].as_os_str(),
+            architecture_dwarfs[1].as_os_str(),
+            "-output".as_ref(),
+            dwarf.as_os_str(),
+        ],
+    )?;
+    fs::write(dsym.join("Contents/Info.plist"), dsym_info_plist())
+        .map_err(|error| format!("writing dSYM Info.plist: {error}"))?;
+    verify_universal_binary(&dwarf)?;
+    run(
+        "xcrun",
+        &["strip".as_ref(), "-x".as_ref(), binary.as_os_str()],
+    )?;
+    verify_matching_dsym_uuids(binary, &dsym)?;
+    println!(
+        "xtask: retained release symbols in {} and stripped local symbols from the app",
+        dsym.display()
+    );
+    Ok(())
+}
+
+fn find_dsym_binary(dsym: &Path) -> Result<PathBuf, String> {
+    let directory = dsym.join("Contents/Resources/DWARF");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&directory)
+        .map_err(|error| format!("reading {}: {error}", directory.display()))?
+    {
+        let path = entry
+            .map_err(|error| format!("reading entry in {}: {error}", directory.display()))?
+            .path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    if files.len() != 1 {
+        return Err(format!(
+            "{} must contain exactly one DWARF binary, found {}",
+            directory.display(),
+            files.len()
+        ));
+    }
+    Ok(files.pop().expect("length checked"))
+}
+
+fn verify_matching_dsym_uuids(binary: &Path, dsym: &Path) -> Result<(), String> {
+    let uuids = |path: &Path| -> Result<Vec<String>, String> {
+        let output = Command::new("xcrun")
+            .args(["dwarfdump", "--uuid"])
+            .arg(path)
+            .output()
+            .map_err(|error| format!("xcrun dwarfdump: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "dwarfdump --uuid {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(parse_dwarfdump_uuids(&output.stdout))
+    };
+    let binary_uuids = uuids(binary)?;
+    let dsym_uuids = uuids(dsym)?;
+    if binary_uuids != dsym_uuids || binary_uuids.len() != UNIVERSAL_TARGETS.len() {
+        return Err(format!(
+            "dSYM UUIDs do not match the universal executable: binary={binary_uuids:?}, dSYM={dsym_uuids:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_dwarfdump_uuids(output: &[u8]) -> Vec<String> {
+    let mut uuids = String::from_utf8_lossy(output)
+        .lines()
+        .filter(|line| line.starts_with("UUID: "))
+        .filter_map(|line| line.split_whitespace().nth(1).map(str::to_owned))
+        .collect::<Vec<_>>();
+    uuids.sort_unstable();
+    uuids
+}
+
+fn dsym_info_plist() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleExecutable</key><string>Metalterm</string>
+<key>CFBundleIdentifier</key><string>dev.metalterm.Metalterm.dSYM</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundlePackageType</key><string>dSYM</string>
+<key>CFBundleSignature</key><string>????</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>
+"#
 }
 
 fn require_universal_rust_targets() -> Result<(), String> {
@@ -2061,6 +2200,18 @@ fn info_plist(build: &str, version: &str, number: &str, flavor: BundleFlavor) ->
     } else {
         String::new()
     };
+    let tab_links = if flavor == BundleFlavor::Production {
+        format!(
+            "    <key>CFBundleURLTypes</key>\n\
+             <array><dict>\n\
+             <key>CFBundleURLName</key><string>{bundle_id}.tab</string>\n\
+             <key>CFBundleTypeRole</key><string>Viewer</string>\n\
+             <key>CFBundleURLSchemes</key><array><string>metalterm</string></array>\n\
+             </dict></array>\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2078,13 +2229,14 @@ fn info_plist(build: &str, version: &str, number: &str, flavor: BundleFlavor) ->
     <key>LSMinimumSystemVersion</key><string>{MACOS_MIN}</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-{services}{sparkle}{usage}</dict>
+{services}{tab_links}{sparkle}{usage}</dict>
 </plist>
 "#,
         version = version,
         build = build,
         number = number,
         services = services,
+        tab_links = tab_links,
         sparkle = sparkle,
         usage = usage_descriptions()
     )
@@ -2111,6 +2263,20 @@ fn sparkle_keys() -> String {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dwarfdump_uuid_parser_requires_real_uuid_rows_and_is_order_independent() {
+        let output = b"noise\nUUID: BBBB (x86_64) app\nUUID: AAAA (arm64) app\n";
+        assert_eq!(parse_dwarfdump_uuids(output), ["AAAA", "BBBB"]);
+        assert!(parse_dwarfdump_uuids(b"warning without UUID rows").is_empty());
+    }
+
+    #[test]
+    fn generated_dsym_plist_names_the_merged_dwarf_binary() {
+        let plist = dsym_info_plist();
+        assert!(plist.contains("<key>CFBundleExecutable</key><string>Metalterm</string>"));
+        assert!(plist.contains("<key>CFBundlePackageType</key><string>dSYM</string>"));
+    }
 
     struct SparkleFixture {
         root: PathBuf,
@@ -2320,6 +2486,15 @@ mod tests {
     }
 
     #[test]
+    fn production_bundle_advertises_runtime_tab_deep_links() {
+        let plist = info_plist("abc123", "0.1.6", "629", BundleFlavor::Production);
+        assert_eq!(plist.matches("<key>CFBundleURLTypes</key>").count(), 1);
+        assert!(plist.contains("<string>dev.metalterm.Metalterm.tab</string>"));
+        assert!(plist.contains("<string>metalterm</string>"));
+        assert!(plist.contains("<key>CFBundleTypeRole</key><string>Viewer</string>"));
+    }
+
+    #[test]
     fn native_flag_keeps_a_release_bundle_local() {
         assert_eq!(bundle_kind(false, false), BundleKind::Native);
         assert_eq!(bundle_kind(true, false), BundleKind::Universal);
@@ -2343,6 +2518,7 @@ mod tests {
         let plist = info_plist("abc123", "0.1.6", "629", BundleFlavor::Agent);
         assert!(plist.contains("dev.metalterm.Metalterm.Agent"));
         assert!(!plist.contains("<key>NSServices</key>"));
+        assert!(!plist.contains("<key>CFBundleURLTypes</key>"));
         assert!(!plist.contains("<key>SUFeedURL</key>"));
         assert!(!plist.contains("<key>SUPublicEDKey</key>"));
     }

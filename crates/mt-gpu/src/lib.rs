@@ -25,6 +25,7 @@ pub mod search;
 pub mod settings_store;
 pub mod shape;
 pub mod substrate;
+pub mod tab_layout;
 pub mod text;
 pub mod tiles;
 pub mod uitext;

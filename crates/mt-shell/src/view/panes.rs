@@ -61,6 +61,24 @@ impl Drop for SplitResizeTransaction {
 }
 
 impl TerminalView {
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn split_right_for_probe(&self) {
+        self.split_terminal(SplitAxis::Vertical, SplitSide::After);
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn equalize_splits_for_probe(&self) {
+        self.equalize_splits();
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn is_only_pane_for_probe(&self) -> bool {
+        self.is_only_pane()
+    }
+
     /// `MT_SPLITS=n` splits n times at startup and prints how many panes came out.
     ///
     /// Bring-up only, for the same reason `MT_SETTINGS_WINDOW` exists: ⌘D is a chord, and
@@ -139,7 +157,7 @@ impl TerminalView {
         self.restore_maximized_in_window();
 
         let me: &NSView = self;
-        let is_content_view = crate::window_background::pane_root(&window)
+        let is_content_view = crate::window_background::tab_pane_root(self)
             .is_some_and(|content| std::ptr::eq(&*content, me));
         // A content view's superview is the window's private frame view, so this is only
         // ever consulted for a pane that is not the content view.
@@ -193,7 +211,7 @@ impl TerminalView {
                 // therefore belong to the same stable window container throughout, so
                 // first responder, drag registrations and per-window observers never see
                 // a transient `window == nil`.
-                let staged = crate::window_background::stage_pane_root(&window, &split);
+                let staged = crate::window_background::stage_pane_root_for_view(self, &split);
                 for view in in_order(side, self, &second) {
                     split.addSubview(view);
                 }
@@ -309,6 +327,8 @@ impl TerminalView {
         let Some(window) = self.window() else {
             return false;
         };
+        let tab_id = crate::window_background::tab_id_for_view(self);
+        let was_selected_tab = crate::window_background::is_selected_tab_view(self);
         // Before the tree changes, for `split_terminal`'s reason: the saved dividers belong
         // to the layout as it stands. Restoring first also means a pane closed while
         // another is maximized gives the window back the arrangement it had, rather than
@@ -316,7 +336,7 @@ impl TerminalView {
         self.restore_maximized_in_window();
 
         let me: &NSView = self;
-        let is_content_view = crate::window_background::pane_root(&window)
+        let is_content_view = crate::window_background::tab_pane_root(self)
             .is_some_and(|content| std::ptr::eq(&*content, me));
         // A content view's superview is the window's private frame view, so this is only
         // ever consulted for a pane that is not the content view.
@@ -327,7 +347,7 @@ impl TerminalView {
         let siblings = parent_split.map(|parent| parent.subviews().len());
         let parent_is_content_view = parent_split.is_some_and(|split| {
             let split_view: &NSView = split;
-            crate::window_background::pane_root(&window)
+            crate::window_background::tab_pane_root(self)
                 .is_some_and(|content| std::ptr::eq(&*content, split_view))
         });
         let grandparent = parent_split.and_then(|split| unsafe { split.superview() });
@@ -373,7 +393,7 @@ impl TerminalView {
                 .find(|sub| !std::ptr::eq(&**sub, me))
                 .map(|sub| sub.retain())
         });
-        let panes = self.panes_in_window();
+        let panes = self.panes_in_tab();
         let focus = panes
             .iter()
             .position(|pane| std::ptr::eq(&**pane, self))
@@ -393,7 +413,10 @@ impl TerminalView {
                 split.adjustSubviews();
             }
             (PaneRemoval::CollapseIntoContentView, _, Some(survivor), _) => {
-                if crate::window_background::stage_pane_root(&window, &survivor) {
+                let staged = tab_id.is_some_and(|id| {
+                    crate::window_background::stage_pane_root_in_tab(&window, id, &survivor)
+                });
+                if staged {
                     // Moving the survivor into the container releases it from `split`;
                     // the now-empty old root is removed explicitly while the container
                     // and its backdrop remain untouched.
@@ -442,10 +465,13 @@ impl TerminalView {
         }
 
         if let Some(target) = focus {
+            if let Some(id) = tab_id {
+                let _ = crate::window_background::remember_tab_focus(&window, id, &target);
+            }
             // Checked: `makeFirstResponder` refuses a view that is not in the window, and
             // the fallback matters more than the target — a window whose first responder
             // is the window swallows every keystroke typed into it.
-            if !window.makeFirstResponder(Some(&target)) {
+            if was_selected_tab && !window.makeFirstResponder(Some(&target)) {
                 window.makeFirstResponder(None);
             }
         }
@@ -537,10 +563,17 @@ impl TerminalView {
         if self.close_pane() {
             return;
         }
-        // The last pane in the window, so the window goes — down the path `⌘W` already
-        // takes, `windowWillClose:` and all. A tab group's next tab is AppKit's to pick.
+        // The last pane in this tab removes that exact stable tab. Only the last custom
+        // tab closes the window; a background shell exit must never destroy its siblings.
         if let Some(window) = self.window() {
-            window.close();
+            let id = crate::window_background::tab_id_for_view(self);
+            if crate::window_background::tab_count(&window) > 1
+                && let Some(id) = id
+            {
+                let _ = crate::window_background::close_tab(&window, id);
+            } else {
+                window.close();
+            }
         }
     }
 
@@ -548,11 +581,11 @@ impl TerminalView {
     /// This is pointer arithmetic over the existing AppKit tree: no pane collection or
     /// allocation is needed on the overwhelmingly common one-pane close path.
     pub(crate) fn is_only_pane(&self) -> bool {
-        let Some(window) = self.window() else {
+        if self.window().is_none() {
             return false;
-        };
+        }
         let me: &NSView = self;
-        crate::window_background::pane_root(&window)
+        crate::window_background::tab_pane_root(self)
             .is_some_and(|content| std::ptr::eq(&*content, me))
     }
 
@@ -610,44 +643,31 @@ impl TerminalView {
         }
     }
 
-    /// `⌘1`…`⌘8` and `⌘9`: the tab by its position in the group.
+    /// `⌘1`…`⌘8` and `⌘9`: the tab by its position in the custom order.
     ///
-    /// A window with no tab group is a window with one tab, and `⌘1` on it is already
-    /// where it asks to be — so the whole family is silent there rather than beeping at a
-    /// user who typed the chord they use everywhere else. Out of range is the same
-    /// silence: `⌘7` in a group of three is a request that cannot be honoured, not an
-    /// error, and Ghostty does nothing with it either.
+    /// With one tab, `⌘1` is already where it asks to be, so the whole family is silent
+    /// rather than beeping at a user who typed the chord they use everywhere else. Out of
+    /// range is the same silence: `⌘7` in a set of three is a request that cannot be
+    /// honoured, not an error, and Ghostty does nothing with it either.
     pub(super) fn select_tab(&self, target: TabTarget) {
         let Some(window) = self.window() else { return };
-        let Some(group) = window.tabGroup() else {
-            return;
-        };
-        let tabs = group.windows();
-        let index = match target {
-            TabTarget::Index(index) => index,
-            TabTarget::Last => match tabs.len().checked_sub(1) {
-                Some(last) => last,
-                None => return,
-            },
-        };
-        let Some(tab) = tabs.iter().nth(index) else {
-            return;
-        };
-        // `makeKeyAndOrderFront:` rather than `setSelectedWindow:`: selecting the tab
-        // without giving it the keyboard leaves the typing in the tab that just went
-        // behind, which is the one thing this chord is for.
-        tab.makeKeyAndOrderFront(None);
+        match target {
+            TabTarget::Index(index) => {
+                let _ = crate::window_background::select_tab(&window, index);
+            }
+            TabTarget::Last => {
+                let _ = crate::window_background::select_last_tab(&window);
+            }
+        }
     }
 
-    /// Every terminal in this pane's window, in creation order. Ghostty defines
+    /// Every terminal in this pane's custom tab, in creation order. Ghostty defines
     /// previous/next split navigation in this order; sorting is necessary because
     /// splitting an existing pane inserts a nested view before panes created earlier.
-    pub(super) fn panes_in_window(&self) -> Vec<Retained<TerminalView>> {
+    pub(super) fn panes_in_tab(&self) -> Vec<Retained<TerminalView>> {
         let mut panes = Vec::new();
-        if let Some(window) = self.window()
-            && let Some(content) = window.contentView()
-        {
-            collect_panes(&content, &mut panes);
+        if let Some(root) = crate::window_background::tab_pane_root(self) {
+            collect_panes(&root, &mut panes);
         }
         panes.sort_by_key(|pane| pane.ivars().pane_sequence);
         panes
@@ -658,7 +678,7 @@ impl TerminalView {
         let Some(window) = self.window() else {
             return;
         };
-        let panes = self.panes_in_window();
+        let panes = self.panes_in_tab();
         let Some(index) = panes.iter().position(|pane| std::ptr::eq(&**pane, self)) else {
             return;
         };
@@ -678,7 +698,7 @@ impl TerminalView {
         let Some(window) = self.window() else {
             return;
         };
-        let panes = self.panes_in_window();
+        let panes = self.panes_in_tab();
         let Some(index) = panes.iter().position(|pane| std::ptr::eq(&**pane, self)) else {
             return;
         };
@@ -791,9 +811,8 @@ impl TerminalView {
         // Restoration changes every pane, so it joins the same compositor transaction as
         // the nudge. The ordinary path still scopes the transaction to the affected
         // subtree and pays nothing for panes whose bounds cannot change.
-        let restoring = self.window_has_maximized();
-        let mut transaction =
-            restoring.then(|| SplitResizeTransaction::begin(self.panes_in_window()));
+        let restoring = self.tab_has_maximized();
+        let mut transaction = restoring.then(|| SplitResizeTransaction::begin(self.panes_in_tab()));
         if restoring {
             self.restore_maximized_in_window();
         }
@@ -851,11 +870,11 @@ impl TerminalView {
     /// `settle_dividers` then does the sweeping, because one pass of `setPosition:` moves
     /// width only between the two panes touching each divider.
     pub(super) fn equalize_splits(&self) {
-        let splits = self.splits_in_window();
+        let splits = self.splits_in_tab();
         if splits.is_empty() {
             return;
         }
-        let restoring = self.window_has_maximized();
+        let restoring = self.tab_has_maximized();
         let needs_equalize = splits.iter().any(|split| {
             let targets = equalize_moves(
                 split_length(split),
@@ -874,7 +893,7 @@ impl TerminalView {
         // Equalize is one window operation, even for a mixed nested tree. Suspending and
         // presenting each pane once avoids exposing any outer-before-inner intermediate
         // geometry and gives `⌃⌘=` the same immediate landing as the arrow commands.
-        let transaction = SplitResizeTransaction::begin(self.panes_in_window());
+        let transaction = SplitResizeTransaction::begin(self.panes_in_tab());
         // Same reason as `resize_split`: equalizing over a maximized pane leaves a saved
         // layout the next `⌘⇧↩` would restore, silently throwing the equalize away.
         if restoring {
@@ -899,14 +918,14 @@ impl TerminalView {
         }
     }
 
-    /// Every split in this pane's window, outermost first.
+    /// Every split in this pane's tab, outermost first.
     ///
     /// The chain on its own is not enough to restore from. Maximizing collapses a
     /// *sibling* subtree to nothing, and a split inside one loses its proportions on the
     /// way: AppKit cannot scale `[0, 0]` back into anything but an even share. Measured
     /// (`examples/maximize_probe.rs`): a 303/562 split beside the maximized pane came back
     /// 433/433. So the whole tree is saved, and the whole tree is put back.
-    fn splits_in_window(&self) -> Vec<Retained<NSSplitView>> {
+    fn splits_in_tab(&self) -> Vec<Retained<NSSplitView>> {
         fn descend(view: &NSView, out: &mut Vec<Retained<NSSplitView>>) {
             // Pre-order, which is what makes the list outermost-first.
             if let Some(split) = view.downcast_ref::<NSSplitView>() {
@@ -917,10 +936,8 @@ impl TerminalView {
             }
         }
         let mut splits = Vec::new();
-        if let Some(window) = self.window()
-            && let Some(content) = window.contentView()
-        {
-            descend(&content, &mut splits);
+        if let Some(root) = crate::window_background::tab_pane_root(self) {
+            descend(&root, &mut splits);
         }
         splits
     }
@@ -936,7 +953,7 @@ impl TerminalView {
         // Read before anything moves, and the splits themselves are kept rather than
         // re-derived at restore time: identity is what makes the two lists line up.
         let saved: Vec<SavedSplit> = self
-            .splits_in_window()
+            .splits_in_tab()
             .into_iter()
             .map(|split| SavedSplit {
                 positions: divider_positions(&split),
@@ -996,14 +1013,14 @@ impl TerminalView {
         true
     }
 
-    /// Un-maximizes whichever pane in this window is maximized, if one is.
+    /// Un-maximizes whichever pane in this tab is maximized, if one is.
     ///
     /// Called before anything that changes the tree. A maximized pane's saved positions
     /// describe the splits as they are now; a split added or removed underneath them would
     /// restore the wrong dividers, and a pane left flagged over a layout that no longer
     /// matches is a pane nothing can un-maximize.
     fn restore_maximized_in_window(&self) {
-        for pane in self.panes_in_window() {
+        for pane in self.panes_in_tab() {
             if pane.restore_maximized() {
                 // At most one pane in a window is ever maximized: maximizing takes the
                 // whole tab, so there is nothing left for a second one to take.
@@ -1015,7 +1032,7 @@ impl TerminalView {
         }
     }
 
-    fn window_has_maximized(&self) -> bool {
+    fn tab_has_maximized(&self) -> bool {
         fn descend(view: &NSView) -> bool {
             if let Some(pane) = view.downcast_ref::<TerminalView>() {
                 return pane.ivars().maximized.borrow().is_some();
@@ -1023,9 +1040,7 @@ impl TerminalView {
             view.subviews().iter().any(|child| descend(&child))
         }
 
-        self.window()
-            .and_then(|window| window.contentView())
-            .is_some_and(|content| descend(&content))
+        crate::window_background::tab_pane_root(self).is_some_and(|root| descend(&root))
     }
 
     /// Whether this leaf owns the normal divider positions hidden by maximize. Queried
@@ -1060,6 +1075,16 @@ impl TerminalView {
                     .downcast_ref::<TerminalView>()
                     .is_some_and(|pane| std::ptr::eq(pane, self))
             })
+    }
+
+    /// Actual key-window ownership in production, with a debug-only offscreen-fixture
+    /// override that cannot enlarge or branch the release pane state.
+    pub(crate) fn terminal_window_is_key(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(value) = self.ivars().window_key_override.get() {
+            return value;
+        }
+        self.window().is_some_and(|window| window.isKeyWindow())
     }
 
     /// Delivers one key to the open panel. Returns whether it was consumed; `false` means
@@ -1146,12 +1171,17 @@ impl TerminalView {
             }
             ShellAction::NextTab => {
                 if let Some(window) = self.window() {
-                    window.selectNextTab(None);
+                    let _ = crate::window_background::select_tab_relative(&window, 1);
                 }
             }
             ShellAction::PreviousTab => {
                 if let Some(window) = self.window() {
-                    window.selectPreviousTab(None);
+                    let _ = crate::window_background::select_tab_relative(&window, -1);
+                }
+            }
+            ShellAction::ShowAllTabs => {
+                if let Some(window) = self.window() {
+                    let _ = crate::window_background::show_all_tabs(&window);
                 }
             }
             // The palette's row, and `⌘D`'s side: the palette is a second way to reach an

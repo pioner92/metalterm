@@ -399,6 +399,12 @@ fn replace_pending_session(
     let key = pending_session_key(view);
     PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
         if let Some(previous) = pending.iter_mut().find(|candidate| candidate.key == key) {
+            // AppKit may reuse a freed TerminalView address while an old worker's queued
+            // completion is still pending. The numeric key then matches by ABA, but the
+            // retained owner does not. Always move ownership to the current view before
+            // replacing the session; a stale callback can only observe the new entry and
+            // its `is_finished` guard, so it cannot adopt unfinished work.
+            previous.view = view.retain();
             previous.tab_open_started = tab_open_started;
             return Some(std::mem::replace(&mut previous.session, session));
         }
@@ -586,7 +592,7 @@ impl TerminalView {
                 Some((pane, cell))
             })
             .flatten();
-        self.commit_link_hover_target(&window, target);
+        self.commit_link_hover_target(target);
     }
 
     /// The mouse-reporting path already resolved this pane's cell from its sole backing
@@ -595,24 +601,24 @@ impl TerminalView {
         let Some(window) = self.window() else { return };
         // The Settings button keeps mouse movement enabled for inactive windows. Match
         // `sync_link_hover`'s operation-boundary guard so that a stale program-mouse event
-        // cannot claim the process-wide hover from a selected native tab.
+        // cannot claim the process-wide hover from a selected custom tab.
         let armed = link_hover_operation_armed(
             armed,
             window.isKeyWindow(),
             self.ivars().renderer.borrow().overlay_has_focus(),
         );
         let target = armed.then(|| (self.retain(), cell));
-        self.commit_link_hover_target(&window, target);
+        self.commit_link_hover_target(target);
     }
 
     /// Commits an already-authorized pointer sample to the renderer and the process-wide
     /// owner registry. Both production coordinate paths meet here after their focus and
     /// overlay guard, so ownership and visual state cannot drift into separate policies.
-    fn commit_link_hover_target(&self, window: &NSWindow, target: LinkHoverTarget) -> bool {
+    fn commit_link_hover_target(&self, target: LinkHoverTarget) -> bool {
         // One pointer, one underline. The pane that lit it is not always the pane that
         // sees ⌘ released, so the registry hands back whichever one still has a light on.
         if let Some(stale) =
-            crate::app::claim_link_hover(window, target.as_ref().map(|(pane, _)| &**pane))
+            crate::app::claim_link_hover(self, target.as_ref().map(|(pane, _)| &**pane))
         {
             stale.clear_link_hover();
         }
@@ -637,26 +643,23 @@ impl TerminalView {
         self.set_link_cursor(false);
     }
 
-    /// Exercises the native-tab race through the post-guard production hover core.
+    /// Exercises the hidden-tab race through the post-guard production hover core.
     ///
     /// The custom AppKit harness uses `Prohibited` activation so its offscreen windows can
     /// never become key. The guard itself therefore has a complete pure truth-table test;
     /// this probe starts immediately after that guard, resolves a real renderer link,
     /// runs the hidden tab's exact 20 Hz maintenance call, then clears through the owning
-    /// window. The three results are: acquired, survived the foreign pump, cleared by owner.
+    /// custom tab. The three results are: acquired, survived the foreign pump, cleared by owner.
     #[doc(hidden)]
     pub fn native_tab_link_hover_probe_for_test(
         &self,
         hidden: &TerminalView,
         cell: (u16, u16),
     ) -> [bool; 3] {
-        let Some(window) = self.window() else {
-            return [false; 3];
-        };
-        let acquired = self.commit_link_hover_target(&window, Some((self.retain(), Some(cell))));
+        let acquired = self.commit_link_hover_target(Some((self.retain(), Some(cell))));
         hidden.sync_mouse_moved_events();
         let survived = self.ivars().link_cursor.get();
-        self.commit_link_hover_target(&window, None);
+        self.commit_link_hover_target(None);
         [acquired, survived, !self.ivars().link_cursor.get()]
     }
 
@@ -1071,14 +1074,14 @@ impl TerminalView {
         // tab.
         if mods.command && mods.shift && !mods.control && !mods.option && shortcut == Some(']') {
             if let Some(window) = self.window() {
-                window.selectNextTab(None);
+                let _ = crate::window_background::select_tab_relative(&window, 1);
             }
             return;
         }
 
         if mods.command && mods.shift && !mods.control && !mods.option && shortcut == Some('[') {
             if let Some(window) = self.window() {
-                window.selectPreviousTab(None);
+                let _ = crate::window_background::select_tab_relative(&window, -1);
             }
             return;
         }
@@ -1094,11 +1097,7 @@ impl TerminalView {
         // macOS one, not instead of it. See `tab_step` for what claiming them costs a TUI.
         if let Some(step) = tab_step(key_code, mods) {
             if let Some(window) = self.window() {
-                if step > 0 {
-                    window.selectNextTab(None);
-                } else {
-                    window.selectPreviousTab(None);
-                }
+                let _ = crate::window_background::select_tab_relative(&window, step);
             }
             return;
         }
@@ -1445,7 +1444,17 @@ impl TerminalView {
         if !self.ivars().sized.get() {
             self.resize_drawable();
         }
-        self.ivars().renderer.borrow().spawn_initial_session_async()
+        let tab_url =
+            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
+        tab_url.as_deref().map_or_else(
+            || self.ivars().renderer.borrow().spawn_initial_session_async(),
+            |tab_url| {
+                self.ivars()
+                    .renderer
+                    .borrow()
+                    .spawn_initial_session_async_in_with_tab_url(None, tab_url)
+            },
+        )
     }
 
     /// As [`Self::spawn_initial_session_async`], inheriting the opening pane's directory.
@@ -1456,10 +1465,22 @@ impl TerminalView {
         if !self.ivars().sized.get() {
             self.resize_drawable();
         }
-        self.ivars()
-            .renderer
-            .borrow()
-            .spawn_initial_session_async_in(cwd)
+        let tab_url =
+            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
+        tab_url.as_deref().map_or_else(
+            || {
+                self.ivars()
+                    .renderer
+                    .borrow()
+                    .spawn_initial_session_async_in(cwd)
+            },
+            |tab_url| {
+                self.ivars()
+                    .renderer
+                    .borrow()
+                    .spawn_initial_session_async_in_with_tab_url(cwd, tab_url)
+            },
+        )
     }
 
     /// As [`Self::spawn_initial_session_async`], preserving an exact external directory.
@@ -1470,10 +1491,22 @@ impl TerminalView {
         if !self.ivars().sized.get() {
             self.resize_drawable();
         }
-        self.ivars()
-            .renderer
-            .borrow()
-            .spawn_initial_session_async_at(cwd)
+        let tab_url =
+            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
+        tab_url.as_deref().map_or_else(
+            || {
+                self.ivars()
+                    .renderer
+                    .borrow()
+                    .spawn_initial_session_async_at(cwd)
+            },
+            |tab_url| {
+                self.ivars()
+                    .renderer
+                    .borrow()
+                    .spawn_initial_session_async_at_with_tab_url(cwd, tab_url)
+            },
+        )
     }
 
     /// Adopts a ready first shell or schedules its completion without blocking AppKit.
@@ -1489,7 +1522,7 @@ impl TerminalView {
         tab_open_started: Option<std::time::Instant>,
     ) -> bool {
         self.prepare_session_start();
-        // The tab path overlaps spawn with AppKit's native selection work. Most shells
+        // The tab path overlaps spawn with the custom selection/layout work. Most shells
         // are ready by the time its first frame is committed; avoid allocating a registry
         // entry and scheduling a redundant run-loop wake in that hot case.
         if pending.is_finished() {
@@ -1557,7 +1590,16 @@ impl TerminalView {
     /// falls back to `$HOME` — see [`mt_gpu::Renderer::start_session_in`].
     pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
         self.prepare_session_start();
-        self.ivars().renderer.borrow_mut().start_session_in(cwd);
+        let tab_url =
+            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
+        if let Some(tab_url) = tab_url.as_deref() {
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .start_session_in_with_tab_url(cwd, tab_url);
+        } else {
+            self.ivars().renderer.borrow_mut().start_session_in(cwd);
+        }
         self.start_model_pump();
     }
 
@@ -1575,7 +1617,16 @@ impl TerminalView {
     /// through the `shell.working_directory` policy used by ordinary new tabs.
     pub fn start_clock_at(&self, cwd: &std::path::Path) {
         self.prepare_session_start();
-        self.ivars().renderer.borrow_mut().start_session_at(cwd);
+        let tab_url =
+            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
+        if let Some(tab_url) = tab_url.as_deref() {
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .start_session_at_with_tab_url(cwd, tab_url);
+        } else {
+            self.ivars().renderer.borrow_mut().start_session_at(cwd);
+        }
         self.start_model_pump();
     }
 
@@ -1725,12 +1776,15 @@ impl TerminalView {
             self.ivars().model_pump_started.set(false);
             return;
         }
-        // The pane count is read before the borrow: `panes_in_window` walks the view tree,
+        // The pane count is read before the borrow: `panes_in_tab` walks the view tree,
         // and doing that with the renderer borrowed is how this file has re-entered itself
         // before.
-        let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
-        let terminal_focused =
-            owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
+        let tab_context = crate::window_background::tab_pump_context(self);
+        let selected_tab = tab_context.is_none_or(|context| context.selected);
+        let pane_count = tab_context.map_or(1, |context| context.pane_count);
+        let owns_caret = selected_tab && tab_pane_owns_caret(true, self.is_key_pane(), pane_count);
+        let terminal_window_key = self.terminal_window_is_key();
+        let terminal_focused = owns_caret && terminal_window_key;
         let rang;
         let opacity;
         let settings_changed;
@@ -1786,15 +1840,7 @@ impl TerminalView {
         }
         // PTY output may have toggled DECSET 1003 in this pump.
         self.sync_mouse_moved_events();
-        self.sync_window_title();
-        // Here rather than only on a focus change, because a tab bar is not built until a
-        // run loop turn *after* the group forms — a window that becomes key in the same turn
-        // it is tabbed finds no bar and would never look again. `install` gates itself on the
-        // group being two windows deep and on not having succeeded for this window already,
-        // so the steady state is one `tabGroup` call per pump and no view walk at all.
-        if let Some(window) = self.window() {
-            crate::tabmenu::install(&window);
-        }
+        self.sync_window_title_resolved(tab_context);
         self.schedule_model_pump();
     }
 
@@ -1825,7 +1871,8 @@ impl TerminalView {
         if iv.link.borrow().is_some() || self.window().is_none() {
             return;
         }
-        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &iv.layer);
+        let layer = iv.layer.borrow().clone();
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &layer);
         let delegate: &ProtocolObject<dyn CAMetalDisplayLinkDelegate> =
             ProtocolObject::from_ref(self);
         link.setDelegate(Some(delegate));
@@ -1838,7 +1885,7 @@ impl TerminalView {
         // link follows the layer's display and supplies the drawable without a competing
         // synchronous nextDrawable call on the main thread.
         //
-        // A native tab can already be unselected when its link is first installed (or
+        // A custom tab can already be unselected when its link is first installed (or
         // reinstalled after a display wake). Pause before registering the source: a
         // CAMetalDisplayLink prepares its update's drawable before the delegate callback,
         // so the callback's `drawable_suspended` guard is too late to keep a hidden layer
@@ -1941,16 +1988,11 @@ impl TerminalView {
         }
         if latency_autorun_editing() {
             let Some(window) = self.window() else { return };
-            let Some(group) = window.tabGroup() else {
-                return;
-            };
             // The task-manager regression is meaningful only after its first tab is hidden
             // and this second prompt owns input. This also prevents a fast first shell from
             // stealing the process-global latency driver before the second tab is created.
-            if group.windows().len() < 2
-                || !group
-                    .selectedWindow()
-                    .is_some_and(|selected| std::ptr::eq(&*selected, &*window))
+            if crate::window_background::tab_count(&window) < 2
+                || !crate::window_background::is_selected_tab_view(self)
             {
                 return;
             }
@@ -2154,6 +2196,18 @@ impl TerminalView {
         self.stop_observing_content_layout();
         take_pending_session(self);
         iv.model_pump_started.set(false);
+        if iv.display_link_resume_armed.replace(false) {
+            // `performSelector:afterDelay:` retains its target. Cancel the exact request
+            // before invalidating the live source, and keep the armed bit as a second
+            // fail-closed guard in case framework delivery was already dequeued.
+            unsafe {
+                NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
+                    self.as_ref(),
+                    sel!(resumeDisplayLinkAfterTabActivation),
+                    None,
+                );
+            }
+        }
         if let Some(link) = iv.link.borrow_mut().take() {
             link.invalidate();
         }
@@ -2175,7 +2229,12 @@ impl TerminalView {
         }
         let iv = self.ivars();
         let drawable_ready = self.sync_drawable_residency(&window);
-        let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
+        let owns_caret = tab_pane_owns_caret(
+            crate::window_background::is_selected_tab_view(self),
+            self.is_key_pane(),
+            self.panes_in_tab().len(),
+        );
+        let terminal_window_key = self.terminal_window_is_key();
         let now = current_time();
         let mut renderer = iv.renderer.borrow_mut();
         renderer.pacer.set_key(window.isKeyWindow());
@@ -2184,13 +2243,13 @@ impl TerminalView {
         // settings panel holds focus is visible and not key, which is `Suspended` — it
         // would come back on screen showing whatever it was showing when it went away.
         renderer.pacer.wake_once(now);
-        renderer.report_focus(window.isKeyWindow() && owns_caret, now);
+        renderer.report_focus(terminal_window_key && owns_caret, now);
         drop(renderer);
         // A selected tab is resumed only after its full-size drawable and one owed frame
         // are ready. Hiding took the inverse order inside `sync_drawable_residency`, so no
         // callback can acquire a hidden tab's drawable between the two transitions.
         if drawable_ready {
-            self.set_display_link_paused(false);
+            self.resume_display_link();
         }
         // `⌘⇥` away holds ⌘ down across the switch, so no `flagsChanged:` ever arrives to
         // take the pointer stream back down. Resigning key is the edge that does.
@@ -2216,38 +2275,53 @@ impl TerminalView {
     /// timer only as the backstop for a shell with no integration; two syscalls per command
     /// against 20 a second is the whole of the difference.
     fn sync_window_title(&self) {
+        self.sync_window_title_resolved(crate::window_background::tab_pump_context(self));
+    }
+
+    fn sync_window_title_resolved(
+        &self,
+        tab_context: Option<crate::window_background::TabPumpContext>,
+    ) {
         let iv = self.ivars();
         let Some(window) = self.window() else { return };
-        // The renderer borrow ends before AppKit is touched: `setTitle:` on a tabbed window
-        // lays out the tab bar, and that path comes back through `resize_drawable`, which
-        // borrows the renderer again.
+        let is_custom_tab = tab_context.is_some();
+        let owns_title =
+            tab_context.map_or_else(|| self.is_key_pane(), |context| context.owns_title);
+        // The renderer borrow ends before AppKit is touched: updating custom header state
+        // can lay out the window and come back through `resize_drawable`, which borrows the
+        // renderer again.
         let wanted = {
             let renderer = iv.renderer.borrow();
             let last = iv.last_title.borrow();
             let folder = renderer
                 .session_cwd()
                 .and_then(|cwd| folder_label(cwd, home_dir()));
-            match title_update(
-                self.is_key_pane(),
-                renderer.title(),
-                None,
-                folder,
-                last.as_deref(),
-            ) {
-                TitleUpdate::Unchanged => return,
-                TitleUpdate::Forget => None,
-                TitleUpdate::Set(title) => Some(title.to_owned()),
+            let has_terminal_label = super::tab_title(renderer.title(), None, folder).is_some();
+            if preserve_custom_initial_title(has_terminal_label, is_custom_tab) {
+                // The controller already owns a synchronous initial path/blank label. Do
+                // not even allocate the product fallback while PTY metadata is pending.
+                None
+            } else {
+                match title_update(owns_title, renderer.title(), None, folder, last.as_deref()) {
+                    TitleUpdate::Unchanged => return,
+                    TitleUpdate::Forget => None,
+                    TitleUpdate::Set(title) => Some(title.to_owned()),
+                }
             }
         };
         let Some(wanted) = wanted else {
             iv.last_title.borrow_mut().take();
             return;
         };
+        let set_directly = !crate::window_background::update_tab_title(self, &wanted)
+            && crate::window_background::is_selected_tab_view(self);
         let next = NSString::from_str(&wanted);
         // Cached before the call, not after: should `setTitle:` ever come back through here,
         // a cache still holding the old title would agree to set it again.
         *iv.last_title.borrow_mut() = Some(wanted);
-        window.setTitle(&next);
+        if set_directly {
+            window.setTitle(&next);
+        }
     }
 
     pub(super) fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
@@ -2558,6 +2632,15 @@ impl TerminalView {
             objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
         }
     }
+}
+
+/// Whether the current pump must leave the controller's synchronous path/blank label in
+/// place. Kept pure so the no-product-title-before-PTY invariant has a non-timing test.
+pub(super) const fn preserve_custom_initial_title(
+    has_terminal_label: bool,
+    is_custom_tab: bool,
+) -> bool {
+    is_custom_tab && !has_terminal_label
 }
 
 #[cfg(test)]

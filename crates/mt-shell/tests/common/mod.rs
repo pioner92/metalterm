@@ -107,14 +107,11 @@ impl Fixture {
         mt_shell::window_background::install(&window, &pane, mtm);
         window.makeFirstResponder(Some(&pane));
 
-        // Shown in `.preferred`, AppKit folds every new window into whichever
-        // `metalterm-terminal` group is already up, and a fixture would silently join the
-        // last one — `close_family_probe` measured that. Ordering front in `.disallowed`
-        // and restoring `.preferred` afterwards leaves the window free-standing while
-        // still letting the app's own New Tab group with it.
+        // Production terminal windows permanently opt out of AppKit tab groups. Keep the
+        // fixture under the same contract so New Tab exercises the in-window controller
+        // and no later fixture can be merged automatically by the WindowServer.
         window.setTabbingMode(NSWindowTabbingMode::Disallowed);
         window.makeKeyAndOrderFront(None);
-        window.setTabbingMode(NSWindowTabbingMode::Preferred);
 
         // The session, because the renderer only draws once it has one, and the display
         // link, because it owns drawable acquisition — a pane without one cannot reproduce

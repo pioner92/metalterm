@@ -116,12 +116,24 @@ impl Pty {
     /// `chdir` fails, the child keeps the app's directory and the shell still starts. A
     /// pane in the wrong directory is a papercut; a pane that refuses to open is a bug.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
+        Self::spawn_in_with_tab_url(size, theme, cwd, None)
+    }
+
+    /// Spawns a shell with the opaque URL of its owning custom tab. The value is supplied
+    /// explicitly per spawn; process-global environment is never mutated, so concurrent
+    /// tab creation cannot leak another tab's identity into this child.
+    pub fn spawn_in_with_tab_url(
+        size: WinSize,
+        theme: Theme,
+        cwd: Option<&Path>,
+        tab_url: Option<&str>,
+    ) -> io::Result<Self> {
         let trace = StartupTrace::begin();
         let config = SpawnConfig::load();
         if let Some(trace) = trace {
             trace.mark("shell settings resolved");
         }
-        Self::spawn_shell_with_config(size, theme, cwd, &config, trace)
+        Self::spawn_shell_with_config_and_tab_url(size, theme, cwd, &config, trace, tab_url)
     }
 
     /// The one spawn implementation, with the program named rather than read from the
@@ -156,6 +168,7 @@ impl Pty {
         Self::spawn_shell_with_config(size, theme, None, &config, None)
     }
 
+    #[cfg(any(test, debug_assertions))]
     fn spawn_shell_with_config(
         size: WinSize,
         theme: Theme,
@@ -163,10 +176,24 @@ impl Pty {
         config: &SpawnConfig,
         trace: Option<StartupTrace>,
     ) -> io::Result<Self> {
+        Self::spawn_shell_with_config_and_tab_url(size, theme, cwd, config, trace, None)
+    }
+
+    fn spawn_shell_with_config_and_tab_url(
+        size: WinSize,
+        theme: Theme,
+        cwd: Option<&Path>,
+        config: &SpawnConfig,
+        trace: Option<StartupTrace>,
+        tab_url: Option<&str>,
+    ) -> io::Result<Self> {
         // Build every allocation and environment lookup before `forkpty`. After fork,
         // another parent thread may own libc/Rust allocator locks; only async-signal-
         // safe calls are legal in the child until exec.
-        let exec = ShellExec::for_shell(config, theme, trace)?;
+        let mut exec = ShellExec::for_shell(config, theme, trace)?;
+        if let Some(tab_url) = tab_url {
+            push_env(&mut exec.env, "METALTERM_TAB_URL", tab_url.as_bytes())?;
+        }
         // `chdir` itself is async-signal-safe; building its argument is not, so the
         // `CString` joins argv/envp on this side of the fork. A path with an interior
         // NUL cannot name a directory, so it becomes "no directory asked for".
@@ -973,6 +1000,7 @@ impl ShellExec {
                     | b"METALTERM_THEME_FILE"
                     | b"METALTERM_STARTUP"
                     | b"METALTERM_STARTUP_EPOCH"
+                    | b"METALTERM_TAB_URL"
             ) || key.starts_with(b"MT_SHELL_")
                 || cfg!(test)
                     && matches!(

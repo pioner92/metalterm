@@ -112,15 +112,16 @@ define_class!(
         }
 
         /// `⌘T` and New Tab. Also targeted explicitly: the responder-chain copy in
-        /// `TerminalView::keyDown:` starts from `self.window()`, which a menu invocation
-        /// has no equivalent of, so this goes through `app::open_tab_in_frontmost` instead.
+        /// `TerminalView::keyDown:` starts from `self.window()`, which an ordinary menu
+        /// invocation has no equivalent of, so this resolves an originating terminal when
+        /// available and otherwise uses the frontmost terminal window.
         #[unsafe(method(newTab:))]
-        fn new_tab(&self, _sender: Option<&AnyObject>) {
+        fn new_tab(&self, sender: Option<&AnyObject>) {
             // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
             // which is what the user already gets when a panic aborts, minus the abort (#59).
             guard("newTab:", || {
                 if let Some(mtm) = MainThreadMarker::new() {
-                    crate::app::open_tab_in_frontmost(mtm);
+                    crate::app::open_tab_from_sender_or_frontmost(sender, mtm);
                 }
             });
         }
@@ -972,6 +973,15 @@ pub const WINDOW: &[Item] = &[
         control: false,
         children: RESIZE_SPLIT,
     },
+    Item {
+        title: "Show All Tabs",
+        selector: "showAllTabs:",
+        key: "\\",
+        shift: true,
+        option: false,
+        control: false,
+        children: &[],
+    },
     SEPARATOR,
     Item {
         title: "Close",
@@ -1060,6 +1070,7 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "increaseFontSize:" => sel!(increaseFontSize:),
         "decreaseFontSize:" => sel!(decreaseFontSize:),
         "toggleCommandPalette:" => sel!(toggleCommandPalette:),
+        "showAllTabs:" => sel!(showAllTabs:),
         _ => return None,
     })
 }

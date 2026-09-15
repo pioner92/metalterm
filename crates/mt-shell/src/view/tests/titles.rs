@@ -34,6 +34,26 @@ fn with_nothing_at_all_the_window_keeps_the_apps_own_name() {
     assert_eq!(window_title(None, None, None), DEFAULT_TITLE);
 }
 
+#[test]
+fn pending_custom_tab_never_publishes_the_product_fallback() {
+    assert!(super::super::input::preserve_custom_initial_title(
+        false, true
+    ));
+    assert!(!super::super::input::preserve_custom_initial_title(
+        true, true
+    ));
+    assert!(!super::super::input::preserve_custom_initial_title(
+        false, false
+    ));
+}
+
+#[test]
+fn the_product_fallback_is_not_a_pending_custom_tab_label() {
+    assert_eq!(tab_title(None, None, None), None);
+    assert_eq!(tab_title(Some(""), None, None), None);
+    assert_eq!(tab_title(None, None, Some("project")), Some("project"));
+}
+
 /// The folder loses to a program that names itself — which is the reason it is fourth
 /// and not first. A tab reading `metal-terminal` while `vim README.md` is up would have
 /// thrown away the more specific answer.
@@ -51,6 +71,17 @@ fn a_folder_is_named_by_its_last_component_not_its_path() {
         folder_label("/Users/alex/Documents/metal-terminal", Some("/Users/alex")),
         Some("metal-terminal")
     );
+}
+
+#[test]
+fn a_pending_tab_starts_with_its_directory_and_never_the_product_fallback() {
+    assert_eq!(
+        initial_directory_title(Some(std::path::Path::new(
+            "/definitely/not-home/metal-terminal"
+        ))),
+        "metal-terminal"
+    );
+    assert_eq!(initial_directory_title(None), "");
 }
 
 /// `~`, the way a prompt writes it — not `alex`, which names the account rather than
@@ -284,4 +315,13 @@ fn a_single_pane_window_always_owns_its_caret() {
     assert!(pane_owns_caret(false, 1));
     // A pane not yet in a window counts its own panes as none.
     assert!(pane_owns_caret(false, 0));
+}
+
+#[test]
+fn only_the_selected_custom_tab_can_own_a_live_caret_or_report_focus() {
+    assert!(crate::view::geometry::tab_pane_owns_caret(true, false, 1));
+    assert!(crate::view::geometry::tab_pane_owns_caret(true, true, 2));
+    assert!(!crate::view::geometry::tab_pane_owns_caret(true, false, 2));
+    assert!(!crate::view::geometry::tab_pane_owns_caret(false, true, 1));
+    assert!(!crate::view::geometry::tab_pane_owns_caret(false, false, 1));
 }

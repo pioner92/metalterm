@@ -349,6 +349,16 @@ pub(crate) fn draw_text(text: &str, at: NSPoint, font: &NSFont, colour: &NSColor
     unsafe { string.sizeWithAttributes(Some(&attrs)).width }
 }
 
+/// Draws one run when its width was already measured by retained layout state.
+///
+/// Animation-only callers use this to avoid asking CoreText for the same width again on
+/// every frame. Keep [`draw_text`] for settings controls that consume its returned width.
+pub(crate) fn draw_text_unmeasured(text: &str, at: NSPoint, font: &NSFont, colour: &NSColor) {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.drawAtPoint_withAttributes(at, Some(&attrs)) };
+}
+
 /// Draws one run inside a rect, letting AppKit crop it. Used for the label column, whose
 /// sub-labels are long enough to run under the control if nothing stops them.
 pub(crate) fn draw_text_clipped(text: &str, rect: NSRect, font: &NSFont, colour: &NSColor) {
@@ -415,6 +425,23 @@ pub(crate) fn write(field: Field, value: &Value) {
             crate::app::broadcast_settings();
         }
     }
+}
+
+/// Exercises the same live-commit path as a theme card without synthesizing a pointer event.
+/// Integration probes use this to prove that terminal chrome changes immediately rather than
+/// being refreshed accidentally by the next tab or window interaction.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn write_theme_for_probe(key: &str) {
+    write(Field::Theme, &Value::Text(key.to_owned()));
+}
+
+/// Mirrors the selected-custom-theme reload path, where the key is unchanged but the file's
+/// palette may have changed underneath it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn broadcast_theme_reload_for_probe() {
+    crate::app::broadcast_settings();
 }
 
 /// The dim line under a row's label, resolved against the file this build is reading.

@@ -328,6 +328,19 @@ pub(super) fn pane_owns_caret(is_key_pane: bool, pane_count: usize) -> bool {
     pane_count <= 1 || is_key_pane
 }
 
+/// Applies the custom-tab visibility boundary to the existing per-pane caret rule.
+///
+/// A hidden single-pane tab shares its selected tab's key `NSWindow`; without this outer
+/// predicate the legacy "one pane always owns its caret" rule also reports DECSET 1004
+/// focus for every hidden tab.
+pub(super) fn tab_pane_owns_caret(
+    is_selected_tab: bool,
+    is_key_pane: bool,
+    pane_count: usize,
+) -> bool {
+    is_selected_tab && pane_owns_caret(is_key_pane, pane_count)
+}
+
 pub(super) fn modifiers_of(event: &NSEvent) -> MouseModifiers {
     let flags = event.modifierFlags();
     MouseModifiers {
@@ -593,7 +606,7 @@ pub(super) fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
 
 /// How much of a full-size content view is covered at the top by AppKit chrome.
 /// Both rectangles are in window coordinates; `contentLayoutRect` is the public
-/// unobscured-content boundary and grows downward when a native tab strip appears.
+/// unobscured-content boundary and grows downward when system titlebar chrome appears.
 pub(super) fn content_layout_top_inset(content: NSRect, layout: NSRect) -> f64 {
     let content_top = content.origin.y + content.size.height;
     let layout_top = layout.origin.y + layout.size.height;
@@ -1326,7 +1339,7 @@ pub(super) fn pane_in_direction(
 ///
 /// A pane never contains a pane, so the walk stops at one. Depth-first order follows each
 /// split from its leading child to its trailing child — left-to-right or top-to-bottom.
-/// Directional navigation uses window-space rectangles instead, and `panes_in_window`
+/// Directional navigation uses window-space rectangles instead, and `panes_in_tab`
 /// sorts this traversal by pane creation sequence before previous/next navigation.
 pub(super) fn collect_panes(view: &NSView, out: &mut Vec<Retained<TerminalView>>) {
     if let Some(pane) = view.downcast_ref::<TerminalView>() {
@@ -1416,7 +1429,7 @@ pub(super) fn home_dir() -> Option<&'static str> {
 ///
 /// Borrowed from `cwd`, so this costs nothing per pump; `"~"` and `"/"` are literals, which
 /// outlive any `cwd`.
-pub(super) fn folder_label<'a>(cwd: &'a str, home: Option<&str>) -> Option<&'a str> {
+pub(crate) fn folder_label<'a>(cwd: &'a str, home: Option<&str>) -> Option<&'a str> {
     let trimmed = cwd.trim_end_matches('/');
     if trimmed.is_empty() {
         // `/` trims away to nothing, and the root is a directory like any other.
@@ -1426,6 +1439,18 @@ pub(super) fn folder_label<'a>(cwd: &'a str, home: Option<&str>) -> Option<&'a s
         return Some("~");
     }
     trimmed.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+/// Best synchronous label for a tab whose shell has not started yet. An inherited or
+/// explicit local directory uses the same compact folder tier as the later OSC/session
+/// title path; an unknown/non-UTF-8 directory stays blank instead of flashing the product
+/// fallback for one model-pump interval.
+pub(crate) fn initial_directory_title(directory: Option<&std::path::Path>) -> String {
+    directory
+        .and_then(std::path::Path::to_str)
+        .and_then(|cwd| folder_label(cwd, home_dir()))
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// The title a window wears, in the order the design gives it: what the program
@@ -1444,11 +1469,21 @@ pub(super) fn window_title<'a>(
     foreground: Option<&'a str>,
     folder: Option<&'a str>,
 ) -> &'a str {
+    tab_title(osc, foreground, folder).unwrap_or(DEFAULT_TITLE)
+}
+
+/// A label backed by terminal state rather than the product fallback. Pending custom tabs
+/// keep their synchronous path/blank label until this returns something real, preventing a
+/// one-pump `Metalterm` flash before OSC/cwd state arrives.
+pub(super) fn tab_title<'a>(
+    osc: Option<&'a str>,
+    foreground: Option<&'a str>,
+    folder: Option<&'a str>,
+) -> Option<&'a str> {
     let named = |s: Option<&'a str>| s.map(str::trim).filter(|t| !t.is_empty());
     named(osc)
         .or_else(|| named(foreground))
         .or_else(|| named(folder))
-        .unwrap_or(DEFAULT_TITLE)
 }
 
 /// What a pane does about the window's title on one pump.

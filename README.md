@@ -12,8 +12,8 @@ Look and motion are specified by the handoff in
 **S4 (partial) — a real terminal.** Runs your `$SHELL` over a pty with a `vte`-based VT
 parser, keyboard input, and live resize. `vim` runs without corruption. Scrollback (a
 10,000-line ring by default), reflow on resize, selection and clipboard, mouse
-reporting (DECSET 1000/1002/1003/1006), IME/CJK input, and tabs (native macOS window
-tabs) are all in. On top of S3's shader-side motion, S2's CoreText atlas, and S1's
+reporting (DECSET 1000/1002/1003/1006), IME/CJK input, and single-window custom tabs
+are all in. On top of S3's shader-side motion, S2's CoreText atlas, and S1's
 display-link frame loop.
 
 All fourteen palettes from `THEMES.md` are in — Metalterm's own included — with the ANSI
@@ -312,3 +312,16 @@ xtask/             bundling, signing, run
 
 Dependency rule: `mt-core` never imports Apple frameworks, `mt-gpu` never imports
 AppKit.
+
+## Tab deep links
+
+Right-click a tab and choose **Copy Tab Link** to get a runtime link such as
+`metalterm://tab/0123456789abcdef`. Opening that URL from another macOS application
+selects the exact live tab, restores its remembered terminal focus, brings its window
+forward, and activates Metalterm. IDs are process-wide and never reused during a run;
+links intentionally expire when the tab closes or Metalterm restarts. Malformed and stale
+links perform no action. Every shell and split pane in that tab also receives the same URL
+as `METALTERM_TAB_URL`, so an agent can report its owning tab to a status application
+without polling Metalterm or reading process-global state. A macOS client can pass the
+opaque value to `NSWorkspace.open(_:)`; shell-based integrations can use
+`open "$METALTERM_TAB_URL"`. The URL is an ephemeral locator, not an authentication token.

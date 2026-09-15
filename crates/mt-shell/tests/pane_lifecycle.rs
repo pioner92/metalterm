@@ -841,18 +841,24 @@ fn main() {
         .collect();
     let visible_headers = pane_headers.iter().filter(|height| **height > 0.5).count();
     expect(
-        "only panes on the window top edge retain headers",
-        visible_headers == 2 && pane_headers.iter().any(|height| *height <= 0.5),
-        format!("header heights {pane_headers:?} (want two visible, one hidden)"),
+        "the one window-owned header replaces every per-pane header",
+        visible_headers == 0,
+        format!("pane header heights {pane_headers:?} (want all zero)"),
     );
     let header_control_owners = panes(&window)
         .iter()
         .filter(|pane| pane.resize_snapshot().header_controls_visible)
         .count();
+    let window_header = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
-        "the split tree leaves one window-level Settings control in the header",
-        header_control_owners == 1,
-        format!("{header_control_owners} panes own header controls (want 1)"),
+        "the split tree leaves one window-owned header for tabs and Settings",
+        header_control_owners == 0
+            && window_header.installed
+            && window_header.count == 1
+            && !window_header.native_bar_visible,
+        format!(
+            "{header_control_owners} panes own header controls, window header {window_header:?}"
+        ),
     );
 
     for pane in panes(&window) {

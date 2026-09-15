@@ -15,17 +15,22 @@ use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSColor, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
-    NSWindowOrderingMode, NSWindowWillCloseNotification, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSWindowDidResignKeyNotification, NSWindowOrderingMode, NSWindowWillCloseNotification,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_foundation::{MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect};
+use objc2_foundation::{
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
+};
 
-use crate::view::guard;
+use crate::tab_controller::{RestoredTabRecord, TabController, TabRecord, TabStateSnapshot};
+use crate::tabbar::TabHeaderView;
+use crate::view::{TerminalView, guard};
 
 pub struct Ivars {
-    root: RefCell<Option<Retained<NSView>>>,
+    tabs: RefCell<Option<TabController>>,
+    header: RefCell<Option<Retained<TabHeaderView>>>,
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
-    requested: Cell<Option<BackgroundInputs>>,
+    requested: Cell<Option<SurfaceInputs>>,
     applied_radius: Cell<u32>,
     retry_pending: Cell<bool>,
     surface: Cell<Option<WindowSurface>>,
@@ -45,7 +50,27 @@ enum WindowSurface {
 struct BackgroundInputs {
     blur_radius: u32,
     opacity: f64,
+    theme: mt_core::Theme,
+}
+
+/// Only compositor-owned values stay resident per window. `Theme` is larger and belongs to
+/// the header's own equality cache, so broadcasts carry it transiently instead of retaining a
+/// second copy in `WindowContentView`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SurfaceInputs {
+    blur_radius: u32,
+    opacity: f64,
     theme_bg: u32,
+}
+
+impl BackgroundInputs {
+    fn surface(self) -> SurfaceInputs {
+        SurfaceInputs {
+            blur_radius: self.blur_radius,
+            opacity: self.opacity,
+            theme_bg: self.theme.bg,
+        }
+    }
 }
 
 type CgsConnectionId = u32;
@@ -75,6 +100,25 @@ define_class!(
     pub struct WindowContentView;
 
     impl WindowContentView {
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            guard("terminal content setFrameSize:", || {
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                // `NSWindow::setContentSize` is synchronous. Keep the selected pane's
+                // renderer in that same transaction so input sent before the next run-loop
+                // turn observes the new grid, including while a PTY is still being adopted.
+                self.layout_children();
+            });
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            guard("terminal content layout", || {
+                let _: () = unsafe { msg_send![super(self), layout] };
+                self.layout_children();
+            });
+        }
+
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
             guard("window content viewDidMoveToWindow", || {
@@ -92,6 +136,9 @@ define_class!(
                 // The three file inputs did not change; the workspace value did. Bypass
                 // the ordinary per-window broadcast cache for this notification.
                 self.sync_from_settings_forced();
+                if let Some(header) = self.ivars().header.borrow().as_ref() {
+                    header.sync_accessibility_motion();
+                }
             });
         }
 
@@ -109,13 +156,60 @@ define_class!(
                 }
             });
         }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _note: &NSNotification) {
+            guard("terminal window resigned key", || {
+                if let Some(header) = self.ivars().header.borrow().as_ref() {
+                    header.cancel_pointer_interaction();
+                }
+            });
+        }
     }
 );
 
 impl WindowContentView {
-    fn new(mtm: MainThreadMarker, frame: NSRect, root: &NSView) -> Retained<Self> {
+    fn remember_selected_focus(&self) {
+        let focus = self
+            .window()
+            .and_then(|window| window.firstResponder())
+            .and_then(|responder| responder.downcast::<TerminalView>().ok())
+            .map(Retained::into_super);
+        if let Some(tabs) = self.ivars().tabs.borrow_mut().as_mut() {
+            tabs.remember_selected_focus(focus.as_deref());
+        }
+    }
+
+    fn sync_public_window_title(&self) {
+        let label = self
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()
+            .and_then(TabController::selected_label);
+        if let (Some(window), Some(label)) = (self.window(), label) {
+            window.setTitle(&objc2_foundation::NSString::from_str(&label));
+        }
+    }
+
+    fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        root: &NSView,
+        initial_title: String,
+    ) -> Retained<Self> {
+        let tabs = TabController::new(mtm, frame, root, initial_title);
+        Self::new_with_tabs(mtm, frame, tabs)
+    }
+
+    fn from_detached(mtm: MainThreadMarker, frame: NSRect, record: TabRecord) -> Retained<Self> {
+        Self::new_with_tabs(mtm, frame, TabController::from_detached(record))
+    }
+
+    fn new_with_tabs(mtm: MainThreadMarker, frame: NSRect, tabs: TabController) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            root: RefCell::new(None),
+            tabs: RefCell::new(None),
+            header: RefCell::new(None),
             backdrop: RefCell::new(None),
             requested: Cell::new(None),
             applied_radius: Cell::new(0),
@@ -126,10 +220,23 @@ impl WindowContentView {
             shadow_opaque: Cell::new(true),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
-        this.setAutoresizesSubviews(true);
-        fit(root, this.bounds());
-        this.addSubview(root);
-        *this.ivars().root.borrow_mut() = Some(root.retain());
+        this.setAutoresizesSubviews(false);
+        let selected = tabs.selected_root().expect("selected tab root");
+        let roots = tabs.roots();
+        let theme = theme_below(&selected).unwrap_or_else(mt_core::default_theme);
+        let header = TabHeaderView::new(mtm, NSRect::ZERO, &theme);
+        for root in &roots {
+            let hidden = !std::ptr::eq(&**root, &*selected);
+            if hidden {
+                prepare_terminals_for_custom_tab_attachment(root);
+            }
+            root.setHidden(hidden);
+            this.addSubview(root);
+        }
+        this.addSubview(&header);
+        *this.ivars().tabs.borrow_mut() = Some(tabs);
+        *this.ivars().header.borrow_mut() = Some(header);
+        this.layout_children();
 
         let workspace = NSWorkspace::sharedWorkspace();
         unsafe {
@@ -153,6 +260,11 @@ impl WindowContentView {
                 Some(NSWindowWillCloseNotification),
                 None,
             );
+            center.removeObserver_name_object(
+                self.as_ref(),
+                Some(NSWindowDidResignKeyNotification),
+                None,
+            );
         }
         if let Some(window) = self.window() {
             unsafe {
@@ -162,26 +274,245 @@ impl WindowContentView {
                     Some(NSWindowWillCloseNotification),
                     Some(&window),
                 );
+                center.addObserver_selector_name_object(
+                    self.as_ref(),
+                    sel!(windowDidResignKey:),
+                    Some(NSWindowDidResignKeyNotification),
+                    Some(&window),
+                );
             }
         }
     }
 
     fn pane_root(&self) -> Option<Retained<NSView>> {
-        self.ivars().root.borrow().clone()
+        self.ivars().tabs.borrow().as_ref()?.pane_root()
+    }
+
+    fn layout_children(&self) {
+        let Some(wrapper) = self
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()
+            .and_then(TabController::selected_root)
+        else {
+            return;
+        };
+        let Some(root) = wrapper.pane_root() else {
+            return;
+        };
+        let Some(header) = self.ivars().header.borrow().clone() else {
+            fit(&root, self.bounds());
+            return;
+        };
+        let header_height = self
+            .window()
+            .as_deref()
+            .map_or(BAND_HEIGHT_FALLBACK, TabHeaderView::desired_height);
+        let (pane_frame, header_frame) = content_frames(self.bounds(), header_height);
+        if wrapper.frame() != pane_frame {
+            wrapper.setFrame(pane_frame);
+            wrapper.setNeedsLayout(true);
+            wrapper.layoutSubtreeIfNeeded();
+        }
+        if header.frame() != header_frame {
+            header.setFrame(header_frame);
+        }
+        if let Some(theme) = theme_below(&root) {
+            header.sync(&theme);
+        }
+        if let Some(window) = self.window()
+            && let Some(tabs) = self.ivars().tabs.borrow().as_ref()
+        {
+            header.controller_changed(&window, tabs);
+        }
     }
 
     /// Installs a new outer pane root while both old and new roots still belong to this
     /// window. The caller then moves the old root into the new split, or the survivor out
     /// of the old split, without any terminal seeing `window == nil`.
     fn stage_pane_root(&self, root: &NSView) {
-        let previous = self.pane_root();
-        fit(root, self.bounds());
-        self.addSubview_positioned_relativeTo(
-            root,
-            NSWindowOrderingMode::Above,
-            previous.as_deref(),
-        );
-        *self.ivars().root.borrow_mut() = Some(root.retain());
+        let staged = self
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()
+            .is_some_and(|tabs| tabs.stage_selected_pane_root(root));
+        if staged {
+            self.layout_children();
+        }
+    }
+
+    fn stage_tab_pane_root(&self, id: crate::tab_model::TabId, root: &NSView) -> bool {
+        let staged = self
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()
+            .is_some_and(|tabs| tabs.stage_pane_root(id, root));
+        if staged
+            && self
+                .ivars()
+                .tabs
+                .borrow()
+                .as_ref()
+                .is_some_and(|tabs| tabs.is_selected(id))
+        {
+            self.layout_children();
+        }
+        staged
+    }
+
+    fn append_tab(&self, pane_root: &NSView, mtm: MainThreadMarker, initial_title: &str) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        if !crate::window_restore::can_add_tab(&window, pane_root) {
+            return false;
+        }
+        prepare_terminals_for_custom_tab_attachment(pane_root);
+        self.remember_selected_focus();
+        let height = self
+            .window()
+            .as_deref()
+            .map_or(BAND_HEIGHT_FALLBACK, TabHeaderView::desired_height);
+        let pane_frame = content_frames(self.bounds(), height).0;
+        let (_, transition) = {
+            let mut tabs = self.ivars().tabs.borrow_mut();
+            let Some(tabs) = tabs.as_mut() else {
+                return false;
+            };
+            tabs.push_selected(mtm, pane_frame, pane_root, initial_title.to_owned())
+        };
+        crate::view::with_presentation_layer_transfer(|| {
+            if let Some(previous) = transition.previous {
+                sync_terminals(&previous);
+                previous.setHidden(true);
+            }
+            transition.selected.setHidden(false);
+            let header = self.ivars().header.borrow().clone();
+            self.addSubview_positioned_relativeTo(
+                &transition.selected,
+                NSWindowOrderingMode::Below,
+                header.as_deref().map(|view| &**view),
+            );
+            self.layout_children();
+            activate_tab(&window, &transition.selected, transition.focus.as_deref());
+        });
+        self.sync_public_window_title();
+        crate::app::invalidate_window_restoration(&window);
+        true
+    }
+
+    fn select_tab(&self, index: usize) -> bool {
+        let id = {
+            let tabs = self.ivars().tabs.borrow();
+            let Some(tabs) = tabs.as_ref() else {
+                return false;
+            };
+            let Some(id) = tabs.id_at(index) else {
+                return false;
+            };
+            id
+        };
+        self.select_tab_id(id)
+    }
+
+    fn select_tab_id(&self, id: crate::tab_model::TabId) -> bool {
+        let already_selected = self
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()
+            .is_some_and(|tabs| tabs.is_selected(id));
+        if already_selected {
+            if let Some(header) = self.ivars().header.borrow().as_ref() {
+                let _ = header.reveal_selected();
+            }
+            return true;
+        }
+        self.remember_selected_focus();
+        let transition = {
+            let mut tabs = self.ivars().tabs.borrow_mut();
+            let Some(tabs) = tabs.as_mut() else {
+                return false;
+            };
+            tabs.select_id(id)
+        };
+        let Some(transition) = transition else {
+            return false;
+        };
+        crate::view::with_presentation_layer_transfer(|| {
+            if let Some(previous) = transition.previous {
+                sync_terminals(&previous);
+                previous.setHidden(true);
+            }
+            transition.selected.setHidden(false);
+            self.layout_children();
+            self.sync_public_window_title();
+            if let Some(window) = self.window() {
+                activate_tab(&window, &transition.selected, transition.focus.as_deref());
+                crate::app::invalidate_window_restoration(&window);
+            }
+        });
+        true
+    }
+
+    fn reorder_tab(&self, source: usize, insertion: usize) -> bool {
+        let changed = self
+            .ivars()
+            .tabs
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|tabs| tabs.reorder_index(source, insertion));
+        if changed {
+            self.layout_children();
+            if let Some(window) = self.window() {
+                crate::app::invalidate_window_restoration(&window);
+            }
+        }
+        changed
+    }
+
+    /// Extracts one live tab for another window without running any pane/session teardown.
+    fn detach_tab(&self, index: usize) -> Option<TabRecord> {
+        self.remember_selected_focus();
+        let transition = {
+            let mut tabs = self.ivars().tabs.borrow_mut();
+            let tabs = tabs.as_mut()?;
+            if tabs.len() <= 1 {
+                return None;
+            }
+            let id = tabs.id_at(index)?;
+            tabs.detach(id)?
+        };
+
+        if transition.selection_changed
+            && let Some(selected) = transition.selected.as_ref()
+        {
+            selected.setHidden(false);
+        }
+        self.layout_children();
+        if transition.selection_changed
+            && let Some(selected) = transition.selected.as_ref()
+        {
+            if let Some(window) = self.window() {
+                activate_tab(&window, selected, transition.focus.as_deref());
+            }
+            self.sync_public_window_title();
+        }
+        if let Some(window) = self.window()
+            && let Some(header) = self.ivars().header.borrow().as_ref()
+            && let Some(tabs) = self.ivars().tabs.borrow().as_ref()
+        {
+            header.controller_changed(&window, tabs);
+        }
+
+        // Moving the wrapper to the destination immediately fires the ordinary
+        // viewDidMoveToWindow unregister/register pair. Removing it explicitly here keeps
+        // the source hierarchy honest even if a later destination invariant fails.
+        transition.record.root.removeFromSuperview();
+        Some(transition.record)
     }
 
     fn sync_from_settings(&self) {
@@ -193,25 +524,34 @@ impl WindowContentView {
     }
 
     fn sync_from_settings_inner(&self, force: bool) {
+        self.setNeedsLayout(true);
+        self.layoutSubtreeIfNeeded();
         self.sync_inputs(background_inputs(), force);
     }
 
     fn sync_inputs(&self, inputs: BackgroundInputs, force: bool) {
-        // Slider previews, full settings broadcasts and lifecycle callbacks can converge
-        // on the same window request. Return before asking NSWorkspace or touching AppKit;
-        // a failed private transition deliberately bypasses the cache so a later turn can
-        // retry it.
-        if !force
-            && !self.ivars().retry_pending.get()
-            && self.ivars().requested.get() == Some(inputs)
-        {
-            return;
-        }
         if self.window().is_none() {
             return;
         }
-        self.ivars().requested.set(Some(inputs));
-        self.sync(inputs.blur_radius, inputs.opacity, inputs.theme_bg);
+        // The header is AppKit-owned rather than part of any renderer. A settings
+        // broadcast therefore has to push the resolved palette here explicitly; relying
+        // on the next layout event left it stale until a tab or pointer interaction.
+        if let Some(header) = self.ivars().header.borrow().as_ref() {
+            header.sync(&inputs.theme);
+        }
+        let surface = inputs.surface();
+        // Slider previews, full settings broadcasts and lifecycle callbacks can converge
+        // on the same window request. Return before asking NSWorkspace or touching window
+        // compositor state; a failed private transition deliberately bypasses the cache so
+        // a later turn can retry it. Header sync has its own equality fast path above.
+        if !force
+            && !self.ivars().retry_pending.get()
+            && self.ivars().requested.get() == Some(surface)
+        {
+            return;
+        }
+        self.ivars().requested.set(Some(surface));
+        self.sync(surface.blur_radius, surface.opacity, surface.theme_bg);
     }
 
     fn sync(&self, blur_radius: u32, opacity: f64, theme_bg: u32) {
@@ -345,7 +685,13 @@ impl WindowContentView {
             view.setState(NSVisualEffectState::Active);
             view.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
             fit(&view, self.bounds());
-            if let Some(root) = self.pane_root() {
+            if let Some(root) = self
+                .ivars()
+                .tabs
+                .borrow()
+                .as_ref()
+                .and_then(TabController::selected_root)
+            {
                 self.addSubview_positioned_relativeTo(
                     &view,
                     NSWindowOrderingMode::Below,
@@ -395,7 +741,7 @@ fn background_inputs() -> BackgroundInputs {
     BackgroundInputs {
         blur_radius,
         opacity,
-        theme_bg: theme.bg,
+        theme,
     }
 }
 
@@ -462,11 +808,116 @@ fn load_cgs_blur_api() -> Result<CgsBlurApi, CgsBlurError> {
     })
 }
 
+const BAND_HEIGHT_FALLBACK: f64 = mt_gpu::tab_layout::BAND_HEIGHT;
+
+fn theme_below(view: &NSView) -> Option<mt_core::Theme> {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        return pane.pane_chrome().map(|chrome| chrome.theme);
+    }
+    view.subviews().iter().find_map(|child| theme_below(&child))
+}
+
+fn first_terminal(view: &NSView) -> Option<Retained<TerminalView>> {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        return Some(pane.retain());
+    }
+    view.subviews()
+        .iter()
+        .find_map(|child| first_terminal(&child))
+}
+
+/// Restores the pane the user last focused in this tab, falling back to the first live
+/// terminal if that responder was removed while the tab was hidden.
+fn restore_tab_focus(window: &NSWindow, root: &NSView, preferred: Option<&NSView>) {
+    if let Some(preferred) = preferred
+        && preferred
+            .window()
+            .is_some_and(|owner| std::ptr::eq(&*owner, window))
+        && !preferred.isHiddenOrHasHiddenAncestor()
+        && window.makeFirstResponder(Some(preferred))
+    {
+        return;
+    }
+    if let Some(pane) = first_terminal(root) {
+        window.makeFirstResponder(Some(&pane));
+    }
+}
+
+/// Completes a selection transaction in the only safe order for focus-reporting PTYs:
+/// establish the real first responder first, then let every pane publish caret/focus state.
+fn activate_tab(window: &NSWindow, root: &NSView, preferred: Option<&NSView>) {
+    restore_tab_focus(window, root, preferred);
+    sync_terminals(root);
+}
+
+fn sync_terminals(view: &NSView) {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        pane.sync_custom_tab_visibility();
+        return;
+    }
+    for child in view.subviews().iter() {
+        sync_terminals(&child);
+    }
+}
+
+fn prepare_terminals_for_custom_tab_attachment(view: &NSView) {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        pane.prepare_for_custom_tab_attachment();
+        return;
+    }
+    for child in view.subviews().iter() {
+        prepare_terminals_for_custom_tab_attachment(&child);
+    }
+}
+
+fn collect_terminals(view: &NSView, panes: &mut Vec<Retained<TerminalView>>) {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        panes.push(pane.retain());
+        return;
+    }
+    for child in view.subviews().iter() {
+        collect_terminals(&child, panes);
+    }
+}
+
+fn count_terminals(view: &NSView) -> usize {
+    if view.downcast_ref::<TerminalView>().is_some() {
+        return 1;
+    }
+    view.subviews()
+        .iter()
+        .map(|child| count_terminals(&child))
+        .sum()
+}
+
 fn fit(view: &NSView, bounds: NSRect) {
     view.setFrame(NSRect::new(NSPoint::ZERO, bounds.size));
     view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
+}
+
+/// Splits the permanent content view into the terminal pane tree and one window-owned
+/// header. Coordinates are AppKit's ordinary y-up points: the panes start at the bottom
+/// and the header occupies the exact top band. Pure so split/header geometry can be
+/// verified without constructing a window or a Metal layer.
+fn content_frames(bounds: NSRect, header_height: f64) -> (NSRect, NSRect) {
+    let height = if header_height.is_finite() {
+        header_height.clamp(0.0, bounds.size.height.max(0.0))
+    } else {
+        0.0
+    };
+    let pane_height = (bounds.size.height - height).max(0.0);
+    (
+        NSRect::new(
+            bounds.origin,
+            NSSize::new(bounds.size.width.max(0.0), pane_height),
+        ),
+        NSRect::new(
+            NSPoint::new(bounds.origin.x, bounds.origin.y + pane_height),
+            NSSize::new(bounds.size.width.max(0.0), height),
+        ),
+    )
 }
 
 fn packed_colour(packed: u32) -> Retained<NSColor> {
@@ -478,9 +929,113 @@ fn packed_colour(packed: u32) -> Retained<NSColor> {
 /// Gives a terminal window its permanent content container.
 pub fn install(window: &NSWindow, root: &NSView, mtm: MainThreadMarker) {
     let frame = NSRect::new(NSPoint::ZERO, root.frame().size);
-    let content = WindowContentView::new(mtm, frame, root);
+    let window_title = window.title().to_string();
+    let initial_title = if window_title == crate::view::DEFAULT_TITLE {
+        String::new()
+    } else {
+        window_title
+    };
+    let content = WindowContentView::new(mtm, frame, root, initial_title);
     window.setContentView(Some(&content));
     keep_titlebar_controls_above_content(window);
+}
+
+/// Installs an already-live tab in a fresh terminal window. No TerminalView, renderer,
+/// session, or PTY is created; ownership of the existing wrapper is transferred intact.
+pub(crate) fn install_detached(window: &NSWindow, record: TabRecord, mtm: MainThreadMarker) {
+    let frame = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
+    let content = WindowContentView::from_detached(mtm, frame, record);
+    window.setContentView(Some(&content));
+    keep_titlebar_controls_above_content(window);
+    content.layout_children();
+    if let Some(root) = content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .and_then(TabController::selected_root)
+    {
+        let focus = content
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()
+            .and_then(TabController::selected_focus);
+        activate_tab(window, &root, focus.as_deref());
+    }
+}
+
+pub(crate) struct RestoredTabInstall {
+    pub(crate) root: Retained<NSView>,
+    pub(crate) title: String,
+    pub(crate) rename: Option<String>,
+    pub(crate) focus: Option<Retained<NSView>>,
+}
+
+/// Installs every decoded custom tab into one window before AppKit reveals it.
+pub(crate) fn install_restored_tabs(
+    window: &NSWindow,
+    tabs: Vec<RestoredTabInstall>,
+    selected: usize,
+    mtm: MainThreadMarker,
+) -> Option<()> {
+    let frame = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
+    let pane_frame = content_frames(frame, TabHeaderView::desired_height(window)).0;
+    let records = tabs
+        .into_iter()
+        .map(|tab| RestoredTabRecord {
+            pane_root: tab.root,
+            title: tab.title,
+            rename: tab.rename,
+            focus: tab.focus,
+        })
+        .collect();
+    let controller = TabController::from_restored(mtm, pane_frame, records, selected)?;
+    let content = WindowContentView::new_with_tabs(mtm, frame, controller);
+    window.setContentView(Some(&content));
+    keep_titlebar_controls_above_content(window);
+    content.layout_children();
+    let root = content.ivars().tabs.borrow().as_ref()?.selected_root()?;
+    let focus = content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .and_then(TabController::selected_focus);
+    activate_tab(window, &root, focus.as_deref());
+    Some(())
+}
+
+/// One startup-only pass after AppKit has applied the archived frame. Hidden tabs defer
+/// ordinary live-resize layout, but restoration ratios need their final bounds once.
+pub(crate) fn layout_all_tabs_for_restoration(window: &NSWindow) {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return;
+    };
+    let pane_frame = content_frames(content.bounds(), TabHeaderView::desired_height(window)).0;
+    if let Some(tabs) = content.ivars().tabs.borrow().as_ref() {
+        tabs.set_all_root_frames(pane_frame);
+    }
+}
+
+#[must_use]
+pub(crate) fn tab_state_snapshots(window: &NSWindow) -> Vec<TabStateSnapshot> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| {
+            content.remember_selected_focus();
+            content
+                .ivars()
+                .tabs
+                .borrow()
+                .as_ref()
+                .map(TabController::state_snapshots)
+        })
+        .unwrap_or_default()
 }
 
 fn keep_titlebar_controls_above_content(window: &NSWindow) {
@@ -544,6 +1099,662 @@ pub fn stage_pane_root(window: &NSWindow, root: &NSView) -> bool {
     };
     content.stage_pane_root(root);
     true
+}
+
+/// Stages a replacement root in the exact tab containing `owner`, including when that tab
+/// is hidden. This prevents background split teardown from touching the selected tab.
+#[must_use]
+pub(crate) fn stage_pane_root_for_view(owner: &NSView, root: &NSView) -> bool {
+    let Some(id) = crate::tab_controller::tab_id_for_view(owner) else {
+        return false;
+    };
+    owner
+        .window()
+        .is_some_and(|window| stage_pane_root_in_tab(&window, id, root))
+}
+
+#[must_use]
+pub(crate) fn stage_pane_root_in_tab(
+    window: &NSWindow,
+    id: crate::tab_model::TabId,
+    root: &NSView,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|content| content.downcast::<WindowContentView>().ok())
+        .is_some_and(|content| content.stage_tab_pane_root(id, root))
+}
+
+pub(crate) fn remember_tab_focus(
+    window: &NSWindow,
+    id: crate::tab_model::TabId,
+    focus: &NSView,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|content| content.downcast::<WindowContentView>().ok())
+        .and_then(|content| {
+            content
+                .ivars()
+                .tabs
+                .borrow_mut()
+                .as_mut()
+                .map(|tabs| tabs.remember_focus(id, focus))
+        })
+        .unwrap_or(false)
+}
+
+/// Adds and selects one custom tab inside an existing terminal window.
+#[must_use]
+#[doc(hidden)]
+pub fn append_tab(
+    window: &NSWindow,
+    root: &NSView,
+    mtm: MainThreadMarker,
+    initial_title: &str,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .is_some_and(|content| content.append_tab(root, mtm, initial_title))
+}
+
+/// Selects a custom tab by its current visible order.
+#[must_use]
+#[doc(hidden)]
+pub fn select_tab(window: &NSWindow, index: usize) -> bool {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .is_some_and(|content| content.select_tab(index))
+}
+
+/// Opens the window-scoped, lazily constructed native list of every custom tab.
+#[must_use]
+pub(crate) fn show_all_tabs(window: &NSWindow) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.show_all_tabs())
+}
+
+/// Selects the exact stable identity captured by an overflow menu or asynchronous UI.
+#[must_use]
+pub(crate) fn select_tab_id(window: &NSWindow, id: crate::tab_model::TabId) -> bool {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .is_some_and(|content| content.select_tab_id(id))
+}
+
+#[must_use]
+pub(crate) fn reorder_tab(window: &NSWindow, source: usize, insertion: usize) -> bool {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .is_some_and(|content| content.reorder_tab(source, insertion))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn reorder_tab_for_probe(window: &NSWindow, source: usize, insertion: usize) -> bool {
+    reorder_tab(window, source, insertion)
+}
+
+/// Removes one tab from its current custom controller while preserving its live tree.
+#[must_use]
+pub(crate) fn take_tab_for_detach(window: &NSWindow, index: usize) -> Option<TabRecord> {
+    window
+        .contentView()?
+        .downcast::<WindowContentView>()
+        .ok()?
+        .detach_tab(index)
+}
+
+#[must_use]
+pub(crate) fn select_last_tab(window: &NSWindow) -> bool {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return false;
+    };
+    let Some(last) = content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .and_then(|tabs| tabs.len().checked_sub(1))
+    else {
+        return false;
+    };
+    content.select_tab(last)
+}
+
+#[must_use]
+pub(crate) fn tab_pane_root(view: &NSView) -> Option<Retained<NSView>> {
+    let mut cursor = Some(view.retain());
+    while let Some(candidate) = cursor {
+        if let Some(root) = candidate.downcast_ref::<crate::tab_controller::TabRootView>() {
+            return root.pane_root();
+        }
+        cursor = unsafe { candidate.superview() };
+    }
+    None
+}
+
+/// Returns the stable identity of the custom tab containing `view`.
+#[must_use]
+pub(crate) fn tab_id_for_view(view: &NSView) -> Option<crate::tab_model::TabId> {
+    crate::tab_controller::tab_id_for_view(view)
+}
+
+/// The custom-tab facts one 20 Hz model-pump iteration needs. Resolving them together is
+/// load-bearing for many-tab idle CPU: split ancestry and controller ownership are walked
+/// once, not once each for caret, pane count, identity and title ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabPumpContext {
+    pub(crate) selected: bool,
+    pub(crate) pane_count: usize,
+    pub(crate) owns_title: bool,
+}
+
+/// Hidden panes never own the caret, so counting every terminal in their split tree would
+/// be pure overhead. Keep this decision as a tiny pure helper so the 20 Hz hot-path invariant
+/// has a regression test without requiring AppKit instrumentation.
+#[inline]
+fn pane_count_for_model_pump(selected: bool, count_selected: impl FnOnce() -> usize) -> usize {
+    if selected { count_selected().max(1) } else { 1 }
+}
+
+/// Resolves custom-tab membership and title ownership in one bounded ancestry walk.
+///
+/// The selected tab follows the real first responder exactly. Hidden tabs have no window
+/// first responder of their own, so their last remembered pane remains the title owner and
+/// may continue publishing OSC/CWD changes into that tab's retained label. This restores
+/// the useful native-tab behaviour without letting a background tab overwrite the public
+/// title of the shared `NSWindow`.
+#[must_use]
+pub(crate) fn tab_pump_context(view: &NSView) -> Option<TabPumpContext> {
+    let root = crate::tab_controller::tab_root_for_view(view)?;
+    let id = root.id();
+    let window = view.window()?;
+    let content = window.contentView()?.downcast::<WindowContentView>().ok()?;
+    let (selected, hidden_owns_title) = {
+        let tabs = content.ivars().tabs.borrow();
+        let tabs = tabs.as_ref()?;
+        let selected = tabs.is_selected(id);
+        (selected, !selected && tabs.focus_is(id, view))
+    };
+    let pane_count = pane_count_for_model_pump(selected, || {
+        root.pane_root()
+            .as_deref()
+            .map(count_terminals)
+            .unwrap_or(1)
+    });
+    let owns_title = if selected {
+        window.firstResponder().is_some_and(|responder| {
+            responder
+                .downcast_ref::<TerminalView>()
+                .is_some_and(|pane| {
+                    let pane: &NSView = pane;
+                    std::ptr::eq(pane, view)
+                })
+        })
+    } else {
+        hidden_owns_title
+    };
+    Some(TabPumpContext {
+        selected,
+        pane_count,
+        owns_title,
+    })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn request_surface_close_for_probe(view: &TerminalView) {
+    crate::close::request_surface(view);
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn request_other_tabs_close_for_probe(window: &NSWindow) {
+    crate::close::request_other_tabs(window);
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn request_tab_close_for_probe(window: &NSWindow, index: usize) {
+    crate::close::request_tab_at(window, index);
+}
+
+#[must_use]
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn close_tab_for_probe(window: &NSWindow, index: usize) -> bool {
+    tab_id_at(window, index).is_some_and(|id| close_tab(window, id))
+}
+
+#[must_use]
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn tab_drag_point_for_probe(window: &NSWindow, index: usize) -> Option<NSPoint> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().header.borrow().clone())
+        .and_then(|header| header.tab_center_in_window_for_probe(index))
+}
+
+#[must_use]
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn tab_drag_snapshot_for_probe(window: &NSWindow) -> Option<(usize, usize, bool)> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().header.borrow().clone())
+        .and_then(|header| header.drag_snapshot_for_probe())
+}
+
+#[must_use]
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn tab_header_view_for_probe(window: &NSWindow) -> Option<Retained<NSView>> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().header.borrow().clone())
+        .map(Retained::into_super)
+}
+
+#[must_use]
+pub(crate) fn select_tab_relative(window: &NSWindow, delta: isize) -> bool {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return false;
+    };
+    content.remember_selected_focus();
+    let transition = {
+        let mut tabs = content.ivars().tabs.borrow_mut();
+        let Some(tabs) = tabs.as_mut() else {
+            return false;
+        };
+        tabs.select_relative(delta)
+    };
+    let Some(transition) = transition else {
+        return false;
+    };
+    crate::view::with_presentation_layer_transfer(|| {
+        if let Some(previous) = transition.previous {
+            sync_terminals(&previous);
+            previous.setHidden(true);
+        }
+        transition.selected.setHidden(false);
+        content.layout_children();
+        content.sync_public_window_title();
+        activate_tab(window, &transition.selected, transition.focus.as_deref());
+        crate::app::invalidate_window_restoration(window);
+    });
+    true
+}
+
+/// Updates the per-tab shell title. Returns true when the view belongs to a custom tab;
+/// the custom path also owns the public NSWindow title and applies a pinned rename there.
+#[must_use]
+pub(crate) fn update_tab_title(view: &NSView, title: &str) -> bool {
+    let Some(id) = crate::tab_controller::tab_id_for_view(view) else {
+        return false;
+    };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return false;
+    };
+    let (stored_changed, label_changed, selected) = {
+        let mut tabs = content.ivars().tabs.borrow_mut();
+        let Some(tabs) = tabs.as_mut() else {
+            return false;
+        };
+        let (stored_changed, label_changed) = tabs.set_title(id, title);
+        (stored_changed, label_changed, tabs.is_selected(id))
+    };
+    if label_changed
+        && let Some(header) = content.ivars().header.borrow().as_ref()
+        && let Some(tabs) = content.ivars().tabs.borrow().as_ref()
+    {
+        header.controller_changed(&window, tabs);
+    }
+    // A pinned rename already owns the public title. Underlying OSC title churn must
+    // still be retained for later rename removal/restoration, but must not repeatedly
+    // allocate an NSString and reassign the unchanged NSWindow title.
+    if selected && label_changed {
+        content.sync_public_window_title();
+    }
+    if stored_changed {
+        crate::app::invalidate_window_restoration(&window);
+    }
+    true
+}
+
+#[must_use]
+pub(crate) fn tab_label(window: &NSWindow, id: crate::tab_model::TabId) -> Option<String> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().tabs.borrow().as_ref()?.label(id))
+}
+
+pub(crate) fn rename_selected_tab(window: &NSWindow, name: Option<&str>) -> bool {
+    let Some(id) = selected_tab_id(window) else {
+        return false;
+    };
+    rename_tab(window, id, name)
+}
+
+pub(crate) fn rename_tab(
+    window: &NSWindow,
+    id: crate::tab_model::TabId,
+    name: Option<&str>,
+) -> bool {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return false;
+    };
+    let changed = content
+        .ivars()
+        .tabs
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|tabs| tabs.rename(id, name));
+    if changed
+        && let Some(header) = content.ivars().header.borrow().as_ref()
+        && let Some(tabs) = content.ivars().tabs.borrow().as_ref()
+    {
+        header.controller_changed(window, tabs);
+    }
+    if changed && selected_tab_id(window) == Some(id) {
+        content.sync_public_window_title();
+    }
+    if changed {
+        crate::app::invalidate_window_restoration(window);
+    }
+    changed
+}
+
+#[must_use]
+pub(crate) fn tab_content_rect(window: &NSWindow) -> Option<NSRect> {
+    let content = window.contentView()?.downcast::<WindowContentView>().ok()?;
+    Some(NSRect::new(
+        NSPoint::ZERO,
+        content
+            .ivars()
+            .tabs
+            .borrow()
+            .as_ref()?
+            .selected_root()?
+            .bounds()
+            .size,
+    ))
+}
+
+#[must_use]
+#[doc(hidden)]
+pub fn tab_count(window: &NSWindow) -> usize {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| {
+            content
+                .ivars()
+                .tabs
+                .borrow()
+                .as_ref()
+                .map(TabController::len)
+        })
+        .unwrap_or(0)
+}
+
+#[must_use]
+pub(crate) fn selected_tab_id(window: &NSWindow) -> Option<crate::tab_model::TabId> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().tabs.borrow().as_ref()?.selected_id())
+}
+
+#[must_use]
+pub(crate) fn tab_id_at(window: &NSWindow, index: usize) -> Option<crate::tab_model::TabId> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().tabs.borrow().as_ref()?.id_at(index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn tab_deep_link_for_probe(window: &NSWindow, index: usize) -> Option<String> {
+    tab_id_at(window, index).map(crate::tab_model::TabId::deep_link)
+}
+
+#[must_use]
+pub(crate) fn tab_ids(window: &NSWindow) -> Vec<crate::tab_model::TabId> {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| {
+            content
+                .ivars()
+                .tabs
+                .borrow()
+                .as_ref()
+                .map(|tabs| tabs.ids().to_vec())
+        })
+        .unwrap_or_default()
+}
+
+#[must_use]
+pub(crate) fn tab_pane_count(window: &NSWindow) -> usize {
+    window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| {
+            let tabs = content.ivars().tabs.borrow();
+            let tabs = tabs.as_ref()?;
+            Some(
+                tabs.ids()
+                    .iter()
+                    .filter_map(|id| tabs.root(*id))
+                    .map(|root| count_terminals(&root))
+                    .sum(),
+            )
+        })
+        .unwrap_or(0)
+}
+
+#[must_use]
+pub(crate) fn tab_panes(
+    window: &NSWindow,
+    id: crate::tab_model::TabId,
+) -> Vec<Retained<TerminalView>> {
+    let Some(root) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().tabs.borrow().as_ref()?.root(id))
+    else {
+        return Vec::new();
+    };
+    let mut panes = Vec::new();
+    collect_terminals(&root, &mut panes);
+    panes
+}
+
+/// Removes the selected custom tab after close policy has authorized the transaction.
+/// Returns false for the last tab: its caller must use the ordinary window-close path.
+#[must_use]
+#[doc(hidden)]
+pub fn close_selected_tab(window: &NSWindow) -> bool {
+    let Some(id) = selected_tab_id(window) else {
+        return false;
+    };
+    close_tab(window, id)
+}
+
+/// Removes one exact stable tab after close policy has authorized the transaction.
+#[must_use]
+pub(crate) fn close_tab(window: &NSWindow, id: crate::tab_model::TabId) -> bool {
+    close_tabs(window, &[id]) == 1
+}
+
+/// Completes a close that was already authorized for one stable tab identity.
+///
+/// A confirmation sheet may stay open while another tab exits. The captured target must
+/// still close if it became the sole survivor, but an already-vanished target must never
+/// cause the remaining tab or window to close.
+pub(crate) fn close_authorized_tab(window: &NSWindow, id: crate::tab_model::TabId) -> bool {
+    let count = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+        .and_then(|content| {
+            let tabs = content.ivars().tabs.borrow();
+            let tabs = tabs.as_ref()?;
+            tabs.ids().contains(&id).then_some(tabs.len())
+        });
+    match count {
+        None => false,
+        Some(1) => {
+            window.close();
+            true
+        }
+        Some(_) => close_tab(window, id),
+    }
+}
+
+/// Completes one already-authorized batch against the identities that still exist.
+///
+/// If every current tab belongs to the captured batch, the authorization now covers the
+/// whole window and must close it. Tabs created after the sheet opened are absent from the
+/// captured set and therefore always survive.
+pub(crate) fn close_authorized_tabs(window: &NSWindow, ids: &[crate::tab_model::TabId]) -> usize {
+    let current = tab_ids(window);
+    let live: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| current.contains(id))
+        .collect();
+    if live.is_empty() {
+        return 0;
+    }
+    if live.len() == current.len() {
+        let count = live.len();
+        window.close();
+        return count;
+    }
+    close_tabs(window, &live)
+}
+
+/// Removes several exact tabs as one visual and lifecycle transaction. This is used by
+/// “Close Other Tabs” so survivors slide once, focus changes at most once, and the header
+/// never exposes intermediate orders.
+#[must_use]
+pub(crate) fn close_tabs(window: &NSWindow, ids: &[crate::tab_model::TabId]) -> usize {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return 0;
+    };
+    if content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .is_none_or(|tabs| tabs.len() <= 1)
+    {
+        return 0;
+    }
+    content.remember_selected_focus();
+    let (removed, selected, focus, selection_changed) = {
+        let mut tabs = content.ivars().tabs.borrow_mut();
+        let Some(tabs) = tabs.as_mut() else {
+            return 0;
+        };
+        let previous = tabs.selected_id();
+        let mut removed = Vec::with_capacity(ids.len().min(tabs.len().saturating_sub(1)));
+        for id in ids.iter().copied() {
+            if tabs.len() <= 1 {
+                break;
+            }
+            if let Some(transition) = tabs.remove(id) {
+                removed.push(transition.removed);
+            }
+        }
+        let selection_changed = previous != tabs.selected_id();
+        (
+            removed,
+            tabs.selected_root(),
+            tabs.selected_focus(),
+            selection_changed,
+        )
+    };
+    if removed.is_empty() {
+        return 0;
+    }
+    crate::view::with_presentation_layer_transfer(|| {
+        for root in &removed {
+            // If the selected tab is closing, make it unselected first so its live
+            // drawable can be handed directly to the survivor. Background tabs are
+            // already suspended, making this path allocation-free for either case.
+            sync_terminals(root);
+            let mut closing = Vec::new();
+            collect_terminals(root, &mut closing);
+            for pane in &closing {
+                pane.teardown_custom_tab();
+            }
+            root.removeFromSuperview();
+        }
+        if let Some(selected) = selected {
+            selected.setHidden(false);
+            content.layout_children();
+            if selection_changed {
+                restore_tab_focus(window, &selected, focus.as_deref());
+                content.sync_public_window_title();
+            }
+            sync_terminals(&selected);
+        }
+    });
+    let removed_count = removed.len();
+    crate::app::invalidate_window_restoration(window);
+    removed_count
+}
+
+#[must_use]
+pub(crate) fn is_selected_tab_view(view: &NSView) -> bool {
+    let Some(id) = crate::tab_controller::tab_id_for_view(view) else {
+        return true;
+    };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    window
+        .contentView()
+        .and_then(|content| content.downcast::<WindowContentView>().ok())
+        .and_then(|content| content.ivars().tabs.borrow().as_ref()?.selected_id())
+        == Some(id)
 }
 
 /// Re-applies blur, opacity, tint, and the accessibility fallback to one window.
@@ -613,5 +1824,327 @@ pub fn backdrop_snapshot(window: &NSWindow) -> BackdropSnapshot {
         state: backdrop.as_ref().map(|view| view.state()),
         reduce_transparency: NSWorkspace::sharedWorkspace()
             .accessibilityDisplayShouldReduceTransparency(),
+    }
+}
+
+/// Read-only custom-header state for AppKit integration tests and Agent diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabHeaderSnapshot {
+    pub installed: bool,
+    pub theme_key: Option<&'static str>,
+    pub palette_bg: Option<u32>,
+    pub palette_fg: Option<u32>,
+    pub palette_accent: Option<u32>,
+    pub count: usize,
+    pub labels: Vec<String>,
+    pub selected: Option<usize>,
+    pub native_bar_visible: bool,
+    pub automatic_window_drag: bool,
+    pub motion_active: bool,
+    pub moving_tabs: usize,
+    pub appearing_tabs: usize,
+    pub plus_moving: bool,
+    pub overflow: bool,
+    pub scroll_offset_milli: i64,
+    pub max_scroll_milli: i64,
+    pub viewport_anchor: Option<(usize, i64)>,
+    pub tab_widths_milli: Vec<i64>,
+    pub title_measurements: u64,
+    pub title_run_builds: u64,
+    pub draw_calls: u64,
+}
+
+#[must_use]
+pub fn tab_header_snapshot(window: &NSWindow) -> TabHeaderSnapshot {
+    let header = window.contentView().and_then(|content| {
+        content
+            .subviews()
+            .iter()
+            .find_map(|view| view.downcast::<TabHeaderView>().ok())
+    });
+    let snapshot = header.as_ref().map(|header| header.snapshot());
+    TabHeaderSnapshot {
+        installed: header.is_some(),
+        theme_key: snapshot.as_ref().map(|snapshot| snapshot.theme_key),
+        palette_bg: snapshot.as_ref().map(|snapshot| snapshot.palette_bg),
+        palette_fg: snapshot.as_ref().map(|snapshot| snapshot.palette_fg),
+        palette_accent: snapshot.as_ref().map(|snapshot| snapshot.palette_accent),
+        count: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.labels.len()),
+        labels: snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |snapshot| snapshot.labels.clone()),
+        selected: snapshot.as_ref().and_then(|snapshot| snapshot.selected),
+        native_bar_visible: crate::tabbar::native_strip_visible(window),
+        automatic_window_drag: header
+            .as_ref()
+            .is_some_and(|header| header.mouseDownCanMoveWindow()),
+        motion_active: snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.motion_active),
+        moving_tabs: snapshot.as_ref().map_or(0, |snapshot| snapshot.moving_tabs),
+        appearing_tabs: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.appearing_tabs),
+        plus_moving: snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.plus_moving),
+        overflow: snapshot.as_ref().is_some_and(|snapshot| snapshot.overflow),
+        scroll_offset_milli: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.scroll_offset_milli),
+        max_scroll_milli: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.max_scroll_milli),
+        viewport_anchor: snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.viewport_anchor),
+        tab_widths_milli: snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |snapshot| snapshot.tab_widths_milli.clone()),
+        title_measurements: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.title_measurements),
+        title_run_builds: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.title_run_builds),
+        draw_calls: snapshot.as_ref().map_or(0, |snapshot| snapshot.draw_calls),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn force_full_tab_metric_rebuild_for_probe(window: &NSWindow) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.force_full_metric_rebuild_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_accessibility_tab_action_for_probe(window: &NSWindow, index: usize) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.perform_accessibility_tab_action_for_probe(index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn accessibility_tab_controls_for_probe(window: &NSWindow) -> Vec<(isize, bool)> {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .map_or_else(Vec::new, |header| header.accessibility_controls_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn scroll_tabs_for_probe(window: &NSWindow, offset: f64) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.scroll_to_for_probe(offset))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_tab_title_for_probe(window: &NSWindow, index: usize, title: &str) -> bool {
+    let Some(id) = tab_id_at(window, index) else {
+        return false;
+    };
+    let Some(pane) = tab_panes(window, id).into_iter().next() else {
+        return false;
+    };
+    update_tab_title(&pane, title)
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_all_tabs_menu_item_for_probe(window: &NSWindow, index: usize) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.perform_all_tabs_menu_item_for_probe(index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_stale_all_tabs_menu_item_for_probe(
+    window: &NSWindow,
+    item_index: usize,
+    close_index: usize,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| {
+            header.perform_stale_all_tabs_menu_item_for_probe(item_index, close_index)
+        })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_context_close_after_selection_for_probe(
+    window: &NSWindow,
+    target_index: usize,
+    selected_index: usize,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| {
+            header.perform_context_close_after_selection_for_probe(target_index, selected_index)
+        })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_stale_context_close_for_probe(window: &NSWindow, target_index: usize) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.perform_stale_context_close_for_probe(target_index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_context_close_others_after_selection_for_probe(
+    window: &NSWindow,
+    keep_index: usize,
+    selected_index: usize,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| {
+            header
+                .perform_context_close_others_after_selection_for_probe(keep_index, selected_index)
+        })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn rename_tab_after_selection_for_probe(
+    window: &NSWindow,
+    target_index: usize,
+    selected_index: usize,
+    name: &str,
+) -> bool {
+    let Some(id) = tab_id_at(window, target_index) else {
+        return false;
+    };
+    crate::tabmenu::rename_tab_with_prompt_for_probe(window, id, |_| {
+        select_tab(window, selected_index).then(|| name.to_owned())
+    })
+}
+
+/// Repaints the one lightweight header per terminal window when Sparkle's cached badge
+/// state changes. This is an event edge, not a polling path.
+pub(crate) fn repaint_tab_header_update_badges() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    for window in NSApplication::sharedApplication(mtm).windows() {
+        let Some(content) = window
+            .contentView()
+            .and_then(|view| view.downcast::<WindowContentView>().ok())
+        else {
+            continue;
+        };
+        if let Some(header) = content.ivars().header.borrow().as_ref() {
+            header.invalidate();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_frames, pane_count_for_model_pump};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use std::cell::Cell;
+
+    #[test]
+    fn window_header_is_one_top_sibling_not_part_of_each_pane() {
+        let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(1200.0, 800.0));
+        let (pane, header) = content_frames(bounds, 45.0);
+        assert_eq!(pane.origin, NSPoint::ZERO);
+        assert_eq!(pane.size, NSSize::new(1200.0, 755.0));
+        assert_eq!(header.origin, NSPoint::new(0.0, 755.0));
+        assert_eq!(header.size, NSSize::new(1200.0, 45.0));
+        assert_eq!(pane.size.height + header.size.height, bounds.size.height);
+    }
+
+    #[test]
+    fn impossible_header_heights_cannot_invert_the_pane_tree() {
+        let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(400.0, 240.0));
+        assert_eq!(content_frames(bounds, -1.0).0.size.height, 240.0);
+        assert_eq!(content_frames(bounds, f64::NAN).0.size.height, 240.0);
+        assert_eq!(content_frames(bounds, 1_000.0).0.size.height, 0.0);
+    }
+
+    #[test]
+    fn hidden_model_pumps_never_walk_the_split_tree_for_pane_count() {
+        let visits = Cell::new(0);
+        let hidden_count = pane_count_for_model_pump(false, || {
+            visits.set(visits.get() + 1);
+            50
+        });
+        assert_eq!(hidden_count, 1);
+        assert_eq!(visits.get(), 0, "hidden tab must not invoke the tree walk");
+
+        let selected_count = pane_count_for_model_pump(true, || {
+            visits.set(visits.get() + 1);
+            50
+        });
+        assert_eq!(selected_count, 50);
+        assert_eq!(visits.get(), 1, "selected tab counts the split tree once");
     }
 }

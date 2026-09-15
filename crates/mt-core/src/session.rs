@@ -278,11 +278,20 @@ impl Session {
     /// pane this one was opened from reported through OSC 7. See [`Pty::spawn_in`] for
     /// what happens when that directory has since gone.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
+        Self::spawn_in_with_tab_url(size, theme, cwd, None)
+    }
+
+    pub fn spawn_in_with_tab_url(
+        size: WinSize,
+        theme: Theme,
+        cwd: Option<&Path>,
+        tab_url: Option<&str>,
+    ) -> io::Result<Self> {
         // Kept on this stack and copied into the reader closure: startup diagnostics must
         // not add permanent bytes to every live Pty/Session/Renderer.
         let startup_trace_started =
             std::env::var_os("MT_STARTUP_TRACE").map(|_| std::time::Instant::now());
-        let pty = Pty::spawn_in(size, theme, cwd)?;
+        let pty = Pty::spawn_in_with_tab_url(size, theme, cwd, tab_url)?;
         Self::spawn_with_pty(size, theme, pty, startup_trace_started)
     }
 

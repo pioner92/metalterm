@@ -42,11 +42,15 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "block2",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "objc2-quartz-core",
     "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityProtocols",
     "NSAlert",
     "NSAppearance",
     "NSApplication",
+    "NSApplicationScripting",
     "NSAttributedString",
     "NSBezierPath",
     "NSBitmapImageRep",
@@ -80,6 +84,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSTextField",
     "NSTextInputClient",
     "NSTextInputContext",
+    "NSTrackingArea",
     "NSResponder",
     "NSRunningApplication",
     "NSUserInterfaceItemIdentification",
@@ -116,6 +121,7 @@ lto = "thin"
 codegen-units = 1
 panic = "unwind"    # required: define_class! bodies catch_unwind at the ObjC boundary
 debug = 1           # keep frame pointers and line tables for Instruments
+split-debuginfo = "packed" # retain complete per-architecture dSYMs before bundling
 
 [profile.bench]
 inherits = "release"

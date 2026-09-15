@@ -284,6 +284,7 @@ fn key_code_for(chars: &str) -> Option<u16> {
         "a" => 0,
         "[" => 33,
         "]" => 30,
+        "\\" => 42,
         "," => 43,
         "\r" => 36,
         "\t" => 48,
@@ -827,8 +828,10 @@ fn layout_independent_shortcut_scenarios(
                     return Err("the new right pane never started its display link".to_owned());
                 }
 
-                insert_text(left, "printf 'MT-LEFT-SURVIVES\\n'\r");
-                insert_text(right, "printf 'MT-RIGHT-CLEARS\\n'\r");
+                // The complete markers must not occur in the echoed command itself. Seeing
+                // one is therefore a real post-execution barrier, not merely terminal echo.
+                insert_text(left, "printf 'MT-LEFT-%s\\n' SURVIVES\r");
+                insert_text(right, "printf 'MT-RIGHT-%s\\n' CLEARS\r");
                 if !wait_until(3.0, || {
                     left.buffer_occurrences_for_test("MT-LEFT-SURVIVES") > 0
                         && right.buffer_occurrences_for_test("MT-RIGHT-CLEARS") > 0
@@ -839,7 +842,11 @@ fn layout_independent_shortcut_scenarios(
                         right.buffer_occurrences_for_test("MT-RIGHT-CLEARS")
                     ));
                 }
-                fixture.window.makeFirstResponder(Some(right));
+                if !fixture.window.makeFirstResponder(Some(right))
+                    || !responder_is(&fixture.window, right)
+                {
+                    return Err("right pane did not become first responder".to_owned());
+                }
 
                 let cleared = send_physical_chord(
                     mtm,
@@ -966,6 +973,9 @@ fn menu_skip_reason(selector: &str) -> Option<&'static str> {
              losslessly — cover the selection model instead"
         }
         "performMiniaturize:" => "miniaturises to the Dock, which is visible and animated",
+        "showAllTabs:" => {
+            "enters modal menu tracking; selector and stable-ID item actions are covered by tab_title"
+        }
         _ => return None,
     })
 }
@@ -1336,15 +1346,6 @@ fn wait_until(timeout: f64, mut ready: impl FnMut() -> bool) -> bool {
 
 fn close_enough(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1.0
-}
-
-fn appkit_top_inset_px(window: &NSWindow, scale: f64) -> Result<f64, String> {
-    let content = window
-        .contentView()
-        .ok_or_else(|| "window lost its content view".to_owned())?;
-    let full = content.convertRect_toView(content.bounds(), None);
-    let safe = window.contentLayoutRect();
-    Ok((full.origin.y + full.size.height - safe.origin.y - safe.size.height).max(0.0) * scale)
 }
 
 fn describe_resize(snapshot: ResizeSnapshot) -> String {
@@ -1731,8 +1732,8 @@ fn stop_codex_resize_fixture(pane: &TerminalView, report: &Path) -> Result<(), S
     }
 }
 
-/// New Tab, then Close Tab. A tab is a window in AppKit, so this is where a close cascade
-/// can take more shells than it should.
+/// New Tab, then close the window. Custom tabs share one AppKit window while retaining one
+/// shell each, so this catches both accidental native regrouping and incomplete teardown.
 fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
     report.run("new tab × 2, then close the group", || {
         let app = NSApplication::sharedApplication(mtm);
@@ -1742,6 +1743,7 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
         let baseline = live_shells();
         let fixture = Fixture::new(mtm, ctx, "tabs");
         let alone = live_shells();
+        let mut product_fallback_seen = false;
         for _ in 0..2 {
             let _: bool = unsafe {
                 app.sendAction_to_from(
@@ -1750,44 +1752,56 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
                     Some(&*fixture.pane),
                 )
             };
-            pump(0.4);
+            // Sample the complete pending-session interval, not just its settled end. A
+            // one-pump `Metalterm` fallback is visible to a person but would disappear
+            // before the final header assertion below.
+            let deadline = Instant::now() + Duration::from_secs_f64(0.4);
+            while Instant::now() < deadline {
+                let header = mt_shell::window_background::tab_header_snapshot(&fixture.window);
+                product_fallback_seen |= header
+                    .selected
+                    .and_then(|index| header.labels.get(index))
+                    .is_some_and(|label| label == "Metalterm");
+                pump(0.01);
+            }
         }
         let opened = live_shells();
+        let header = mt_shell::window_background::tab_header_snapshot(&fixture.window);
+        let custom_geometry = mt_shell::window_background::tab_count(&fixture.window) == 3
+            && fixture.window.tabGroup().is_none()
+            && header.installed
+            && !header.native_bar_visible
+            && header.labels.len() == 3
+            && header.selected == Some(2);
+        let selected = mt_shell::window_background::select_tab(&fixture.window, 0);
         fixture.window.makeKeyAndOrderFront(None);
         fixture.window.makeFirstResponder(Some(&fixture.pane));
         pump(0.25);
-        let tab_inset_px = appkit_top_inset_px(
-            &fixture.window,
-            fixture.pane.resize_snapshot().backing_scale,
-        );
         insert_text(&fixture.pane, "printf '\\033[?1049h'\r");
-        let geometry = tab_inset_px.and_then(|tab_inset_px| {
-            let mut snapshot = fixture.pane.resize_snapshot();
-            let protected = wait_until(3.0, || {
-                snapshot = fixture.pane.resize_snapshot();
-                snapshot.alternate
-                    && snapshot.chrome_top_pixels + 1.0 >= tab_inset_px
-                    && snapshot.feed_clip_pixels[0] + 1.0 >= tab_inset_px
-            });
-            if protected {
-                Ok((
-                    format!(
-                        "alt screen begins at {:.0}px below AppKit's {:.0}px tab inset",
-                        snapshot.feed_clip_pixels[0], tab_inset_px
-                    ),
-                    tab_inset_px,
-                ))
-            } else {
-                Err(format!(
-                    "alt={} and begins at {:.0}px with {:.0}px chrome under AppKit's \
-                     {:.0}px tab inset",
-                    snapshot.alternate,
-                    snapshot.feed_clip_pixels[0],
-                    snapshot.chrome_top_pixels,
-                    tab_inset_px
-                ))
-            }
+        let mut snapshot = fixture.pane.resize_snapshot();
+        let protected = wait_until(3.0, || {
+            snapshot = fixture.pane.resize_snapshot();
+            snapshot.alternate
+                && snapshot.chrome_top_pixels <= 1.0
+                && snapshot.feed_clip_pixels[0] <= 1.0
         });
+        let geometry = if custom_geometry && selected && protected {
+            Ok(format!(
+                "three custom tabs share window {}; alternate content starts at local {:.0}px \
+                 below the window-owned header",
+                fixture.window.windowNumber(),
+                snapshot.feed_clip_pixels[0]
+            ))
+        } else {
+            Err(format!(
+                "custom_geometry={custom_geometry}, selected={selected}, alt={}, local clip \
+                 {:.0}px, pane chrome {:.0}px, header={header:?}, native_group={}",
+                snapshot.alternate,
+                snapshot.feed_clip_pixels[0],
+                snapshot.chrome_top_pixels,
+                fixture.window.tabGroup().is_some()
+            ))
+        };
         insert_text(&fixture.pane, "printf '\\033[?1049l'\r");
         let left_alt = wait_until(2.0, || !fixture.pane.resize_snapshot().alternate);
         let geometry = if left_alt {
@@ -1795,43 +1809,7 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
         } else {
             Err("tab geometry fixture did not leave the alternate screen".to_owned())
         };
-        let geometry = geometry.and_then(|(detail, tab_inset_px)| {
-            if let Some(group) = fixture.window.tabGroup() {
-                let remaining = fixture.window.windowNumber();
-                let siblings: Vec<_> = group
-                    .windows()
-                    .iter()
-                    .filter(|window| window.windowNumber() != remaining)
-                    .collect();
-                for sibling in siblings {
-                    sibling.close();
-                }
-            }
-            let mut snapshot = fixture.pane.resize_snapshot();
-            let restored = wait_until(3.0, || {
-                snapshot = fixture.pane.resize_snapshot();
-                snapshot.chrome_top_pixels + 1.0 < tab_inset_px
-            });
-            let single_inset_px = appkit_top_inset_px(&fixture.window, snapshot.backing_scale)?;
-            if restored && snapshot.chrome_top_pixels + 1.0 >= single_inset_px {
-                Ok(format!(
-                    "{detail}; closing sibling tabs restored {:.0}px chrome",
-                    snapshot.chrome_top_pixels
-                ))
-            } else {
-                Err(format!(
-                    "closing sibling tabs left {:.0}px chrome; single-window inset {:.0}px, \
-                     tabbed inset {:.0}px",
-                    snapshot.chrome_top_pixels, single_inset_px, tab_inset_px
-                ))
-            }
-        });
-        for window in app.windows().iter() {
-            if window.isVisible() {
-                window.close();
-            }
-        }
-        pump(0.6);
+        fixture.window.close();
         fixture.close();
         pump(0.6);
         let left = live_shells();
@@ -1839,13 +1817,15 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
             "shells {baseline} → {alone} with the fixture → {opened} with two tabs → {left} \
              after closing"
         );
-        // A tab is a window with its own shell, so two tabs must be two more shells —
-        // "more than before" would pass with one, which is what a broken New Tab looks
-        // like. Teardown backgrounds a 200 ms grace, so the return is "came back down".
-        if opened == alone + 2 && left <= baseline {
+        // Each custom tab still owns one shell, so two tabs must be two more shells —
+        // "more than before" would pass with one. Window teardown backgrounds a 200 ms
+        // grace, so the return is "came back down".
+        if opened == alone + 2 && left <= baseline && !product_fallback_seen {
             geometry.map(|geometry| format!("{detail}; {geometry}"))
         } else {
-            Err(detail)
+            Err(format!(
+                "{detail}; product_fallback_seen={product_fallback_seen}"
+            ))
         }
     });
 }
@@ -2101,12 +2081,27 @@ fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Re
                 // Do not turn the run loop between creation, resize and input. The worker
                 // may finish, but its completion cannot be adopted until this callback
                 // gives AppKit control back.
-                created.window.setContentSize(NSSize::new(760.0, 740.0));
+                let before_size = created
+                    .window
+                    .contentView()
+                    .map_or(created.window.frame().size, |view| view.bounds().size);
+                // Derive the target from the restored size. A fixed target can equal the
+                // user's autosaved frame and turn this contract into a legitimate no-op.
+                created.window.setContentSize(NSSize::new(
+                    before_size.width + 137.0,
+                    before_size.height + 88.0,
+                ));
                 let resized = created.pane.resize_snapshot();
                 if resized.grid == initial.grid {
+                    let content = created.window.contentView().map(|view| {
+                        format!("frame={:?}, bounds={:?}", view.frame(), view.bounds())
+                    });
                     return Err(format!(
-                        "the pre-adoption window resize did not reach the renderer: {:?}",
-                        resized.grid
+                        "the pre-adoption window resize did not reach the renderer: initial {}, \
+                         resized {}, window frame {:?}, content {content:?}",
+                        describe_resize(initial),
+                        describe_resize(resized),
+                        created.window.frame(),
                     ));
                 }
                 insert_text(&created.pane, "printf '\\101SYNC-WINDOW:'; stty size\r");

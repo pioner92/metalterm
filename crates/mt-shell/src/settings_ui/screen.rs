@@ -394,6 +394,7 @@ pub static TABS: &[Tab] = &[
                         Stub::Keycap("\u{2318}1\u{2026}8"),
                     ),
                     Row::stub("Last tab", "", Stub::Keycap("\u{2318}9")),
+                    Row::stub("Show all tabs", "", Stub::Keycap("\u{21e7}\u{2318}\\")),
                     Row::stub("Close tab", "", Stub::Keycap("\u{2325}\u{2318}W")),
                 ],
             },

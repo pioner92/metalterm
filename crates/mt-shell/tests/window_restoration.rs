@@ -686,6 +686,98 @@ fn main() {
         format!("focus {second_focus:?}"),
     );
 
+    // Exercise the v3 custom-tab archive through the real delegate/callback path. This
+    // guards the product invariant that one NSWindow restores ordered live tab trees and
+    // their per-tab focus, rather than recreating an AppKit native tab group.
+    let multi_source = window(mtm);
+    let first_tab = terminal(mtm, frame, &context);
+    mt_shell::window_background::install(&multi_source, &first_tab, mtm);
+    multi_source.makeFirstResponder(Some(&first_tab));
+    let second_left = terminal(mtm, frame, &context);
+    let second_right = terminal(mtm, frame, &context);
+    let second_root = PaneSplitView::new(mtm, frame, true);
+    second_root.addSubview(&second_left);
+    second_root.addSubview(&second_right);
+    second_root.adjustSubviews();
+    assert!(mt_shell::window_background::append_tab(
+        &multi_source,
+        &second_root,
+        mtm,
+        "/tmp/restored-second"
+    ));
+    multi_source.makeFirstResponder(Some(&second_right));
+    mt_shell::app::configure_window_restoration_for_probe(&multi_source, mtm, true);
+    let multi_encoder = NSKeyedArchiver::initRequiringSecureCoding(NSKeyedArchiver::alloc(), true);
+    let _: () = unsafe {
+        objc2::msg_send![
+            &*multi_source,
+            window: &*multi_source,
+            willEncodeRestorableState: &*multi_encoder
+        ]
+    };
+    let multi_decoder = decoder_from(&multi_encoder);
+    let multi_restored = restore_window(
+        &app,
+        restoration_class,
+        &multi_decoder,
+        "metalterm-terminal-39",
+    )
+    .expect("multi-tab restored window");
+    let multi_header = mt_shell::window_background::tab_header_snapshot(&multi_restored);
+    let mut selected_panes = Vec::new();
+    let mut selected_splits = Vec::new();
+    collect_layout(
+        &mt_shell::window_background::pane_root(&multi_restored).expect("selected tab root"),
+        &mut selected_panes,
+        &mut selected_splits,
+    );
+    let selected_focus = multi_restored
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok());
+    if let Some(focus) = selected_focus.as_deref() {
+        mt_shell::app::apply_restored_layout_for_probe(focus);
+    }
+    let selected_focus_is_right = selected_focus
+        .as_deref()
+        .is_some_and(|focus| std::ptr::eq(focus, &*selected_panes[1]));
+    assert!(mt_shell::window_background::select_tab(&multi_restored, 0));
+    let first_root = mt_shell::window_background::pane_root(&multi_restored).expect("first root");
+    let first_pane = first_root
+        .downcast_ref::<TerminalView>()
+        .expect("first tab remains a terminal pane");
+    let first_focus_restored = multi_restored
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .is_some_and(|focus| std::ptr::eq(&*focus, first_pane));
+    assert!(mt_shell::window_background::select_tab(&multi_restored, 1));
+    let second_focus_restored = multi_restored
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .is_some_and(|focus| std::ptr::eq(&*focus, &*selected_panes[1]));
+    expect(
+        "one NSWindow restores custom tab order, selection, labels, trees and per-tab focus",
+        mt_shell::window_background::tab_count(&multi_restored) == 2
+            && multi_header.count == 2
+            && multi_header.selected == Some(1)
+            && multi_header.labels.get(1).map(String::as_str) == Some("/tmp/restored-second")
+            && !multi_header.native_bar_visible
+            && selected_panes.len() == 2
+            && selected_splits.len() == 1
+            && selected_focus_is_right
+            && first_focus_restored
+            && second_focus_restored,
+        format!(
+            "tabs/header {}/{}, selected {:?}, labels {:?}, panes/splits {}/{}, focus selected/first/back {selected_focus_is_right}/{first_focus_restored}/{second_focus_restored}, native {}",
+            mt_shell::window_background::tab_count(&multi_restored),
+            multi_header.count,
+            multi_header.selected,
+            multi_header.labels,
+            selected_panes.len(),
+            selected_splits.len(),
+            multi_header.native_bar_visible,
+        ),
+    );
+
     let fresh_output_replaced_snapshot = second_focus.is_some_and(|focused| {
         let pane = &second_panes[focused];
         let was_cold = pane.restoration_surface_active_for_probe();
@@ -965,6 +1057,42 @@ fn main() {
         format!("closed {closed}, invalidations {close_invalidations}"),
     );
 
+    let mutation_added_tab = terminal(mtm, frame, &context);
+    let _ = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    let added = mt_shell::window_background::append_tab(
+        &mutation,
+        &mutation_added_tab,
+        mtm,
+        "/tmp/mutation-tab",
+    );
+    let add_invalidations = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    let selected = mt_shell::window_background::select_tab(&mutation, 0);
+    let select_invalidations = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    let reordered = mt_shell::window_background::reorder_tab_for_probe(&mutation, 0, 2);
+    let reorder_invalidations = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    assert!(mt_shell::window_background::select_tab(&mutation, 0));
+    let _ = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    mt_shell::tabmenu::apply_rename(&mutation, "archived-name");
+    let rename_invalidations = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    let tab_closed = mt_shell::window_background::close_selected_tab(&mutation);
+    let tab_close_invalidations = mt_shell::app::take_window_restoration_invalidations_for_probe();
+    expect(
+        "custom tab add, select, reorder, rename and close each invalidate the v3 archive",
+        added
+            && selected
+            && reordered
+            && tab_closed
+            && add_invalidations > 0
+            && select_invalidations > 0
+            && reorder_invalidations > 0
+            && rename_invalidations > 0
+            && tab_close_invalidations > 0
+            && mt_shell::window_background::tab_count(&mutation) == 1,
+        format!(
+            "actions {added}/{selected}/{reordered}/{tab_closed}, invalidations add/select/reorder/rename/close {add_invalidations}/{select_invalidations}/{reorder_invalidations}/{rename_invalidations}/{tab_close_invalidations}"
+        ),
+    );
+
     mt_shell::app::set_window_restoration_enabled_for_probe(false);
     mt_shell::app::invalidate_window_restoration_for_probe(&mutation);
     let disabled_invalidations = mt_shell::app::take_window_restoration_invalidations_for_probe();
@@ -1000,6 +1128,8 @@ fn main() {
     mt_shell::app::configure_window_restoration_for_probe(&source, mtm, false);
     mt_shell::app::configure_window_restoration_for_probe(&restored, mtm, false);
     mt_shell::app::configure_window_restoration_for_probe(&restored_again, mtm, false);
+    mt_shell::app::configure_window_restoration_for_probe(&multi_source, mtm, false);
+    mt_shell::app::configure_window_restoration_for_probe(&multi_restored, mtm, false);
     mt_shell::app::configure_window_restoration_for_probe(&missing, mtm, false);
     mt_shell::app::configure_window_restoration_for_probe(&corrupt, mtm, false);
     mt_shell::app::configure_window_restoration_for_probe(&live_cwd_window, mtm, false);
@@ -1011,10 +1141,15 @@ fn main() {
     for pane in &second_panes {
         pane.shutdown_session_for_restoration_probe();
     }
+    for pane in &selected_panes {
+        pane.shutdown_session_for_restoration_probe();
+    }
     live_cwd_pane.shutdown_session_for_restoration_probe();
     source.close();
     restored.close();
     restored_again.close();
+    multi_source.close();
+    multi_restored.close();
     missing.close();
     corrupt.close();
     wrong_class.close();

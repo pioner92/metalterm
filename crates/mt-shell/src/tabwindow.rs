@@ -1,20 +1,8 @@
-//! The window class a terminal tab lives in.
+//! The one-window host for a custom terminal tab set.
 //!
-//! It exists because of a measurement, not a preference. AppKit **retargets every item of
-//! the tab context menu to the window of the tab that was right-clicked** — including the
-//! `Rename Tab…` item this app appends (`tabmenu`, and `examples/tab_menu_probe.rs` for the
-//! reading). A target this app sets is overwritten, so the action is always delivered to an
-//! `NSWindow`; a plain one does not answer it, automatic menu validation sees that, and the
-//! item ships **grey**. That is exactly what happened.
-//!
-//! Making the terminal's windows a subclass that answers the selector fixes the grey and
-//! pays for itself twice: `self` inside the method *is* the right-clicked tab, so naming the
-//! tab needs no hit-testing of the pointer against tab buttons, and it is right for a tab
-//! that is not the selected one — which is the case any coordinate-guessing gets wrong.
-//!
-//! The same subclass is the narrowest reliable place to intercept native tab-menu actions
-//! and the window delegate's close request. The settings window is not one of these and
-//! needs nothing from this file.
+//! The subclass owns only window-level selectors: custom header menu actions, close policy,
+//! and secure restoration. Tab identity and pane ownership remain in `TabController`; the
+//! settings window is not this subclass and receives none of these terminal actions.
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -57,8 +45,8 @@ define_class!(
     }
 
     impl TerminalWindow {
-        /// `Rename Tab…`. Reached because AppKit made this window the item's target, which
-        /// is also what makes `self` the tab the user actually right-clicked.
+        /// `Rename Tab…`, explicitly targeted by the custom header after it selects the
+        /// right-clicked stable tab.
         #[unsafe(method(renameTab:))]
         fn rename_tab(&self, _sender: Option<&AnyObject>) {
             // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
@@ -70,13 +58,32 @@ define_class!(
             });
         }
 
-        /// AppKit retargets the native tab menu to the right-clicked window. Handling its
-        /// multi-tab action here gives the whole operation one confirmation and preserves
-        /// the clicked tab, even when it is not selected.
+        /// The custom header targets the tab that was actually clicked. Going through the
+        /// tab close pipeline preserves split/process confirmation and batch resolution;
+        /// a direct `performClose:` would collapse those distinct policies.
+        #[unsafe(method(closeTab:))]
+        fn close_tab(&self, _sender: Option<&AnyObject>) {
+            guard("closeTab:", || {
+                crate::close::request_tab(self);
+            });
+        }
+
+        /// The custom context menu targets this window explicitly. Handling its multi-tab
+        /// action here gives the whole operation one confirmation and preserves the tab
+        /// selected by the right click.
         #[unsafe(method(performCloseOtherTabs:))]
         fn perform_close_other_tabs(&self, _sender: Option<&AnyObject>) {
             guard("performCloseOtherTabs:", || {
                 crate::close::request_other_tabs(self);
+            });
+        }
+
+        /// Native macOS entry point for the complete custom-tab list. The header builds
+        /// the menu only while it is open, so windows with 50 tabs pay no idle cost.
+        #[unsafe(method(showAllTabs:))]
+        fn show_all_tabs(&self, _sender: Option<&AnyObject>) {
+            guard("showAllTabs:", || {
+                let _ = crate::window_background::show_all_tabs(self);
             });
         }
 

@@ -85,6 +85,7 @@ pub enum ShellAction {
     NewTab,
     NextTab,
     PreviousTab,
+    ShowAllTabs,
     SplitPane,
     ShowFind,
     Copy,

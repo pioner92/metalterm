@@ -46,6 +46,19 @@ pub fn replace_for_tests(settings: Settings) {
     CUSTOM.with_borrow_mut(|slot| *slot = None);
 }
 
+/// Replaces the already-loaded custom catalogue without touching disk. App integration
+/// probes use this to model an edited selected theme whose key and background stay unchanged.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn replace_custom_themes_for_probe(themes: Vec<CustomTheme>) {
+    CUSTOM.with_borrow_mut(|slot| {
+        *slot = Some(Box::new(CustomState {
+            themes: themes.into(),
+            status: None,
+        }));
+    });
+}
+
 /// Resolve a theme without touching custom state for every built-in key.
 #[must_use]
 #[inline]

@@ -668,22 +668,54 @@ impl Renderer {
     /// boundary are immutable spawn inputs, and the returned session is adopted back on
     /// the renderer's owning thread before any model pump can observe it.
     pub fn spawn_initial_session_async(&self) -> PendingSession {
-        self.spawn_initial_session_async_in(None)
+        self.spawn_initial_session_async_resolved(
+            PendingCwd::Policy(self.session_start_plan(None)),
+            None,
+        )
     }
 
     /// As [`Self::spawn_initial_session_async`], inheriting the directory reported by the
     /// terminal that opened this one before applying the new-tab directory policy.
     pub fn spawn_initial_session_async_in(&self, cwd: Option<&std::path::Path>) -> PendingSession {
-        self.spawn_initial_session_async_resolved(PendingCwd::Policy(self.session_start_plan(cwd)))
+        self.spawn_initial_session_async_resolved(
+            PendingCwd::Policy(self.session_start_plan(cwd)),
+            None,
+        )
+    }
+
+    pub fn spawn_initial_session_async_in_with_tab_url(
+        &self,
+        cwd: Option<&std::path::Path>,
+        tab_url: &str,
+    ) -> PendingSession {
+        self.spawn_initial_session_async_resolved(
+            PendingCwd::Policy(self.session_start_plan(cwd)),
+            Some(tab_url.to_owned()),
+        )
     }
 
     /// As [`Self::spawn_initial_session_async`], but preserves an externally requested
     /// Finder/Services directory instead of applying the new-window directory policy.
     pub fn spawn_initial_session_async_at(&self, cwd: &std::path::Path) -> PendingSession {
-        self.spawn_initial_session_async_resolved(PendingCwd::Exact(cwd.to_path_buf()))
+        self.spawn_initial_session_async_resolved(PendingCwd::Exact(cwd.to_path_buf()), None)
     }
 
-    fn spawn_initial_session_async_resolved(&self, cwd: PendingCwd) -> PendingSession {
+    pub fn spawn_initial_session_async_at_with_tab_url(
+        &self,
+        cwd: &std::path::Path,
+        tab_url: &str,
+    ) -> PendingSession {
+        self.spawn_initial_session_async_resolved(
+            PendingCwd::Exact(cwd.to_path_buf()),
+            Some(tab_url.to_owned()),
+        )
+    }
+
+    fn spawn_initial_session_async_resolved(
+        &self,
+        cwd: PendingCwd,
+        tab_url: Option<String>,
+    ) -> PendingSession {
         if !self.geometry_ready {
             return self.failed_initial_session(std::io::Error::other(
                 "initial terminal geometry was unavailable before shell spawn",
@@ -697,10 +729,7 @@ impl Renderer {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let completion = std::sync::Arc::new(PendingSessionCompletion::default());
         let worker_completion = std::sync::Arc::clone(&completion);
-        dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::QualityOfService(
-            dispatch2::DispatchQoS::UserInitiated,
-        ))
-        .exec_async(move || {
+        let worker = move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(started) = trace_started {
                     eprintln!(
@@ -718,7 +747,7 @@ impl Renderer {
                         started.elapsed().as_secs_f64() * 1_000.0
                     );
                 }
-                Session::spawn_in(size, theme, cwd.as_deref())
+                Session::spawn_in_with_tab_url(size, theme, cwd.as_deref(), tab_url.as_deref())
             }))
             .unwrap_or_else(|_| {
                 Err(std::io::Error::other(
@@ -727,7 +756,25 @@ impl Renderer {
             });
             let _ = sender.send(result);
             worker_completion.complete();
-        });
+        };
+        // `Session::spawn_in` performs bounded blocking work around forkpty/exec. Putting
+        // those calls on libdispatch's shared global queue can exhaust its cooperative
+        // worker budget after a burst of windows that close before adoption; later tabs
+        // then queue forever without their blocks ever starting. A short detached OS
+        // thread isolates each blocking spawn and exits immediately after publishing the
+        // result, adding no idle thread, timer, or wakeup to a live terminal.
+        if let Err(error) = std::thread::Builder::new()
+            .name("mt-session-spawn".into())
+            .spawn(worker)
+        {
+            return PendingSession {
+                spawned_at: size,
+                task: PendingSessionTask::Failed(std::io::Error::other(format!(
+                    "could not start background session worker: {error}"
+                ))),
+                completion: std::sync::Arc::new(PendingSessionCompletion::completed()),
+            };
+        }
         let task = PendingSessionTask::Running(receiver);
         PendingSession {
             spawned_at: size,
@@ -820,7 +867,12 @@ impl Renderer {
     /// spawn.
     pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
         let cwd = self.session_start_dir(cwd);
-        self.start_session_resolved(cwd);
+        self.start_session_resolved(cwd, None);
+    }
+
+    pub fn start_session_in_with_tab_url(&mut self, cwd: Option<&std::path::Path>, tab_url: &str) {
+        let cwd = self.session_start_dir(cwd);
+        self.start_session_resolved(cwd, Some(tab_url));
     }
 
     /// Starts a shell in an exact externally requested directory.
@@ -829,15 +881,20 @@ impl Renderer {
     /// inherited from another pane. Applying `shell.working_directory = home|repo` to it
     /// would make “Here” untrue, so this path deliberately bypasses that new-tab policy.
     pub fn start_session_at(&mut self, cwd: &std::path::Path) {
-        self.start_session_resolved(Some(cwd.to_path_buf()));
+        self.start_session_resolved(Some(cwd.to_path_buf()), None);
     }
 
-    fn start_session_resolved(&mut self, cwd: Option<std::path::PathBuf>) {
+    pub fn start_session_at_with_tab_url(&mut self, cwd: &std::path::Path, tab_url: &str) {
+        self.start_session_resolved(Some(cwd.to_path_buf()), Some(tab_url));
+    }
+
+    fn start_session_resolved(&mut self, cwd: Option<std::path::PathBuf>, tab_url: Option<&str>) {
         if self.session.is_some() {
             return;
         }
         let spawned_at = self.win_size();
-        let result = Session::spawn_in(spawned_at, self.theme, cwd.as_deref());
+        let result =
+            Session::spawn_in_with_tab_url(spawned_at, self.theme, cwd.as_deref(), tab_url);
         self.adopt_spawned_session(result, spawned_at);
     }
 

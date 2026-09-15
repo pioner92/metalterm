@@ -22,8 +22,9 @@ use objc2_core_graphics::{
     CGColor, CGColorSpace, CGEventSource, CGEventSourceStateID, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSNotFound, NSNotification, NSNotificationCenter, NSPoint, NSRange,
-    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
+    MainThreadMarker, NSArray, NSNotFound, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectNSDelayedPerforming, NSPoint, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString,
 };
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{
@@ -310,19 +311,27 @@ pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T 
 }
 
 pub struct Ivars {
-    layer: Retained<CAMetalLayer>,
+    /// Swapped for a fresh dormant layer when a tab becomes hidden. CAMetalLayer keeps
+    /// its previous drawable pool even after `device = nil`; replacing the object is the
+    /// only boundary that releases those full-viewport IOSurfaces.
+    layer: RefCell<Retained<CAMetalLayer>>,
+    /// Device retained outside `CAMetalLayer` so a hidden custom tab can set the layer's
+    /// device to nil and release its drawable pool without rebuilding the renderer.
+    drawable_device: Retained<ProtocolObject<dyn MTLDevice>>,
     renderer: RefCell<Renderer>,
     pane_sequence: u64,
     /// Display-link timestamp of the previous frame, for `dt`.
     last_timestamp: Cell<f64>,
     /// Set once the layer has a non-zero drawable size.
     sized: Cell<bool>,
-    /// Whether an unselected native tab has released its full-size drawable pool.
+    /// Whether an unselected custom tab has released its full-size drawable pool.
     drawable_suspended: Cell<bool>,
     /// Packed `0xRRGGBBAA` currently on the layer's `backgroundColor`, so
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,
     link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+    /// Coalesces zero-delay restarts while Core Animation attaches a replacement layer.
+    display_link_resume_armed: Cell<bool>,
     /// Debug-only observer accounting. Production panes pay no storage or branch for the
     /// lifecycle assertions that use these counters.
     #[cfg(debug_assertions)]
@@ -331,6 +340,10 @@ pub struct Ivars {
     screen_change_notifications: Cell<u64>,
     #[cfg(debug_assertions)]
     screen_wake_notifications: Cell<u64>,
+    /// Lets offscreen AppKit/PTY tests exercise focus reporting without activating the
+    /// test process or stealing keyboard focus from the developer's foreground app.
+    #[cfg(debug_assertions)]
+    window_key_override: Cell<Option<bool>>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
     link_down_for_resize: Cell<bool>,
@@ -398,9 +411,9 @@ pub struct Ivars {
     /// `window.opacity`, mirrored out of the renderer because `isOpaque` is asked on
     /// AppKit's schedule and must not borrow a `RefCell` the frame may already hold.
     window_opacity: Cell<f64>,
-    /// Last AppKit appearance applied to the window this pane belongs to. The native tab bar
-    /// inherits this appearance, while the Metal surface follows `Renderer::theme`; caching
-    /// keeps unrelated settings broadcasts from causing titlebar relayouts.
+    /// Last AppKit appearance applied to the window this pane belongs to. The traffic lights
+    /// and titlebar host inherit this appearance, while the Metal surface follows
+    /// `Renderer::theme`; caching keeps unrelated broadcasts from causing titlebar relayouts.
     window_appearance: Cell<Option<(usize, bool)>>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
@@ -541,13 +554,31 @@ define_class!(
         /// ivar and cannot fail on its own.
         #[unsafe(method_id(makeBackingLayer))]
         fn make_backing_layer(&self) -> Retained<CALayer> {
-            self.ivars().layer.clone().into_super()
+            self.ivars().layer.borrow().clone().into_super()
         }
 
         /// A constant, so `guard` would only add a catch around `true` (#59).
         #[unsafe(method(wantsUpdateLayer))]
         fn wants_update_layer(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(resumeDisplayLinkAfterTabActivation))]
+        fn resume_display_link_after_tab_activation(&self) {
+            guard("resumeDisplayLinkAfterTabActivation", || {
+                if !self.ivars().display_link_resume_armed.replace(false) {
+                    return;
+                }
+                if !self.ivars().drawable_suspended.get()
+                    && crate::window_background::is_selected_tab_view(self)
+                    && self.ivars().link.borrow().is_none()
+                    && !self.inLiveResize()
+                    && !self.ivars().link_down_for_resize.get()
+                {
+                    self.start_display_link();
+                    self.set_display_link_paused(false);
+                }
+            });
         }
 
         /// `window.opacity` (`R9e-06`). The comment this replaced said "window
@@ -1664,9 +1695,15 @@ define_class!(
                 // Suspend periodic frames while resize owns transactional presentation.
                 if let Some(link) = self.ivars().link.borrow_mut().take() {
                     link.invalidate();
-                    self.ivars().link_down_for_resize.set(true);
                 }
-                self.ivars().layer.setPresentsWithTransaction(true);
+                // Even an activation restart queued before this callback now belongs to
+                // the resize transaction. Mark ownership unconditionally so that deferred
+                // callback cannot create a competing source in the same run-loop turn.
+                self.ivars().link_down_for_resize.set(true);
+                self.ivars()
+                    .layer
+                    .borrow()
+                    .setPresentsWithTransaction(true);
             });
         }
 
@@ -1683,8 +1720,15 @@ define_class!(
                 // `presentsWithTransaction` puts a main-thread wait on every frame,
                 // which is what the design spends its latency budget avoiding.
                 self.ivars().link_down_for_resize.set(false);
-                self.ivars().layer.setPresentsWithTransaction(false);
-                self.start_display_link();
+                self.ivars()
+                    .layer
+                    .borrow()
+                    .setPresentsWithTransaction(false);
+                if !self.ivars().drawable_suspended.get()
+                    && crate::window_background::is_selected_tab_view(self)
+                {
+                    self.start_display_link();
+                }
             });
         }
 
@@ -1769,7 +1813,6 @@ define_class!(
                     && let Some(window) = object.downcast_ref::<NSWindow>()
                 {
                     crate::app::release_window(window.windowNumber());
-                    crate::tabmenu::forget(window.windowNumber());
                 }
             });
         }
@@ -2055,6 +2098,18 @@ define_class!(
             });
         }
 
+        /// `Window ▸ Show All Tabs` starts at the focused pane in AppKit's responder
+        /// chain. Forward it to the one window-owned custom header; the menu itself is
+        /// constructed lazily there and holds only stable tab IDs.
+        #[unsafe(method(showAllTabs:))]
+        fn menu_show_all_tabs(&self, _sender: Option<&AnyObject>) {
+            guard("showAllTabs:", || {
+                if let Some(window) = self.window() {
+                    let _ = crate::window_background::show_all_tabs(&window);
+                }
+            });
+        }
+
         /// The beep is `on_key`'s: a search that could have found a match elsewhere and
         /// did not is worth reporting, and silence would read as a dead menu item.
         #[unsafe(method(findNext:))]
@@ -2153,6 +2208,14 @@ impl TerminalView {
 #[path = "view/lifecycle.rs"]
 mod lifecycle;
 
+pub(crate) use lifecycle::with_presentation_layer_transfer;
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn presentation_layer_transit_snapshot_for_test() -> (usize, usize) {
+    lifecycle::presentation_layer_transit_snapshot_for_test()
+}
+
 #[path = "view/panes.rs"]
 mod panes;
 
@@ -2163,6 +2226,26 @@ pub(crate) use input::{clear_restoration_cwd_cache, seed_restoration_cwd_cache};
 
 #[path = "view/geometry.rs"]
 mod geometry;
+
+impl TerminalView {
+    /// Applies the existing drawable/display-link policy immediately on a custom-tab
+    /// selection edge instead of waiting for the next 20 Hz model pump.
+    pub(crate) fn sync_custom_tab_visibility(&self) {
+        self.sync_window_state();
+    }
+
+    /// Ends one pane as part of a custom-tab transaction. The controller has already
+    /// removed the tab from selection/order, so no callback can select it again.
+    pub(crate) fn teardown_custom_tab(&self) {
+        self.teardown_window_runtime();
+    }
+
+    /// Reconciles the production settings path for AppKit integration tests.
+    #[doc(hidden)]
+    pub fn adopt_settings_for_test(&self) {
+        self.adopt_settings();
+    }
+}
 
 pub use geometry::*;
 
