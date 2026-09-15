@@ -1,5 +1,20 @@
 use super::*;
 
+/// Groups the ordered suspend/flush/restore edge of one custom-tab mutation.
+pub(crate) fn with_presentation_layer_transition<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Publishes the old view's suspension before another NSView exposes its live layer.
+///
+/// Merely committing the two implicit transactions in one run-loop turn lets AppKit and
+/// Core Animation observe the old and new visibility relationships together. A flush here
+/// makes the ownership edge ordered so the renderer cannot submit before the selected
+/// stable layer is composited under its view.
+pub(crate) fn flush_presentation_layer_suspension() {
+    CATransaction::flush();
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrawableResidencyAction {
     KeepResident,
@@ -119,6 +134,29 @@ impl TerminalView {
         self.encode_deferred_resize_frame(&mut renderer, now)
     }
 
+    /// Publishes the first full-size frame of a restored custom tab before its periodic
+    /// display source resumes. The selected wrapper has already forced its deferred
+    /// subtree layout, so this drawable matches the final visible bounds.
+    pub(super) fn present_custom_tab_restore_frame(&self) -> bool {
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() || !iv.sized.get() || iv.drawable_suspended.get() {
+            return false;
+        }
+        // Restoring drawableSize and forcing subtree layout update AppKit state immediately
+        // but can still leave drawable availability queued behind the view's display pass.
+        // Complete that pass before asking the stable CAMetalLayer for its first restored
+        // surface, otherwise a rapid close cascade exposes one background-only frame.
+        self.setNeedsDisplay(true);
+        self.displayIfNeeded();
+        CATransaction::flush();
+        let now = current_time();
+        let mut renderer = iv.renderer.borrow_mut();
+        renderer.poll_session(now);
+        renderer.invalidate_presentation_surface();
+        renderer.pacer.wake_once(now);
+        self.encode_deferred_resize_frame(&mut renderer, now)
+    }
+
     /// Restores the ordinary one-frame-latency display path after a split transaction.
     pub(super) fn resume_display_link_after_split_resize(&self, was_running: bool) {
         if was_running {
@@ -133,6 +171,11 @@ impl TerminalView {
         };
         let layer = iv.layer.borrow().clone();
         let Some(drawable) = layer.nextDrawable() else {
+            // `prepare_frame` consumed the one owed presentation before Core Animation
+            // told us that the restored layer has no surface yet. Return that debt to
+            // the pacer: otherwise the display link can tick forever while every later
+            // callback is rejected as idle, leaving only the layer background visible.
+            renderer.pacer.wake_once(now);
             return false;
         };
         renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
@@ -146,23 +189,30 @@ impl TerminalView {
         configure_layer(&layer, &drawable_device);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             layer: RefCell::new(layer),
-            drawable_device,
             renderer: RefCell::new(renderer),
             pane_sequence: NEXT_PANE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             last_timestamp: Cell::new(0.0),
             sized: Cell::new(false),
             drawable_suspended: Cell::new(false),
+            runtime_torn_down: Cell::new(false),
             layer_bg: Cell::new(None),
             link: RefCell::new(None),
             display_link_resume_armed: Cell::new(false),
+            display_link_verify_armed: Cell::new(false),
+            display_link_verify_on_visibility: Cell::new(false),
+            display_link_verify_ticks: Cell::new(0),
             #[cfg(debug_assertions)]
             display_link_rebinds: Cell::new(0),
+            #[cfg(debug_assertions)]
+            display_link_verifications: Cell::new(0),
             #[cfg(debug_assertions)]
             screen_change_notifications: Cell::new(0),
             #[cfg(debug_assertions)]
             screen_wake_notifications: Cell::new(0),
             #[cfg(debug_assertions)]
             window_key_override: Cell::new(None),
+            #[cfg(debug_assertions)]
+            window_visible_override: Cell::new(None),
             link_down_for_resize: Cell::new(false),
             ticks: Cell::new(0),
             submitted: Cell::new(0),
@@ -312,16 +362,65 @@ impl TerminalView {
         self.ivars().display_link_resume_armed.get()
     }
 
-    /// Reports whether AppKit currently attaches this pane's Metal layer to the tree.
+    /// Reports whether the delayed liveness verifier owns a pending callback.
+    #[doc(hidden)]
+    pub fn display_link_verify_armed_for_test(&self) -> bool {
+        self.ivars().display_link_verify_armed.get()
+    }
+
+    /// Reports whether occlusion postponed one liveness check until the window is shown.
+    #[doc(hidden)]
+    pub fn display_link_verify_waiting_for_visibility_for_test(&self) -> bool {
+        self.ivars().display_link_verify_on_visibility.get()
+    }
+
+    /// Counts one-shot verifier selectors actually scheduled by the production path.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn display_link_verifications_for_test(&self) -> u64 {
+        self.ivars().display_link_verifications.get()
+    }
+
+    #[doc(hidden)]
+    pub fn sync_window_state_for_test(&self) {
+        self.sync_window_state();
+    }
+
+    /// Overrides AppKit occlusion only for deterministic offscreen lifecycle tests.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_window_visible_for_test(&self, visible: bool) {
+        self.ivars().window_visible_override.set(Some(visible));
+    }
+
+    /// Reports whether AppKit currently attaches this pane's full presentation layer.
     #[doc(hidden)]
     pub fn drawable_layer_attached_for_test(&self) -> bool {
-        self.wantsLayer() && self.layer().is_some()
+        !self.ivars().drawable_suspended.get() && self.wantsLayer() && self.layer().is_some()
+    }
+
+    /// Reports whether the NSView remains layer-backed while its drawable is dormant.
+    #[doc(hidden)]
+    pub fn dormant_backing_layer_attached_for_test(&self) -> bool {
+        self.ivars().drawable_suspended.get() && self.wantsLayer() && self.layer().is_some()
     }
 
     /// Identity of the CAMetalLayer retained by this pane.
     #[doc(hidden)]
     pub fn drawable_layer_identity_for_test(&self) -> usize {
         Retained::as_ptr(&self.ivars().layer.borrow()) as usize
+    }
+
+    /// Geometry of the currently retained presentation layer in view points.
+    #[doc(hidden)]
+    pub fn drawable_layer_frame_for_test(&self) -> [f64; 4] {
+        let frame = self.ivars().layer.borrow().frame();
+        [
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ]
     }
 
     /// Reports the compositing contract carried by the current CAMetalLayer.
@@ -340,11 +439,20 @@ impl TerminalView {
             .map(|color| CGColor::alpha(Some(&color)))
     }
 
+    /// Reports whether Core Animation still exposes the layer-managed presented surface.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn drawable_layer_has_contents_for_test(&self) -> bool {
+        // SAFETY: this read-only probe retains the optional Objective-C contents object
+        // for the duration of the call; the layer is main-thread confined with the view.
+        unsafe { self.ivars().layer.borrow().contents().is_some() }
+    }
+
     /// Makes a newly constructed pane eligible for custom-tab drawable suspension.
     ///
     /// This runs before the pane joins a window. Marking it suspended is essential: its
-    /// first AppKit layout must restore its own dormant layer instead of treating its
-    /// never-presented constructor layer as already resident.
+    /// first AppKit layout must restore its own layer instead of treating its
+    /// never-presented constructor surface as already resident.
     pub(crate) fn prepare_for_custom_tab_attachment(&self) {
         let iv = self.ivars();
         if iv.drawable_suspended.replace(true) {
@@ -352,14 +460,7 @@ impl TerminalView {
         }
         self.invalidate_display_link();
         iv.renderer.borrow_mut().release_in_flight_frames();
-        self.setLayer(None);
-        self.setWantsLayer(false);
-        let dormant = CAMetalLayer::new();
-        configure_layer(&dormant, &iv.drawable_device);
-        dormant.setOpaque(window_is_opaque(iv.window_opacity.get()));
-        dormant.setDrawableSize(NSSize::new(1.0, 1.0));
-        dormant.setDevice(None);
-        *iv.layer.borrow_mut() = dormant;
+        iv.layer.borrow().setDrawableSize(NSSize::new(1.0, 1.0));
         iv.layer_bg.set(None);
     }
 
@@ -755,9 +856,15 @@ impl TerminalView {
         // `sync_window_state` then deliberately leaves its clock paused. The first real
         // resize is the guaranteed recovery edge: restore residency now, keep the clock
         // paused through the renderer resize below, and resume it only at the end.
-        let drawable_ready = window
+        let residency = window
             .as_ref()
-            .is_some_and(|window| self.sync_drawable_residency(window));
+            .map_or(DrawableResidencyAction::StaySuspended, |window| {
+                self.sync_drawable_residency(window)
+            });
+        let drawable_ready = matches!(
+            residency,
+            DrawableResidencyAction::KeepResident | DrawableResidencyAction::Restore
+        );
 
         // One CATransaction with actions disabled, so the drawable resize does not get
         // an implicit animation.
@@ -786,7 +893,11 @@ impl TerminalView {
             system_top_inset,
         );
         let now = current_time();
-        renderer.pacer.note_activity(now);
+        if drawable_ready {
+            renderer.invalidate_presentation_surface();
+        } else {
+            renderer.pacer.note_activity(now);
+        }
 
         // A drawable is taken here only while the periodic link is down, which is the
         // state `viewWillStartLiveResize` puts the view in on purpose. That gives the
@@ -815,19 +926,22 @@ impl TerminalView {
             iv.layer.borrow().setPresentsWithTransaction(false);
             self.start_display_link();
         }
+        if matches!(residency, DrawableResidencyAction::Restore) {
+            self.present_custom_tab_restore_frame();
+        }
         if drawable_ready {
             self.resume_display_link();
         }
     }
 
-    /// Keeps only the selected custom tab GPU-resident.
+    /// Keeps only the selected custom tab actively presenting at full drawable size.
     ///
-    /// Hidden roots remain attached so their PTY/model lifecycle stays intact, but each
-    /// `CAMetalLayer` would otherwise retain full-size IOSurfaces. Shrinking the backing
-    /// store does not resize or reflow the renderer; selecting the tab restores the real
-    /// pixel size before the pacer is woken by `sync_window_state`.
-    /// Returns `true` only when the layer is full-sized and its clock may be resumed.
-    pub(super) fn sync_drawable_residency(&self, window: &NSWindow) -> bool {
+    /// Hidden roots and their last layer-managed contents remain attached so PTY/model and
+    /// compositing identity stay intact. Their clocks stop, renderer fences are released,
+    /// and the next drawable allocation is held at 1x1. Selecting the tab restores the
+    /// real pixel size before the pacer is woken by `sync_window_state`.
+    /// Returns the exact transition so callers seed only a newly restored layer.
+    pub(super) fn sync_drawable_residency(&self, window: &NSWindow) -> DrawableResidencyAction {
         let unselected = !crate::window_background::is_selected_tab_view(self);
         let iv = self.ivars();
         let scale = window.backingScaleFactor();
@@ -843,10 +957,10 @@ impl TerminalView {
         // CAMetalDisplayLink acquires the drawable carried by its update before calling
         // our delegate, so returning early from `on_frame` cannot prevent that
         // acquisition. Keeping even a paused source alive also keeps Core Animation's
-        // full-size IOSurface pool resident (about 40 MiB per tab on a 2x viewport).
-        // A selected tab recreates one source after its device and full drawable size
-        // have been restored.
+        // full-size drawable acquisition active. A selected tab recreates one source
+        // after its full drawable size has been restored.
         if unselected {
+            self.cancel_display_link_activation_checks();
             self.invalidate_display_link();
         }
         if matches!(action, DrawableResidencyAction::Suspend) {
@@ -858,8 +972,8 @@ impl TerminalView {
             iv.renderer.borrow_mut().release_in_flight_frames();
         }
         let size = match action {
-            DrawableResidencyAction::KeepResident => return true,
-            DrawableResidencyAction::StaySuspended => return false,
+            DrawableResidencyAction::KeepResident => return action,
+            DrawableResidencyAction::StaySuspended => return action,
             DrawableResidencyAction::Suspend => {
                 iv.drawable_suspended.set(true);
                 NSSize::new(1.0, 1.0)
@@ -873,54 +987,22 @@ impl TerminalView {
         };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        // A CAMetalLayer is layer-hosting state, not a transferable drawable cache.
-        // Moving the previous tab's layer into another NSView left Core Animation with a
-        // stale hosting relationship: the renderer kept submitting to a live layer while
-        // the selected view remained visually blank. Each pane now restores only its own
-        // dormant layer; the old full-size layer is released when that pane suspends.
+        // A pane owns one CAMetalLayer for its entire NSView lifetime. Replacing that
+        // backing layer while its wrapper is hidden lets AppKit keep compositing the old
+        // host even though the renderer submits to the new object — exactly the persistent
+        // background-only tab seen in production. Suspending only releases in-flight
+        // drawables and shrinks this stable layer; restoring expands the same hosted object.
         let layer = iv.layer.borrow().clone();
         layer.setContentsScale(scale);
-        if matches!(action, DrawableResidencyAction::Restore) {
-            layer.setDevice(Some(&iv.drawable_device));
-            // A fresh CAMetalLayer defaults to opaque even though an NSView does not.
-            // Layer replacement and cross-pane transfer therefore have to reapply the
-            // receiving pane's cached compositing contract unconditionally; the ordinary
-            // opacity sync intentionally skips unchanged values.
-            layer.setOpaque(window_is_opaque(iv.window_opacity.get()));
-            iv.layer_bg.set(None);
-        }
         layer.setDrawableSize(size);
         if matches!(action, DrawableResidencyAction::Suspend) {
-            // `drawableSize = 1x1` controls the next pool, but Core Animation may keep
-            // the last presented viewport surface as the layer's current contents.
-            // Removing the device is CAMetalLayer's resource-release boundary; the
-            // renderer and its shared GpuContext stay alive and selection restores this
-            // same device before asking for another drawable.
-            layer.setDevice(None);
-            // `isHidden` alone leaves a layer-hosting NSView in the Core Animation tree.
-            // Detaching that backing layer is what lets WindowServer release the last
-            // presented IOSurface while the NSView (and therefore its tab/session/window
-            // identity) remains attached to the single-window view hierarchy.
-            // `wantsLayer = false` alone lets NSView cache the old backing layer. Clear
-            // that independent retain explicitly before dropping our own ivar retain.
-            self.setLayer(None);
-            self.setWantsLayer(false);
-            let dormant = CAMetalLayer::new();
-            configure_layer(&dormant, &iv.drawable_device);
-            dormant.setOpaque(window_is_opaque(iv.window_opacity.get()));
-            dormant.setContentsScale(scale);
-            dormant.setDrawableSize(NSSize::new(1.0, 1.0));
-            dormant.setDevice(None);
-            *iv.layer.borrow_mut() = dormant;
+            // The shared Metal device and the layer-managed `contents` both stay intact.
+            // Assigning `nil` to CAMetalLayer.contents manually prevents later presented
+            // drawables from becoming the composited contents on real release builds,
+            // even though command buffers still report successful submission. Shrinking
+            // drawableSize and releasing renderer fences is the supported suspension
+            // boundary; CAMetalLayer owns publication of its current IOSurface.
             iv.layer_bg.set(None);
-        } else if matches!(action, DrawableResidencyAction::Restore) {
-            // AppKit may cache the old backing layer across wantsLayer=false/true instead
-            // of asking `makeBackingLayer` again. Install the exact replacement retained
-            // in our ivars; otherwise the display link would target a layer that is not
-            // in the window and could never tick.
-            self.setWantsLayer(true);
-            let backing: Retained<CALayer> = layer.clone().into_super();
-            self.setLayer(Some(&backing));
         }
         CATransaction::commit();
         if matches!(action, DrawableResidencyAction::Restore)
@@ -928,7 +1010,7 @@ impl TerminalView {
         {
             self.sync_layer_background(theme_bg);
         }
-        matches!(action, DrawableResidencyAction::Restore)
+        action
     }
 
     /// Resumes presentation after the selected tab has regained a full drawable.
@@ -938,12 +1020,11 @@ impl TerminalView {
             self.set_display_link_paused(false);
             return;
         }
-        // A replacement layer is only *queued* into the Core Animation tree by
-        // `setWantsLayer(true)`. CAMetalDisplayLink binds to the layer's current display
-        // at initialization, so creating it in this same call stack can bind to no
-        // display and stay silent forever. A zero-delay selector runs on the next main
-        // run-loop turn, after AppKit commits the attachment. Coalesce resize and window
-        // state callbacks into one restart.
+        // A restored layer is only queued for publication in the Core Animation tree.
+        // CAMetalDisplayLink binds to the layer's current display at initialization, so
+        // creating it in this same call stack can bind to no display and stay silent.
+        // A zero-delay selector runs on the next main-loop turn after AppKit commits the
+        // visibility change. Coalesce resize and window-state callbacks into one restart.
         if iv.display_link_resume_armed.replace(true) {
             return;
         }
@@ -957,7 +1038,66 @@ impl TerminalView {
         }
     }
 
-    /// Drops a hidden tab's presentation source and its retained drawable pool.
+    /// Cancels both delayed halves of custom-tab activation. Closed, hidden and
+    /// live-resizing panes must not retain a verifier capable of recreating presentation
+    /// ownership after that ownership has deliberately moved elsewhere.
+    pub(super) fn cancel_display_link_activation_checks(&self) {
+        let iv = self.ivars();
+        iv.display_link_resume_armed.set(false);
+        iv.display_link_verify_armed.set(false);
+        iv.display_link_verify_on_visibility.set(false);
+        unsafe {
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
+                self.as_ref(),
+                sel!(resumeDisplayLinkAfterTabActivation),
+                None,
+            );
+            NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
+                self.as_ref(),
+                sel!(verifyDisplayLinkAfterTabActivation),
+                None,
+            );
+        }
+    }
+
+    /// Schedules exactly one liveness check for the currently resident selected source.
+    /// Occlusion consumes the selector and records visibility debt instead of polling.
+    pub(super) fn arm_display_link_activation_verifier(&self) {
+        let iv = self.ivars();
+        if iv.runtime_torn_down.get()
+            || iv.drawable_suspended.get()
+            || !crate::window_background::is_selected_tab_view(self)
+            || iv.link.borrow().is_none()
+            || self.inLiveResize()
+            || iv.link_down_for_resize.get()
+            || iv.display_link_verify_armed.replace(true)
+        {
+            return;
+        }
+        iv.display_link_verify_on_visibility.set(false);
+        iv.display_link_verify_ticks.set(iv.ticks.get());
+        #[cfg(debug_assertions)]
+        iv.display_link_verifications
+            .set(iv.display_link_verifications.get().saturating_add(1));
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(verifyDisplayLinkAfterTabActivation),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.05,
+            ];
+        }
+    }
+
+    pub(super) fn window_visible_for_presentation(&self, window: &NSWindow) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(visible) = self.ivars().window_visible_override.get() {
+            return visible;
+        }
+        is_window_visible(window)
+    }
+
+    /// Drops a hidden tab's presentation source.
     ///
     /// Take the retain out of the `RefCell` before Objective-C messaging: framework code
     /// may turn the main run loop, but any callback then observes that no link is owned.

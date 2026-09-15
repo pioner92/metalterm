@@ -357,7 +357,7 @@ const fn deep_link_target_available(is_live_terminal: bool, has_sheet: bool) -> 
 /// hidden live terminal from a retained window that already closed. The live-pane registry
 /// has exactly that lifecycle: every pane registers after joining a window and unregisters
 /// from `windowWillClose:` before a retained closed window can receive another URL.
-fn live_terminal_window(window: &NSWindow) -> bool {
+pub(crate) fn live_terminal_window(window: &NSWindow) -> bool {
     LIVE_VIEWS.with_borrow(|views| {
         views.iter().any(|view| {
             view.window()
@@ -1191,6 +1191,9 @@ pub(crate) fn broadcast_settings() {
 /// internal activation argument, which brings its window to the front instead of leaving it
 /// behind the process that initiated the restart. Spawning succeeds before `terminate:` is
 /// sent; a failure therefore leaves this app and its sessions alive.
+///
+/// `mtm` is used by the caller after this returns, so `sharedApplication` is not
+/// re-entered here.
 pub(crate) fn restart(mtm: MainThreadMarker) -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
     std::process::Command::new(executable)
@@ -1209,6 +1212,24 @@ pub(crate) fn broadcast_update_available(available: bool) {
     }
     crate::window_background::repaint_tab_header_update_badges();
     crate::settings_ui::repaint_update_available();
+}
+
+/// Live terminal windows newest-first, for menus that must name a destination even
+/// when AppKit's z-order is unavailable (hidden app, modal session).
+pub(crate) fn terminal_windows_newest_first() -> Vec<Retained<NSWindow>> {
+    LIVE_VIEWS.with_borrow(|views| {
+        let mut windows = Vec::new();
+        for view in views.iter().rev() {
+            if let Some(window) = view.window()
+                && !windows
+                    .iter()
+                    .any(|existing: &Retained<NSWindow>| std::ptr::eq(&**existing, &*window))
+            {
+                windows.push(window);
+            }
+        }
+        windows
+    })
 }
 
 /// The shared GPU context, built on first use.
@@ -1744,14 +1765,15 @@ pub(crate) fn window_restoration_enabled() -> bool {
 /// defaults are not obliged to match since most titlebars are not this short. Warp's own
 /// spacing (screenshot, `S8`) also wants the group 6 pt further from the left edge.
 ///
-/// A one-time reposition after window creation is enough: the group is pinned to the
-/// titlebar's top-left corner, which a resize does not move.
-fn reposition_traffic_lights(window: &NSWindow) {
+/// A one-time reposition after installing the permanent content view is enough: that is
+/// AppKit's last hidden titlebar-layout boundary, and the group then stays pinned to the
+/// titlebar's top-left corner through ordinary window resizes.
+pub(crate) fn reposition_traffic_lights(window: &NSWindow) {
     const DX: f64 = 6.0;
     const BUTTON_POINTS: f64 = 14.0;
     const DEFAULT_TOP_OFFSET: f64 = 9.0;
     // The custom window-owned header is the alignment authority now. A live `ui_zoom`
-    // change is not tracked here; the buttons are positioned once, at window creation.
+    // change is not tracked here; the buttons are positioned once, after content install.
     let band_points = mt_gpu::tab_layout::BAND_HEIGHT * crate::settings_ui::zoom();
     let centred_top_offset = (band_points - BUTTON_POINTS) / 2.0;
     let dy = DEFAULT_TOP_OFFSET - centred_top_offset;
@@ -1809,8 +1831,6 @@ fn make_window(
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
     startup_mark("window titlebar configured");
-    reposition_traffic_lights(&window);
-    startup_mark("traffic lights positioned");
     // Terminal tabs are owned by WindowContentView. Opt out before the window is shown so
     // AppKit never creates a native strip or silently merges independent Cmd-N windows.
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
@@ -2210,13 +2230,20 @@ pub(crate) fn detach_tab_to_new_window(
     // drag applies the pointer delta from there, while the assigned autosave name still
     // remembers wherever the user finally drops it.
     window.setFrame_display(source_frame, false);
-    let Some(record) = crate::window_background::take_tab_for_detach(parent, index) else {
+    let Some(id) = crate::window_background::tab_id_at(parent, index) else {
         window.close();
         return None;
     };
-    let label = record.label().to_owned();
-    crate::window_background::install_detached(&window, record, mtm);
-    window.setTitle(&NSString::from_str(&label));
+    // Seed the fresh controller with the stable ID first so the ownership transaction
+    // below adopts the existing record instead of duplicating its identity.
+    if !crate::window_background::prepare_detached_window(&window, id, mtm) {
+        window.close();
+        return None;
+    }
+    if !crate::window_background::transfer_tab_into_seeded(parent, id, &window) {
+        window.close();
+        return None;
+    }
     invalidate_window_restoration(parent);
     invalidate_window_restoration(&window);
     window.makeKeyAndOrderFront(None);

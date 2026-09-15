@@ -10,6 +10,8 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect};
 use crate::tab_model::{TabId, TabOrder};
 use crate::view::guard;
 
+const FALLBACK_TAB_TITLE: &str = "Terminal";
+
 pub(crate) struct RootIvars {
     id: TabId,
     pane_root: RefCell<Option<Retained<NSView>>>,
@@ -50,6 +52,19 @@ impl TabRootView {
         root.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
         this.addSubview(root);
         *this.ivars().pane_root.borrow_mut() = Some(root.retain());
+        this
+    }
+
+    /// Placeholder wrapper for a detach destination allocated before the source tab is
+    /// extracted. It owns no pane or session; the real record replaces it atomically.
+    fn new_detached_seed(mtm: MainThreadMarker, id: TabId, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(RootIvars {
+            id,
+            pane_root: RefCell::new(None),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        this.setAutoresizesSubviews(false);
+        this.setHidden(true);
         this
     }
 
@@ -106,7 +121,11 @@ pub(crate) struct TabStateSnapshot {
 impl TabRecord {
     #[must_use]
     pub(crate) fn label(&self) -> &str {
-        self.rename.as_deref().unwrap_or(&self.title)
+        self.rename
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| (!self.title.trim().is_empty()).then_some(self.title.as_str()))
+            .unwrap_or(FALLBACK_TAB_TITLE)
     }
 }
 
@@ -157,8 +176,50 @@ impl TabController {
 
     /// Adopts one live tab extracted from another window. The wrapper and pane tree are
     /// reused verbatim, preserving PTYs, scrollback, splits, renderers, and stable ID.
+    /// Seeding allocates no pane or process: the placeholder root is discarded as soon
+    /// as the real record arrives via `replace_seeded_selected`.
     #[must_use]
-    pub(crate) fn from_detached(record: TabRecord) -> Self {
+    pub(crate) fn from_seeded_detached(mtm: MainThreadMarker, frame: NSRect, id: TabId) -> Self {
+        let root = TabRootView::new_detached_seed(mtm, id, frame);
+        Self {
+            order: TabOrder::from_single(id),
+            records: vec![TabRecord {
+                id,
+                root,
+                title: String::new(),
+                rename: None,
+                focus: None,
+            }],
+        }
+    }
+
+    /// Swaps the detach-window placeholder for the real moved record. Fails without
+    /// consuming the record when the seed is missing, so the source rollback stays whole.
+    pub(crate) fn replace_seeded_selected(
+        &mut self,
+        record: TabRecord,
+    ) -> Result<SelectionTransition, TabRecord> {
+        if self.order.ids() != [record.id] || self.records.len() != 1 {
+            return Err(record);
+        }
+        let previous = self.records.pop().map(|seed| seed.root);
+        let selected = record.root.clone();
+        let focus = record.focus.clone();
+        self.records.push(record);
+        Ok(SelectionTransition {
+            previous,
+            selected,
+            focus,
+        })
+    }
+
+    /// Legacy direct-adopt constructor kept for the one restoration helper that still
+    /// wraps an already-live record without a seeded window.
+    pub(crate) fn from_seeded_detached_for_record(
+        _mtm: MainThreadMarker,
+        _frame: NSRect,
+        record: TabRecord,
+    ) -> Self {
         Self {
             order: TabOrder::from_single(record.id),
             records: vec![record],
@@ -388,6 +449,31 @@ impl TabController {
         )
     }
 
+    /// Adopts one live record from another controller at the requested visual slot.
+    /// The stable ID, wrapper, pane tree, focus identity and PTY are moved verbatim.
+    /// Duplicate IDs are rejected without consuming the record so a failed transfer
+    /// can roll the source side back with the live tree intact.
+    pub(crate) fn insert_detached_selected(
+        &mut self,
+        insertion: usize,
+        record: TabRecord,
+    ) -> Result<SelectionTransition, TabRecord> {
+        let previous = self.selected_root();
+        let id = record.id;
+        let selected = record.root.clone();
+        let focus = record.focus.clone();
+        let target = insertion.min(self.records.len());
+        if !self.order.insert_selected(id, insertion) {
+            return Err(record);
+        }
+        self.records.insert(target, record);
+        Ok(SelectionTransition {
+            previous,
+            selected,
+            focus,
+        })
+    }
+
     pub(crate) fn select_index(&mut self, index: usize) -> Option<SelectionTransition> {
         let id = *self.order.ids().get(index)?;
         self.select_id(id)
@@ -446,7 +532,7 @@ impl TabController {
     #[must_use]
     pub(crate) fn label(&self, id: TabId) -> Option<String> {
         let record = self.records.iter().find(|record| record.id == id)?;
-        Some(record.rename.as_ref().unwrap_or(&record.title).clone())
+        Some(record.label().to_owned())
     }
 
     #[must_use]

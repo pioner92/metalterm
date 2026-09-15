@@ -146,6 +146,38 @@ impl TabOrder {
         id
     }
 
+    /// Inserts an already-live process-unique ID at a destination slot and selects it.
+    /// Cross-window transfer allocates no replacement identity.
+    pub(crate) fn insert_selected(&mut self, id: TabId, insertion: usize) -> bool {
+        if self.ids.contains(&id) {
+            return false;
+        }
+        self.ids.insert(insertion.min(self.ids.len()), id);
+        self.selected = Some(id);
+        self.bump_generation();
+        true
+    }
+
+    /// Pure preflight for a cross-window move: the source must own the ID, the
+    /// destination must not, and both windows must differ. Unit tests cover the rule
+    /// without constructing AppKit windows.
+    #[must_use]
+    pub(crate) fn can_transfer(
+        source_ids: &[TabId],
+        destination_ids: &[TabId],
+        same_window: bool,
+        id: TabId,
+    ) -> bool {
+        !same_window && source_ids.contains(&id) && !destination_ids.contains(&id)
+    }
+
+    /// Clamps a drop slot into the destination order. Insertion uses pre-removal slots,
+    /// so an index past the end lands after the last tab.
+    #[must_use]
+    pub(crate) fn clamp_insertion(insertion: usize, destination_len: usize) -> usize {
+        insertion.min(destination_len)
+    }
+
     /// Selects a live ID. Stale async completions are harmless no-ops.
     pub(crate) fn select(&mut self, id: TabId) -> bool {
         if self.selected == Some(id) || !self.ids.contains(&id) {
@@ -314,6 +346,65 @@ mod tests {
         assert_eq!(tabs.ids(), &[imported]);
         assert_eq!(tabs.selected(), Some(imported));
         assert_ne!(tabs.push_selected(), imported);
+    }
+
+    #[test]
+    fn imported_identity_inserts_once_and_selection_follows_the_move() {
+        let mut source = TabOrder::new();
+        let first = source.push_selected();
+        let moved = source.push_selected();
+        let mut destination = TabOrder::new();
+        let kept = destination.push_selected();
+        assert!(destination.insert_selected(moved, 5));
+        assert_eq!(destination.ids(), &[kept, moved]);
+        assert_eq!(destination.selected(), Some(moved));
+        assert!(!destination.insert_selected(moved, 0));
+        assert!(!destination.insert_selected(kept, 0));
+        assert_eq!(destination.ids(), &[kept, moved]);
+        assert!(source.remove(moved).is_some());
+        assert_eq!(source.ids(), &[first]);
+    }
+
+    #[test]
+    fn transfer_preflight_rejects_same_window_missing_and_duplicate_ids() {
+        let mut source = TabOrder::new();
+        let first = source.push_selected();
+        let moved = source.push_selected();
+        let mut destination = TabOrder::new();
+        let kept = destination.push_selected();
+        assert!(TabOrder::can_transfer(
+            source.ids(),
+            destination.ids(),
+            false,
+            moved
+        ));
+        assert!(!TabOrder::can_transfer(
+            source.ids(),
+            destination.ids(),
+            true,
+            moved
+        ));
+        assert!(!TabOrder::can_transfer(
+            source.ids(),
+            source.ids(),
+            false,
+            moved
+        ));
+        assert!(!TabOrder::can_transfer(
+            &[first],
+            destination.ids(),
+            false,
+            moved
+        ));
+        assert!(!TabOrder::can_transfer(
+            source.ids(),
+            &[moved, kept],
+            false,
+            moved
+        ));
+        assert_eq!(TabOrder::clamp_insertion(99, destination.ids().len()), 1);
+        assert_eq!(TabOrder::clamp_insertion(1, destination.ids().len()), 1);
+        assert_eq!(TabOrder::clamp_insertion(0, destination.ids().len()), 0);
     }
 
     #[test]

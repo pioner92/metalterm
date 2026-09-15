@@ -1,3 +1,4 @@
+use super::lifecycle::DrawableResidencyAction;
 use super::*;
 
 const DEFAULT_LATENCY_AUTORUN_INTERVAL_SECONDS: f64 = 0.060;
@@ -2237,21 +2238,14 @@ impl TerminalView {
         self.forget_restoration_cwd();
         crate::app::discard_restored_pending(self);
         let iv = self.ivars();
+        iv.runtime_torn_down.set(true);
         self.stop_observing_content_layout();
         take_pending_session(self);
         iv.model_pump_started.set(false);
-        if iv.display_link_resume_armed.replace(false) {
-            // `performSelector:afterDelay:` retains its target. Cancel the exact request
-            // before invalidating the live source, and keep the armed bit as a second
-            // fail-closed guard in case framework delivery was already dequeued.
-            unsafe {
-                NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
-                    self.as_ref(),
-                    sel!(resumeDisplayLinkAfterTabActivation),
-                    None,
-                );
-            }
-        }
+        // `performSelector:afterDelay:` retains its target. Cancel both activation
+        // requests before invalidating the live source; their latches are a second
+        // fail-closed guard if framework delivery was already dequeued.
+        self.cancel_display_link_activation_checks();
         if let Some(link) = iv.link.borrow_mut().take() {
             link.invalidate();
         }
@@ -2272,7 +2266,11 @@ impl TerminalView {
             self.clear_text_input_repeat();
         }
         let iv = self.ivars();
-        let drawable_ready = self.sync_drawable_residency(&window);
+        let residency = self.sync_drawable_residency(&window);
+        let drawable_ready = matches!(
+            residency,
+            DrawableResidencyAction::KeepResident | DrawableResidencyAction::Restore
+        );
         let owns_caret = tab_pane_owns_caret(
             crate::window_background::is_selected_tab_view(self),
             self.is_key_pane(),
@@ -2282,7 +2280,8 @@ impl TerminalView {
         let now = current_time();
         let mut renderer = iv.renderer.borrow_mut();
         renderer.pacer.set_key(window.isKeyWindow());
-        renderer.pacer.set_occluded(!is_window_visible(&window));
+        let window_visible = self.window_visible_for_presentation(&window);
+        renderer.pacer.set_occluded(!window_visible);
         // One frame owed, not merely noted. A window uncovered while another app or the
         // settings panel holds focus is visible and not key, which is `Suspended` — it
         // would come back on screen showing whatever it was showing when it went away.
@@ -2292,8 +2291,14 @@ impl TerminalView {
         // A selected tab is resumed only after its full-size drawable and one owed frame
         // are ready. Hiding took the inverse order inside `sync_drawable_residency`, so no
         // callback can acquire a hidden tab's drawable between the two transitions.
+        if matches!(residency, DrawableResidencyAction::Restore) {
+            self.present_custom_tab_restore_frame();
+        }
         if drawable_ready {
             self.resume_display_link();
+        }
+        if window_visible && iv.display_link_verify_on_visibility.replace(false) {
+            self.arm_display_link_activation_verifier();
         }
         // `⌘⇥` away holds ⌘ down across the switch, so no `flagsChanged:` ever arrives to
         // take the pointer stream back down. Resigning key is the edge that does.

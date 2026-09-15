@@ -819,6 +819,9 @@ impl Renderer {
             // The shell layer owns AppKit restoration and synchronizes every terminal
             // window after this settings adoption completes.
             Field::WindowRestoreWindows => {}
+            // The AppKit tab header owns this presentation-only policy. The settings
+            // broadcast synchronizes every stable window after renderer adoption.
+            Field::WindowAlwaysShowTabs => {}
             // AppKit owns the one per-window compositor radius. The settings broadcast
             // synchronizes stable window containers after every terminal has adopted.
             Field::BackgroundBlur => {}
@@ -927,6 +930,17 @@ impl Renderer {
         self.mark_dirty();
         self.overlay.touch();
         self.chrome_dirty = true;
+    }
+
+    /// Rebuilds one complete frame after the host restores a suspended drawable surface.
+    ///
+    /// The terminal model may be perfectly idle when a custom tab becomes visible. A new
+    /// The full-size CAMetalLayer surface has no current pixels, so ordinary model dirtiness cannot be the witness
+    /// for its first frame: mark both the grid slots and renderer-owned chrome explicitly.
+    pub fn invalidate_presentation_surface(&mut self) {
+        self.mark_dirty();
+        self.chrome_dirty = true;
+        self.pacer.note_activity(self.clock.now());
     }
 
     /// Regrid (§6): a new grid font size rebuilds the atlas, re-lays out the grid and

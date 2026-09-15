@@ -38,6 +38,7 @@ pub struct Ivars {
     shadow_opacity: Cell<f64>,
     shadow_opaque: Cell<bool>,
     deferred_startup_closes: RefCell<Vec<crate::tab_model::TabId>>,
+    force_show_single_tab: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +147,9 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
             guard("terminal window content close", || {
+                if let Some(window) = self.window() {
+                    crate::tabbar::cancel_native_tab_drag_from_window(&window);
+                }
                 // NSWorkspace notifications use its dedicated centre. Apple explicitly
                 // says a registration on another centre never receives accessibility
                 // display changes, so tear down both registrations symmetrically.
@@ -217,8 +221,29 @@ impl WindowContentView {
         Self::new_with_tabs(mtm, frame, tabs)
     }
 
-    fn from_detached(mtm: MainThreadMarker, frame: NSRect, record: TabRecord) -> Retained<Self> {
-        Self::new_with_tabs(mtm, frame, TabController::from_detached(record))
+    fn from_seeded_detached(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        id: crate::tab_model::TabId,
+    ) -> Retained<Self> {
+        Self::new_with_tabs(
+            mtm,
+            frame,
+            TabController::from_seeded_detached(mtm, frame, id),
+        )
+    }
+
+    #[allow(dead_code)]
+    fn from_detached_record(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        record: TabRecord,
+    ) -> Retained<Self> {
+        Self::new_with_tabs(
+            mtm,
+            frame,
+            TabController::from_seeded_detached_for_record(mtm, frame, record),
+        )
     }
 
     fn new_with_tabs(mtm: MainThreadMarker, frame: NSRect, tabs: TabController) -> Retained<Self> {
@@ -234,6 +259,7 @@ impl WindowContentView {
             shadow_opacity: Cell::new(1.0),
             shadow_opaque: Cell::new(true),
             deferred_startup_closes: RefCell::new(Vec::new()),
+            force_show_single_tab: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setAutoresizesSubviews(false);
@@ -328,9 +354,14 @@ impl WindowContentView {
         let (pane_frame, header_frame) = content_frames(self.bounds(), header_height);
         if wrapper.frame() != pane_frame {
             wrapper.setFrame(pane_frame);
-            wrapper.setNeedsLayout(true);
-            wrapper.layoutSubtreeIfNeeded();
         }
+        // A hidden wrapper can already have the final outer frame while AppKit has
+        // deferred layout of its pane tree. Selection must still publish the current
+        // bounds before TerminalView restores a full-size drawable; otherwise the new
+        // layer inherits stale/partial geometry and only the window background (with no
+        // grid or Input Dock) is visible.
+        wrapper.setNeedsLayout(true);
+        wrapper.layoutSubtreeIfNeeded();
         if header.frame() != header_frame {
             header.setFrame(header_frame);
         }
@@ -400,19 +431,22 @@ impl WindowContentView {
             };
             tabs.push_selected(mtm, pane_frame, pane_root, initial_title.to_owned())
         };
-        if let Some(previous) = transition.previous {
-            sync_terminals(&previous);
-            previous.setHidden(true);
-        }
-        transition.selected.setHidden(false);
-        let header = self.ivars().header.borrow().clone();
-        self.addSubview_positioned_relativeTo(
-            &transition.selected,
-            NSWindowOrderingMode::Below,
-            header.as_deref().map(|view| &**view),
-        );
-        self.layout_children();
-        activate_tab(&window, &transition.selected, transition.focus.as_deref());
+        crate::view::with_presentation_layer_transition(|| {
+            if let Some(previous) = transition.previous {
+                sync_terminals(&previous);
+                previous.setHidden(true);
+            }
+            crate::view::flush_presentation_layer_suspension();
+            transition.selected.setHidden(false);
+            let header = self.ivars().header.borrow().clone();
+            self.addSubview_positioned_relativeTo(
+                &transition.selected,
+                NSWindowOrderingMode::Below,
+                header.as_deref().map(|view| &**view),
+            );
+            self.layout_children();
+            activate_tab(&window, &transition.selected, transition.focus.as_deref());
+        });
         self.sync_public_window_title();
         crate::app::invalidate_window_restoration(&window);
         true
@@ -456,17 +490,20 @@ impl WindowContentView {
         let Some(transition) = transition else {
             return false;
         };
-        if let Some(previous) = transition.previous {
-            sync_terminals(&previous);
-            previous.setHidden(true);
-        }
-        transition.selected.setHidden(false);
-        self.layout_children();
-        self.sync_public_window_title();
-        if let Some(window) = self.window() {
-            activate_tab(&window, &transition.selected, transition.focus.as_deref());
-            crate::app::invalidate_window_restoration(&window);
-        }
+        crate::view::with_presentation_layer_transition(|| {
+            if let Some(previous) = transition.previous {
+                sync_terminals(&previous);
+                previous.setHidden(true);
+            }
+            crate::view::flush_presentation_layer_suspension();
+            transition.selected.setHidden(false);
+            self.layout_children();
+            self.sync_public_window_title();
+            if let Some(window) = self.window() {
+                activate_tab(&window, &transition.selected, transition.focus.as_deref());
+                crate::app::invalidate_window_restoration(&window);
+            }
+        });
         true
     }
 
@@ -486,13 +523,13 @@ impl WindowContentView {
         changed
     }
 
-    /// Extracts one live tab for another window without running any pane/session teardown.
-    fn detach_tab(&self, index: usize) -> Option<TabRecord> {
+    /// Extracts one live tab for another controller without running pane/session teardown.
+    fn extract_tab(&self, index: usize, allow_last: bool) -> Option<TabRecord> {
         self.remember_selected_focus();
         let transition = {
             let mut tabs = self.ivars().tabs.borrow_mut();
             let tabs = tabs.as_mut()?;
-            if tabs.len() <= 1 {
+            if tabs.len() <= 1 && !allow_last {
                 return None;
             }
             let id = tabs.id_at(index)?;
@@ -525,6 +562,65 @@ impl WindowContentView {
         // the source hierarchy honest even if a later destination invariant fails.
         transition.record.root.removeFromSuperview();
         Some(transition.record)
+    }
+
+    /// Attaches one extracted live record and selects it. This is the sole destination
+    /// path used by pointer and menu transfers, so both preserve identical focus/layer
+    /// ordering and never start a replacement shell. Returns the record on failure so
+    /// the caller can roll the source transaction back without losing the live tree.
+    fn adopt_tab(&self, record: TabRecord, insertion: usize) -> Result<(), TabRecord> {
+        self.adopt_tab_seeded(record, insertion, false)
+    }
+
+    /// Detach-window variant: replaces the seeded placeholder identity with the moved
+    /// record instead of inserting a second order entry for the same stable ID.
+    fn adopt_tab_seeded(
+        &self,
+        record: TabRecord,
+        insertion: usize,
+        seeded: bool,
+    ) -> Result<(), TabRecord> {
+        let Some(window) = self.window() else {
+            return Err(record);
+        };
+        self.remember_selected_focus();
+        let transition = {
+            let mut tabs = self.ivars().tabs.borrow_mut();
+            let Some(tabs) = tabs.as_mut() else {
+                return Err(record);
+            };
+            if seeded {
+                tabs.replace_seeded_selected(record)?
+            } else {
+                tabs.insert_detached_selected(insertion, record)?
+            }
+        };
+        crate::view::with_presentation_layer_transition(|| {
+            if let Some(previous) = transition.previous {
+                sync_terminals(&previous);
+                previous.setHidden(true);
+            }
+            crate::view::flush_presentation_layer_suspension();
+            transition.selected.setHidden(false);
+            let header = self.ivars().header.borrow().clone();
+            self.addSubview_positioned_relativeTo(
+                &transition.selected,
+                NSWindowOrderingMode::Below,
+                header.as_deref().map(|view| &**view),
+            );
+            self.layout_children();
+            activate_tab(&window, &transition.selected, transition.focus.as_deref());
+        });
+        self.sync_public_window_title();
+        crate::app::invalidate_window_restoration(&window);
+        Ok(())
+    }
+
+    /// Reinserts an extracted record at its original source slot after a failed
+    /// destination attach. The tab never belonged to the destination, so restoring it
+    /// here is the whole rollback; a second failure leaves the record with the caller.
+    fn reinsert_rolled_back(&self, record: TabRecord, insertion: usize) -> bool {
+        self.adopt_tab(record, insertion).is_ok()
     }
 
     fn sync_from_settings(&self) {
@@ -957,15 +1053,42 @@ pub fn install(window: &NSWindow, root: &NSView, mtm: MainThreadMarker) {
     let content = WindowContentView::new(mtm, frame, root, initial_title);
     window.setContentView(Some(&content));
     keep_titlebar_controls_above_content(window);
+    // Installing the permanent content view is AppKit's last hidden titlebar-layout
+    // boundary. Positioning the native buttons earlier is visibly undone when a fast
+    // launch reaches this call; doing it here keeps the first ordered frame final.
+    crate::app::reposition_traffic_lights(window);
+    crate::app::startup_mark("traffic lights positioned after content install");
+}
+
+/// Seeds a fresh terminal window with the moved tab's stable identity before the
+/// source controller is touched. The placeholder owns no pane or process; the real
+/// record replaces it inside [`transfer_tab`], so a failed transfer closes an empty
+/// window without touching the live source session.
+pub(crate) fn prepare_detached_window(
+    window: &NSWindow,
+    id: crate::tab_model::TabId,
+    mtm: MainThreadMarker,
+) -> bool {
+    let frame = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
+    let content = WindowContentView::from_seeded_detached(mtm, frame, id);
+    window.setContentView(Some(&content));
+    keep_titlebar_controls_above_content(window);
+    crate::app::reposition_traffic_lights(window);
+    content.layout_children();
+    true
 }
 
 /// Installs an already-live tab in a fresh terminal window. No TerminalView, renderer,
 /// session, or PTY is created; ownership of the existing wrapper is transferred intact.
+/// Kept for the restoration helper below; the detach path seeds the window first and
+/// goes through [`transfer_tab`] instead.
+#[allow(dead_code)]
 pub(crate) fn install_detached(window: &NSWindow, record: TabRecord, mtm: MainThreadMarker) {
     let frame = NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size);
-    let content = WindowContentView::from_detached(mtm, frame, record);
+    let content = WindowContentView::from_detached_record(mtm, frame, record);
     window.setContentView(Some(&content));
     keep_titlebar_controls_above_content(window);
+    crate::app::reposition_traffic_lights(window);
     content.layout_children();
     if let Some(root) = content
         .ivars()
@@ -1013,6 +1136,7 @@ pub(crate) fn install_restored_tabs(
     let content = WindowContentView::new_with_tabs(mtm, frame, controller);
     window.setContentView(Some(&content));
     keep_titlebar_controls_above_content(window);
+    crate::app::reposition_traffic_lights(window);
     content.layout_children();
     let root = content.ivars().tabs.borrow().as_ref()?.selected_root()?;
     let focus = content
@@ -1188,7 +1312,23 @@ pub fn select_tab(window: &NSWindow, index: usize) -> bool {
         .is_some_and(|content| content.select_tab(index))
 }
 
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn transfer_tab_id_for_probe(
+    source: &NSWindow,
+    source_index: usize,
+    destination: &NSWindow,
+    insertion: usize,
+) -> bool {
+    let Some(id) = tab_id_at(source, source_index) else {
+        return false;
+    };
+    transfer_tab(source, id, destination, insertion)
+}
+
 /// Opens the window-scoped, lazily constructed native list of every custom tab.
+/// Also the keyboard path for moves: each row carries the same Move submenu as the
+/// pointer context menu, so no visible chevron or drag is required.
 #[must_use]
 pub(crate) fn show_all_tabs(window: &NSWindow) -> bool {
     window
@@ -1200,6 +1340,34 @@ pub(crate) fn show_all_tabs(window: &NSWindow) -> bool {
                 .find_map(|view| view.downcast::<TabHeaderView>().ok())
         })
         .is_some_and(|header| header.show_all_tabs())
+}
+
+/// Toggles the per-window single-tab strip without touching the global
+/// `Always show tabs` setting. Multi-tab windows ignore it; the header stays 45 pt
+/// and the terminal grid keeps its bounds either way.
+pub(crate) fn toggle_single_tab_visibility(window: &NSWindow) {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return;
+    };
+    let enabled = !content.ivars().force_show_single_tab.get();
+    content.ivars().force_show_single_tab.set(enabled);
+    {
+        let tabs = content.ivars().tabs.borrow();
+        if let (Some(header), Some(tabs)) = (content.ivars().header.borrow().clone(), tabs.as_ref())
+        {
+            header.set_force_show_tabs(enabled);
+            header.controller_changed_forced(window, tabs);
+        }
+    }
+    content.layout_children();
+}
+
+#[doc(hidden)]
+pub fn toggle_single_tab_visibility_for_probe(window: &NSWindow) {
+    toggle_single_tab_visibility(window);
 }
 
 /// Selects the exact stable identity captured by an overflow menu or asynchronous UI.
@@ -1225,14 +1393,153 @@ pub fn reorder_tab_for_probe(window: &NSWindow, source: usize, insertion: usize)
     reorder_tab(window, source, insertion)
 }
 
-/// Removes one tab from its current custom controller while preserving its live tree.
+/// Moves one live tab between two terminal windows in the same process.
+///
+/// The transaction is atomic from the caller's view: the source keeps its exact record
+/// when the destination rejects it, and an already-extracted record is reinserted at
+/// its original source slot before failure is reported. The moved tab keeps its stable
+/// ID, pane tree, renderer/layer identity and focus; no shell is recreated and no close
+/// confirmation is presented for the preserved session. An emptied source window closes
+/// only after the destination has attached and activated the tab.
 #[must_use]
-pub(crate) fn take_tab_for_detach(window: &NSWindow, index: usize) -> Option<TabRecord> {
-    window
-        .contentView()?
-        .downcast::<WindowContentView>()
-        .ok()?
-        .detach_tab(index)
+pub(crate) fn transfer_tab(
+    source: &NSWindow,
+    id: crate::tab_model::TabId,
+    destination: &NSWindow,
+    insertion: usize,
+) -> bool {
+    transfer_tab_into(source, id, destination, insertion, false)
+}
+
+/// Detach variant of [`transfer_tab`]: the destination controller was seeded with the
+/// moved stable ID before the source is touched, so the extracted record lands on an
+/// already-reserved identity instead of allocating a duplicate order entry.
+#[must_use]
+pub(crate) fn transfer_tab_into_seeded(
+    source: &NSWindow,
+    id: crate::tab_model::TabId,
+    destination: &NSWindow,
+) -> bool {
+    transfer_tab_into(source, id, destination, 0, true)
+}
+
+fn transfer_tab_into(
+    source: &NSWindow,
+    id: crate::tab_model::TabId,
+    destination: &NSWindow,
+    insertion: usize,
+    seeded_destination: bool,
+) -> bool {
+    if std::ptr::eq(source, destination)
+        || crate::close::confirmation_pending()
+        || !crate::app::live_terminal_window(source)
+        || (!seeded_destination && !crate::app::live_terminal_window(destination))
+    {
+        return false;
+    }
+    let (source_content, destination_content) = (
+        source
+            .contentView()
+            .and_then(|view| view.downcast::<WindowContentView>().ok()),
+        destination
+            .contentView()
+            .and_then(|view| view.downcast::<WindowContentView>().ok()),
+    );
+    let (Some(source_content), Some(destination_content)) = (source_content, destination_content)
+    else {
+        return false;
+    };
+    let destination_ids = destination_content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .map(|tabs| tabs.ids().to_vec())
+        .unwrap_or_default();
+    let source_ids = source_content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .map(|tabs| tabs.ids().to_vec())
+        .unwrap_or_default();
+    // Pure order-level preflight shared with unit tests: same-window, missing source
+    // ID and duplicate destination ID all reject before any view is touched. The
+    // seeded detach window is exempt from the duplicate check because it was
+    // allocated around this exact identity.
+    if !seeded_destination
+        && !crate::tab_model::TabOrder::can_transfer(
+            &source_ids,
+            &destination_ids,
+            std::ptr::eq(source, destination),
+            id,
+        )
+    {
+        return false;
+    }
+    if seeded_destination
+        && (std::ptr::eq(source, destination)
+            || !source_ids.contains(&id)
+            || !destination_ids.contains(&id))
+    {
+        return false;
+    }
+    let Some(source_index) = source_ids.iter().position(|candidate| *candidate == id) else {
+        return false;
+    };
+    // The destination may hold a shell-exit sheet anchored to its window; attaching a
+    // moved tab underneath a pending close decision would silently merge a session the
+    // user is being asked to terminate.
+    if destination.attachedSheet().is_some() {
+        return false;
+    }
+    let Some(record) = source_content.extract_tab(source_index, true) else {
+        return false;
+    };
+    let destination_len = destination_content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .map_or(0, TabController::len);
+    let insertion = if seeded_destination {
+        0
+    } else {
+        crate::tab_model::TabOrder::clamp_insertion(insertion, destination_len)
+    };
+    if let Err(record) = destination_content.adopt_tab_seeded(record, insertion, seeded_destination)
+    {
+        // The tab was already detached from the source view hierarchy. Restore it at
+        // its original slot so a cancelled transfer never loses a live session.
+        let _ = source_content.reinsert_rolled_back(record, source_index);
+        return false;
+    }
+    // `activate_tab` installs the destination pane as first responder, but it cannot
+    // make a background or miniaturized NSWindow visible. Complete the user-visible move
+    // before an emptied source is allowed to close so keyboard focus never falls through
+    // to an unrelated window while the transferred live session remains hidden.
+    if destination.isMiniaturized() {
+        destination.deminiaturize(None);
+    }
+    destination.makeKeyAndOrderFront(None);
+    // Extraction already removed the record from the source hierarchy. Reaching here
+    // means the destination owns and shows it, so only an emptied source may close —
+    // and only without the destructive-close sheet, since no session was terminated.
+    crate::app::invalidate_window_restoration(source);
+    let source_empty = source_content
+        .ivars()
+        .tabs
+        .borrow()
+        .as_ref()
+        .is_none_or(|tabs| tabs.len() == 0);
+    if source_empty {
+        crate::app::release_window(source.windowNumber());
+        source.close();
+        crate::app::invalidate_window_restoration(destination);
+        return true;
+    }
+    crate::app::invalidate_window_restoration(destination);
+    true
 }
 
 #[must_use]
@@ -1412,15 +1719,18 @@ pub(crate) fn select_tab_relative(window: &NSWindow, delta: isize) -> bool {
     let Some(transition) = transition else {
         return false;
     };
-    if let Some(previous) = transition.previous {
-        sync_terminals(&previous);
-        previous.setHidden(true);
-    }
-    transition.selected.setHidden(false);
-    content.layout_children();
-    content.sync_public_window_title();
-    activate_tab(window, &transition.selected, transition.focus.as_deref());
-    crate::app::invalidate_window_restoration(window);
+    crate::view::with_presentation_layer_transition(|| {
+        if let Some(previous) = transition.previous {
+            sync_terminals(&previous);
+            previous.setHidden(true);
+        }
+        crate::view::flush_presentation_layer_suspension();
+        transition.selected.setHidden(false);
+        content.layout_children();
+        content.sync_public_window_title();
+        activate_tab(window, &transition.selected, transition.focus.as_deref());
+        crate::app::invalidate_window_restoration(window);
+    });
     true
 }
 
@@ -1759,27 +2069,28 @@ pub(crate) fn close_tabs(window: &NSWindow, ids: &[crate::tab_model::TabId]) -> 
     if removed.is_empty() {
         return 0;
     }
-    for root in &removed {
-        // Make a closing selected tab unselected before releasing its drawable. Each
-        // surviving pane restores its own layer, so no cross-view Core Animation state
-        // can leak through this transaction.
-        sync_terminals(root);
-        let mut closing = Vec::new();
-        collect_terminals(root, &mut closing);
-        for pane in &closing {
-            pane.teardown_custom_tab();
+    crate::view::with_presentation_layer_transition(|| {
+        for root in &removed {
+            // Make a closing selected tab unselected before releasing its drawable.
+            sync_terminals(root);
+            let mut closing = Vec::new();
+            collect_terminals(root, &mut closing);
+            for pane in &closing {
+                pane.teardown_custom_tab();
+            }
+            root.removeFromSuperview();
         }
-        root.removeFromSuperview();
-    }
-    if let Some(selected) = selected {
-        selected.setHidden(false);
-        content.layout_children();
-        if selection_changed {
-            restore_tab_focus(window, &selected, focus.as_deref());
-            content.sync_public_window_title();
+        crate::view::flush_presentation_layer_suspension();
+        if let Some(selected) = selected {
+            selected.setHidden(false);
+            content.layout_children();
+            if selection_changed {
+                restore_tab_focus(window, &selected, focus.as_deref());
+                content.sync_public_window_title();
+            }
+            sync_terminals(&selected);
         }
-        sync_terminals(&selected);
-    }
+    });
     let removed_count = removed.len();
     crate::app::invalidate_window_restoration(window);
     removed_count
@@ -2016,6 +2327,108 @@ pub fn accessibility_tab_controls_for_probe(window: &NSWindow) -> Vec<(isize, bo
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+pub fn accessibility_tab_frames_for_probe(
+    window: &NSWindow,
+) -> Vec<(isize, bool, (i64, i64, i64, i64))> {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .map_or_else(Vec::new, |header| header.accessibility_frames_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn tab_presentation_geometry_for_probe(
+    window: &NSWindow,
+) -> (
+    Vec<(i64, i64, i64, i64)>,
+    (i64, i64, i64, i64),
+    (i64, i64, i64, i64),
+    (i64, i64, i64, i64),
+) {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .map_or_else(
+            || (Vec::new(), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)),
+            |header| header.presentation_geometry_for_probe(),
+        )
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn begin_pointer_close_series_for_probe(window: &NSWindow) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.begin_pointer_close_series_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn finish_pointer_close_series_for_probe(window: &NSWindow) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| {
+            header.finish_pointer_close_series_for_probe();
+            true
+        })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_native_tab_drag_for_probe(window: &NSWindow, index: usize) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| header.arm_native_drag_for_probe(index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn finish_native_tab_drag_for_probe(window: &NSWindow) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| {
+            header.finish_native_drag_for_probe();
+            true
+        })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
 pub fn scroll_tabs_for_probe(window: &NSWindow, offset: f64) -> bool {
     window
         .contentView()
@@ -2056,6 +2469,20 @@ pub fn perform_all_tabs_menu_item_for_probe(window: &NSWindow, index: usize) -> 
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+pub fn all_tabs_menu_rows_for_probe(window: &NSWindow) -> Vec<(String, bool)> {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .map_or_else(Vec::new, |header| header.all_tabs_menu_rows_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
 pub fn perform_stale_all_tabs_menu_item_for_probe(
     window: &NSWindow,
     item_index: usize,
@@ -2091,6 +2518,31 @@ pub fn perform_context_close_after_selection_for_probe(
         })
         .is_some_and(|header| {
             header.perform_context_close_after_selection_for_probe(target_index, selected_index)
+        })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn perform_context_move_after_selection_for_probe(
+    window: &NSWindow,
+    target_index: usize,
+    selected_index: usize,
+    destination_number: isize,
+) -> bool {
+    window
+        .contentView()
+        .and_then(|content| {
+            content
+                .subviews()
+                .iter()
+                .find_map(|view| view.downcast::<TabHeaderView>().ok())
+        })
+        .is_some_and(|header| {
+            header.perform_context_move_after_selection_for_probe(
+                target_index,
+                selected_index,
+                destination_number,
+            )
         })
 }
 

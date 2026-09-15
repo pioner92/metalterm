@@ -12,19 +12,17 @@ pub const TAB_HEIGHT: f64 = 34.0;
 /// Horizontal padding on each side of a tab in UI-scaled points.
 pub const TAB_PADDING: f64 = 20.0;
 /// Space between adjacent tabs in UI-scaled points.
-pub const TAB_GAP: f64 = 2.0;
-/// Smallest tab width in UI-scaled points.
-pub const MIN_TAB_WIDTH: f64 = 96.0;
-/// Largest tab width in UI-scaled points.
-pub const MAX_TAB_WIDTH: f64 = 260.0;
+pub const TAB_GAP: f64 = 3.0;
+/// Smallest ordinary tab width before horizontal scrolling begins.
+pub const MIN_TAB_WIDTH: f64 = 120.0;
+/// Preferred width; spare header room stays draggable instead of stretching tabs.
+pub const MAX_TAB_WIDTH: f64 = 180.0;
 /// Uniform hit target for each pinned tab action in UI-scaled points.
 pub const ACTION_SIZE: f64 = 34.0;
-/// Optical gap from the last tab to the action group.
-pub const ACTION_LEADING_GAP: f64 = 8.0;
-/// Gap between adjacent action buttons.
-pub const ACTION_GAP: f64 = 4.0;
-/// Smallest remaining draggable area in UI-scaled points.
-pub const MIN_DRAG_WIDTH: f64 = 20.0;
+/// Gap from the visible tab strip to the New Tab hit target.
+pub const TAB_ACTION_GAP: f64 = 4.0;
+/// Gap between the New Tab and overflow-chevron hit targets.
+pub const ACTION_GAP: f64 = 0.0;
 /// Width of each overflow fade in UI-scaled points.
 pub const FADE_WIDTH: f64 = 26.0;
 /// Clearance used when keyboard selection scrolls a tab into view.
@@ -79,6 +77,12 @@ pub struct LayoutInput {
     pub leading_reserved_width: f64,
     /// Space reserved after the drag region, e.g. for window-level controls.
     pub trailing_reserved_width: f64,
+    /// False for the default one-session clean header. Session state stays outside this
+    /// presentation-only layout and can reappear without reconstruction.
+    pub show_tabs: bool,
+    /// Temporary external width held during a repeated pointer-close series. `None`
+    /// selects the ordinary adaptive 180-to-120 policy.
+    pub fixed_tab_width: Option<f64>,
 }
 
 impl Default for LayoutInput {
@@ -89,6 +93,8 @@ impl Default for LayoutInput {
             backing_scale: 2.0,
             leading_reserved_width: 0.0,
             trailing_reserved_width: 0.0,
+            show_tabs: true,
+            fixed_tab_width: None,
         }
     }
 }
@@ -163,6 +169,7 @@ impl TabLayout {
 
     /// Rebuilds all retained tab rectangles. Capacity is retained between calls.
     pub fn rebuild(&mut self, input: LayoutInput, tabs: &[TabInput], scroll_offset: f64) {
+        let previous_overview_visible = self.overview_rect.width > 0.0;
         let u = positive_or(input.ui_scale, 1.0);
         self.ui_scale = u;
         self.scale = positive_or(input.backing_scale, 1.0);
@@ -178,80 +185,126 @@ impl TabLayout {
             height: band_height,
         };
 
+        let show_tabs = input.show_tabs && !tabs.is_empty();
+        let plus_width = if show_tabs {
+            device_round(ACTION_SIZE * u, self.scale)
+        } else {
+            0.0
+        };
+        let tab_action_gap = device_round(TAB_ACTION_GAP * u, self.scale);
+        let action_gap = device_round(ACTION_GAP * u, self.scale);
+        // Overflow is decided against the viewport with no chevron reservation. This is
+        // a single deterministic pixel-space test: the chevron can never make itself
+        // necessary, and backing-scale rounding cannot oscillate around the boundary.
+        let action_right = (width - trailing).max(leading);
+        let actions_without_overview = if show_tabs { plus_width } else { 0.0 };
+        let available_without_overview = device_round(
+            (action_right - leading - actions_without_overview - tab_action_gap).max(0.0),
+            self.scale,
+        );
+        let minimum_content_px = minimum_tab_content_px(tabs.len(), u, self.scale);
+        let available_without_overview_px =
+            (available_without_overview * self.scale).round().max(0.0) as i64;
+        let overview_visible = show_tabs
+            && if input.fixed_tab_width.is_some() {
+                // Pointer-close freezes widths while survivors animate. Preserve the
+                // already-settled overflow mode until that series ends so one transient
+                // presentation frame cannot toggle the control or shrink its clip.
+                previous_overview_visible
+            } else {
+                minimum_content_px > available_without_overview_px
+            };
+        let overview_width = if overview_visible { plus_width } else { 0.0 };
+        let action_group_width = actions_without_overview
+            + if overview_visible {
+                overview_width + action_gap
+            } else {
+                0.0
+            };
+        let available = device_round(
+            (action_right - leading - action_group_width - tab_action_gap).max(0.0),
+            self.scale,
+        );
+        let visible_tabs = if show_tabs { tabs } else { &[] };
+
         self.tabs.clear();
-        // `Vec::reserve` takes an *additional relative to len* request. The vector is
-        // empty after `clear`, so reserve the complete rebuild population: subtracting
-        // capacity here can reserve too little and grow again in the push loop.
-        self.tabs.reserve(tabs.len());
+        // `Vec::reserve` takes an additional count relative to len. `clear` leaves len=0,
+        // so requesting the full population retains capacity across create/close bursts.
+        self.tabs.reserve(visible_tabs.len());
+        let widths = EqualTabWidths::new(
+            visible_tabs.len(),
+            available,
+            u,
+            self.scale,
+            input.fixed_tab_width,
+        );
+        let gap = device_round(TAB_GAP * u, self.scale);
         let mut x = 0.0;
-        for tab in tabs {
-            let (width, presentation) = tab_width(*tab, u, self.scale);
+        for (index, tab) in visible_tabs.iter().enumerate() {
+            let tab_width = widths.at(index);
             self.tabs.push(TabGeometry {
                 content_x: x,
                 rect: Rect {
                     x: 0.0,
-                    y: self.strip_rect.y,
-                    width,
+                    y: band_height - self.tab_height,
+                    width: tab_width,
                     height: self.tab_height,
                 },
-                presentation,
+                presentation: tab_presentation(*tab, tab_width, u),
             });
-            x += width + TAB_GAP * u;
+            x += tab_width + gap;
         }
-        self.content_width = if tabs.is_empty() {
+        self.content_width = if visible_tabs.is_empty() {
             0.0
         } else {
-            x - TAB_GAP * u
+            device_round(x - gap, self.scale)
         };
-
-        let plus_width = device_round(ACTION_SIZE * u, self.scale);
-        let overview_width = device_round(ACTION_SIZE * u, self.scale);
-        let min_drag = device_round(MIN_DRAG_WIDTH * u, self.scale);
-        let leading_control_gap = device_round(ACTION_LEADING_GAP * u, self.scale);
-        let action_gap = device_round(ACTION_GAP * u, self.scale);
-        let max_strip = width * 0.76;
-        let remaining_without_overview =
-            (width - leading - trailing - leading_control_gap - plus_width - min_drag).max(0.0);
-        let initially_overflows = self.content_width > max_strip.min(remaining_without_overview);
-        let overview_reserved = if initially_overflows {
-            overview_width + action_gap
-        } else {
+        // Overflow consumes the full viewport. When all tabs fit at their preferred width,
+        // collapse the visible strip to its content so New Tab stays four points from the
+        // last tab and the remaining interval before Settings stays draggable.
+        let strip_width = if !show_tabs {
             0.0
+        } else if overview_visible {
+            available
+        } else {
+            self.content_width.min(available)
         };
-        let remaining = (remaining_without_overview - overview_reserved).max(0.0);
-        // The plus sits adjacent to the actual tabs until overflow starts; it never
-        // floats at the far edge of an otherwise empty 76%-wide strip.
-        let strip_width = self.content_width.min(max_strip.min(remaining));
         self.strip_rect = Rect {
             x: leading,
             y: band_height - self.tab_height,
             width: strip_width,
             height: self.tab_height,
         };
+        let pinned_plus_x = (action_right - action_group_width).max(leading);
+        let plus_x = if overview_visible {
+            pinned_plus_x
+        } else {
+            self.strip_rect.right() + tab_action_gap
+        };
         self.plus_rect = Rect {
-            x: self.strip_rect.right() + leading_control_gap,
+            x: plus_x,
             y: self.strip_rect.y,
             width: plus_width,
-            height: self.tab_height,
+            height: if show_tabs { self.tab_height } else { 0.0 },
         };
         self.overview_rect = Rect {
-            x: self.plus_rect.right() + if initially_overflows { action_gap } else { 0.0 },
+            x: self.plus_rect.right() + action_gap,
             y: self.strip_rect.y,
-            width: if initially_overflows {
-                overview_width
-            } else {
-                0.0
-            },
-            height: if initially_overflows {
+            width: overview_width,
+            height: if overview_visible {
                 self.tab_height
             } else {
                 0.0
             },
         };
         self.drag_rect = Rect {
-            x: self.overview_rect.right(),
+            x: self.strip_rect.x + self.content_width.min(self.strip_rect.width),
             y: 0.0,
-            width: (width - trailing - self.overview_rect.right()).max(0.0),
+            // Controls are tested first, so this bounding drag interval can cover both
+            // free spaces around a sparse action group without stealing either button.
+            width: (action_right
+                - (self.strip_rect.x + self.content_width.min(self.strip_rect.width)))
+            .max(0.0),
             height: band_height,
         };
         self.hairline_y = band_height - 1.0 / self.scale;
@@ -331,11 +384,26 @@ impl TabLayout {
     }
     #[must_use]
     pub fn has_overflow(&self) -> bool {
-        self.content_width > self.strip_rect.width
+        self.max_scroll > 0.0
     }
     #[must_use]
     pub fn tabs(&self) -> &[TabGeometry] {
         &self.tabs
+    }
+
+    /// Refreshes content presentation inside one stable external tab rectangle.
+    /// Title/status changes use this path so neighbours, scroll offset and hit targets
+    /// never move merely because an OSC title became longer.
+    pub fn update_tab_input(&mut self, index: usize, input: TabInput) -> bool {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        let next = tab_presentation(input, tab.rect.width, self.ui_scale);
+        if next == tab.presentation {
+            return false;
+        }
+        tab.presentation = next;
+        true
     }
 
     /// Changes scroll in place and updates existing rectangles without allocation.
@@ -463,7 +531,61 @@ impl TabLayout {
     }
 }
 
-fn tab_width(tab: TabInput, u: f64, scale: f64) -> (f64, TabPresentation) {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct EqualTabWidths {
+    count: usize,
+    base_px: i64,
+    remainder_px: i64,
+    scale: f64,
+}
+
+impl EqualTabWidths {
+    fn new(count: usize, available: f64, u: f64, scale: f64, fixed_width: Option<f64>) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        if let Some(width) = fixed_width.filter(|width| width.is_finite() && *width > 0.0) {
+            return Self {
+                count,
+                base_px: (width * scale).round().max(1.0) as i64,
+                remainder_px: 0,
+                scale,
+            };
+        }
+        let gap_px = (TAB_GAP * u * scale).round() as i64;
+        let available_px = (non_negative(available) * scale).floor() as i64;
+        let count_px = i64::try_from(count).unwrap_or(i64::MAX);
+        let gap_count_px = i64::try_from(count.saturating_sub(1)).unwrap_or(i64::MAX);
+        let gaps_px = gap_px.saturating_mul(gap_count_px);
+        let budget_px = available_px.saturating_sub(gaps_px).max(0);
+        let min_px = (MIN_TAB_WIDTH * u * scale).round().max(1.0) as i64;
+        let preferred_px = (MAX_TAB_WIDTH * u * scale).round().max(min_px as f64) as i64;
+        let base_px = (budget_px / count_px).clamp(min_px, preferred_px);
+        let within_compression_band = budget_px >= min_px.saturating_mul(count_px)
+            && budget_px <= preferred_px.saturating_mul(count_px);
+        let remainder_px = if within_compression_band {
+            budget_px.saturating_sub(base_px.saturating_mul(count_px))
+        } else {
+            0
+        };
+        Self {
+            count,
+            base_px,
+            remainder_px,
+            scale,
+        }
+    }
+
+    fn at(self, index: usize) -> f64 {
+        if index >= self.count || self.scale <= 0.0 {
+            return 0.0;
+        }
+        let px = self.base_px + i64::from((index as i64) < self.remainder_px);
+        px as f64 / self.scale
+    }
+}
+
+fn tab_presentation(tab: TabInput, width: f64, u: f64) -> TabPresentation {
     const DOT_WIDTH: f64 = 5.0;
     const DOT_GAP: f64 = 10.0;
     const SUBTITLE_GAP: f64 = 10.0;
@@ -481,8 +603,6 @@ fn tab_width(tab: TabInput, u: f64, scale: f64) -> (f64, TabPresentation) {
     } else {
         0.0
     };
-    let wanted = label + subtitle_total + dot + trailing + padding;
-    let width = device_round(wanted.clamp(MIN_TAB_WIDTH * u, MAX_TAB_WIDTH * u), scale);
     let available = (width - padding - dot - trailing).max(0.0);
     // Subtitle is all-or-nothing. It is removed before reducing the label's available run.
     let subtitle_visible = subtitle > 0.0 && label + subtitle_total <= available;
@@ -491,18 +611,28 @@ fn tab_width(tab: TabInput, u: f64, scale: f64) -> (f64, TabPresentation) {
     } else {
         available
     };
-    (
-        width,
-        TabPresentation {
-            subtitle_visible,
-            label_clipped: label > label_available_width,
-            label_available_width,
-        },
-    )
+    TabPresentation {
+        subtitle_visible,
+        label_clipped: label > label_available_width,
+        label_available_width,
+    }
 }
 
 fn device_round(points: f64, scale: f64) -> f64 {
     (points * scale).round() / scale
+}
+
+fn minimum_tab_content_px(count: usize, u: f64, scale: f64) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    let min_px = (MIN_TAB_WIDTH * u * scale).round().max(1.0) as i64;
+    let gap_px = (TAB_GAP * u * scale).round().max(0.0) as i64;
+    let count_px = i64::try_from(count).unwrap_or(i64::MAX);
+    let gap_count_px = i64::try_from(count.saturating_sub(1)).unwrap_or(i64::MAX);
+    min_px
+        .saturating_mul(count_px)
+        .saturating_add(gap_px.saturating_mul(gap_count_px))
 }
 fn non_negative(value: f64) -> f64 {
     if value.is_finite() {
@@ -530,6 +660,8 @@ mod tests {
             backing_scale: scale,
             leading_reserved_width: 80.0,
             trailing_reserved_width: 0.0,
+            show_tabs: true,
+            fixed_tab_width: None,
         }
     }
     fn tabs(count: usize) -> Vec<TabInput> {
@@ -542,6 +674,22 @@ mod tests {
             };
             count
         ]
+    }
+
+    fn input_for_available_tabs(available: f64, u: f64, scale: f64) -> LayoutInput {
+        let leading = 80.0 * u;
+        let available = available * u;
+        // `available` is A0: the viewport before an overflow chevron is reserved.
+        let controls = (ACTION_SIZE + TAB_ACTION_GAP) * u;
+        LayoutInput {
+            window_width: leading + available + controls,
+            ui_scale: u,
+            backing_scale: scale,
+            leading_reserved_width: leading,
+            trailing_reserved_width: 0.0,
+            show_tabs: true,
+            fixed_tab_width: None,
+        }
     }
 
     #[test]
@@ -572,7 +720,7 @@ mod tests {
             let mut layout = TabLayout::new();
             layout.rebuild(input(800.0, 1.0, 2.0), &tabs(count), 0.0);
             assert_eq!(layout.tabs().len(), count);
-            assert!(layout.plus_rect().right() <= 800.0 - MIN_DRAG_WIDTH);
+            assert!(layout.plus_rect().right() <= 800.0);
             if count >= 12 {
                 assert!(layout.max_scroll() > 0.0);
             } else {
@@ -586,14 +734,15 @@ mod tests {
         let mut layout = TabLayout::new();
         layout.rebuild(input(800.0, 1.0, 2.0), &tabs(20), 0.0);
         let plus = layout.plus_rect();
-        assert_eq!(plus.x, layout.strip_rect().right() + ACTION_LEADING_GAP);
+        assert_eq!(plus.x, 800.0 - ACTION_SIZE * 2.0);
         assert_eq!(plus.y, layout.tabs()[0].rect.y);
         assert_eq!(plus.height, layout.tabs()[0].rect.height);
         assert_eq!(layout.overview_rect().x, plus.right() + ACTION_GAP);
         assert_eq!(layout.overview_rect().width, ACTION_SIZE);
         assert_eq!(layout.overview_rect().height, plus.height);
         assert!(layout.has_overflow());
-        assert_eq!(layout.strip_rect().width, 800.0 * 0.76);
+        assert_eq!(layout.strip_rect().width, 648.0);
+        assert_eq!(plus.x - layout.strip_rect().right(), TAB_ACTION_GAP);
         assert!(layout.right_fade().right() <= plus.x);
         assert_eq!(layout.hit_test(plus.x + 1.0, plus.y + 1.0), TabHit::Plus);
         let overview = layout.overview_rect();
@@ -611,13 +760,13 @@ mod tests {
         let mut input = input(400.0, 1.0, 2.0);
         input.trailing_reserved_width = 52.0;
         layout.rebuild(input, &tabs(20), 0.0);
-        assert!(layout.plus_rect().right() <= 400.0 - 52.0 - MIN_DRAG_WIDTH);
-        assert!(layout.overview_rect().right() <= 400.0 - 52.0 - MIN_DRAG_WIDTH);
+        assert_eq!(layout.plus_rect().right(), layout.overview_rect().x);
+        assert_eq!(layout.overview_rect().right(), 400.0 - 52.0);
         assert!(layout.drag_rect().right() <= 400.0 - 52.0);
     }
 
     #[test]
-    fn plus_follows_short_content_instead_of_the_strip_cap() {
+    fn sparse_tabs_keep_new_tab_adjacent_and_leave_trailing_drag_space() {
         let mut layout = TabLayout::new();
         layout.rebuild(input(800.0, 1.0, 2.0), &tabs(2), 0.0);
         assert!(!layout.has_overflow());
@@ -625,11 +774,45 @@ mod tests {
         assert_eq!(layout.strip_rect().width, layout.content_width());
         assert_eq!(
             layout.plus_rect().x,
-            80.0 + layout.content_width() + ACTION_LEADING_GAP
+            layout.strip_rect().right() + TAB_ACTION_GAP
         );
+        assert_eq!(layout.drag_rect().x, 80.0 + layout.content_width());
+        assert_eq!(layout.drag_rect().right(), 800.0);
         assert_eq!(layout.left_fade().width, 0.0);
         assert_eq!(layout.right_fade().width, 0.0);
         assert_eq!(layout.overview_rect().width, 0.0);
+    }
+
+    #[test]
+    fn grouped_action_boundaries_have_four_zero_and_no_ambiguous_hit() {
+        let mut layout = TabLayout::new();
+        layout.rebuild(input(800.0, 1.0, 2.0), &tabs(20), 0.0);
+        let strip = layout.strip_rect();
+        let plus = layout.plus_rect();
+        let overview = layout.overview_rect();
+        let y = plus.y + plus.height / 2.0;
+
+        assert_eq!(plus.x - strip.right(), 4.0);
+        assert_eq!(overview.x - plus.right(), 0.0);
+        assert_eq!(layout.hit_test(plus.right() - 0.001, y), TabHit::Plus);
+        assert_eq!(layout.hit_test(plus.right(), y), TabHit::Overview);
+        assert_eq!(layout.hit_test(overview.right(), y), TabHit::None);
+    }
+
+    #[test]
+    fn clean_single_session_header_has_no_tab_or_invisible_action_targets() {
+        let mut layout = TabLayout::new();
+        let mut clean = input(800.0, 1.0, 2.0);
+        clean.trailing_reserved_width = 44.0;
+        clean.show_tabs = false;
+        layout.rebuild(clean, &tabs(1), 0.0);
+        assert!(layout.tabs().is_empty());
+        assert_eq!(layout.plus_rect().width, 0.0);
+        assert_eq!(layout.overview_rect().width, 0.0);
+        assert_eq!(layout.content_width(), 0.0);
+        assert_eq!(layout.max_scroll(), 0.0);
+        assert_eq!(layout.drag_rect().x, 80.0);
+        assert_eq!(layout.drag_rect().right(), 756.0);
     }
 
     #[test]
@@ -677,7 +860,12 @@ mod tests {
             }],
             0.0,
         );
-        assert!(with.tabs()[0].rect.width > without.tabs()[0].rect.width);
+        assert_eq!(with.tabs()[0].rect.width, without.tabs()[0].rect.width);
+        assert_eq!(
+            without.tabs()[0].presentation.label_available_width
+                - with.tabs()[0].presentation.label_available_width,
+            15.0
+        );
         let tab = TabInput {
             label_width: 240.0,
             subtitle_width: 100.0,
@@ -691,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn trailing_hover_control_expands_the_tab_without_taking_label_width() {
+    fn trailing_hover_control_keeps_width_stable_and_reserves_label_space() {
         let label = 120.0;
         let mut plain = TabLayout::new();
         let mut with_close = TabLayout::new();
@@ -710,15 +898,13 @@ mod tests {
             }],
             0.0,
         );
+        assert_eq!(with_close.tabs()[0].rect.width, plain.tabs()[0].rect.width);
         assert_eq!(
-            with_close.tabs()[0].rect.width - plain.tabs()[0].rect.width,
+            plain.tabs()[0].presentation.label_available_width
+                - with_close.tabs()[0].presentation.label_available_width,
             28.0
         );
-        assert_eq!(
-            with_close.tabs()[0].presentation.label_available_width,
-            plain.tabs()[0].presentation.label_available_width
-        );
-        assert!(!with_close.tabs()[0].presentation.label_clipped);
+        assert!(with_close.tabs()[0].presentation.label_clipped);
     }
 
     #[test]
@@ -779,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn title_width_changes_before_the_viewport_preserve_the_visible_anchor() {
+    fn title_width_changes_do_not_move_tabs_or_the_visible_anchor() {
         let mut layout = TabLayout::new();
         let mut labels = tabs(50);
         layout.rebuild(input(800.0, 1.0, 2.0), &labels, 0.0);
@@ -788,11 +974,184 @@ mod tests {
 
         labels[0].label_width = 240.0;
         let previous_offset = layout.scroll_offset();
+        let previous_rects = layout.tabs().iter().map(|tab| tab.rect).collect::<Vec<_>>();
         layout.rebuild(input(800.0, 1.0, 2.0), &labels, previous_offset);
-        assert!(layout.restore_scroll_anchor(anchor.index, anchor.offset));
+        assert!(!layout.restore_scroll_anchor(anchor.index, anchor.offset));
 
         let restored = layout.scroll_anchor().expect("restored anchor");
         assert_eq!(restored.index, anchor.index);
         assert!((restored.offset - anchor.offset).abs() < 0.001);
+        assert_eq!(
+            layout.tabs().iter().map(|tab| tab.rect).collect::<Vec<_>>(),
+            previous_rects
+        );
+    }
+
+    #[test]
+    fn equal_widths_compress_from_180_to_120_before_overflow_at_a800() {
+        for (count, expected_average, overflow) in [
+            (3, 180.0, false),
+            (4, 180.0, false),
+            (5, 157.6, false),
+            (6, 130.833_333_333, false),
+            (7, 120.0, true),
+        ] {
+            let mut layout = TabLayout::new();
+            layout.rebuild(input_for_available_tabs(800.0, 1.0, 2.0), &tabs(count), 0.0);
+            let widths = layout
+                .tabs()
+                .iter()
+                .map(|tab| tab.rect.width)
+                .collect::<Vec<_>>();
+            let average = widths.iter().sum::<f64>() / count as f64;
+            assert!(
+                (average - expected_average).abs() < 0.001,
+                "{count}: {widths:?}"
+            );
+            assert!(
+                widths
+                    .windows(2)
+                    .all(|pair| (pair[0] - pair[1]).abs() <= 0.5),
+                "{count}: {widths:?}"
+            );
+            assert_eq!(layout.has_overflow(), overflow, "{count}: {widths:?}");
+        }
+    }
+
+    #[test]
+    fn one_or_two_tabs_keep_preferred_width_without_reserving_an_overview_slot() {
+        for count in [1, 2] {
+            let mut layout = TabLayout::new();
+            layout.rebuild(input(1200.0, 1.0, 2.0), &tabs(count), 0.0);
+            assert!(layout.tabs().iter().all(|tab| tab.rect.width == 180.0));
+            assert_eq!(layout.overview_rect().width, 0.0);
+            assert_eq!(layout.max_scroll(), 0.0);
+        }
+    }
+
+    #[test]
+    fn overview_visibility_follows_geometric_overflow_matrix() {
+        let mut layout = TabLayout::new();
+
+        let mut clean = input_for_available_tabs(180.0, 1.0, 2.0);
+        clean.show_tabs = false;
+        layout.rebuild(clean, &tabs(1), 0.0);
+        assert_eq!(layout.tabs().len(), 0);
+        assert_eq!(layout.plus_rect().width, 0.0);
+        assert_eq!(layout.overview_rect().width, 0.0);
+
+        let shown = input_for_available_tabs(180.0, 1.0, 2.0);
+        layout.rebuild(shown, &tabs(1), 0.0);
+        assert_eq!(layout.tabs()[0].rect.width, 180.0);
+        assert_eq!(layout.plus_rect().width, ACTION_SIZE);
+        assert_eq!(layout.overview_rect().width, 0.0);
+
+        layout.rebuild(input_for_available_tabs(363.0, 1.0, 2.0), &tabs(2), 0.0);
+        assert_eq!(layout.overview_rect().width, 0.0);
+        assert!(!layout.has_overflow());
+
+        layout.rebuild(input_for_available_tabs(119.5, 1.0, 2.0), &tabs(1), 0.0);
+        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+        assert!(layout.has_overflow());
+    }
+
+    #[test]
+    fn overflow_boundary_uses_a0_without_chevron_and_cannot_self_latch() {
+        let count = 6;
+        let minimum = count as f64 * MIN_TAB_WIDTH + (count - 1) as f64 * TAB_GAP;
+        let mut layout = TabLayout::new();
+        layout.rebuild(
+            input_for_available_tabs(minimum, 1.0, 2.0),
+            &tabs(count),
+            0.0,
+        );
+        assert_eq!(layout.overview_rect().width, 0.0);
+        assert_eq!(layout.max_scroll(), 0.0);
+
+        layout.rebuild(
+            input_for_available_tabs(minimum - 0.5, 1.0, 2.0),
+            &tabs(count),
+            0.0,
+        );
+        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+        assert!(layout.max_scroll() > 0.0);
+
+        layout.rebuild(
+            input_for_available_tabs(minimum, 1.0, 2.0),
+            &tabs(count),
+            layout.scroll_offset(),
+        );
+        assert_eq!(layout.overview_rect().width, 0.0);
+        assert_eq!(layout.max_scroll(), 0.0);
+        assert_eq!(layout.scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn overview_stays_visible_at_both_scroll_edges_and_title_updates_do_not_toggle_it() {
+        let mut layout = TabLayout::new();
+        layout.rebuild(input_for_available_tabs(500.0, 1.0, 2.0), &tabs(8), 0.0);
+        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+        let overview = layout.overview_rect();
+        assert!(layout.set_scroll_offset(layout.max_scroll() / 2.0));
+        assert_eq!(layout.overview_rect(), overview);
+        assert!(layout.set_scroll_offset(layout.max_scroll()));
+        assert_eq!(layout.overview_rect(), overview);
+
+        let before = layout.tabs().iter().map(|tab| tab.rect).collect::<Vec<_>>();
+        assert!(layout.update_tab_input(
+            0,
+            TabInput {
+                label_width: 2_000.0,
+                ..TabInput::default()
+            }
+        ));
+        assert_eq!(layout.overview_rect(), overview);
+        assert_eq!(
+            layout.tabs().iter().map(|tab| tab.rect).collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn pointer_close_freeze_preserves_overview_mode_until_the_series_settles() {
+        let mut layout = TabLayout::new();
+        layout.rebuild(input_for_available_tabs(500.0, 1.0, 2.0), &tabs(8), 0.0);
+        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+
+        let mut frozen = input_for_available_tabs(500.0, 1.0, 2.0);
+        frozen.fixed_tab_width = Some(MIN_TAB_WIDTH);
+        layout.rebuild(frozen, &tabs(3), 0.0);
+        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+
+        layout.rebuild(input_for_available_tabs(500.0, 1.0, 2.0), &tabs(3), 0.0);
+        assert_eq!(layout.overview_rect().width, 0.0);
+        assert_eq!(layout.max_scroll(), 0.0);
+    }
+
+    #[test]
+    fn fractional_scale_distributes_at_most_one_backing_pixel_without_false_overflow() {
+        for (u, backing) in [(0.9, 2.0), (1.15, 2.0), (1.3, 1.0), (1.3, 2.0)] {
+            let mut layout = TabLayout::new();
+            layout.rebuild(input_for_available_tabs(800.0, u, backing), &tabs(6), 0.0);
+            let widths = layout
+                .tabs()
+                .iter()
+                .map(|tab| tab.rect.width)
+                .collect::<Vec<_>>();
+            assert!(
+                widths
+                    .windows(2)
+                    .all(|pair| (pair[0] - pair[1]).abs() * backing <= 1.0 + 1e-9),
+                "u={u} backing={backing}: {widths:?}"
+            );
+            assert!(
+                !layout.has_overflow(),
+                "u={u} backing={backing} content={} strip={} max_scroll={}",
+                layout.content_width(),
+                layout.strip_rect().width,
+                layout.max_scroll()
+            );
+            assert!((layout.content_width() - layout.strip_rect().width).abs() < 1e-9);
+        }
     }
 }

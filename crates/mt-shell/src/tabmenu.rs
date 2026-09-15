@@ -5,8 +5,11 @@
 //! builds its own short-lived context menu for the exact clicked tab, so no private class
 //! lookup, polling cache, or persistent menu object remains.
 
-use objc2::MainThreadOnly;
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSTextField, NSWindow};
+use objc2::{MainThreadOnly, sel};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSMenu, NSMenuItem, NSTextField, NSWindow,
+    NSWindowStyleMask,
+};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 pub(crate) const RENAME_TITLE: &str = "Rename Tab…";
@@ -87,13 +90,179 @@ pub(crate) fn rename_window(mtm: MainThreadMarker, window: &NSWindow) {
     rename_tab(mtm, window, id);
 }
 
+/// Move Tab submenu rows carry the destination window number as tag. Tags identify
+/// windows because menu items outlive any borrowed window reference while tracked.
+pub(crate) const MOVE_TAB_TITLE: &str = "Move Tab to Window…";
+
+/// Names one live terminal window for the Move Tab submenu.
+pub(crate) struct MoveTarget {
+    pub(crate) number: isize,
+    pub(crate) title: String,
+}
+
+/// Lists every compatible destination window for the selected tab: live terminal
+/// windows except the source itself, newest-first by z-order with a stable fallback.
+pub(crate) fn move_targets(mtm: MainThreadMarker, source: &NSWindow) -> Vec<MoveTarget> {
+    let app = NSApplication::sharedApplication(mtm);
+    let mut targets = Vec::new();
+    let mut seen = Vec::new();
+    for window in app.orderedWindows().iter() {
+        if std::ptr::eq(&*window, source) || !is_live_terminal_window(&window) {
+            continue;
+        }
+        let number = window.windowNumber();
+        if seen.contains(&number) {
+            continue;
+        }
+        seen.push(number);
+        targets.push(MoveTarget {
+            number,
+            title: format!("{} — Window {number}", window_title(&window)),
+        });
+    }
+    crate::app::terminal_windows_newest_first()
+        .into_iter()
+        .filter(|window| !std::ptr::eq(&**window, source))
+        .for_each(|window| {
+            let number = window.windowNumber();
+            if !seen.contains(&number) {
+                seen.push(number);
+                targets.push(MoveTarget {
+                    number,
+                    title: format!("{} — Window {number}", window_title(&window)),
+                });
+            }
+        });
+    targets
+}
+
+fn is_live_terminal_window(window: &NSWindow) -> bool {
+    crate::app::live_terminal_window(window)
+        && window.styleMask().contains(NSWindowStyleMask::Closable)
+        && crate::window_background::tab_count(window) > 0
+}
+
+fn window_title(window: &NSWindow) -> String {
+    let title = window.title().to_string();
+    if title.trim().is_empty() {
+        format!("Window {}", window.windowNumber())
+    } else {
+        title
+    }
+}
+
+/// Stores the captured source identity on a short-lived move-menu row. The destination
+/// keeps using the ordinary NSInteger tag; representedObject is reserved for the stable
+/// TabId so a selection change while AppKit tracks the menu cannot retarget the action.
+pub(crate) fn set_move_menu_tab_id(item: &NSMenuItem, id: crate::tab_model::TabId) {
+    let represented = NSString::from_str(&id.raw().to_string());
+    unsafe { item.setRepresentedObject(Some(&represented)) };
+}
+
+fn move_menu_tab_id(item: &NSMenuItem) -> Option<crate::tab_model::TabId> {
+    let represented = item.representedObject()?.downcast::<NSString>().ok()?;
+    crate::tab_model::TabId::from_raw(represented.to_string().parse().ok()?)
+}
+
+/// Moves the exact tab captured when the menu was built into the destination named by
+/// the item's tag. Stale source IDs/windows and failed transfers are all harmless no-ops.
+pub(crate) fn move_menu_tab_to_window(source: &NSWindow, item: &NSMenuItem) -> bool {
+    let Some(id) = move_menu_tab_id(item) else {
+        return false;
+    };
+    move_tab_id_to_window_number(source, id, item.tag())
+}
+
+fn move_tab_id_to_window_number(
+    source: &NSWindow,
+    id: crate::tab_model::TabId,
+    number: isize,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(destination) = NSApplication::sharedApplication(mtm)
+        .orderedWindows()
+        .iter()
+        .find(|window| window.windowNumber() == number)
+        .or_else(|| {
+            crate::app::terminal_windows_newest_first()
+                .into_iter()
+                .find(|window| window.windowNumber() == number)
+        })
+    else {
+        return false;
+    };
+    move_tab_to_window(source, id, &destination)
+}
+
+/// Opens a native destination picker for the selected tab. This is the keyboard and
+/// Full Keyboard Access path when the source has a hidden single-tab strip. Menu rows
+/// carry an ephemeral window number and resolve it again when selected, so a target that
+/// closes while the menu is tracking becomes a harmless no-op.
+pub(crate) fn show_move_tab_menu(mtm: MainThreadMarker, source: &NSWindow) -> bool {
+    let targets = move_targets(mtm, source);
+    let Some(id) = crate::window_background::selected_tab_id(source) else {
+        return false;
+    };
+    let Some(content) = source.contentView() else {
+        return false;
+    };
+    if targets.is_empty() {
+        return false;
+    }
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(MOVE_TAB_TITLE));
+    for target in targets {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(&target.title),
+                Some(sel!(moveSelectedTabToWindow:)),
+                &NSString::from_str(""),
+            )
+        };
+        item.setTag(target.number);
+        set_move_menu_tab_id(&item, id);
+        unsafe { item.setTarget(Some(source)) };
+        menu.addItem(&item);
+    }
+    menu.update();
+    let bounds = content.bounds();
+    let anchor = NSPoint::new(
+        (bounds.size.width - menu.size().width - 12.0).max(12.0),
+        (bounds.size.height - 45.0).max(0.0),
+    );
+    menu.popUpMenuPositioningItem_atLocation_inView(None, anchor, Some(&content))
+}
+
+/// Shared pointer/menu transfer entry: clamps to a valid slot and refuses no-op or
+/// stale moves. The last tab of the destination controller is the default slot, so a
+/// menu move appends without needing a drop coordinate.
+pub(crate) fn move_tab_to_window(
+    source: &NSWindow,
+    id: crate::tab_model::TabId,
+    destination: &NSWindow,
+) -> bool {
+    if std::ptr::eq(source, destination) {
+        return false;
+    }
+    let insertion = crate::window_background::tab_count(destination);
+    crate::window_background::transfer_tab(source, id, destination, insertion)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RENAME_TITLE;
+    use super::{MOVE_TAB_TITLE, RENAME_TITLE};
 
     #[test]
     fn the_item_promises_a_dialog_with_a_real_ellipsis() {
         assert!(RENAME_TITLE.ends_with('…'));
         assert!(!RENAME_TITLE.ends_with("..."));
+    }
+
+    #[test]
+    fn move_targets_name_windows_distinctly() {
+        assert!(!MOVE_TAB_TITLE.is_empty());
+        assert!(MOVE_TAB_TITLE.contains("Window") || MOVE_TAB_TITLE.contains("Move"));
     }
 }

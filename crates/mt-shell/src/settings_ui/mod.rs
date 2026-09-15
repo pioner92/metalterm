@@ -445,6 +445,13 @@ pub fn write_ui_scale_for_probe(scale: f64) {
     write(Field::UiZoom, &Value::Float(scale));
 }
 
+/// Exercises the one-session header policy through the same persistent live setting path.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn write_always_show_tabs_for_probe(always: bool) {
+    write(Field::WindowAlwaysShowTabs, &Value::Bool(always));
+}
+
 /// Mirrors the selected-custom-theme reload path, where the key is unchanged but the file's
 /// palette may have changed underneath it.
 #[cfg(debug_assertions)]

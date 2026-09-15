@@ -985,6 +985,24 @@ pub const WINDOW: &[Item] = &[
         control: false,
         children: &[],
     },
+    Item {
+        title: "Move Tab to Window…",
+        selector: "moveTabToWindow:",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Show Tab Bar",
+        selector: "toggleTabBar:",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
     SEPARATOR,
     Item {
         title: "Close",
@@ -1074,6 +1092,8 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "decreaseFontSize:" => sel!(decreaseFontSize:),
         "toggleCommandPalette:" => sel!(toggleCommandPalette:),
         "showAllTabs:" => sel!(showAllTabs:),
+        "moveTabToWindow:" => sel!(moveTabToWindow:),
+        "toggleTabBar:" => sel!(toggleTabBar:),
         _ => return None,
     })
 }
@@ -1643,6 +1663,21 @@ mod tests {
         let entry = item(EDIT, "selectAll:");
         assert_eq!(entry.key, "a");
         assert!(!entry.shift && !entry.option && !entry.control);
+    }
+
+    /// The cross-window move and per-window tab-bar toggle live in Window beside
+    /// Show All Tabs, so a hidden single-tab source has a discoverable return path
+    /// without forcing the global always-show setting.
+    #[test]
+    fn the_window_menu_carries_move_tab_and_tab_bar_toggle() {
+        for selector in ["showAllTabs:", "moveTabToWindow:", "toggleTabBar:"] {
+            let entry = item(WINDOW, selector);
+            assert!(!entry.title.is_empty(), "{selector} needs a title");
+            assert!(
+                selector_of(entry.selector).is_some(),
+                "{selector} must resolve"
+            );
+        }
     }
 
     /// The chords that were live before `R9f-01` and had no menu home. Ghostty lists

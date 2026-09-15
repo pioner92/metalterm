@@ -215,6 +215,7 @@ pub static TABS: &[Tab] = &[
                     // smooth compositor blur rather than an ordering of semantic materials.
                     Row::Wired(Field::BackgroundBlur),
                     Row::Wired(Field::TransparentBars),
+                    Row::Wired(Field::WindowAlwaysShowTabs),
                     Row::Wired(Field::WindowRestoreWindows),
                 ],
             ),

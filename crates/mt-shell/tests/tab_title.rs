@@ -163,6 +163,26 @@ fn traffic_lights_frontmost(window: &NSWindow) -> bool {
         .is_some_and(|front| std::ptr::eq(&*front, &*branch))
 }
 
+fn traffic_light_frames(window: &NSWindow) -> Vec<[f64; 4]> {
+    [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ]
+    .into_iter()
+    .filter_map(|kind| window.standardWindowButton(kind))
+    .map(|button| {
+        let frame = button.frame();
+        [
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ]
+    })
+    .collect()
+}
+
 fn collect_panes(view: &objc2_app_kit::NSView, out: &mut Vec<Retained<TerminalView>>) {
     if let Some(pane) = view.downcast_ref::<TerminalView>() {
         out.push(pane.retain());
@@ -211,8 +231,12 @@ fn main() {
     let pane_one = make_pane(mtm, &ctx, frame);
     mt_shell::window_background::install(&window, &pane_one, mtm);
     window.makeFirstResponder(Some(&pane_one));
+    let traffic_before_order = traffic_light_frames(&window);
+    let hidden_until_final_geometry = !window.isVisible();
     window.makeKeyAndOrderFront(None);
     start_pane(&pane_one, &dir_one);
+    pump(0.1);
+    let traffic_after_order = traffic_light_frames(&window);
     let original_drawable_layer = pane_one.drawable_layer_identity_for_test();
 
     let pane_two = make_pane(mtm, &ctx, frame);
@@ -236,12 +260,22 @@ fn main() {
         }
     };
 
+    expect(
+        "the first visible startup frame already has final traffic-light geometry",
+        hidden_until_final_geometry
+            && traffic_before_order.len() == 3
+            && traffic_after_order == traffic_before_order,
+        format!(
+            "hidden={hidden_until_final_geometry}, before={traffic_before_order:?}, after={traffic_after_order:?}"
+        ),
+    );
+
     let header = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
-        "adding a tab animates its appearance and the plus-button displacement",
+        "adding a tab animates its appearance while the pinned action group stays fixed",
         append_motion.motion_active
-            && append_motion.appearing_tabs == 1
-            && append_motion.plus_moving,
+            && append_motion.appearing_tabs == 2
+            && !append_motion.plus_moving,
         format!("motion={append_motion:?}"),
     );
     expect(
@@ -260,9 +294,9 @@ fn main() {
         ),
     );
     expect(
-        "a newly appended tab installs its own CAMetalLayer instead of transferring the hidden pane's layer",
-        pane_two.drawable_layer_identity_for_test() != original_drawable_layer
-            && pane_one.drawable_layer_identity_for_test() != original_drawable_layer
+        "each appended tab keeps its own stable CAMetalLayer while hidden or selected",
+        pane_two.drawable_layer_identity_for_test() == second_drawable_layer
+            && pane_one.drawable_layer_identity_for_test() == original_drawable_layer
             && pane_one.drawable_layer_identity_for_test()
                 != pane_two.drawable_layer_identity_for_test(),
         format!(
@@ -423,7 +457,7 @@ fn main() {
     });
     let two_tab_ax = mt_shell::window_background::accessibility_tab_controls_for_probe(&window);
     expect(
-        "AX control reuse keeps both tabs, plus, and Settings visible while only overview is hidden",
+        "AX hides the overflow control when two tabs fit without leaving a dead target",
         two_tab_ax
             == [
                 (0, false, true),
@@ -434,6 +468,361 @@ fn main() {
             ],
         format!("controls={two_tab_ax:?}"),
     );
+
+    // Approach the exact two-tab overflow threshold first so the assertions exercise
+    // only the action-group transition, not a large synthetic window jump.
+    window.setContentSize(NSSize::new(450.0, 600.0));
+    window
+        .contentView()
+        .expect("window content")
+        .layoutSubtreeIfNeeded();
+    pump(0.25);
+    window.setContentSize(NSSize::new(420.0, 600.0));
+    window
+        .contentView()
+        .expect("window content")
+        .layoutSubtreeIfNeeded();
+    let chevron_appearing = mt_shell::window_background::tab_header_snapshot(&window);
+    pump(0.15);
+    let (_, _, appearing_plus, appearing_overview) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&window);
+    let appearing_ax = mt_shell::window_background::accessibility_tab_frames_for_probe(&window);
+    pump(0.1);
+    let chevron_visible = mt_shell::window_background::tab_header_snapshot(&window);
+    window.setContentSize(NSSize::new(450.0, 600.0));
+    window
+        .contentView()
+        .expect("window content")
+        .layoutSubtreeIfNeeded();
+    let chevron_disappearing = mt_shell::window_background::tab_header_snapshot(&window);
+    pump(0.1);
+    let (_, _, disappearing_plus, disappearing_overview) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&window);
+    let disappearing_ax = mt_shell::window_background::accessibility_tab_frames_for_probe(&window);
+    pump(0.15);
+    let chevron_hidden = mt_shell::window_background::tab_header_snapshot(&window);
+    let (_, _, _, hidden_overview) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&window);
+    window.setContentSize(NSSize::new(900.0, 600.0));
+    let controls_do_not_overlap = appearing_plus.0 + appearing_plus.2 <= appearing_overview.0
+        && disappearing_plus.0 + disappearing_plus.2 <= disappearing_overview.0;
+    let overview_ax_tracks = appearing_ax
+        .iter()
+        .find(|(tag, hidden, _)| *tag == -3 && !*hidden)
+        .is_some_and(|(_, _, frame)| *frame == appearing_overview)
+        && disappearing_ax
+            .iter()
+            .find(|(tag, hidden, _)| *tag == -3 && !*hidden)
+            .is_some_and(|(_, _, frame)| *frame == disappearing_overview);
+    expect(
+        "overflow chevron appearance and removal slide the plus with header layout motion",
+        chevron_appearing.overflow
+            && chevron_appearing.overview_rect_milli.2 == 34_000
+            && chevron_appearing.motion_active
+            && chevron_appearing.plus_moving
+            && chevron_visible.overflow
+            && !chevron_visible.motion_active
+            && !chevron_disappearing.overflow
+            && chevron_disappearing.overview_rect_milli.2 == 0
+            && chevron_disappearing.motion_active
+            && chevron_disappearing.plus_moving
+            && !chevron_hidden.overflow
+            && !chevron_hidden.motion_active
+            && hidden_overview.2 == 0
+            && controls_do_not_overlap
+            && overview_ax_tracks,
+        format!(
+            "appearing={chevron_appearing:?}/{appearing_plus:?}/{appearing_overview:?}/{appearing_ax:?}, visible={chevron_visible:?}, disappearing={chevron_disappearing:?}/{disappearing_plus:?}/{disappearing_overview:?}/{disappearing_ax:?}, hidden={chevron_hidden:?}"
+        ),
+    );
+
+    // Sparse-fit close used to rebuild the final strip before animating the survivor,
+    // so the old trailing tab was culled for the first part of the transition. The plus,
+    // paint clip, pointer geometry and AX frames must share one presentation boundary.
+    let sparse_close_window = make_window(mtm);
+    sparse_close_window.setContentSize(NSSize::new(900.0, 600.0));
+    let sparse_frame = NSRect::new(NSPoint::ZERO, sparse_close_window.contentLayoutRect().size);
+    let sparse_a = make_pane(mtm, &ctx, sparse_frame);
+    let sparse_b = make_pane(mtm, &ctx, sparse_frame);
+    let sparse_c = make_pane(mtm, &ctx, sparse_frame);
+    mt_shell::window_background::install(&sparse_close_window, &sparse_a, mtm);
+    sparse_close_window.makeKeyAndOrderFront(None);
+    assert!(mt_shell::window_background::append_tab(
+        &sparse_close_window,
+        &sparse_b,
+        mtm,
+        "sparse-b",
+    ));
+    assert!(mt_shell::window_background::append_tab(
+        &sparse_close_window,
+        &sparse_c,
+        mtm,
+        "sparse-c",
+    ));
+    pump(0.25);
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &sparse_close_window,
+        1,
+    ));
+    let sparse_motion = mt_shell::window_background::tab_header_snapshot(&sparse_close_window);
+    let (sparse_tabs, sparse_strip, sparse_plus, _) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&sparse_close_window);
+    let sparse_ax =
+        mt_shell::window_background::accessibility_tab_frames_for_probe(&sparse_close_window);
+    let last_tab_inside_clip = sparse_tabs
+        .last()
+        .is_some_and(|rect| rect.0 + rect.2 <= sparse_strip.0 + sparse_strip.2);
+    let survivor_ax_matches = sparse_ax
+        .iter()
+        .find(|(tag, hidden, _)| *tag == 1 && !*hidden)
+        .is_some_and(|(_, _, frame)| sparse_tabs.get(1) == Some(frame));
+    let plus_ax_matches = sparse_ax
+        .iter()
+        .find(|(tag, hidden, _)| *tag == -1 && !*hidden)
+        .is_some_and(|(_, _, frame)| *frame == sparse_plus);
+    expect(
+        "sparse close keeps survivors, plus, pointer clip and AX on one animated layout",
+        sparse_motion.motion_active
+            && sparse_motion.moving_tabs > 0
+            && sparse_motion.plus_moving
+            && last_tab_inside_clip
+            && survivor_ax_matches
+            && plus_ax_matches,
+        format!(
+            "motion={sparse_motion:?}, tabs={sparse_tabs:?}, strip={sparse_strip:?}, plus={sparse_plus:?}, ax={sparse_ax:?}",
+        ),
+    );
+    // A direct resize or UI-scale relayout cancels tab structure slides. Presentation
+    // and native Accessibility frames must be republished in the same callback.
+    sparse_close_window.setContentSize(NSSize::new(880.0, 600.0));
+    sparse_close_window
+        .contentView()
+        .expect("sparse close content")
+        .layoutSubtreeIfNeeded();
+    let (resized_sparse_tabs, _, _, _) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&sparse_close_window);
+    let resized_sparse_ax =
+        mt_shell::window_background::accessibility_tab_frames_for_probe(&sparse_close_window);
+    let resized_ax_matches = resized_sparse_tabs.iter().enumerate().all(|(index, rect)| {
+        resized_sparse_ax
+            .iter()
+            .find(|(tag, hidden, _)| *tag == index as isize && !*hidden)
+            .is_some_and(|(_, _, frame)| frame == rect)
+    });
+    expect(
+        "cancelling structure motion republishes final Accessibility frames immediately",
+        resized_ax_matches,
+        format!("tabs={resized_sparse_tabs:?}, ax={resized_sparse_ax:?}"),
+    );
+    pump(0.25);
+    sparse_close_window.close();
+
+    // Width is presentation geometry too. Expanding survivors at their old x positions
+    // used to overlap neighbours and let a visible tab click close the tab underneath.
+    let adaptive_close_window = make_window(mtm);
+    adaptive_close_window.setContentSize(NSSize::new(800.0, 600.0));
+    let adaptive_frame = NSRect::new(
+        NSPoint::ZERO,
+        adaptive_close_window.contentLayoutRect().size,
+    );
+    let adaptive_a = make_pane(mtm, &ctx, adaptive_frame);
+    mt_shell::window_background::install(&adaptive_close_window, &adaptive_a, mtm);
+    adaptive_close_window.makeKeyAndOrderFront(None);
+    for title in ["adaptive-b", "adaptive-c", "adaptive-d"] {
+        let pane = make_pane(mtm, &ctx, adaptive_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &adaptive_close_window,
+            &pane,
+            mtm,
+            title,
+        ));
+    }
+    pump(0.25);
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &adaptive_close_window,
+        3,
+    ));
+    let adaptive_motion = mt_shell::window_background::tab_header_snapshot(&adaptive_close_window);
+    let (adaptive_tabs, _, _, _) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&adaptive_close_window);
+    let adaptive_ax =
+        mt_shell::window_background::accessibility_tab_frames_for_probe(&adaptive_close_window);
+    let adaptive_nonoverlap = adaptive_tabs
+        .windows(2)
+        .all(|pair| pair[0].0 + pair[0].2 <= pair[1].0);
+    let adaptive_ax_matches = adaptive_tabs.iter().enumerate().all(|(index, rect)| {
+        adaptive_ax
+            .iter()
+            .find(|(tag, hidden, _)| *tag == index as isize && !*hidden)
+            .is_some_and(|(_, _, frame)| frame == rect)
+    });
+    expect(
+        "adaptive survivor widths animate without visual or hit-target overlap",
+        adaptive_motion.motion_active && adaptive_nonoverlap && adaptive_ax_matches,
+        format!("motion={adaptive_motion:?}, tabs={adaptive_tabs:?}, ax={adaptive_ax:?}"),
+    );
+    pump(0.25);
+    adaptive_close_window.close();
+
+    let pointer_close_window = make_window(mtm);
+    pointer_close_window.setContentSize(NSSize::new(450.0, 600.0));
+    let pointer_frame = NSRect::new(NSPoint::ZERO, pointer_close_window.contentLayoutRect().size);
+    let pointer_a = make_pane(mtm, &ctx, pointer_frame);
+    mt_shell::window_background::install(&pointer_close_window, &pointer_a, mtm);
+    pointer_close_window.makeKeyAndOrderFront(None);
+    for title in ["pointer-b", "pointer-c", "pointer-d"] {
+        let pane = make_pane(mtm, &ctx, pointer_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &pointer_close_window,
+            &pane,
+            mtm,
+            title,
+        ));
+    }
+    pump(0.25);
+    assert!(mt_shell::window_background::tab_header_snapshot(&pointer_close_window).overflow);
+    assert!(
+        mt_shell::window_background::begin_pointer_close_series_for_probe(&pointer_close_window,)
+    );
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &pointer_close_window,
+        0,
+    ));
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &pointer_close_window,
+        0,
+    ));
+    let frozen_pointer_close =
+        mt_shell::window_background::tab_header_snapshot(&pointer_close_window);
+    assert!(
+        mt_shell::window_background::finish_pointer_close_series_for_probe(&pointer_close_window,)
+    );
+    let released_pointer_close =
+        mt_shell::window_background::tab_header_snapshot(&pointer_close_window);
+    expect(
+        "ending a rapid pointer-close series preserves the new overflow control animation",
+        frozen_pointer_close.overflow
+            && !released_pointer_close.overflow
+            && released_pointer_close.motion_active
+            && released_pointer_close.plus_moving,
+        format!("frozen={frozen_pointer_close:?}, released={released_pointer_close:?}",),
+    );
+    pump(0.25);
+    pointer_close_window.close();
+
+    let repeat_close_window = make_window(mtm);
+    repeat_close_window.setContentSize(NSSize::new(900.0, 600.0));
+    let repeat_frame = NSRect::new(NSPoint::ZERO, repeat_close_window.contentLayoutRect().size);
+    let repeat_a = make_pane(mtm, &ctx, repeat_frame);
+    mt_shell::window_background::install(&repeat_close_window, &repeat_a, mtm);
+    repeat_close_window.makeKeyAndOrderFront(None);
+    for title in ["repeat-b", "repeat-c"] {
+        let pane = make_pane(mtm, &ctx, repeat_frame);
+        assert!(mt_shell::window_background::append_tab(
+            &repeat_close_window,
+            &pane,
+            mtm,
+            title,
+        ));
+    }
+    pump(0.25);
+    assert!(
+        mt_shell::window_background::begin_pointer_close_series_for_probe(&repeat_close_window,)
+    );
+    assert!(mt_shell::window_background::close_tab_for_probe(
+        &repeat_close_window,
+        2,
+    ));
+    let (_, _, repeat_moving_plus, _) =
+        mt_shell::window_background::tab_presentation_geometry_for_probe(&repeat_close_window);
+    let repeat_final_plus =
+        mt_shell::window_background::tab_header_snapshot(&repeat_close_window).plus_rect_milli;
+    let repeat_header =
+        mt_shell::window_background::tab_header_view_for_probe(&repeat_close_window)
+            .expect("repeat-close header");
+    let repeat_plus_local = NSPoint::new(
+        (repeat_moving_plus.0 + repeat_moving_plus.2 / 2) as f64 / 1000.0,
+        (repeat_moving_plus.1 + repeat_moving_plus.3 / 2) as f64 / 1000.0,
+    );
+    assert!(repeat_plus_local.x * 1000.0 >= (repeat_final_plus.0 + repeat_final_plus.2) as f64);
+    let repeat_plus_window = repeat_header.convertPoint_toView(repeat_plus_local, None);
+    let repeat_count = mt_shell::window_background::tab_count(&repeat_close_window);
+    let repeat_down = mouse_event(
+        &repeat_close_window,
+        NSEventType::LeftMouseDown,
+        repeat_plus_window,
+        9_980,
+    );
+    send_mouse(&repeat_header, NSEventType::LeftMouseDown, &repeat_down);
+    let second_repeat_down = mouse_event(
+        &repeat_close_window,
+        NSEventType::LeftMouseDown,
+        repeat_plus_window,
+        9_981,
+    );
+    send_mouse(
+        &repeat_header,
+        NSEventType::LeftMouseDown,
+        &second_repeat_down,
+    );
+    expect(
+        "repeated close clicks cannot turn into New Tab under the moving plus",
+        mt_shell::window_background::tab_count(&repeat_close_window) == repeat_count,
+        format!(
+            "moving_plus={repeat_moving_plus:?}, final_plus={repeat_final_plus:?}, count={repeat_count}->{}",
+            mt_shell::window_background::tab_count(&repeat_close_window),
+        ),
+    );
+    pump(0.25);
+    repeat_close_window.close();
+
+    let clean_window = make_window(mtm);
+    clean_window.setTitle(&NSString::from_str("single-clean"));
+    let clean_frame = NSRect::new(NSPoint::ZERO, clean_window.contentLayoutRect().size);
+    let clean_pane = make_pane(mtm, &ctx, clean_frame);
+    mt_shell::window_background::install(&clean_window, &clean_pane, mtm);
+    clean_window.makeKeyAndOrderFront(None);
+    let clean_bounds = clean_pane.bounds();
+    let clean_default = mt_shell::window_background::tab_header_snapshot(&clean_window);
+    let clean_default_ax =
+        mt_shell::window_background::accessibility_tab_controls_for_probe(&clean_window);
+    mt_shell::settings_ui::write_always_show_tabs_for_probe(true);
+    let clean_always = mt_shell::window_background::tab_header_snapshot(&clean_window);
+    let clean_always_ax =
+        mt_shell::window_background::accessibility_tab_controls_for_probe(&clean_window);
+    mt_shell::settings_ui::write_always_show_tabs_for_probe(false);
+    let clean_restored = mt_shell::window_background::tab_header_snapshot(&clean_window);
+    expect(
+        "one session defaults to a clean draggable header and always-show toggles live without resizing content",
+        clean_default.count == 1
+            && clean_default.tab_widths_milli.is_empty()
+            && clean_default.plus_rect_milli.2 == 0
+            && clean_default.overview_rect_milli.2 == 0
+            && clean_default_ax
+                == [
+                    (0, true, true),
+                    (-1, true, true),
+                    (-3, true, true),
+                    (-2, false, true),
+                ]
+            && clean_always.tab_widths_milli == [180_000]
+            && clean_always.plus_rect_milli.2 == 34_000
+            && clean_always.overview_rect_milli.2 == 0
+            && clean_always_ax
+                == [
+                    (0, false, true),
+                    (-1, false, true),
+                    (-3, true, true),
+                    (-2, false, true),
+                ]
+            && clean_restored.tab_widths_milli.is_empty()
+            && clean_pane.bounds() == clean_bounds,
+        format!(
+            "default={clean_default:?}/{clean_default_ax:?}, always={clean_always:?}/{clean_always_ax:?}, restored={clean_restored:?}, bounds={clean_bounds:?}->{:?}",
+            clean_pane.bounds()
+        ),
+    );
+    clean_window.close();
     expect(
         "the focused pane exposes Window menu's Show All Tabs responder action",
         pane_two.respondsToSelector(objc2::sel!(showAllTabs:)),
@@ -460,7 +849,7 @@ fn main() {
         ),
     );
 
-    // The replacement layer is attached before its display link is created. Closing in
+    // The restored stable layer is published before its display link is created. Closing in
     // that one-run-loop gap must cancel the retained selector instead of resurrecting a
     // GPU presentation source on a retained closed NSWindow.
     let immediate_close_window = make_window(mtm);
@@ -492,6 +881,43 @@ fn main() {
             immediate_close_b.display_link_resident_for_test(),
             immediate_close_b.display_link_resume_armed_for_test(),
             immediate_close_b.resize_snapshot().display_ticks,
+        ),
+    );
+
+    // Closing after the zero-delay resume but before its 50 ms verifier is a distinct
+    // lifecycle edge: the verifier itself must be cancelled, not merely taught to return.
+    let verify_close_window = make_window(mtm);
+    let verify_close_a = make_pane(mtm, &ctx, frame);
+    let verify_close_b = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&verify_close_window, &verify_close_a, mtm);
+    verify_close_window.makeKeyAndOrderFront(None);
+    verify_close_a.start_display_link();
+    assert!(mt_shell::window_background::append_tab(
+        &verify_close_window,
+        &verify_close_b,
+        mtm,
+        "verifier-close",
+    ));
+    unsafe {
+        let _: () = objc2::msg_send![&*verify_close_b, resumeDisplayLinkAfterTabActivation];
+    }
+    let verifier_was_armed = verify_close_b.display_link_verify_armed_for_test();
+    let verifier_ticks_before_close = verify_close_b.resize_snapshot().display_ticks;
+    verify_close_window.close();
+    pump(0.2);
+    expect(
+        "closing after activation resume cancels its delayed liveness verifier",
+        verifier_was_armed
+            && !verify_close_a.display_link_resident_for_test()
+            && !verify_close_b.display_link_resident_for_test()
+            && !verify_close_b.display_link_verify_armed_for_test()
+            && verify_close_b.resize_snapshot().display_ticks == verifier_ticks_before_close,
+        format!(
+            "armed={verifier_was_armed}, links={}/{}, verify={}, ticks={verifier_ticks_before_close}->{}",
+            verify_close_a.display_link_resident_for_test(),
+            verify_close_b.display_link_resident_for_test(),
+            verify_close_b.display_link_verify_armed_for_test(),
+            verify_close_b.resize_snapshot().display_ticks,
         ),
     );
 
@@ -533,9 +959,123 @@ fn main() {
     );
     resize_window.close();
 
-    // Detaching a hidden split restores its own dormant layers in a second window. Both
-    // panes must keep identity and translucent compositing; neither may borrow the source
-    // window's still-live layer or leave one split sibling suspended.
+    // Repeat with the zero-delay resume already complete. The pending verifier must
+    // surrender ownership to live resize as eagerly as the periodic source itself.
+    let verify_resize_window = make_window(mtm);
+    let verify_resize_a = make_pane(mtm, &ctx, frame);
+    let verify_resize_b = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&verify_resize_window, &verify_resize_a, mtm);
+    verify_resize_window.makeKeyAndOrderFront(None);
+    verify_resize_a.start_display_link();
+    assert!(mt_shell::window_background::append_tab(
+        &verify_resize_window,
+        &verify_resize_b,
+        mtm,
+        "verifier-resize",
+    ));
+    unsafe {
+        let _: () = objc2::msg_send![&*verify_resize_b, resumeDisplayLinkAfterTabActivation];
+    }
+    let resize_verifier_was_armed = verify_resize_b.display_link_verify_armed_for_test();
+    unsafe {
+        let _: () = objc2::msg_send![&*verify_resize_b, viewWillStartLiveResize];
+    }
+    let resize_verifier_cancelled = !verify_resize_b.display_link_verify_armed_for_test();
+    pump(0.1);
+    let verifier_stayed_down = !verify_resize_b.display_link_resident_for_test();
+    unsafe {
+        let _: () = objc2::msg_send![&*verify_resize_b, viewDidEndLiveResize];
+    }
+    pump_until(2.0, || verify_resize_b.display_link_resident_for_test());
+    expect(
+        "an armed activation verifier yields exclusive presentation to live resize",
+        resize_verifier_was_armed
+            && resize_verifier_cancelled
+            && verifier_stayed_down
+            && verify_resize_b.display_link_resident_for_test(),
+        format!(
+            "armed={resize_verifier_was_armed}, cancelled={resize_verifier_cancelled}, during_down={verifier_stayed_down}, after_link={}",
+            verify_resize_b.display_link_resident_for_test(),
+        ),
+    );
+    verify_resize_window.close();
+
+    // A minimized/ordered-out window can legitimately submit no frames. The liveness
+    // verifier must stop instead of interpreting occlusion or synchronized output as a
+    // dead display source and polling every 50 ms.
+    let occluded_verify_window = make_window(mtm);
+    let occluded_verify_a = make_pane(mtm, &ctx, frame);
+    let occluded_verify_b = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&occluded_verify_window, &occluded_verify_a, mtm);
+    occluded_verify_window.makeKeyAndOrderFront(None);
+    occluded_verify_a.start_display_link();
+    assert!(mt_shell::window_background::append_tab(
+        &occluded_verify_window,
+        &occluded_verify_b,
+        mtm,
+        "verifier-occluded",
+    ));
+    unsafe {
+        let _: () = objc2::msg_send![&*occluded_verify_b, resumeDisplayLinkAfterTabActivation];
+    }
+    let occluded_verifier_was_armed = occluded_verify_b.display_link_verify_armed_for_test();
+    occluded_verify_window.orderOut(None);
+    pump(0.2);
+    let occluded_verifier_stopped = !occluded_verify_b.display_link_verify_armed_for_test();
+    let occluded_verify_waiting =
+        occluded_verify_b.display_link_verify_waiting_for_visibility_for_test();
+    let occluded_ticks = occluded_verify_b.frame_counts().1;
+    let occluded_verifications = occluded_verify_b.display_link_verifications_for_test();
+    occluded_verify_window.makeKeyAndOrderFront(None);
+    occluded_verify_b.set_window_visible_for_test(true);
+    occluded_verify_b.sync_window_state_for_test();
+    pump_until(2.0, || occluded_verify_b.frame_counts().1 > occluded_ticks);
+    let occluded_verifier_rescheduled =
+        occluded_verify_b.display_link_verifications_for_test() > occluded_verifications;
+    expect(
+        "occlusion stops activation verification until the visibility edge resumes it",
+        occluded_verifier_was_armed
+            && occluded_verifier_stopped
+            && occluded_verify_waiting
+            && occluded_verifier_rescheduled
+            && occluded_verify_b.frame_counts().1 > occluded_ticks
+            && occluded_verify_b.display_link_resident_for_test(),
+        format!(
+            "armed={occluded_verifier_was_armed}, stopped={occluded_verifier_stopped}, waiting={occluded_verify_waiting}, rescheduled={occluded_verifier_rescheduled}, ticks={occluded_ticks}->{}, resident={}",
+            occluded_verify_b.frame_counts().1,
+            occluded_verify_b.display_link_resident_for_test(),
+        ),
+    );
+    occluded_verify_window.close();
+
+    // The native session retains its source NSWindow. Closing that source must clear
+    // the process-local drag token so the eventual outside-drop callback cannot bring a
+    // torn-down single-tab window back to life.
+    let closed_drag_window = make_window(mtm);
+    let closed_drag_pane = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&closed_drag_window, &closed_drag_pane, mtm);
+    closed_drag_window.makeKeyAndOrderFront(None);
+    assert!(mt_shell::window_background::arm_native_tab_drag_for_probe(
+        &closed_drag_window,
+        0,
+    ));
+    closed_drag_window.close();
+    pump(0.1);
+    assert!(mt_shell::window_background::finish_native_tab_drag_for_probe(&closed_drag_window,));
+    pump(0.1);
+    expect(
+        "a retained native drag cannot resurrect its closed source window",
+        !closed_drag_window.isVisible() && !closed_drag_pane.display_link_resident_for_test(),
+        format!(
+            "visible={}, link={}",
+            closed_drag_window.isVisible(),
+            closed_drag_pane.display_link_resident_for_test(),
+        ),
+    );
+
+    // Detaching a hidden split restores fresh live layers in a second window. Both panes
+    // must keep translucent compositing; neither may reuse a retired placeholder, borrow
+    // the source window's still-live layer, or leave one split sibling suspended.
     let hidden_detach_source = make_window(mtm);
     let hidden_detach_a = make_pane(mtm, &ctx, frame);
     let hidden_detach_b = make_pane(mtm, &ctx, frame);
@@ -609,13 +1149,14 @@ fn main() {
                 && !peer.drawable_layer_opaque_for_test()
                 && hidden_detach_b.drawable_layer_background_alpha_for_test() == Some(0.0)
                 && peer.drawable_layer_background_alpha_for_test() == Some(0.0)
-                && detached_layer_ids.is_some_and(|before| {
-                    before.iter().all(|id| current_ids.contains(id))
-                        && current_ids.iter().all(|id| before.contains(id))
-                })
+                && current_ids[0] != current_ids[1]
+                && current_ids
+                    .iter()
+                    .all(|id| *id != hidden_detach_a.drawable_layer_identity_for_test())
+                && detached_layer_ids.is_some_and(|before| current_ids == before)
         });
     expect(
-        "detaching a hidden translucent split restores both panes in only the new window",
+        "detaching a hidden translucent split keeps both stable layers in only the new window",
         hidden_detach_ok,
         format!(
             "destination={}, peer={}, owners={:?}/{:?}/{:?}, links={}/{}, opaque={}/{}, alpha={:?}/{:?}, ids={detached_layer_ids:?}->{:?}",
@@ -693,8 +1234,10 @@ fn main() {
             && second_selected.drawable_pixels[1] > 1.0
             && !pane_one.display_link_resident_for_test()
             && pane_one.retained_in_flight_frames_for_test() == 0
-            && !pane_one.drawable_device_resident_for_test()
+            && pane_one.drawable_device_resident_for_test()
+            && pane_one.drawable_layer_has_contents_for_test()
             && !pane_one.drawable_layer_attached_for_test()
+            && pane_one.dormant_backing_layer_attached_for_test()
             && pane_two.drawable_device_resident_for_test()
             && pane_two.drawable_layer_attached_for_test()
             && pane_two.display_link_resident_for_test()
@@ -749,6 +1292,7 @@ fn main() {
 
     let first_own_dormant_layer = pane_one.drawable_layer_identity_for_test();
     let second_live_layer = pane_two.drawable_layer_identity_for_test();
+    let first_ticks_before_switch = pane_one.frame_counts().1;
     let claimed = send_command_digit(&window, "1", 18);
     pump(0.25);
     let header = mt_shell::window_background::tab_header_snapshot(&window);
@@ -768,28 +1312,40 @@ fn main() {
             && second_hidden.drawable_pixels == [1.0, 1.0]
             && pane_one.display_link_resident_for_test()
             && pane_one.display_link_paused_for_test() == Some(false)
+            && pane_one.frame_counts().1 > first_ticks_before_switch
             && !pane_two.display_link_resident_for_test()
             && pane_two.retained_in_flight_frames_for_test() == 0
             && pane_one.drawable_device_resident_for_test()
+            && pane_one.drawable_layer_has_contents_for_test()
             && pane_one.drawable_layer_attached_for_test()
+            && pane_one.drawable_layer_frame_for_test()[2] == first_selected.bounds_points[0]
+            && pane_one.drawable_layer_frame_for_test()[3] == first_selected.bounds_points[1]
             && pane_one.drawable_layer_identity_for_test() == first_own_dormant_layer
             && pane_one.drawable_layer_identity_for_test()
                 != pane_two.drawable_layer_identity_for_test()
-            && pane_two.drawable_layer_identity_for_test() != second_live_layer
-            && !pane_two.drawable_device_resident_for_test()
-            && !pane_two.drawable_layer_attached_for_test(),
+            && pane_two.drawable_layer_identity_for_test() == second_live_layer
+            && pane_two.drawable_device_resident_for_test()
+            && pane_two.drawable_layer_has_contents_for_test()
+            && !pane_two.drawable_layer_attached_for_test()
+            && pane_two.dormant_backing_layer_attached_for_test(),
         format!(
-            "claimed={claimed}, header={header:?}, drawables {:?}/{:?}, links={}/{}, selected paused={:?}, hidden retained={}, devices={}/{}, layers={}/{}",
+            "claimed={claimed}, header={header:?}, drawables {:?}/{:?}, links={}/{}, selected paused={:?}, ticks={first_ticks_before_switch}->{}, hidden retained={}, devices={}/{}, layers={}/{}, frames={:?}/{:?}, ids={first_own_dormant_layer}/{second_live_layer}->{}/{}, hidden_backing={}",
             first_selected.drawable_pixels,
             second_hidden.drawable_pixels,
             pane_one.display_link_resident_for_test(),
             pane_two.display_link_resident_for_test(),
             pane_one.display_link_paused_for_test(),
+            pane_one.frame_counts().1,
             pane_two.retained_in_flight_frames_for_test(),
             pane_one.drawable_device_resident_for_test(),
             pane_two.drawable_device_resident_for_test(),
             pane_one.drawable_layer_attached_for_test(),
             pane_two.drawable_layer_attached_for_test(),
+            pane_one.drawable_layer_frame_for_test(),
+            pane_two.drawable_layer_frame_for_test(),
+            pane_one.drawable_layer_identity_for_test(),
+            pane_two.drawable_layer_identity_for_test(),
+            pane_two.dormant_backing_layer_attached_for_test(),
         ),
     );
 
@@ -813,16 +1369,18 @@ fn main() {
     // hidden pane must remain completely presentation-free on every cycle.
     let mut repeated_switches_ok = true;
     for cycle in 0..8 {
-        let selected = cycle % 2;
+        // The previous assertion leaves tab 0 selected, so every iteration must perform
+        // a real transition instead of requiring a fresh submission from a no-op select.
+        let selected = (cycle + 1) % 2;
         let (selected_pane, hidden_pane) = if selected == 0 {
             (&pane_one, &pane_two)
         } else {
             (&pane_two, &pane_one)
         };
-        let before = selected_pane.resize_snapshot().display_ticks;
+        let before_ticks = selected_pane.resize_snapshot().display_ticks;
         repeated_switches_ok &= mt_shell::window_background::select_tab(&window, selected);
         pump_until(2.0, || {
-            selected_pane.resize_snapshot().display_ticks > before
+            selected_pane.resize_snapshot().display_ticks > before_ticks
                 && selected_pane.display_link_resident_for_test()
                 && selected_pane.display_link_paused_for_test() == Some(false)
                 && selected_pane.drawable_layer_identity_for_test()
@@ -831,7 +1389,7 @@ fn main() {
                 && hidden_pane.resize_snapshot().drawable_pixels == [1.0, 1.0]
                 && hidden_pane.retained_in_flight_frames_for_test() == 0
         });
-        repeated_switches_ok &= selected_pane.resize_snapshot().display_ticks > before
+        repeated_switches_ok &= selected_pane.resize_snapshot().display_ticks > before_ticks
             && selected_pane.display_link_resident_for_test()
             && selected_pane.drawable_layer_identity_for_test()
                 != hidden_pane.drawable_layer_identity_for_test()
@@ -912,10 +1470,14 @@ fn main() {
     let split_hidden_ok = split_peer.as_ref().is_some_and(|peer| {
         pane_one.resize_snapshot().drawable_pixels == [1.0, 1.0]
             && peer.resize_snapshot().drawable_pixels == [1.0, 1.0]
-            && !pane_one.drawable_device_resident_for_test()
-            && !peer.drawable_device_resident_for_test()
+            && pane_one.drawable_device_resident_for_test()
+            && peer.drawable_device_resident_for_test()
+            && pane_one.drawable_layer_has_contents_for_test()
+            && peer.drawable_layer_has_contents_for_test()
             && !pane_one.drawable_layer_attached_for_test()
             && !peer.drawable_layer_attached_for_test()
+            && pane_one.dormant_backing_layer_attached_for_test()
+            && peer.dormant_backing_layer_attached_for_test()
             && pane_one.retained_in_flight_frames_for_test() == 0
             && peer.retained_in_flight_frames_for_test() == 0
             && !pane_one.drawable_layer_opaque_for_test()
@@ -1094,14 +1656,24 @@ fn main() {
             peer.drawable_layer_identity_for_test(),
         ]
     });
+    let survivor_ticks_before_close = pane_two.frame_counts().1;
     let closed = mt_shell::window_background::close_selected_tab(&window);
     let close_motion = mt_shell::window_background::tab_header_snapshot(&window);
-    pump(0.2);
+    pump_until(2.0, || {
+        pane_two.display_link_resident_for_test()
+            && pane_two.display_link_paused_for_test() == Some(false)
+            && pane_two.frame_counts().1 > survivor_ticks_before_close
+    });
     let after_close = mt_shell::window_background::tab_header_snapshot(&window);
     let removed_from_window = pane_one.window().is_none();
     expect(
-        "closing a tab animates survivors into the vacated slot",
-        close_motion.motion_active && close_motion.moving_tabs >= 1 && close_motion.plus_moving,
+        "closing from two tabs enters the clean single-session header without stale motion",
+        !close_motion.motion_active
+            && close_motion.moving_tabs == 0
+            && !close_motion.plus_moving
+            && close_motion.tab_widths_milli.is_empty()
+            && close_motion.plus_rect_milli.2 == 0
+            && close_motion.overview_rect_milli.2 == 0,
         format!("motion={close_motion:?}"),
     );
     expect(
@@ -1113,6 +1685,13 @@ fn main() {
             && window.title().to_string() == name_two
             && removed_from_window
             && pane_two.resize_snapshot().drawable_pixels[0] > 1.0
+            && pane_two.drawable_layer_frame_for_test()[2]
+                == pane_two.resize_snapshot().bounds_points[0]
+            && pane_two.drawable_layer_frame_for_test()[3]
+                == pane_two.resize_snapshot().bounds_points[1]
+            && pane_two.display_link_resident_for_test()
+            && pane_two.display_link_paused_for_test() == Some(false)
+            && pane_two.frame_counts().1 > survivor_ticks_before_close
             && closing_layer_ids
                 .is_some_and(|ids| !ids.contains(&pane_two.drawable_layer_identity_for_test())),
         format!(
@@ -1203,6 +1782,124 @@ fn main() {
         ),
     );
 
+    // Reattach the detached tab into the source window before the bulk-close check:
+    // the transfer selects the moved session, preserves its live pane, and proves the
+    // detach path is reversible inside one process.
+    let detached_window = detached.as_ref().expect("detach destination");
+    let detached_link_before =
+        mt_shell::window_background::tab_deep_link_for_probe(detached_window, 0)
+            .expect("detached deep link");
+    let detached_pane_window_before = pane_three.window().map(|owner| owner.windowNumber());
+    let reattached =
+        mt_shell::window_background::transfer_tab_id_for_probe(detached_window, 0, &window, 1);
+    pump(0.3);
+    let reattached_header = mt_shell::window_background::tab_header_snapshot(&window);
+    let reattached_ok = reattached
+        && mt_shell::window_background::tab_count(&window) == 2
+        && reattached_header.labels == [name_two.as_str(), name_three.as_str()]
+        && reattached_header.selected == Some(1)
+        && pane_three
+            .window()
+            .is_some_and(|owner| owner.windowNumber() == window.windowNumber())
+        && pane_three.resize_snapshot().session_grid == session_grid_before_detach
+        && pane_three.display_link_paused_for_test() == Some(false)
+        && detached_pane_window_before != pane_three.window().map(|owner| owner.windowNumber());
+    expect(
+        "reattaching moves the live detached tab back without recreating its session",
+        reattached_ok,
+        format!(
+            "reattached={reattached}, header={reattached_header:?}, session={:?}, paused={:?}",
+            pane_three.resize_snapshot().session_grid,
+            pane_three.display_link_paused_for_test(),
+        ),
+    );
+    // A stale duplicate transfer to the now-closed detach source and a self-drop must
+    // fail without touching the live source. Exercise insertion clamping against a
+    // separate live destination so stale-target rejection and clamping are independent.
+    // The deep link proves the moved identity survived the reattach verbatim.
+    let moved_link_after =
+        mt_shell::window_background::tab_deep_link_for_probe(&window, 1).expect("moved link");
+    let stale_duplicate =
+        mt_shell::window_background::transfer_tab_id_for_probe(detached_window, 0, &window, 0);
+    let self_drop = mt_shell::window_background::transfer_tab_id_for_probe(&window, 1, &window, 0);
+    let clamp_window = make_window(mtm);
+    let clamp_pane = make_pane(mtm, &ctx, frame);
+    mt_shell::window_background::install(&clamp_window, &clamp_pane, mtm);
+    clamp_window.makeKeyAndOrderFront(None);
+    let clamped =
+        mt_shell::window_background::transfer_tab_id_for_probe(&window, 0, &clamp_window, 99);
+    pump(0.2);
+    expect(
+        "stale, self and clamped transfers keep both windows intact",
+        !stale_duplicate
+            && !self_drop
+            && clamped
+            && moved_link_after == detached_link_before
+            && mt_shell::window_background::tab_count(&window) == 1
+            && mt_shell::window_background::tab_header_snapshot(&window).labels == [name_three]
+            && mt_shell::window_background::tab_count(&clamp_window) == 2
+            && pane_three
+                .window()
+                .is_some_and(|owner| owner.windowNumber() == window.windowNumber()),
+        format!(
+            "stale={stale_duplicate}, self={self_drop}, clamped={clamped}, header={:?}",
+            mt_shell::window_background::tab_header_snapshot(&window),
+        ),
+    );
+    // Restore the pre-existing two-tab shape the bulk-close check below assumes.
+    assert!(mt_shell::window_background::transfer_tab_id_for_probe(
+        &clamp_window,
+        1,
+        &window,
+        0,
+    ));
+    pump(0.2);
+
+    // Build a context Move item for the second tab, then deliberately change selection
+    // before dispatch. The represented stable ID must win over the mutable selection.
+    let context_move_label = mt_shell::window_background::tab_header_snapshot(&window)
+        .labels
+        .get(1)
+        .cloned()
+        .expect("second context-move label");
+    clamp_window.miniaturize(None);
+    pump(0.1);
+    let context_destination_was_miniaturized = clamp_window.isMiniaturized();
+    clamp_window.orderOut(None);
+    let context_destination_was_hidden = !clamp_window.isVisible();
+    assert!(
+        mt_shell::window_background::perform_context_move_after_selection_for_probe(
+            &window,
+            1,
+            0,
+            clamp_window.windowNumber(),
+        )
+    );
+    pump(0.2);
+    let context_move_source = mt_shell::window_background::tab_header_snapshot(&window);
+    let context_move_destination = mt_shell::window_background::tab_header_snapshot(&clamp_window);
+    expect(
+        "context Move keeps its captured stable tab across a selection change",
+        context_move_source.count == 1
+            && context_move_destination.labels.last() == Some(&context_move_label)
+            && context_move_destination.selected == Some(context_move_destination.count - 1)
+            && context_destination_was_hidden
+            && clamp_window.isVisible()
+            && (!context_destination_was_miniaturized || !clamp_window.isMiniaturized()),
+        format!(
+            "source={context_move_source:?}, destination={context_move_destination:?}, was_hidden={context_destination_was_hidden}, visible={}, was_mini={context_destination_was_miniaturized}, is_mini={}, destination_key={}",
+            clamp_window.isVisible(),
+            clamp_window.isMiniaturized(),
+            clamp_window.isKeyWindow(),
+        ),
+    );
+    assert!(mt_shell::window_background::transfer_tab_id_for_probe(
+        &clamp_window,
+        context_move_destination.count - 1,
+        &window,
+        1,
+    ));
+    pump(0.2);
     let pane_four = make_pane(mtm, &ctx, frame);
     let pane_five = make_pane(mtm, &ctx, frame);
     assert!(mt_shell::window_background::append_tab(
@@ -1421,6 +2118,8 @@ fn main() {
     let after_forced_redraws = mt_shell::window_background::tab_header_snapshot(&overflow_window);
     let overflow_ax =
         mt_shell::window_background::accessibility_tab_controls_for_probe(&overflow_window);
+    let overflow_menu_rows =
+        mt_shell::window_background::all_tabs_menu_rows_for_probe(&overflow_window);
     let visible_tab_controls = overflow_ax[..50]
         .iter()
         .filter(|(_, hidden, _)| !hidden)
@@ -1438,11 +2137,23 @@ fn main() {
             && visible_tab_controls < 50
             && overflow_ax[49] == (49, false, true)
             && overflow_ax[50..] == [(-1, false, true), (-3, false, true), (-2, false, true)]
+            && overflow_menu_rows.len() == 50
+            && overflow_menu_rows
+                .iter()
+                .filter(|(_, current)| *current)
+                .count()
+                == 1
+            && overflow_menu_rows
+                .iter()
+                .any(|(title, _)| title.ends_with(" — hidden"))
+            && overflow_menu_rows
+                .iter()
+                .any(|(title, _)| !title.ends_with(" — hidden"))
             && overflow_initial.title_run_builds == 50
             && after_forced_redraws.title_run_builds == overflow_initial.title_run_builds
             && after_forced_redraws.draw_calls >= overflow_initial.draw_calls + 4,
         format!(
-            "header={overflow_initial:?}, after_redraws={after_forced_redraws:?}, visible_tabs={visible_tab_controls}, controls={overflow_ax:?}"
+            "header={overflow_initial:?}, after_redraws={after_forced_redraws:?}, visible_tabs={visible_tab_controls}, controls={overflow_ax:?}, menu_rows={overflow_menu_rows:?}"
         ),
     );
     let manual_offset = overflow_initial.max_scroll_milli as f64 / 3_000.0;
@@ -1465,7 +2176,8 @@ fn main() {
             && before_title.scroll_offset_milli < before_title.max_scroll_milli
             && before_title.viewport_anchor == after_title.viewport_anchor
             && before_title.title_run_builds == overflow_initial.title_run_builds
-            && after_title.scroll_offset_milli > before_title.scroll_offset_milli
+            && after_title.scroll_offset_milli == before_title.scroll_offset_milli
+            && after_title.max_scroll_milli == before_title.max_scroll_milli
             && after_title.scroll_offset_milli > 0
             && after_title.scroll_offset_milli < after_title.max_scroll_milli
             && after_title.title_measurements == before_title.title_measurements + 1
@@ -1805,8 +2517,8 @@ fn main() {
             link_window.isVisible()
         ),
     );
-    let detached_link_window = mt_shell::app::detach_tab_for_probe(&link_window, 0)
-        .expect("detach linked tab into its own window");
+    let detached_link_window =
+        mt_shell::app::detach_tab_for_probe(&link_window, 0).expect("detach linked tab");
     detached_link_window.miniaturize(None);
     assert!(mt_shell::app::focus_tab_deep_link_for_probe(
         &app,
@@ -2130,6 +2842,42 @@ fn main() {
         format!("child={:?}, expected={env_tab_url}", split_env.trim()),
     );
     env_window.close();
+
+    // Keep this per-window command regression last: toggling header visibility schedules
+    // AppKit display work, while the earlier assertions intentionally measure exact
+    // display-link ownership and must not inherit unrelated queued paints.
+    let forced_window = make_window(mtm);
+    forced_window.setTitle(&NSString::from_str("single-forced"));
+    let forced_frame = NSRect::new(NSPoint::ZERO, forced_window.contentLayoutRect().size);
+    let forced_pane = make_pane(mtm, &ctx, forced_frame);
+    mt_shell::window_background::install(&forced_window, &forced_pane, mtm);
+    forced_window.makeKeyAndOrderFront(None);
+    let forced_bounds = forced_pane.bounds();
+    mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window);
+    let forced_visible = mt_shell::window_background::tab_header_snapshot(&forced_window);
+    let forced_ax =
+        mt_shell::window_background::accessibility_tab_controls_for_probe(&forced_window);
+    mt_shell::window_background::toggle_single_tab_visibility_for_probe(&forced_window);
+    let forced_hidden = mt_shell::window_background::tab_header_snapshot(&forced_window);
+    expect(
+        "Window Show Tab Bar toggles retained single-tab geometry without resizing content",
+        forced_visible.tab_widths_milli == [180_000]
+            && forced_visible.plus_rect_milli.2 == 34_000
+            && forced_ax
+                == [
+                    (0, false, true),
+                    (-1, false, true),
+                    (-3, true, true),
+                    (-2, false, true),
+                ]
+            && forced_hidden.tab_widths_milli.is_empty()
+            && forced_pane.bounds() == forced_bounds,
+        format!(
+            "visible={forced_visible:?}/{forced_ax:?}, hidden={forced_hidden:?}, bounds={forced_bounds:?}->{:?}",
+            forced_pane.bounds()
+        ),
+    );
+    forced_window.close();
 
     expect(
         "custom-tab lifecycle raises nothing at the Objective-C boundary",

@@ -80,10 +80,40 @@ define_class!(
 
         /// Native macOS entry point for the complete custom-tab list. The header builds
         /// the menu only while it is open, so windows with 50 tabs pay no idle cost.
+        /// Works from a hidden single-tab strip as well: the anchor falls back to plus.
         #[unsafe(method(showAllTabs:))]
         fn show_all_tabs(&self, _sender: Option<&AnyObject>) {
             guard("showAllTabs:", || {
                 let _ = crate::window_background::show_all_tabs(self);
+            });
+        }
+
+        /// Per-window visible-tab toggle for the hidden single-tab header. Global
+        /// `Always show tabs` stays off; the flag only reveals this window's own strip
+        /// without changing the 45 pt header or the terminal grid.
+        #[unsafe(method(toggleTabBar:))]
+        fn toggle_tab_bar(&self, _sender: Option<&AnyObject>) {
+            guard("toggleTabBar:", || {
+                crate::window_background::toggle_single_tab_visibility(self);
+            });
+        }
+
+        /// Keyboard-accessible cross-window move for the selected tab. The context menu
+        /// path above names windows directly; this native Window-menu entry opens the
+        /// same all-tabs list, whose rows then offer the identical submenu.
+        #[unsafe(method(moveTabToWindow:))]
+        fn move_tab_to_window(&self, _sender: Option<&AnyObject>) {
+            guard("moveTabToWindow:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let _ = crate::tabmenu::show_move_tab_menu(mtm, self);
+                }
+            });
+        }
+
+        #[unsafe(method(moveSelectedTabToWindow:))]
+        fn move_selected_tab_to_window(&self, sender: &objc2_app_kit::NSMenuItem) {
+            guard("moveSelectedTabToWindow:", || {
+                let _ = crate::tabmenu::move_menu_tab_to_window(self, sender);
             });
         }
 

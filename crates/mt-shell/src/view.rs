@@ -311,31 +311,38 @@ pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T 
 }
 
 pub struct Ivars {
-    /// Swapped for a fresh dormant layer when a tab becomes hidden. CAMetalLayer keeps
-    /// its previous drawable pool even after `device = nil`; replacing the object is the
-    /// only boundary that releases those full-viewport IOSurfaces.
+    /// Stable for the NSView lifetime so AppKit and the renderer always address the same
+    /// presentation identity across custom-tab suspension and restoration.
     layer: RefCell<Retained<CAMetalLayer>>,
-    /// Device retained outside `CAMetalLayer` so a hidden custom tab can set the layer's
-    /// device to nil and release its drawable pool without rebuilding the renderer.
-    drawable_device: Retained<ProtocolObject<dyn MTLDevice>>,
     renderer: RefCell<Renderer>,
     pane_sequence: u64,
     /// Display-link timestamp of the previous frame, for `dt`.
     last_timestamp: Cell<f64>,
     /// Set once the layer has a non-zero drawable size.
     sized: Cell<bool>,
-    /// Whether an unselected custom tab has released its full-size drawable pool.
+    /// Whether an unselected custom tab is held at a 1x1 drawable with no display source.
     drawable_suspended: Cell<bool>,
+    /// Set before teardown invalidates callbacks and closes the PTY. Retained closed
+    /// NSWindows keep their view hierarchy, so `window().is_some()` is not a liveness test.
+    runtime_torn_down: Cell<bool>,
     /// Packed `0xRRGGBBAA` currently on the layer's `backgroundColor`, so
     /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
     layer_bg: Cell<Option<u32>>,
     link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
-    /// Coalesces zero-delay restarts while Core Animation attaches a replacement layer.
+    /// Coalesces zero-delay restarts while Core Animation republishes the stable layer.
     display_link_resume_armed: Cell<bool>,
+    /// One-shot liveness check for a display link recreated on a restored tab layer.
+    display_link_verify_armed: Cell<bool>,
+    /// Remembers that an occluded live window still owes exactly one liveness check.
+    /// No selector is scheduled while hidden; the next visibility edge consumes it.
+    display_link_verify_on_visibility: Cell<bool>,
+    display_link_verify_ticks: Cell<u64>,
     /// Debug-only observer accounting. Production panes pay no storage or branch for the
     /// lifecycle assertions that use these counters.
     #[cfg(debug_assertions)]
     display_link_rebinds: Cell<u64>,
+    #[cfg(debug_assertions)]
+    display_link_verifications: Cell<u64>,
     #[cfg(debug_assertions)]
     screen_change_notifications: Cell<u64>,
     #[cfg(debug_assertions)]
@@ -344,6 +351,8 @@ pub struct Ivars {
     /// test process or stealing keyboard focus from the developer's foreground app.
     #[cfg(debug_assertions)]
     window_key_override: Cell<Option<bool>>,
+    #[cfg(debug_assertions)]
+    window_visible_override: Cell<Option<bool>>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
     link_down_for_resize: Cell<bool>,
@@ -569,7 +578,11 @@ define_class!(
                 if !self.ivars().display_link_resume_armed.replace(false) {
                     return;
                 }
+                if self.window().is_none() {
+                    return;
+                }
                 if !self.ivars().drawable_suspended.get()
+                    && !self.ivars().runtime_torn_down.get()
                     && crate::window_background::is_selected_tab_view(self)
                     && self.ivars().link.borrow().is_none()
                     && !self.inLiveResize()
@@ -577,6 +590,64 @@ define_class!(
                 {
                     self.start_display_link();
                     self.set_display_link_paused(false);
+                    self.arm_display_link_activation_verifier();
+                }
+            });
+        }
+
+        #[unsafe(method(verifyDisplayLinkAfterTabActivation))]
+        fn verify_display_link_after_tab_activation(&self) {
+            guard("verifyDisplayLinkAfterTabActivation", || {
+                let iv = self.ivars();
+                if !iv.display_link_verify_armed.replace(false)
+                    || iv.drawable_suspended.get()
+                    || !crate::window_background::is_selected_tab_view(self)
+                {
+                    return;
+                }
+                let Some(window) = self.window() else {
+                    return;
+                };
+                if iv.runtime_torn_down.get()
+                    || self.inLiveResize()
+                    || iv.link_down_for_resize.get()
+                {
+                    return;
+                }
+                if !self.window_visible_for_presentation(&window) {
+                    // Occlusion is not teardown: a live window can merely sit behind
+                    // another terminal window. Its ordinary pacer is already marked
+                    // occluded by sync_window_state, so stop this one-shot verifier
+                    // without destroying the source that the visibility edge will wake.
+                    // Most importantly, do not rearm a 20 Hz polling loop here. Preserve
+                    // one bit of debt so the next visibility edge verifies this same
+                    // source instead of assuming that mere residency proves liveness.
+                    iv.display_link_verify_on_visibility.set(true);
+                    return;
+                }
+                // A callback proves that the layer-to-display binding is live even when
+                // the renderer intentionally has no frame debt (for example while the
+                // shell is idle or synchronized output is active). Check visibility
+                // first, however: an update already queued before orderOut must not leave
+                // an occluded window owning a periodic source.
+                if iv.ticks.get() > iv.display_link_verify_ticks.get() {
+                    return;
+                }
+                // A CAMetalDisplayLink created before the restored layer acquired a
+                // display can remain permanently silent. At this point Core Animation
+                // has had a full commit interval; rebuild only that dead source, seed a
+                // drawable synchronously, and return to the ordinary paced path.
+                self.invalidate_display_link();
+                CATransaction::flush();
+                let restored = self.present_custom_tab_restore_frame();
+                self.start_display_link();
+                self.set_display_link_paused(false);
+                if !restored {
+                    // The restored layer may still miss its first surface for more
+                    // than one Core Animation commit. Keep the liveness check armed
+                    // until one restore attempt actually submits; hiding the tab clears
+                    // the latch, so no retry survives outside this activation.
+                    self.arm_display_link_activation_verifier();
                 }
             });
         }
@@ -1692,6 +1763,7 @@ define_class!(
             guard("viewWillStartLiveResize", || {
                 let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
                 self.ivars().renderer.borrow_mut().set_live_resizing(true);
+                self.cancel_display_link_activation_checks();
                 // Suspend periodic frames while resize owns transactional presentation.
                 if let Some(link) = self.ivars().link.borrow_mut().take() {
                     link.invalidate();
@@ -2110,6 +2182,29 @@ define_class!(
             });
         }
 
+        /// The hidden single-tab state has no pointer affordance in the header. Keep its
+        /// per-window reveal command on the focused pane's responder path so Window ▸
+        /// Show Tab Bar is enabled without changing the global setting.
+        #[unsafe(method(toggleTabBar:))]
+        fn menu_toggle_tab_bar(&self, _sender: Option<&AnyObject>) {
+            guard("toggleTabBar:", || {
+                if let Some(window) = self.window() {
+                    crate::window_background::toggle_single_tab_visibility(&window);
+                }
+            });
+        }
+
+        /// Keyboard-accessible companion to physical tab dragging. The picker reuses
+        /// the same stable-ID transfer transaction and revalidates its target on click.
+        #[unsafe(method(moveTabToWindow:))]
+        fn menu_move_tab_to_window(&self, _sender: Option<&AnyObject>) {
+            guard("moveTabToWindow:", || {
+                if let (Some(mtm), Some(window)) = (MainThreadMarker::new(), self.window()) {
+                    let _ = crate::tabmenu::show_move_tab_menu(mtm, &window);
+                }
+            });
+        }
+
         /// The beep is `on_key`'s: a search that could have found a match elsewhere and
         /// did not is worth reporting, and silence would read as a dead menu item.
         #[unsafe(method(findNext:))]
@@ -2207,6 +2302,10 @@ impl TerminalView {
 
 #[path = "view/lifecycle.rs"]
 mod lifecycle;
+
+pub(crate) use lifecycle::{
+    flush_presentation_layer_suspension, with_presentation_layer_transition,
+};
 
 #[path = "view/panes.rs"]
 mod panes;

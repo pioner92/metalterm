@@ -125,6 +125,7 @@ pub enum Field {
     WindowOpacity,
     BackgroundBlur,
     TransparentBars,
+    WindowAlwaysShowTabs,
     WindowRestoreWindows,
     Bell,
     ClipboardOsc52,
@@ -199,7 +200,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -207,6 +208,7 @@ impl Field {
         Self::WindowOpacity,
         Self::BackgroundBlur,
         Self::TransparentBars,
+        Self::WindowAlwaysShowTabs,
         Self::WindowRestoreWindows,
         Self::CommandDuration,
         Self::CommandGutter,
@@ -290,6 +292,7 @@ impl Field {
             Self::WindowOpacity => ("window", "opacity"),
             Self::BackgroundBlur => ("window", "background_blur"),
             Self::TransparentBars => ("window", "transparent_bars"),
+            Self::WindowAlwaysShowTabs => ("window", "always_show_tabs"),
             Self::WindowRestoreWindows => ("window", "restore_windows"),
             // `[window]`, because both modes this build implements are things the window
             // does — it beeps, it asks the Dock for attention, or it flashes the window's
@@ -322,6 +325,7 @@ impl Field {
             | Self::WindowOpacity
             | Self::BackgroundBlur
             | Self::TransparentBars
+            | Self::WindowAlwaysShowTabs
             | Self::WindowRestoreWindows
             | Self::CommandDuration
             | Self::CommandGutter
@@ -527,6 +531,7 @@ impl Field {
             // Window opacity historically covered the whole window. Keep that behavior
             // as the default while allowing the two chrome bands to opt out explicitly.
             Self::TransparentBars => Value::Bool(true),
+            Self::WindowAlwaysShowTabs => Value::Bool(false),
             // State restoration is opt-in: no archive, callback or window identifier is
             // active until the user asks macOS to reopen terminal windows after login.
             Self::WindowRestoreWindows => Value::Bool(false),
@@ -584,6 +589,7 @@ impl Field {
             Self::WindowOpacity => "Opacity",
             Self::BackgroundBlur => "Blur radius",
             Self::TransparentBars => "Transparent bars",
+            Self::WindowAlwaysShowTabs => "Always show tabs",
             Self::WindowRestoreWindows => "Restore windows",
             Self::WindowCloseOnExit => "Close on exit",
             Self::WindowConfirmClose => "Confirm close",
@@ -645,6 +651,7 @@ impl Field {
             Self::WindowOpacity => "the desktop behind the window",
             Self::BackgroundBlur => "desktop behind transparent windows",
             Self::TransparentBars => "window opacity includes header and status",
+            Self::WindowAlwaysShowTabs => "single-session tab strip and actions",
             Self::WindowRestoreWindows => "terminal windows on next launch",
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::WindowConfirmClose => "running processes or multiple tabs",
@@ -1176,6 +1183,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::SmoothScrolling
         | Field::WindowCloseOnExit
         | Field::TransparentBars
+        | Field::WindowAlwaysShowTabs
         | Field::WindowRestoreWindows
         | Field::EnergySaving
         | Field::SubstituteSpinner => Control::Toggle,
