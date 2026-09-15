@@ -54,6 +54,11 @@ fn the_working_directory_policy_decides_where_a_session_is_started() {
     );
     set("same");
     assert_eq!(
+        renderer.session_start_inheritance_hint(Some(&deep)),
+        Some(deep.clone()),
+        "a pending same-policy tab did not publish its inherited directory"
+    );
+    assert_eq!(
         renderer.session_start_dir(Some(&deep)),
         Some(deep.clone()),
         "`same` did not keep the directory it inherited"
@@ -61,12 +66,22 @@ fn the_working_directory_policy_decides_where_a_session_is_started() {
 
     set("home");
     assert_eq!(
+        renderer.session_start_inheritance_hint(Some(&deep)),
+        home,
+        "a pending home-policy tab leaked the source directory"
+    );
+    assert_eq!(
         renderer.session_start_dir(Some(&deep)),
         home,
         "`home` did not ignore the inherited directory"
     );
 
     set("repo");
+    assert_eq!(
+        renderer.session_start_inheritance_hint(Some(&deep)),
+        Some(deep.clone()),
+        "the pending repo hint performed work or lost its authoritative seed"
+    );
     assert_eq!(
         renderer.session_start_dir(Some(&deep)),
         Some(repo.clone()),

@@ -17,10 +17,12 @@ pub const TAB_GAP: f64 = 2.0;
 pub const MIN_TAB_WIDTH: f64 = 96.0;
 /// Largest tab width in UI-scaled points.
 pub const MAX_TAB_WIDTH: f64 = 260.0;
-/// Width and height of the pinned new-tab button in UI-scaled points.
-pub const PLUS_SIZE: f64 = 37.0;
-/// Width and height of the pinned all-tabs button while the strip overflows.
-pub const OVERVIEW_SIZE: f64 = 30.0;
+/// Uniform hit target for each pinned tab action in UI-scaled points.
+pub const ACTION_SIZE: f64 = 34.0;
+/// Optical gap from the last tab to the action group.
+pub const ACTION_LEADING_GAP: f64 = 8.0;
+/// Gap between adjacent action buttons.
+pub const ACTION_GAP: f64 = 4.0;
 /// Smallest remaining draggable area in UI-scaled points.
 pub const MIN_DRAG_WIDTH: f64 = 20.0;
 /// Width of each overflow fade in UI-scaled points.
@@ -202,15 +204,17 @@ impl TabLayout {
             x - TAB_GAP * u
         };
 
-        let plus_width = device_round(PLUS_SIZE * u, self.scale);
-        let overview_width = device_round(OVERVIEW_SIZE * u, self.scale);
+        let plus_width = device_round(ACTION_SIZE * u, self.scale);
+        let overview_width = device_round(ACTION_SIZE * u, self.scale);
         let min_drag = device_round(MIN_DRAG_WIDTH * u, self.scale);
+        let leading_control_gap = device_round(ACTION_LEADING_GAP * u, self.scale);
+        let action_gap = device_round(ACTION_GAP * u, self.scale);
         let max_strip = width * 0.76;
         let remaining_without_overview =
-            (width - leading - trailing - plus_width - min_drag).max(0.0);
+            (width - leading - trailing - leading_control_gap - plus_width - min_drag).max(0.0);
         let initially_overflows = self.content_width > max_strip.min(remaining_without_overview);
         let overview_reserved = if initially_overflows {
-            overview_width
+            overview_width + action_gap
         } else {
             0.0
         };
@@ -225,16 +229,24 @@ impl TabLayout {
             height: self.tab_height,
         };
         self.plus_rect = Rect {
-            x: self.strip_rect.right(),
-            y: band_height - plus_width,
+            x: self.strip_rect.right() + leading_control_gap,
+            y: self.strip_rect.y,
             width: plus_width,
-            height: plus_width,
+            height: self.tab_height,
         };
         self.overview_rect = Rect {
-            x: self.plus_rect.right(),
-            y: band_height - overview_reserved,
-            width: overview_reserved,
-            height: overview_reserved,
+            x: self.plus_rect.right() + if initially_overflows { action_gap } else { 0.0 },
+            y: self.strip_rect.y,
+            width: if initially_overflows {
+                overview_width
+            } else {
+                0.0
+            },
+            height: if initially_overflows {
+                self.tab_height
+            } else {
+                0.0
+            },
         };
         self.drag_rect = Rect {
             x: self.overview_rect.right(),
@@ -574,9 +586,12 @@ mod tests {
         let mut layout = TabLayout::new();
         layout.rebuild(input(800.0, 1.0, 2.0), &tabs(20), 0.0);
         let plus = layout.plus_rect();
-        assert_eq!(plus.x, layout.strip_rect().right());
-        assert_eq!(layout.overview_rect().x, plus.right());
-        assert_eq!(layout.overview_rect().width, OVERVIEW_SIZE);
+        assert_eq!(plus.x, layout.strip_rect().right() + ACTION_LEADING_GAP);
+        assert_eq!(plus.y, layout.tabs()[0].rect.y);
+        assert_eq!(plus.height, layout.tabs()[0].rect.height);
+        assert_eq!(layout.overview_rect().x, plus.right() + ACTION_GAP);
+        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+        assert_eq!(layout.overview_rect().height, plus.height);
         assert!(layout.has_overflow());
         assert_eq!(layout.strip_rect().width, 800.0 * 0.76);
         assert!(layout.right_fade().right() <= plus.x);
@@ -608,7 +623,10 @@ mod tests {
         assert!(!layout.has_overflow());
         assert_eq!(layout.max_scroll(), 0.0);
         assert_eq!(layout.strip_rect().width, layout.content_width());
-        assert_eq!(layout.plus_rect().x, 80.0 + layout.content_width());
+        assert_eq!(
+            layout.plus_rect().x,
+            80.0 + layout.content_width() + ACTION_LEADING_GAP
+        );
         assert_eq!(layout.left_fade().width, 0.0);
         assert_eq!(layout.right_fade().width, 0.0);
         assert_eq!(layout.overview_rect().width, 0.0);

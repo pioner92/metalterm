@@ -436,6 +436,15 @@ pub fn write_theme_for_probe(key: &str) {
     write(Field::Theme, &Value::Text(key.to_owned()));
 }
 
+/// Exercises the same live-commit path as the UI-scale stepper without synthesizing a
+/// pointer event. Integration probes use it to prove both renderer and AppKit chrome have
+/// completed their layout before the settings broadcast returns.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn write_ui_scale_for_probe(scale: f64) {
+    write(Field::UiZoom, &Value::Float(scale));
+}
+
 /// Mirrors the selected-custom-theme reload path, where the key is unchanged but the file's
 /// palette may have changed underneath it.
 #[cfg(debug_assertions)]

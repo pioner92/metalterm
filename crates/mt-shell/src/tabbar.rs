@@ -14,9 +14,9 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityRadioButtonRole,
     NSAccessibilityTabGroupRole, NSAttributedStringNSStringDrawing, NSBezierPath, NSButton,
     NSColor, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont,
-    NSGraphicsContext, NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPasteboard,
-    NSPasteboardTypeString, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowStyleMask, NSWorkspace,
+    NSFontWeightMedium, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPasteboard, NSPasteboardTypeString,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{CGContext, CGLineCap};
 use objc2_foundation::{
@@ -41,10 +41,15 @@ const TRAFFIC_LIGHTS_RESERVED_WIDTH: f64 = 78.0;
 const TAB_RADIUS: f64 = 11.0;
 const CLOSE_HIT_WIDTH: f64 = 28.0;
 const SETTINGS_GLYPH_SIZE: f64 = 24.0;
-const SETTINGS_HIT_SIZE: f64 = 28.0;
+const SETTINGS_HIT_SIZE: f64 = 34.0;
 const SETTINGS_RIGHT_INSET: f64 = 12.0;
 const SETTINGS_RESERVED_WIDTH: f64 = 52.0;
 const OVERVIEW_GLYPH: &str = "⌄";
+const CONTROL_VISUAL_INSET: f64 = 3.0;
+const CONTROL_RADIUS: f64 = 8.0;
+const PLUS_SYMBOL_SIZE: f64 = 16.0;
+const OVERVIEW_SYMBOL_SIZE: f64 = 14.0;
+const SETTINGS_SYMBOL_SIZE: f64 = 16.0;
 const CLOSE_TAB: &str = "Close Tab";
 const CLOSE_OTHER_TABS: &str = "Close Other Tabs";
 const COPY_TAB_LINK: &str = "Copy Tab Link";
@@ -83,6 +88,9 @@ pub struct Ivars {
     plus_width: Cell<f64>,
     overview_width: Cell<f64>,
     settings_width: Cell<f64>,
+    plus_images: RefCell<[Option<Retained<NSImage>>; 2]>,
+    overview_images: RefCell<[Option<Retained<NSImage>>; 2]>,
+    settings_images: RefCell<[Option<Retained<NSImage>>; 2]>,
     label_metrics_dirty: Cell<bool>,
     changed_label_indices: RefCell<Vec<usize>>,
     #[cfg(debug_assertions)]
@@ -107,7 +115,9 @@ pub struct Ivars {
     close_hovered: Cell<bool>,
     plus_hovered: Cell<bool>,
     overview_hovered: Cell<bool>,
+    overview_menu_open: Cell<bool>,
     settings_hovered: Cell<bool>,
+    pressed_control: Cell<Option<ControlKind>>,
     plus_hover_fade: Cell<Fade>,
     overview_hover_fade: Cell<Fade>,
     settings_hover_fade: Cell<Fade>,
@@ -201,6 +211,13 @@ struct DragState {
     grab_offset_x: f64,
     target: usize,
     active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlKind {
+    Plus,
+    Overview,
+    Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -405,6 +422,10 @@ pub(crate) struct HeaderSnapshot {
     pub max_scroll_milli: i64,
     pub viewport_anchor: Option<(usize, i64)>,
     pub tab_widths_milli: Vec<i64>,
+    pub band_height_milli: i64,
+    pub tab_height_milli: i64,
+    pub plus_rect_milli: (i64, i64, i64, i64),
+    pub overview_rect_milli: (i64, i64, i64, i64),
     pub title_measurements: u64,
     pub title_run_builds: u64,
     pub draw_calls: u64,
@@ -484,7 +505,7 @@ define_class!(
             guard("tab header scrollWheel:", || self.scroll_wheel_inner(event));
         }
 
-        /// Transparent accessibility controls are real AppKit children, but pointer
+        /// Borderless accessibility controls are real AppKit children, but pointer
         /// ownership stays entirely in this view so they cannot steal tab drag/hover.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> *mut NSView {
@@ -505,17 +526,23 @@ define_class!(
         fn accessibility_control_pressed(&self, sender: &NSButton) {
             guard("tab header accessibility press", || match sender.tag() {
                 AX_PLUS_TAG => {
-                    if let Some(window) = self.window() {
-                        crate::app::open_tab(&window);
-                    }
+                    self.with_pressed_control(ControlKind::Plus, || {
+                        if let Some(window) = self.window() {
+                            crate::app::open_tab(&window);
+                        }
+                    });
                 }
                 AX_SETTINGS_TAG => {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        crate::settings_window::open_or_focus(mtm);
-                    }
+                    self.with_pressed_control(ControlKind::Settings, || {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            crate::settings_window::open_or_focus(mtm);
+                        }
+                    });
                 }
                 AX_OVERVIEW_TAG => {
-                    self.show_all_tabs();
+                    self.with_pressed_control(ControlKind::Overview, || {
+                        self.show_all_tabs();
+                    });
                 }
                 index if index >= 0 => self.select_tab(index as usize),
                 _ => {}
@@ -605,6 +632,19 @@ impl TabHeaderView {
         let plus_width = text_width("+", &plus_font, &palette.fg);
         let overview_width = text_width(OVERVIEW_GLYPH, &overview_font, &palette.fg);
         let settings_width = text_width("⚙", &settings_font, &palette.fg);
+        let plus_images = control_symbol_pair("plus", "New Tab", PLUS_SYMBOL_SIZE * zoom, &palette);
+        let overview_images = control_symbol_pair(
+            "chevron.down",
+            "Show All Tabs",
+            OVERVIEW_SYMBOL_SIZE * zoom,
+            &palette,
+        );
+        let settings_images = control_symbol_pair(
+            "gearshape",
+            "Settings",
+            SETTINGS_SYMBOL_SIZE * zoom,
+            &palette,
+        );
         let this = Self::alloc(mtm).set_ivars(Ivars {
             theme: Cell::new(*theme),
             palette: RefCell::new(palette),
@@ -621,6 +661,9 @@ impl TabHeaderView {
             plus_width: Cell::new(plus_width),
             overview_width: Cell::new(overview_width),
             settings_width: Cell::new(settings_width),
+            plus_images: RefCell::new(plus_images),
+            overview_images: RefCell::new(overview_images),
+            settings_images: RefCell::new(settings_images),
             label_metrics_dirty: Cell::new(true),
             changed_label_indices: RefCell::new(Vec::new()),
             #[cfg(debug_assertions)]
@@ -645,7 +688,9 @@ impl TabHeaderView {
             close_hovered: Cell::new(false),
             plus_hovered: Cell::new(false),
             overview_hovered: Cell::new(false),
+            overview_menu_open: Cell::new(false),
             settings_hovered: Cell::new(false),
+            pressed_control: Cell::new(None),
             plus_hover_fade: Cell::new(Fade::OFF),
             overview_hover_fade: Cell::new(Fade::OFF),
             settings_hover_fade: Cell::new(Fade::OFF),
@@ -673,15 +718,85 @@ impl TabHeaderView {
         this
     }
 
-    /// Updates colours only; tab/title changes are supplied independently by the
-    /// controller generation, keeping a theme broadcast from rebuilding geometry.
+    /// Updates colours and applies a real UI-scale edge immediately. Tab/title changes
+    /// are supplied independently by the controller generation, keeping ordinary theme
+    /// broadcasts from rebuilding geometry.
     pub(crate) fn sync(&self, theme: &Theme) {
-        if self.ivars().theme.get() == *theme {
+        let theme_changed = self.ivars().theme.get() != *theme;
+        let zoom_changed = self.ivars().metrics_zoom.get() != crate::settings_ui::zoom();
+        if !theme_changed && !zoom_changed {
             return;
         }
-        self.ivars().theme.set(*theme);
-        *self.ivars().palette.borrow_mut() = Palette::for_theme(theme);
+        if theme_changed {
+            self.ivars().theme.set(*theme);
+            *self.ivars().palette.borrow_mut() = Palette::for_theme(theme);
+            self.refresh_control_symbols();
+        }
+        if zoom_changed {
+            if let Some(window) = self.window() {
+                self.rebuild_layout(&window);
+                self.sync_accessibility_controls();
+            } else {
+                self.ivars().label_metrics_dirty.set(true);
+            }
+        }
         self.invalidate();
+    }
+
+    fn refresh_control_symbols(&self) {
+        let zoom = crate::settings_ui::zoom();
+        let palette = self.ivars().palette.borrow();
+        *self.ivars().plus_images.borrow_mut() =
+            control_symbol_pair("plus", "New Tab", PLUS_SYMBOL_SIZE * zoom, &palette);
+        *self.ivars().overview_images.borrow_mut() = control_symbol_pair(
+            "chevron.down",
+            "Show All Tabs",
+            OVERVIEW_SYMBOL_SIZE * zoom,
+            &palette,
+        );
+        *self.ivars().settings_images.borrow_mut() = control_symbol_pair(
+            "gearshape",
+            "Settings",
+            SETTINGS_SYMBOL_SIZE * zoom,
+            &palette,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_control_symbol(
+        &self,
+        images: &RefCell<[Option<Retained<NSImage>>; 2]>,
+        rect: mt_gpu::tab_layout::Rect,
+        size: f64,
+        hover: f64,
+        fallback: &str,
+        fallback_font: &RefCell<Retained<NSFont>>,
+        fallback_width: f64,
+        base_ink: &NSColor,
+        hover_ink: &NSColor,
+    ) {
+        let images = images.borrow();
+        if let Some(image) = images[usize::from(hover > 0.0)].as_ref() {
+            image.drawInRect(NSRect::new(
+                NSPoint::new(
+                    rect.x + (rect.width - size) / 2.0,
+                    rect.y + (rect.height - size) / 2.0,
+                ),
+                objc2_foundation::NSSize::new(size, size),
+            ));
+            return;
+        }
+        let font = fallback_font.borrow();
+        let ink = Palette::mix(base_ink, hover_ink, hover);
+        draw_text_unmeasured(
+            fallback,
+            NSPoint::new(
+                rect.x + (rect.width - fallback_width) / 2.0,
+                rect.y + (rect.height - font.pointSize()) / 2.0,
+            ),
+            &font,
+            &ink,
+        );
     }
 
     /// Schedules one normal AppKit paint.  There is no retained display machinery.
@@ -747,6 +862,13 @@ impl TabHeaderView {
                 .iter()
                 .map(|tab| (tab.rect.width * 1_000.0).round() as i64)
                 .collect(),
+            band_height_milli: (layout.band_rect().height * 1_000.0).round() as i64,
+            tab_height_milli: layout
+                .tabs()
+                .first()
+                .map_or(0, |tab| (tab.rect.height * 1_000.0).round() as i64),
+            plus_rect_milli: rect_milli(layout.plus_rect()),
+            overview_rect_milli: rect_milli(layout.overview_rect()),
             title_measurements: {
                 #[cfg(debug_assertions)]
                 {
@@ -796,12 +918,18 @@ impl TabHeaderView {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn accessibility_controls_for_probe(&self) -> Vec<(isize, bool)> {
+    pub(crate) fn accessibility_controls_for_probe(&self) -> Vec<(isize, bool, bool)> {
         self.ivars()
             .accessibility_buttons
             .borrow()
             .iter()
-            .map(|button| (button.tag(), button.isHidden()))
+            .map(|button| {
+                (
+                    button.tag(),
+                    button.isHidden(),
+                    !button.refusesFirstResponder(),
+                )
+            })
             .collect()
     }
 
@@ -1199,6 +1327,7 @@ impl TabHeaderView {
             *self.ivars().plus_font.borrow_mut() = plus_font;
             *self.ivars().overview_font.borrow_mut() = overview_font;
             *self.ivars().settings_font.borrow_mut() = settings_font;
+            self.refresh_control_symbols();
         }
         if metrics_dirty {
             // CoreText measurement is much more expensive than retained rect arithmetic.
@@ -1617,30 +1746,21 @@ impl TabHeaderView {
             ..plus_layout
         };
         let plus_alpha = self.ivars().plus_hover_fade.get().value;
-        if plus_alpha > 0.0 {
-            Palette::wash(&palette.control_hover, plus_alpha).setFill();
-            fill_tab_shape(
-                &context,
-                NSRect::new(
-                    NSPoint::new(plus.x, plus.y),
-                    objc2_foundation::NSSize::new(plus.width, plus.height),
-                ),
-                TAB_RADIUS * zoom,
-            );
+        let plus_pressed = self.ivars().pressed_control.get() == Some(ControlKind::Plus);
+        if plus_alpha > 0.0 || plus_pressed {
+            control_fill(&palette, plus_alpha, plus_pressed).setFill();
+            fill_control_shape(&context, plus, zoom);
         }
-        let plus_font = self.ivars().plus_font.borrow();
-        let plus_ink = if plus_alpha <= 0.0 {
-            palette.tab_text.clone()
-        } else {
-            Palette::mix(&palette.tab_text, &palette.accent, plus_alpha)
-        };
-        let plus_width = self.ivars().plus_width.get();
-        let plus_y = plus.y + (plus.height - plus_font.pointSize()) / 2.0;
-        draw_text_unmeasured(
+        self.draw_control_symbol(
+            &self.ivars().plus_images,
+            plus,
+            PLUS_SYMBOL_SIZE * zoom,
+            plus_alpha,
             "+",
-            NSPoint::new(plus.x + (plus.width - plus_width) / 2.0, plus_y),
-            &plus_font,
-            &plus_ink,
+            &self.ivars().plus_font,
+            self.ivars().plus_width.get(),
+            &palette.tab_text,
+            &palette.fg,
         );
         if layout.has_overflow() {
             let overview_layout = layout.overview_rect();
@@ -1648,58 +1768,61 @@ impl TabHeaderView {
                 x: overview_layout.x + self.ivars().plus_slide.get().value,
                 ..overview_layout
             };
-            let overview_alpha = self.ivars().overview_hover_fade.get().value;
-            if overview_alpha > 0.0 {
-                Palette::wash(&palette.control_hover, overview_alpha).setFill();
-                fill_tab_shape(
-                    &context,
-                    NSRect::new(
-                        NSPoint::new(overview.x, overview.y),
-                        objc2_foundation::NSSize::new(overview.width, overview.height),
-                    ),
-                    TAB_RADIUS * zoom,
-                );
+            let overview_alpha = self
+                .ivars()
+                .overview_hover_fade
+                .get()
+                .value
+                .max(f64::from(self.ivars().overview_menu_open.get()));
+            let overview_pressed =
+                self.ivars().pressed_control.get() == Some(ControlKind::Overview);
+            if overview_alpha > 0.0 || overview_pressed {
+                control_fill(&palette, overview_alpha, overview_pressed).setFill();
+                fill_control_shape(&context, overview, zoom);
             }
-            let font = self.ivars().overview_font.borrow();
-            let ink = if overview_alpha <= 0.0 {
-                palette.tab_text.clone()
-            } else {
-                Palette::mix(&palette.tab_text, &palette.accent, overview_alpha)
-            };
-            let glyph_width = self.ivars().overview_width.get();
-            draw_text_unmeasured(
+            self.draw_control_symbol(
+                &self.ivars().overview_images,
+                overview,
+                OVERVIEW_SYMBOL_SIZE * zoom,
+                overview_alpha,
                 OVERVIEW_GLYPH,
-                NSPoint::new(
-                    overview.x + (overview.width - glyph_width) / 2.0,
-                    overview.y + (overview.height - font.pointSize()) / 2.0,
-                ),
-                &font,
-                &ink,
+                &self.ivars().overview_font,
+                self.ivars().overview_width.get(),
+                &palette.tab_text,
+                &palette.fg,
             );
         }
-        let settings = settings_icon_rect(self.bounds(), zoom);
-        let settings_font = self.ivars().settings_font.borrow();
+        let settings = settings_hit_rect(self.bounds(), zoom);
         let settings_alpha = self.ivars().settings_hover_fade.get().value;
-        let settings_ink = if settings_alpha <= 0.0 {
-            palette.settings_text.clone()
-        } else if settings_alpha >= 1.0 {
-            palette.settings_hover_text.clone()
-        } else {
-            Palette::mix(
-                &palette.settings_text,
-                &palette.settings_hover_text,
-                settings_alpha,
-            )
-        };
-        let settings_width = self.ivars().settings_width.get();
-        draw_text_unmeasured(
+        let settings_pressed = self.ivars().pressed_control.get() == Some(ControlKind::Settings);
+        if settings_alpha > 0.0 || settings_pressed {
+            control_fill(&palette, settings_alpha, settings_pressed).setFill();
+            fill_control_shape(
+                &context,
+                mt_gpu::tab_layout::Rect {
+                    x: settings.origin.x,
+                    y: settings.origin.y,
+                    width: settings.size.width,
+                    height: settings.size.height,
+                },
+                zoom,
+            );
+        }
+        self.draw_control_symbol(
+            &self.ivars().settings_images,
+            mt_gpu::tab_layout::Rect {
+                x: settings.origin.x,
+                y: settings.origin.y,
+                width: settings.size.width,
+                height: settings.size.height,
+            },
+            SETTINGS_SYMBOL_SIZE * zoom,
+            settings_alpha,
             "⚙",
-            NSPoint::new(
-                settings.origin.x + (settings.size.width - settings_width) / 2.0,
-                settings.origin.y + (settings.size.height - settings_font.pointSize()) / 2.0,
-            ),
-            &settings_font,
-            &settings_ink,
+            &self.ivars().settings_font,
+            self.ivars().settings_width.get(),
+            &palette.settings_text,
+            &palette.settings_hover_text,
         );
         if crate::updater::update_available() {
             let badge_size = 6.0 * zoom;
@@ -1759,9 +1882,11 @@ impl TabHeaderView {
             settings_hit_rect(self.bounds(), crate::settings_ui::zoom()),
         ) {
             self.ivars().drag.set(None);
-            if let Some(mtm) = MainThreadMarker::new() {
-                crate::settings_window::open_or_focus(mtm);
-            }
+            self.with_pressed_control(ControlKind::Settings, || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::settings_window::open_or_focus(mtm);
+                }
+            });
             return;
         }
         match self.hit(event) {
@@ -1793,13 +1918,17 @@ impl TabHeaderView {
             }
             TabHit::Plus => {
                 self.ivars().drag.set(None);
-                if let Some(window) = self.window() {
-                    crate::app::open_tab(&window);
-                }
+                self.with_pressed_control(ControlKind::Plus, || {
+                    if let Some(window) = self.window() {
+                        crate::app::open_tab(&window);
+                    }
+                });
             }
             TabHit::Overview => {
                 self.ivars().drag.set(None);
-                self.show_all_tabs();
+                self.with_pressed_control(ControlKind::Overview, || {
+                    self.show_all_tabs();
+                });
             }
             TabHit::DragRegion => {
                 self.ivars().drag.set(None);
@@ -2061,6 +2190,9 @@ impl TabHeaderView {
         let positioning = selected_item
             .as_deref()
             .map_or(std::ptr::null(), |item| item as *const NSMenuItem);
+        self.ivars().overview_menu_open.set(true);
+        self.invalidate();
+        self.displayIfNeeded();
         let shown: bool = unsafe {
             msg_send![
                 &*menu,
@@ -2069,6 +2201,8 @@ impl TabHeaderView {
                 inView: self
             ]
         };
+        self.ivars().overview_menu_open.set(false);
+        self.invalidate();
         shown
     }
 
@@ -2701,7 +2835,7 @@ impl TabHeaderView {
         }
     }
 
-    /// Maintains transparent AppKit controls solely for VoiceOver and accessibility
+    /// Maintains borderless AppKit controls for VoiceOver, keyboard focus and accessibility
     /// automation. Capacity is retained and metadata changes only on model generations;
     /// normal drawing and pointer routing stay in this one lightweight header view.
     fn sync_accessibility_controls(&self) {
@@ -2717,9 +2851,9 @@ impl TabHeaderView {
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO);
             button.setTitle(&NSString::from_str(""));
             button.setBordered(false);
-            button.setTransparent(true);
-            button.setRefusesFirstResponder(true);
-            button.setFocusRingType(NSFocusRingType::None);
+            button.setTransparent(false);
+            button.setRefusesFirstResponder(false);
+            button.setFocusRingType(NSFocusRingType::Default);
             button.setAccessibilityElement(true);
             button.setAccessibilityEnabled(true);
             unsafe {
@@ -2781,6 +2915,7 @@ impl TabHeaderView {
                 "Create a terminal tab in this window",
             )));
             button.setAccessibilitySelected(false);
+            button.setToolTip(Some(&NSString::from_str("New Tab (⌘T)")));
         }
         if let Some(button) = buttons.get(labels.len()) {
             button.setHidden(false);
@@ -2793,6 +2928,7 @@ impl TabHeaderView {
                 "Choose a terminal tab from the complete list",
             )));
             button.setAccessibilitySelected(false);
+            button.setToolTip(Some(&NSString::from_str("Show All Tabs (⌘⇧\\)")));
         }
         if let Some(button) = buttons.get(labels.len() + 1) {
             button.setHidden(!self.ivars().layout.borrow().has_overflow());
@@ -2803,6 +2939,7 @@ impl TabHeaderView {
             button.setAccessibilityLabel(Some(&NSString::from_str("Settings")));
             button.setAccessibilityHelp(Some(&NSString::from_str("Open Metalterm Settings")));
             button.setAccessibilitySelected(false);
+            button.setToolTip(Some(&NSString::from_str("Settings (⌘,)")));
         }
         if let Some(button) = buttons.get(labels.len() + 2) {
             button.setHidden(false);
@@ -2810,6 +2947,15 @@ impl TabHeaderView {
         drop(buttons);
         drop(labels);
         self.sync_accessibility_frames();
+    }
+
+    fn with_pressed_control(&self, control: ControlKind, action: impl FnOnce()) {
+        self.ivars().pressed_control.set(Some(control));
+        self.invalidate();
+        self.displayIfNeeded();
+        action();
+        self.ivars().pressed_control.set(None);
+        self.invalidate();
     }
 
     /// Geometry-only refresh used during resize and overflow scrolling. It allocates
@@ -2897,6 +3043,15 @@ fn packed_srgb(colour: &NSColor) -> u32 {
         | (byte(colour.greenComponent()) << 16)
         | (byte(colour.blueComponent()) << 8)
         | byte(colour.alphaComponent())
+}
+
+fn rect_milli(rect: mt_gpu::tab_layout::Rect) -> (i64, i64, i64, i64) {
+    (
+        (rect.x * 1_000.0).round() as i64,
+        (rect.y * 1_000.0).round() as i64,
+        (rect.width * 1_000.0).round() as i64,
+        (rect.height * 1_000.0).round() as i64,
+    )
 }
 
 fn set_frame_if_changed(view: &NSView, frame: NSRect) {
@@ -3102,6 +3257,54 @@ fn fill_tab_shape(context: &CGContext, rect: NSRect, radius: f64) {
     CGContext::add_line_to_point(Some(context), right, bottom);
     CGContext::close_path(Some(context));
     CGContext::fill_path(Some(context));
+}
+
+fn fill_control_shape(_context: &CGContext, rect: mt_gpu::tab_layout::Rect, zoom: f64) {
+    let inset = CONTROL_VISUAL_INSET * zoom;
+    let visual = NSRect::new(
+        NSPoint::new(rect.x + inset, rect.y + inset),
+        objc2_foundation::NSSize::new(
+            (rect.width - 2.0 * inset).max(0.0),
+            (rect.height - 2.0 * inset).max(0.0),
+        ),
+    );
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        visual,
+        CONTROL_RADIUS * zoom,
+        CONTROL_RADIUS * zoom,
+    )
+    .fill();
+}
+
+fn control_fill(palette: &Palette, hover: f64, pressed: bool) -> Retained<NSColor> {
+    if pressed {
+        Palette::mix(&palette.control_hover, &palette.fg, 0.12)
+    } else {
+        Palette::wash(&palette.control_hover, hover)
+    }
+}
+
+fn control_symbol_pair(
+    name: &str,
+    description: &str,
+    point_size: f64,
+    palette: &Palette,
+) -> [Option<Retained<NSImage>>; 2] {
+    let symbol = NSString::from_str(name);
+    let description = NSString::from_str(description);
+    let base =
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol, Some(&description));
+    let configured = |ink: &NSColor| {
+        let image = base.as_ref()?;
+        let size =
+            NSImageSymbolConfiguration::configurationWithPointSize_weight(point_size, unsafe {
+                NSFontWeightMedium
+            });
+        let colour = NSImageSymbolConfiguration::configurationWithHierarchicalColor(ink);
+        let configuration = size.configurationByApplyingConfiguration(&colour);
+        image.imageWithSymbolConfiguration(&configuration)
+    };
+    [configured(&palette.tab_text), configured(&palette.fg)]
 }
 
 fn settings_icon_rect(bounds: NSRect, zoom: f64) -> NSRect {

@@ -133,6 +133,17 @@ struct SessionStartPlan {
 }
 
 impl SessionStartPlan {
+    /// A directory that may be inherited by another tab before this plan's shell has
+    /// emitted OSC 7. `repo` deliberately keeps the pre-walk seed: applying the same
+    /// policy to the next tab resolves the same repository without filesystem work on
+    /// AppKit's event path.
+    fn inheritance_hint(&self) -> Option<std::path::PathBuf> {
+        if self.policy == "home" {
+            return self.home.clone();
+        }
+        self.inherited.clone().or_else(|| self.home.clone())
+    }
+
     fn resolve(self) -> Option<std::path::PathBuf> {
         if self.policy == "home" {
             return self.home;
@@ -831,6 +842,18 @@ impl Renderer {
         self.session_start_plan(inherited).resolve()
     }
 
+    /// Cheap pre-spawn CWD witness for a following burst-created tab.
+    ///
+    /// The actual `repo` walk remains on the worker; this value is fed through the same
+    /// policy again if another Cmd-T arrives before OSC 7, preserving `same`, `home`, and
+    /// `repo` semantics without blocking the main thread.
+    pub fn session_start_inheritance_hint(
+        &self,
+        inherited: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        self.session_start_plan(inherited).inheritance_hint()
+    }
+
     fn session_start_plan(&self, inherited: Option<&std::path::Path>) -> SessionStartPlan {
         let policy = self
             .settings
@@ -1021,7 +1044,10 @@ impl Renderer {
                 if self.geometry_ready {
                     self.rewrapped |= self.sync_chrome();
                 }
-                let msg = format!("could not start {}: {e}", shell_name());
+                let msg = format!(
+                    "Could not start {}: {e}. Fix Shell settings, then reopen the tab.",
+                    crate::elements::exit_footer::shell_leaf(&shell_name())
+                );
                 eprintln!("metalterm: {msg}");
                 self.startup_error.set_error(&msg);
             }
@@ -1342,6 +1368,9 @@ impl Renderer {
     }
 
     fn note_accepted_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
+        if !self.shell_reached_prompt() {
+            self.startup_user_input_seen = true;
+        }
         if self.focused_block.take().is_some() {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();

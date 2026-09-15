@@ -238,6 +238,8 @@ fn main() {
     mt_shell::window_background::request_tab_close_for_probe(&duplicate_request, 0);
     pump(0.25);
     let first_sheet = duplicate_request.attachedSheet();
+    let count_under_sheet = mt_shell::window_background::tab_count(&duplicate_request);
+    let opened_under_sheet = mt_shell::app::open_tab_for_probe(&duplicate_request);
     mt_shell::window_background::request_tab_close_for_probe(&duplicate_request, 0);
     mt_shell::window_background::request_tab_close_for_probe(&duplicate_request, 1);
     pump(0.25);
@@ -251,6 +253,8 @@ fn main() {
     expect(
         "duplicate close requests reuse one sheet and Cancel preserves every stable tab",
         still_one_sheet
+            && !opened_under_sheet
+            && count_under_sheet == mt_shell::window_background::tab_count(&duplicate_request)
             && duplicate_cancelled
             && duplicate_request.attachedSheet().is_none()
             && duplicate_request.isVisible()
@@ -258,7 +262,7 @@ fn main() {
             && duplicate_a.window().is_some()
             && duplicate_b.window().is_some(),
         format!(
-            "same_sheet={still_one_sheet}, cancelled={duplicate_cancelled}, visible={}, count={}",
+            "same_sheet={still_one_sheet}, opened_under_sheet={opened_under_sheet}, count_before={count_under_sheet}, cancelled={duplicate_cancelled}, visible={}, count={}",
             duplicate_request.isVisible(),
             mt_shell::window_background::tab_count(&duplicate_request),
         ),

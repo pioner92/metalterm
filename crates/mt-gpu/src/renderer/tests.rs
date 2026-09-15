@@ -423,6 +423,30 @@ fn the_pending_session_handle_stays_small() {
 }
 
 #[test]
+fn startup_close_settle_never_discards_typeahead_or_a_failed_spawn() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.dock_startup = DockStartupState::Pending;
+    assert!(renderer.startup_close_should_settle());
+    assert!(!renderer.startup_input_uncommitted());
+
+    assert!(renderer.send_input(b"typed before spawn", 0.0, false));
+    assert!(!renderer.startup_close_should_settle());
+    assert!(renderer.startup_input_uncommitted());
+
+    renderer.startup_user_input_seen = false;
+    renderer.startup_error.set_error("spawn failed");
+    assert!(!renderer.startup_close_should_settle());
+    assert!(!renderer.startup_input_uncommitted());
+}
+
+#[test]
 fn the_constructor_grid_cannot_become_a_childs_initial_window_size() {
     let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
         eprintln!("no Metal device; skipping");
@@ -455,6 +479,12 @@ fn the_constructor_grid_cannot_become_a_childs_initial_window_size() {
             .as_deref()
             .is_some_and(|message| message.contains("geometry was unavailable")),
         "the placeholder grid must fail closed instead of forking a 1x1 PTY"
+    );
+    renderer.resize(840.0, 520.0, 2.0);
+    renderer.rebuild_overlay_layer(0.0);
+    assert!(
+        !renderer.top.glyphs.is_empty(),
+        "a failed shell spawn retained an error string but drew no visible recovery state"
     );
 }
 

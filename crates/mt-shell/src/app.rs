@@ -1999,12 +1999,18 @@ enum TabDirectory<'a> {
 }
 
 pub(crate) fn open_tab(parent: &NSWindow) {
+    if crate::close::confirmation_pending() || parent.attachedSheet().is_some() {
+        return;
+    }
     let _ = open_tab_starting(parent, TabDirectory::Inherit);
 }
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn open_tab_for_probe(parent: &NSWindow) -> bool {
+    if crate::close::confirmation_pending() || parent.attachedSheet().is_some() {
+        return false;
+    }
     open_tab_starting(parent, TabDirectory::Inherit)
 }
 
@@ -2143,6 +2149,9 @@ fn tab_parent_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
 /// originating `TerminalView`; honoring it avoids silently attaching a session to another
 /// live window when the application is inactive and consequently has no key window.
 pub(crate) fn open_tab_from_sender_or_frontmost(sender: Option<&AnyObject>, mtm: MainThreadMarker) {
+    if crate::close::confirmation_pending() {
+        return;
+    }
     if let Some(parent) = sender
         .and_then(|sender| sender.downcast_ref::<TerminalView>())
         .and_then(|view| view.window())
@@ -2176,6 +2185,9 @@ pub(crate) fn has_terminal_window() -> bool {
 /// app is already running, one window failing to open is not a reason to take the rest of
 /// it down. Works with zero windows on screen, since nothing here reads an existing window.
 pub(crate) fn open_window(mtm: MainThreadMarker) {
+    if crate::close::confirmation_pending() {
+        return;
+    }
     let _ = open_window_starting(mtm, None);
 }
 

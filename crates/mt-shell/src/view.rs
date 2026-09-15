@@ -2208,14 +2208,6 @@ impl TerminalView {
 #[path = "view/lifecycle.rs"]
 mod lifecycle;
 
-pub(crate) use lifecycle::with_presentation_layer_transfer;
-
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn presentation_layer_transit_snapshot_for_test() -> (usize, usize) {
-    lifecycle::presentation_layer_transit_snapshot_for_test()
-}
-
 #[path = "view/panes.rs"]
 mod panes;
 

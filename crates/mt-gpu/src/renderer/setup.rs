@@ -132,6 +132,7 @@ impl Renderer {
             session_started: None,
             startup_error: StartupError::default(),
             startup_prompt_input_sent: false,
+            startup_user_input_seen: false,
             last_batch_rewrites: 0,
             repaints: 0,
             batches: 0,

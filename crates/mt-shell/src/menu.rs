@@ -31,10 +31,12 @@ fn application_action_enabled(
     action: Option<Sel>,
     has_terminal_window: impl FnOnce() -> bool,
     updater_can_check: impl FnOnce() -> bool,
+    modal_actions_available: impl FnOnce() -> bool,
 ) -> bool {
     match action {
+        Some(action) if action == sel!(newWindow:) => modal_actions_available(),
         Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
-            has_terminal_window()
+            modal_actions_available() && has_terminal_window()
         }
         Some(action) if action == sel!(checkForUpdates:) => updater_can_check(),
         _ => true,
@@ -165,6 +167,7 @@ define_class!(
                     item.action(),
                     crate::app::has_terminal_window,
                     crate::updater::can_check_for_updates,
+                    || !crate::close::confirmation_pending(),
                 );
                 Bool::new(enabled)
             })
@@ -1252,11 +1255,13 @@ mod tests {
             Some(sel!(checkForUpdates:)),
             || panic!("update validation must not inspect terminal windows"),
             || true,
+            || panic!("update validation must not inspect modal state"),
         ));
         assert!(!application_action_enabled(
             Some(sel!(checkForUpdates:)),
             || panic!("update validation must not inspect terminal windows"),
             || false,
+            || panic!("update validation must not inspect modal state"),
         ));
     }
 
@@ -1267,11 +1272,13 @@ mod tests {
                 Some(action),
                 || true,
                 || panic!("terminal validation must not initialize Sparkle"),
+                || true,
             ));
             assert!(!application_action_enabled(
                 Some(action),
                 || false,
                 || panic!("terminal validation must not initialize Sparkle"),
+                || true,
             ));
         }
     }
@@ -1282,12 +1289,26 @@ mod tests {
             Some(sel!(openSettings:)),
             || panic!("an unrelated item must not inspect terminal windows"),
             || panic!("an unrelated item must not initialize Sparkle"),
+            || panic!("an unrelated item must not inspect modal state"),
         ));
         assert!(application_action_enabled(
             None,
             || panic!("an item without an action must not inspect terminal windows"),
             || panic!("an item without an action must not initialize Sparkle"),
+            || panic!("an item without an action must not inspect modal state"),
         ));
+    }
+
+    #[test]
+    fn modal_close_boundary_disables_window_mutations_without_touching_other_services() {
+        for action in [sel!(newWindow:), sel!(newTab:), sel!(closeAllWindows:)] {
+            assert!(!application_action_enabled(
+                Some(action),
+                || true,
+                || panic!("modal validation must not initialize Sparkle"),
+                || false,
+            ));
+        }
     }
 
     #[test]

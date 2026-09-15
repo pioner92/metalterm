@@ -37,6 +37,7 @@ pub struct Ivars {
     shadow_suppressed: Cell<bool>,
     shadow_opacity: Cell<f64>,
     shadow_opaque: Cell<bool>,
+    deferred_startup_closes: RefCell<Vec<crate::tab_model::TabId>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +166,20 @@ define_class!(
                 }
             });
         }
+
+        #[unsafe(method(retryDeferredStartupTabClose))]
+        fn retry_deferred_startup_tab_close(&self) {
+            guard("retry deferred startup tab close", || {
+                let id = {
+                    let mut pending = self.ivars().deferred_startup_closes.borrow_mut();
+                    (!pending.is_empty()).then(|| pending.remove(0))
+                };
+                let (Some(id), Some(window)) = (id, self.window()) else {
+                    return;
+                };
+                crate::close::request_tab_id_after_startup_settle(&window, id);
+            });
+        }
     }
 );
 
@@ -218,6 +233,7 @@ impl WindowContentView {
             shadow_suppressed: Cell::new(false),
             shadow_opacity: Cell::new(1.0),
             shadow_opaque: Cell::new(true),
+            deferred_startup_closes: RefCell::new(Vec::new()),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setAutoresizesSubviews(false);
@@ -384,21 +400,19 @@ impl WindowContentView {
             };
             tabs.push_selected(mtm, pane_frame, pane_root, initial_title.to_owned())
         };
-        crate::view::with_presentation_layer_transfer(|| {
-            if let Some(previous) = transition.previous {
-                sync_terminals(&previous);
-                previous.setHidden(true);
-            }
-            transition.selected.setHidden(false);
-            let header = self.ivars().header.borrow().clone();
-            self.addSubview_positioned_relativeTo(
-                &transition.selected,
-                NSWindowOrderingMode::Below,
-                header.as_deref().map(|view| &**view),
-            );
-            self.layout_children();
-            activate_tab(&window, &transition.selected, transition.focus.as_deref());
-        });
+        if let Some(previous) = transition.previous {
+            sync_terminals(&previous);
+            previous.setHidden(true);
+        }
+        transition.selected.setHidden(false);
+        let header = self.ivars().header.borrow().clone();
+        self.addSubview_positioned_relativeTo(
+            &transition.selected,
+            NSWindowOrderingMode::Below,
+            header.as_deref().map(|view| &**view),
+        );
+        self.layout_children();
+        activate_tab(&window, &transition.selected, transition.focus.as_deref());
         self.sync_public_window_title();
         crate::app::invalidate_window_restoration(&window);
         true
@@ -442,19 +456,17 @@ impl WindowContentView {
         let Some(transition) = transition else {
             return false;
         };
-        crate::view::with_presentation_layer_transfer(|| {
-            if let Some(previous) = transition.previous {
-                sync_terminals(&previous);
-                previous.setHidden(true);
-            }
-            transition.selected.setHidden(false);
-            self.layout_children();
-            self.sync_public_window_title();
-            if let Some(window) = self.window() {
-                activate_tab(&window, &transition.selected, transition.focus.as_deref());
-                crate::app::invalidate_window_restoration(&window);
-            }
-        });
+        if let Some(previous) = transition.previous {
+            sync_terminals(&previous);
+            previous.setHidden(true);
+        }
+        transition.selected.setHidden(false);
+        self.layout_children();
+        self.sync_public_window_title();
+        if let Some(window) = self.window() {
+            activate_tab(&window, &transition.selected, transition.focus.as_deref());
+            crate::app::invalidate_window_restoration(&window);
+        }
         true
     }
 
@@ -524,9 +536,16 @@ impl WindowContentView {
     }
 
     fn sync_from_settings_inner(&self, force: bool) {
+        self.sync_from_settings_inputs(background_inputs(), force);
+    }
+
+    fn sync_from_settings_inputs(&self, inputs: BackgroundInputs, force: bool) {
+        // UI scale changes both the window-owned header frame and the header's retained
+        // tab/control/Accessibility geometry. Invalidate the hierarchy before applying
+        // compositor inputs so every existing window updates in this settings broadcast.
         self.setNeedsLayout(true);
         self.layoutSubtreeIfNeeded();
-        self.sync_inputs(background_inputs(), force);
+        self.sync_inputs(inputs, force);
     }
 
     fn sync_inputs(&self, inputs: BackgroundInputs, force: bool) {
@@ -1393,17 +1412,43 @@ pub(crate) fn select_tab_relative(window: &NSWindow, delta: isize) -> bool {
     let Some(transition) = transition else {
         return false;
     };
-    crate::view::with_presentation_layer_transfer(|| {
-        if let Some(previous) = transition.previous {
-            sync_terminals(&previous);
-            previous.setHidden(true);
+    if let Some(previous) = transition.previous {
+        sync_terminals(&previous);
+        previous.setHidden(true);
+    }
+    transition.selected.setHidden(false);
+    content.layout_children();
+    content.sync_public_window_title();
+    activate_tab(window, &transition.selected, transition.focus.as_deref());
+    crate::app::invalidate_window_restoration(window);
+    true
+}
+
+/// Gives an untouched integrated shell one bounded chance to finish transient startup
+/// helpers before close risk is sampled. The stable TabId survives selection changes;
+/// duplicate Cmd-W delivery coalesces instead of queueing duplicate close decisions.
+pub(crate) fn defer_startup_tab_close(window: &NSWindow, id: crate::tab_model::TabId) -> bool {
+    let Some(content) = window
+        .contentView()
+        .and_then(|view| view.downcast::<WindowContentView>().ok())
+    else {
+        return false;
+    };
+    {
+        let mut pending = content.ivars().deferred_startup_closes.borrow_mut();
+        if pending.contains(&id) {
+            return true;
         }
-        transition.selected.setHidden(false);
-        content.layout_children();
-        content.sync_public_window_title();
-        activate_tab(window, &transition.selected, transition.focus.as_deref());
-        crate::app::invalidate_window_restoration(window);
-    });
+        pending.push(id);
+    }
+    unsafe {
+        let _: () = msg_send![
+            &*content,
+            performSelector: sel!(retryDeferredStartupTabClose),
+            withObject: std::ptr::null::<objc2::runtime::AnyObject>(),
+            afterDelay: 0.25f64,
+        ];
+    }
     true
 }
 
@@ -1714,29 +1759,27 @@ pub(crate) fn close_tabs(window: &NSWindow, ids: &[crate::tab_model::TabId]) -> 
     if removed.is_empty() {
         return 0;
     }
-    crate::view::with_presentation_layer_transfer(|| {
-        for root in &removed {
-            // If the selected tab is closing, make it unselected first so its live
-            // drawable can be handed directly to the survivor. Background tabs are
-            // already suspended, making this path allocation-free for either case.
-            sync_terminals(root);
-            let mut closing = Vec::new();
-            collect_terminals(root, &mut closing);
-            for pane in &closing {
-                pane.teardown_custom_tab();
-            }
-            root.removeFromSuperview();
+    for root in &removed {
+        // Make a closing selected tab unselected before releasing its drawable. Each
+        // surviving pane restores its own layer, so no cross-view Core Animation state
+        // can leak through this transaction.
+        sync_terminals(root);
+        let mut closing = Vec::new();
+        collect_terminals(root, &mut closing);
+        for pane in &closing {
+            pane.teardown_custom_tab();
         }
-        if let Some(selected) = selected {
-            selected.setHidden(false);
-            content.layout_children();
-            if selection_changed {
-                restore_tab_focus(window, &selected, focus.as_deref());
-                content.sync_public_window_title();
-            }
-            sync_terminals(&selected);
+        root.removeFromSuperview();
+    }
+    if let Some(selected) = selected {
+        selected.setHidden(false);
+        content.layout_children();
+        if selection_changed {
+            restore_tab_focus(window, &selected, focus.as_deref());
+            content.sync_public_window_title();
         }
-    });
+        sync_terminals(&selected);
+    }
     let removed_count = removed.len();
     crate::app::invalidate_window_restoration(window);
     removed_count
@@ -1785,7 +1828,7 @@ pub(crate) fn sync_all() {
             continue;
         };
         let inputs = *inputs.get_or_insert_with(background_inputs);
-        content.sync_inputs(inputs, false);
+        content.sync_from_settings_inputs(inputs, false);
     }
 }
 
@@ -1849,6 +1892,10 @@ pub struct TabHeaderSnapshot {
     pub max_scroll_milli: i64,
     pub viewport_anchor: Option<(usize, i64)>,
     pub tab_widths_milli: Vec<i64>,
+    pub band_height_milli: i64,
+    pub tab_height_milli: i64,
+    pub plus_rect_milli: (i64, i64, i64, i64),
+    pub overview_rect_milli: (i64, i64, i64, i64),
     pub title_measurements: u64,
     pub title_run_builds: u64,
     pub draw_calls: u64,
@@ -1903,6 +1950,18 @@ pub fn tab_header_snapshot(window: &NSWindow) -> TabHeaderSnapshot {
         tab_widths_milli: snapshot
             .as_ref()
             .map_or_else(Vec::new, |snapshot| snapshot.tab_widths_milli.clone()),
+        band_height_milli: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.band_height_milli),
+        tab_height_milli: snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.tab_height_milli),
+        plus_rect_milli: snapshot
+            .as_ref()
+            .map_or((0, 0, 0, 0), |snapshot| snapshot.plus_rect_milli),
+        overview_rect_milli: snapshot
+            .as_ref()
+            .map_or((0, 0, 0, 0), |snapshot| snapshot.overview_rect_milli),
         title_measurements: snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.title_measurements),
@@ -1943,7 +2002,7 @@ pub fn perform_accessibility_tab_action_for_probe(window: &NSWindow, index: usiz
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn accessibility_tab_controls_for_probe(window: &NSWindow) -> Vec<(isize, bool)> {
+pub fn accessibility_tab_controls_for_probe(window: &NSWindow) -> Vec<(isize, bool, bool)> {
     window
         .contentView()
         .and_then(|content| {

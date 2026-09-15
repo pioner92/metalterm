@@ -216,6 +216,7 @@ fn main() {
     let original_drawable_layer = pane_one.drawable_layer_identity_for_test();
 
     let pane_two = make_pane(mtm, &ctx, frame);
+    let second_drawable_layer = pane_two.drawable_layer_identity_for_test();
     assert!(mt_shell::window_background::append_tab(
         &window, &pane_two, mtm, &name_two,
     ));
@@ -259,11 +260,13 @@ fn main() {
         ),
     );
     expect(
-        "a newly appended tab receives the existing full-size CAMetalLayer",
-        pane_two.drawable_layer_identity_for_test() == original_drawable_layer
-            && pane_one.drawable_layer_identity_for_test() != original_drawable_layer,
+        "a newly appended tab installs its own CAMetalLayer instead of transferring the hidden pane's layer",
+        pane_two.drawable_layer_identity_for_test() != original_drawable_layer
+            && pane_one.drawable_layer_identity_for_test() != original_drawable_layer
+            && pane_one.drawable_layer_identity_for_test()
+                != pane_two.drawable_layer_identity_for_test(),
         format!(
-            "original={original_drawable_layer:#x}, selected={:#x}, hidden={:#x}",
+            "first_original={original_drawable_layer:#x}, second_original={second_drawable_layer:#x}, selected={:#x}, hidden={:#x}",
             pane_two.drawable_layer_identity_for_test(),
             pane_one.drawable_layer_identity_for_test(),
         ),
@@ -324,6 +327,32 @@ fn main() {
             "stored={stored_theme_immediate:?}, pane={pane_theme_immediate:?}, before={theme_before:?}, immediate={theme_immediate:?}, painted={theme_painted:?}"
         ),
     );
+
+    // A settings broadcast used to regrid every renderer but skip the window-owned header's
+    // layout pass. Its tab/button frames changed only after the next hover or tab action.
+    let original_scale = mt_gpu::settings_store::shared()
+        .borrow()
+        .get(mt_core::Field::UiZoom)
+        .as_float()
+        .unwrap_or(1.0);
+    let alternate_scale = if original_scale < 1.3 { 1.3 } else { 0.9 };
+    let scale_before = mt_shell::window_background::tab_header_snapshot(&window);
+    mt_shell::settings_ui::write_ui_scale_for_probe(alternate_scale);
+    let scale_immediate = mt_shell::window_background::tab_header_snapshot(&window);
+    expect(
+        "UI scale synchronously relayouts tabs and pinned controls without pointer interaction",
+        scale_immediate.band_height_milli != scale_before.band_height_milli
+            && scale_immediate.tab_height_milli != scale_before.tab_height_milli
+            && scale_immediate.tab_widths_milli != scale_before.tab_widths_milli
+            && scale_immediate.plus_rect_milli.2 == scale_immediate.tab_height_milli
+            && scale_immediate.plus_rect_milli.3 == scale_immediate.tab_height_milli
+            && scale_immediate.plus_rect_milli.1
+                == scale_immediate
+                    .band_height_milli
+                    .saturating_sub(scale_immediate.tab_height_milli),
+        format!("before={scale_before:?}, immediate={scale_immediate:?}"),
+    );
+    mt_shell::settings_ui::write_ui_scale_for_probe(original_scale);
 
     // Reloading an edited selected custom theme keeps both its key and background. The
     // complete Theme must still cross the compact surface cache so foreground/accent
@@ -395,7 +424,14 @@ fn main() {
     let two_tab_ax = mt_shell::window_background::accessibility_tab_controls_for_probe(&window);
     expect(
         "AX control reuse keeps both tabs, plus, and Settings visible while only overview is hidden",
-        two_tab_ax == [(0, false), (1, false), (-1, false), (-3, true), (-2, false)],
+        two_tab_ax
+            == [
+                (0, false, true),
+                (1, false, true),
+                (-1, false, true),
+                (-3, true, true),
+                (-2, false, true),
+            ],
         format!("controls={two_tab_ax:?}"),
     );
     expect(
@@ -711,7 +747,8 @@ fn main() {
         format!("bytes={focus_bytes:?}"),
     );
 
-    let shared_drawable_layer = pane_two.drawable_layer_identity_for_test();
+    let first_own_dormant_layer = pane_one.drawable_layer_identity_for_test();
+    let second_live_layer = pane_two.drawable_layer_identity_for_test();
     let claimed = send_command_digit(&window, "1", 18);
     pump(0.25);
     let header = mt_shell::window_background::tab_header_snapshot(&window);
@@ -735,7 +772,10 @@ fn main() {
             && pane_two.retained_in_flight_frames_for_test() == 0
             && pane_one.drawable_device_resident_for_test()
             && pane_one.drawable_layer_attached_for_test()
-            && pane_one.drawable_layer_identity_for_test() == shared_drawable_layer
+            && pane_one.drawable_layer_identity_for_test() == first_own_dormant_layer
+            && pane_one.drawable_layer_identity_for_test()
+                != pane_two.drawable_layer_identity_for_test()
+            && pane_two.drawable_layer_identity_for_test() != second_live_layer
             && !pane_two.drawable_device_resident_for_test()
             && !pane_two.drawable_layer_attached_for_test(),
         format!(
@@ -785,14 +825,16 @@ fn main() {
             selected_pane.resize_snapshot().display_ticks > before
                 && selected_pane.display_link_resident_for_test()
                 && selected_pane.display_link_paused_for_test() == Some(false)
-                && selected_pane.drawable_layer_identity_for_test() == shared_drawable_layer
+                && selected_pane.drawable_layer_identity_for_test()
+                    != hidden_pane.drawable_layer_identity_for_test()
                 && !hidden_pane.display_link_resident_for_test()
                 && hidden_pane.resize_snapshot().drawable_pixels == [1.0, 1.0]
                 && hidden_pane.retained_in_flight_frames_for_test() == 0
         });
         repeated_switches_ok &= selected_pane.resize_snapshot().display_ticks > before
             && selected_pane.display_link_resident_for_test()
-            && selected_pane.drawable_layer_identity_for_test() == shared_drawable_layer
+            && selected_pane.drawable_layer_identity_for_test()
+                != hidden_pane.drawable_layer_identity_for_test()
             && !hidden_pane.display_link_resident_for_test();
     }
     repeated_switches_ok &= mt_shell::window_background::select_tab(&window, 0);
@@ -878,13 +920,12 @@ fn main() {
             && peer.retained_in_flight_frames_for_test() == 0
             && !pane_one.drawable_layer_opaque_for_test()
             && !peer.drawable_layer_opaque_for_test()
-            && mt_shell::view::presentation_layer_transit_snapshot_for_test() == (0, 0)
     });
     expect(
         "every pane in a hidden split tab releases its presentation residency",
         split_hidden_ok,
         format!(
-            "hidden={:?}/{:?}, devices={}/{}, layers={}/{}, transit={:?}",
+            "hidden={:?}/{:?}, devices={}/{}, layers={}/{}",
             pane_one.resize_snapshot().drawable_pixels,
             split_peer
                 .as_ref()
@@ -897,10 +938,8 @@ fn main() {
             split_peer
                 .as_ref()
                 .is_some_and(|peer| peer.drawable_layer_attached_for_test()),
-            mt_shell::view::presentation_layer_transit_snapshot_for_test(),
         ),
     );
-    let single_tab_layer = pane_two.drawable_layer_identity_for_test();
     assert!(mt_shell::window_background::select_tab(&window, 0));
     pump_until(2.0, || {
         pane_one.display_link_resident_for_test()
@@ -928,15 +967,15 @@ fn main() {
             && pane_one.drawable_layer_background_alpha_for_test() == Some(0.0)
             && peer.drawable_layer_background_alpha_for_test() == Some(0.0)
             && first != second
-            && (first == single_tab_layer || second == single_tab_layer)
+            && first != pane_two.drawable_layer_identity_for_test()
+            && second != pane_two.drawable_layer_identity_for_test()
             && !pane_two.display_link_resident_for_test()
-            && mt_shell::view::presentation_layer_transit_snapshot_for_test() == (0, 0)
     });
     expect(
-        "restoring an asymmetric split reuses one live layer without leaking surplus transit",
+        "restoring an asymmetric split attaches each pane's own live layer",
         split_restored_ok,
         format!(
-            "drawables={:?}/{:?}, ids={}/{}, source={single_tab_layer}, links={}/{}/{}, transit={:?}",
+            "drawables={:?}/{:?}, ids={}/{}, hidden_id={}, links={}/{}/{}",
             pane_one.resize_snapshot().drawable_pixels,
             split_peer
                 .as_ref()
@@ -945,12 +984,12 @@ fn main() {
             split_peer
                 .as_ref()
                 .map_or(0, |peer| peer.drawable_layer_identity_for_test()),
+            pane_two.drawable_layer_identity_for_test(),
             pane_one.display_link_resident_for_test(),
             split_peer
                 .as_ref()
                 .is_some_and(|peer| peer.display_link_resident_for_test()),
             pane_two.display_link_resident_for_test(),
-            mt_shell::view::presentation_layer_transit_snapshot_for_test(),
         ),
     );
     expect(
@@ -1075,15 +1114,13 @@ fn main() {
             && removed_from_window
             && pane_two.resize_snapshot().drawable_pixels[0] > 1.0
             && closing_layer_ids
-                .is_some_and(|ids| ids.contains(&pane_two.drawable_layer_identity_for_test()))
-            && mt_shell::view::presentation_layer_transit_snapshot_for_test() == (0, 0),
+                .is_some_and(|ids| !ids.contains(&pane_two.drawable_layer_identity_for_test())),
         format!(
-            "closed={closed}, count={}, header={after_close:?}, removed={}, survivor={:?}, survivor_layer={}, closing_layers={closing_layer_ids:?}, transit={:?}",
+            "closed={closed}, count={}, header={after_close:?}, removed={}, survivor={:?}, survivor_layer={}, closing_layers={closing_layer_ids:?}",
             mt_shell::window_background::tab_count(&window),
             removed_from_window,
             pane_two.resize_snapshot().drawable_pixels,
             pane_two.drawable_layer_identity_for_test(),
-            mt_shell::view::presentation_layer_transit_snapshot_for_test(),
         ),
     );
 
@@ -1386,7 +1423,7 @@ fn main() {
         mt_shell::window_background::accessibility_tab_controls_for_probe(&overflow_window);
     let visible_tab_controls = overflow_ax[..50]
         .iter()
-        .filter(|(_, hidden)| !hidden)
+        .filter(|(_, hidden, _)| !hidden)
         .count();
     expect(
         "fifty tabs keep a bounded visible AX strip plus complete overflow navigation",
@@ -1396,11 +1433,11 @@ fn main() {
             && overflow_ax[..50]
                 .iter()
                 .enumerate()
-                .all(|(index, (tag, _))| *tag == index as isize)
+                .all(|(index, (tag, _, focusable))| *tag == index as isize && *focusable)
             && visible_tab_controls > 0
             && visible_tab_controls < 50
-            && overflow_ax[49] == (49, false)
-            && overflow_ax[50..] == [(-1, false), (-3, false), (-2, false)]
+            && overflow_ax[49] == (49, false, true)
+            && overflow_ax[50..] == [(-1, false, true), (-3, false, true), (-2, false, true)]
             && overflow_initial.title_run_builds == 50
             && after_forced_redraws.title_run_builds == overflow_initial.title_run_builds
             && after_forced_redraws.draw_calls >= overflow_initial.draw_calls + 4,
@@ -1961,9 +1998,29 @@ fn main() {
             && !std::ptr::eq(&*plus_child, &*plus_parent),
         format!("header={immediate_plus_header:?}"),
     );
+    // Open again before the first child has produced OSC 7. The pending pane must expose
+    // its inherited seed immediately; otherwise a burst of Command-T falls back to Home.
+    assert!(mt_shell::app::open_tab_for_probe(&plus_window));
+    let plus_burst_header = mt_shell::window_background::tab_header_snapshot(&plus_window);
+    let plus_grandchild = plus_window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .expect("second burst + tab first responder");
+    let plus_burst_url = mt_shell::window_background::tab_deep_link_for_probe(&plus_window, 2)
+        .expect("second burst + tab URL");
+    expect(
+        "a burst Command-T inherits the pending predecessor's CWD without waiting for OSC 7",
+        plus_burst_header.count == 3
+            && plus_burst_header.selected == Some(2)
+            && plus_burst_header.labels.get(2).map(String::as_str) == Some(plus_name.as_ref())
+            && !std::ptr::eq(&*plus_grandchild, &*plus_child),
+        format!("header={plus_burst_header:?}"),
+    );
     pump_until(10.0, || {
         !plus_child.has_pending_initial_session_for_probe()
             && plus_child.resize_snapshot().session_grid.is_some()
+            && !plus_grandchild.has_pending_initial_session_for_probe()
+            && plus_grandchild.resize_snapshot().session_grid.is_some()
     });
     let plus_env_report = plus_dir.join("plus-env.txt");
     insert_text(
@@ -1981,6 +2038,25 @@ fn main() {
         format!(
             "child={:?}, expected={}|{plus_tab_url}",
             plus_env.trim(),
+            plus_dir.display(),
+        ),
+    );
+    let plus_burst_report = plus_dir.join("plus-burst-env.txt");
+    insert_text(
+        &plus_grandchild,
+        &format!(
+            "printf '%s|%s\\n' \"$PWD\" \"$METALTERM_TAB_URL\" > {}\n",
+            shell_quote(&plus_burst_report),
+        ),
+    );
+    pump_until(5.0, || plus_burst_report.exists());
+    let plus_burst_env = std::fs::read_to_string(&plus_burst_report).unwrap_or_default();
+    expect(
+        "the second asynchronous burst tab preserves both CWD and its own stable URL",
+        plus_burst_env.trim() == format!("{}|{plus_burst_url}", plus_dir.display()),
+        format!(
+            "child={:?}, expected={}|{plus_burst_url}",
+            plus_burst_env.trim(),
             plus_dir.display(),
         ),
     );

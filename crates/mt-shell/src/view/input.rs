@@ -442,6 +442,12 @@ fn pending_session_is_finished(view: &TerminalView) -> bool {
     })
 }
 
+fn has_pending_initial_session(view: &TerminalView) -> bool {
+    let key = pending_session_key(view);
+    PENDING_INITIAL_SESSIONS
+        .with_borrow(|pending| pending.iter().any(|candidate| candidate.key == key))
+}
+
 fn take_pending_session(view: &TerminalView) -> Option<PendingInitialSession> {
     let key = pending_session_key(view);
     PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
@@ -1444,6 +1450,14 @@ impl TerminalView {
         if !self.ivars().sized.get() {
             self.resize_drawable();
         }
+        if let Some(cwd) = self
+            .ivars()
+            .renderer
+            .borrow()
+            .session_start_inheritance_hint(None)
+        {
+            seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
+        }
         let tab_url =
             crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
         tab_url.as_deref().map_or_else(
@@ -1464,6 +1478,14 @@ impl TerminalView {
     ) -> mt_gpu::PendingSession {
         if !self.ivars().sized.get() {
             self.resize_drawable();
+        }
+        if let Some(cwd) = self
+            .ivars()
+            .renderer
+            .borrow()
+            .session_start_inheritance_hint(cwd)
+        {
+            seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
         }
         let tab_url =
             crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
@@ -1491,6 +1513,7 @@ impl TerminalView {
         if !self.ivars().sized.get() {
             self.resize_drawable();
         }
+        seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
         let tab_url =
             crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
         tab_url.as_deref().map_or_else(
@@ -1570,10 +1593,14 @@ impl TerminalView {
         session: mt_gpu::PendingSession,
         tab_open_started: Option<std::time::Instant>,
     ) {
-        self.ivars()
-            .renderer
-            .borrow_mut()
-            .finish_initial_session(session);
+        let failed = {
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            renderer.finish_initial_session(session);
+            renderer.startup_error.is_some()
+        };
+        if failed {
+            let _ = crate::window_background::update_tab_title(self, "Shell failed to start");
+        }
         crate::app::startup_mark("PTY session attached");
         if let Some(started) = tab_open_started {
             eprintln!(
@@ -1590,6 +1617,14 @@ impl TerminalView {
     /// falls back to `$HOME` — see [`mt_gpu::Renderer::start_session_in`].
     pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
         self.prepare_session_start();
+        if let Some(cwd) = self
+            .ivars()
+            .renderer
+            .borrow()
+            .session_start_inheritance_hint(cwd)
+        {
+            seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
+        }
         let tab_url =
             crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
         if let Some(tab_url) = tab_url.as_deref() {
@@ -1617,6 +1652,7 @@ impl TerminalView {
     /// through the `shell.working_directory` policy used by ordinary new tabs.
     pub fn start_clock_at(&self, cwd: &std::path::Path) {
         self.prepare_session_start();
+        seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
         let tab_url =
             crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
         if let Some(tab_url) = tab_url.as_deref() {
@@ -1638,6 +1674,16 @@ impl TerminalView {
         resolve_session_cwd(local, remote, || {
             cached_restoration_cwd(self.text_input_owner())
         })
+    }
+
+    pub(crate) fn startup_close_should_settle(&self) -> bool {
+        let renderer = self.ivars().renderer.borrow();
+        renderer.startup_close_should_settle()
+            && (renderer.startup_session_attached() || has_pending_initial_session(self))
+    }
+
+    pub(crate) fn startup_input_uncommitted(&self) -> bool {
+        self.ivars().renderer.borrow().startup_input_uncommitted()
     }
 
     /// Captures the visible grid only when AppKit is already encoding an opted-in
@@ -1663,9 +1709,7 @@ impl TerminalView {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn has_pending_initial_session_for_probe(&self) -> bool {
-        let key = pending_session_key(self);
-        PENDING_INITIAL_SESSIONS
-            .with_borrow(|pending| pending.iter().any(|candidate| candidate.key == key))
+        has_pending_initial_session(self)
     }
 
     #[cfg(debug_assertions)]

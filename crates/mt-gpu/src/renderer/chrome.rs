@@ -774,6 +774,31 @@ impl Renderer {
     /// The input dock. Draws into `self.top`, same as `draw_status_bar` and the overlay
     /// panels — the arbitrary-x chrome layer needs no second GPU sync path per element.
     pub(super) fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
+        // Spawn failure has no PTY that can paint an explanation. Reuse the dead-session
+        // footer band so the themed frame stays intact and the tab gives a concrete,
+        // readable recovery action instead of presenting a false empty terminal.
+        if let Some(error) = self.startup_error.as_deref() {
+            self.dock_geometry = None;
+            self.dock_selection = None;
+            let (top, height) = self.layout.card_band();
+            let rect = crate::elements::kit::Rect {
+                x: 0.0,
+                y: top,
+                w: self.layout.viewport[0],
+                h: height,
+            };
+            let m = self.dock_metrics();
+            let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+            crate::elements::exit_footer::draw(
+                &mut kit,
+                rect,
+                &crate::elements::exit_footer::ExitFooter {
+                    lead: "",
+                    failure: error,
+                },
+            );
+            return;
+        }
         // The dead-session footer takes the band the moment the dock's meaning expires. Checked
         // before `dock_is_input`, not after: the shell's last reported edit line outlives
         // the shell, so the dock would happily go on drawing a chevron and a caret

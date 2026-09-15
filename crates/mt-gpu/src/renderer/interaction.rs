@@ -939,6 +939,28 @@ impl Renderer {
             .is_some_and(|session| session.semantic_phase() != mt_core::SemanticPhase::Unknown)
     }
 
+    /// Whether one bounded close settle can distinguish a transient shell-startup helper
+    /// from a real long-running job. Only the integrated pending-startup state qualifies;
+    /// age alone is never treated as safety.
+    pub fn startup_close_should_settle(&self) -> bool {
+        self.startup_error.is_none()
+            && self.dock_startup.pending()
+            && !self.startup_user_input_seen
+            && !self.child_exited()
+    }
+
+    /// Typeahead accepted before the first prompt must remain protected by close
+    /// confirmation even when the shell itself still owns the foreground process group.
+    pub fn startup_input_uncommitted(&self) -> bool {
+        self.dock_startup.pending() && self.startup_user_input_seen && !self.child_exited()
+    }
+
+    /// Whether startup close policy is observing an attached child rather than a pane that
+    /// has never dispatched a session. The shell combines this with its async-spawn registry.
+    pub fn startup_session_attached(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// Whether shell integration says a live line editor currently owns input.
     #[cfg(feature = "agent-bridge")]
     pub fn prompt_ready_for_agent(&self) -> bool {

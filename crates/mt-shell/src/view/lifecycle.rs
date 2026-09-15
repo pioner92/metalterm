@@ -1,67 +1,5 @@
 use super::*;
 
-thread_local! {
-    /// Stack of synchronous hand-off slots for full-size presentation layers during
-    /// custom-tab selection. WindowServer retains published CAMetalLayer drawables even
-    /// after every application-side retain is dropped, so transferring the live layer is
-    /// the only way to keep tab count from becoming drawable-pool count.
-    ///
-    /// A stack makes a framework-driven reentrant selection independent from its caller.
-    /// Each scope is dropped at the end of that one selection transaction, so surplus
-    /// layers from asymmetric split trees cannot become a process-lifetime high-water
-    /// cache or leak between windows.
-    static PRESENTATION_LAYER_TRANSIT: RefCell<Vec<Vec<Retained<CAMetalLayer>>>> = const {
-        RefCell::new(Vec::new())
-    };
-}
-
-struct PresentationLayerTransitScope;
-
-impl PresentationLayerTransitScope {
-    fn enter() -> Self {
-        PRESENTATION_LAYER_TRANSIT.with(|scopes| scopes.borrow_mut().push(Vec::new()));
-        Self
-    }
-}
-
-impl Drop for PresentationLayerTransitScope {
-    fn drop(&mut self) {
-        PRESENTATION_LAYER_TRANSIT.with(|scopes| {
-            let removed = scopes.borrow_mut().pop();
-            debug_assert!(
-                removed.is_some(),
-                "presentation-layer scope must be balanced"
-            );
-        });
-    }
-}
-
-/// Bounds full-size drawable reuse to one synchronous custom-tab mutation.
-pub(crate) fn with_presentation_layer_transfer<R>(f: impl FnOnce() -> R) -> R {
-    let _scope = PresentationLayerTransitScope::enter();
-    f()
-}
-
-fn take_transferred_presentation_layer() -> Option<Retained<CAMetalLayer>> {
-    PRESENTATION_LAYER_TRANSIT.with(|scopes| scopes.borrow_mut().last_mut().and_then(Vec::pop))
-}
-
-fn offer_transferred_presentation_layer(layer: &CAMetalLayer) {
-    PRESENTATION_LAYER_TRANSIT.with(|scopes| {
-        if let Some(scope) = scopes.borrow_mut().last_mut() {
-            scope.push(layer.retain());
-        }
-    });
-}
-
-#[cfg(debug_assertions)]
-pub(super) fn presentation_layer_transit_snapshot_for_test() -> (usize, usize) {
-    PRESENTATION_LAYER_TRANSIT.with(|scopes| {
-        let scopes = scopes.borrow();
-        (scopes.len(), scopes.iter().map(Vec::len).sum())
-    })
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrawableResidencyAction {
     KeepResident,
@@ -402,11 +340,11 @@ impl TerminalView {
             .map(|color| CGColor::alpha(Some(&color)))
     }
 
-    /// Makes a newly constructed pane eligible to receive the current tab's live layer.
+    /// Makes a newly constructed pane eligible for custom-tab drawable suspension.
     ///
     /// This runs before the pane joins a window. Marking it suspended is essential: its
-    /// first AppKit layout must take the layer placed in `PRESENTATION_LAYER_TRANSIT`
-    /// instead of treating its never-presented constructor layer as already resident.
+    /// first AppKit layout must restore its own dormant layer instead of treating its
+    /// never-presented constructor layer as already resident.
     pub(crate) fn prepare_for_custom_tab_attachment(&self) {
         let iv = self.ivars();
         if iv.drawable_suspended.replace(true) {
@@ -935,17 +873,12 @@ impl TerminalView {
         };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        let layer = if matches!(action, DrawableResidencyAction::Restore) {
-            take_transferred_presentation_layer().map_or_else(
-                || iv.layer.borrow().clone(),
-                |live| {
-                    *iv.layer.borrow_mut() = live.clone();
-                    live
-                },
-            )
-        } else {
-            iv.layer.borrow().clone()
-        };
+        // A CAMetalLayer is layer-hosting state, not a transferable drawable cache.
+        // Moving the previous tab's layer into another NSView left Core Animation with a
+        // stale hosting relationship: the renderer kept submitting to a live layer while
+        // the selected view remained visually blank. Each pane now restores only its own
+        // dormant layer; the old full-size layer is released when that pane suspends.
+        let layer = iv.layer.borrow().clone();
         layer.setContentsScale(scale);
         if matches!(action, DrawableResidencyAction::Restore) {
             layer.setDevice(Some(&iv.drawable_device));
@@ -980,7 +913,6 @@ impl TerminalView {
             dormant.setDevice(None);
             *iv.layer.borrow_mut() = dormant;
             iv.layer_bg.set(None);
-            offer_transferred_presentation_layer(&layer);
         } else if matches!(action, DrawableResidencyAction::Restore) {
             // AppKit may cache the old backing layer across wantsLayer=false/true instead
             // of asking `makeBackingLayer` again. Install the exact replacement retained
@@ -1078,42 +1010,5 @@ impl TerminalView {
         let bounds = content.bounds();
         let content = content.convertRect_toView(bounds, None);
         content_layout_top_inset(content, window.contentLayoutRect())
-    }
-}
-
-#[cfg(test)]
-mod presentation_layer_transfer_tests {
-    use super::*;
-
-    #[test]
-    fn nested_transfer_scopes_are_isolated_and_balanced() {
-        assert_eq!(presentation_layer_transit_snapshot_for_test(), (0, 0));
-        let outer = CAMetalLayer::new();
-        let identity = Retained::as_ptr(&outer) as usize;
-        with_presentation_layer_transfer(|| {
-            offer_transferred_presentation_layer(&outer);
-            assert_eq!(presentation_layer_transit_snapshot_for_test(), (1, 1));
-            with_presentation_layer_transfer(|| {
-                assert!(take_transferred_presentation_layer().is_none());
-                assert_eq!(presentation_layer_transit_snapshot_for_test(), (2, 1));
-            });
-            let recovered = take_transferred_presentation_layer().expect("outer layer");
-            assert_eq!(Retained::as_ptr(&recovered) as usize, identity);
-            assert_eq!(presentation_layer_transit_snapshot_for_test(), (1, 0));
-        });
-        assert_eq!(presentation_layer_transit_snapshot_for_test(), (0, 0));
-    }
-
-    #[test]
-    fn a_panicking_transfer_scope_releases_its_layers_and_depth() {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_presentation_layer_transfer(|| {
-                let layer = CAMetalLayer::new();
-                offer_transferred_presentation_layer(&layer);
-                panic!("abort transfer");
-            });
-        }));
-        assert!(result.is_err());
-        assert_eq!(presentation_layer_transit_snapshot_for_test(), (0, 0));
     }
 }

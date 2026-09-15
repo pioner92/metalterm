@@ -29,6 +29,13 @@ thread_local! {
     static NATIVE_TAB_CLOSES: RefCell<Vec<NativeTabClose>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether a close/quit decision currently owns the application's modal boundary.
+/// Window-mutating commands use this to stay consistent with close requests, which are
+/// already ignored while the stable confirmation target is pending.
+pub(crate) fn confirmation_pending() -> bool {
+    PENDING.with(|pending| pending.get() != Pending::None)
+}
+
 /// Why the policy requires a confirmation.
 ///
 /// `Always` and `MultipleTabs` are decided entirely from cached settings and AppKit state.
@@ -138,7 +145,7 @@ fn confirm(
     trigger: Trigger,
     action: impl Fn() + 'static,
 ) {
-    if PENDING.with(|pending| pending.get() != Pending::None) {
+    if confirmation_pending() {
         return;
     }
     PENDING.with(|pending| pending.set(Pending::Close));
@@ -166,6 +173,9 @@ fn trigger_for_view(view: &TerminalView) -> Option<Trigger> {
         Some(mt_core::settings::ConfirmCloseMode::Never) => None,
         Some(mt_core::settings::ConfirmCloseMode::Always) => Some(Trigger::Always),
         Some(mt_core::settings::ConfirmCloseMode::Running) => {
+            if view.startup_input_uncommitted() {
+                return Some(Trigger::Process(mt_core::CloseRisk::UnknownAlive));
+            }
             let risk = view.close_risk();
             (risk != mt_core::CloseRisk::Safe).then_some(Trigger::Process(risk))
         }
@@ -192,6 +202,29 @@ fn trigger_for_panes(panes: &[Retained<TerminalView>], tab_count: usize) -> Opti
     None
 }
 
+fn startup_settle_requested_for_view(view: &TerminalView) -> bool {
+    matches!(
+        view.confirm_close_mode(),
+        Some(mt_core::settings::ConfirmCloseMode::Running)
+    ) && view.startup_close_should_settle()
+}
+
+fn startup_settle_requested(panes: &[Retained<TerminalView>]) -> bool {
+    let mut settle = false;
+    for pane in panes {
+        match pane.confirm_close_mode() {
+            Some(mt_core::settings::ConfirmCloseMode::Running) => {
+                settle |= pane.startup_close_should_settle();
+            }
+            Some(mt_core::settings::ConfirmCloseMode::Never) => {}
+            // Unknown and Always already require an immediate confirmation. Delaying them
+            // would briefly remove the modal boundary and let window mutations through.
+            None | Some(mt_core::settings::ConfirmCloseMode::Always) => return false,
+        }
+    }
+    settle
+}
+
 pub(crate) fn request_surface(view: &TerminalView) {
     let Some(window) = view.window() else { return };
     let only_pane = view.is_only_pane();
@@ -201,6 +234,12 @@ pub(crate) fn request_surface(view: &TerminalView) {
     let custom_tab = only_pane
         .then(|| crate::window_background::tab_id_for_view(view))
         .flatten();
+    if let Some(id) = custom_tab
+        && startup_settle_requested_for_view(view)
+        && crate::window_background::defer_startup_tab_close(&window, id)
+    {
+        return;
+    }
     let closes_one_of_many_tabs =
         custom_tab.is_some() && crate::window_background::tab_count(&window) > 1;
     let kind = if only_pane {
@@ -252,6 +291,14 @@ pub(crate) fn request_tab_at(window: &NSWindow, index: usize) {
 }
 
 pub(crate) fn request_tab_id(window: &NSWindow, id: crate::tab_model::TabId) {
+    request_tab_id_impl(window, id, true);
+}
+
+pub(crate) fn request_tab_id_after_startup_settle(window: &NSWindow, id: crate::tab_model::TabId) {
+    request_tab_id_impl(window, id, false);
+}
+
+fn request_tab_id_impl(window: &NSWindow, id: crate::tab_model::TabId, allow_settle: bool) {
     // A context-menu item can outlive its clicked tab while AppKit tracks the menu. Check
     // identity before the one-tab shortcut; otherwise stale A with only B remaining would
     // incorrectly close B's whole window.
@@ -264,6 +311,12 @@ pub(crate) fn request_tab_id(window: &NSWindow, id: crate::tab_model::TabId) {
         Kind::Tab
     };
     let panes = crate::window_background::tab_panes(window, id);
+    if allow_settle
+        && startup_settle_requested(&panes)
+        && crate::window_background::defer_startup_tab_close(window, id)
+    {
+        return;
+    }
     let trigger = panes.iter().find_map(|pane| trigger_for_view(pane));
     let target = window.retain();
     let close = move || {
