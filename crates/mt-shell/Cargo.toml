@@ -65,6 +65,14 @@ name = "native_drag_end"
 harness = false
 
 [[test]]
+name = "tab_regressions"
+harness = false
+
+[[test]]
+name = "tab_visuals"
+harness = false
+
+[[test]]
 name = "close_confirmation"
 harness = false
 

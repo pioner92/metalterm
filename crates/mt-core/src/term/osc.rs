@@ -1,5 +1,17 @@
 use super::*;
 
+fn progress_value(raw: &[u8]) -> Option<u8> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut value = 0_u16;
+    for byte in raw {
+        let digit = byte.checked_sub(b'0').filter(|digit| *digit <= 9)?;
+        value = value.saturating_mul(10).saturating_add(u16::from(digit));
+    }
+    Some(value.min(100) as u8)
+}
+
 /// Handles one OSC sequence after the `Perform` edge has preserved printable-run order.
 pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: bool) {
     let Some(kind) = params.first() else { return };
@@ -203,13 +215,57 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
         // A terminal that does not separate them hands the user a banner reading
         // `4;50` every time a program reports a percentage. rio tests for the progress
         // form first and falls back (`performer/handler.rs:1158-1168`); so does this.
-        // Progress itself is not implemented — there is nothing in this app that would
-        // draw it — so the sequence is recognised and dropped rather than mistaken.
+        // The report is retained as scalar model state. Native chrome consumes it without
+        // turning percentage updates into grid damage or desktop notifications.
         b"9" => {
             let Some(body) = params.get(1).copied() else {
                 return;
             };
             if body == b"4" {
+                let Some(state) = params.get(2).copied() else {
+                    return;
+                };
+                let previous = t
+                    .progress_report
+                    .and_then(|report| report.progress)
+                    .unwrap_or(0);
+                let report = match state {
+                    b"0" => None,
+                    b"1" => Some(ProgressReport {
+                        state: ProgressState::Set,
+                        progress: Some(
+                            params
+                                .get(3)
+                                .and_then(|raw| progress_value(raw))
+                                .unwrap_or(0),
+                        ),
+                    }),
+                    b"2" => Some(ProgressReport {
+                        state: ProgressState::Error,
+                        progress: Some(
+                            params
+                                .get(3)
+                                .and_then(|raw| progress_value(raw))
+                                .unwrap_or(previous),
+                        ),
+                    }),
+                    b"3" => Some(ProgressReport {
+                        state: ProgressState::Indeterminate,
+                        progress: Some(previous),
+                    }),
+                    b"4" => Some(ProgressReport {
+                        state: ProgressState::Pause,
+                        progress: Some(
+                            params
+                                .get(3)
+                                .and_then(|raw| progress_value(raw))
+                                .unwrap_or(previous),
+                        ),
+                    }),
+                    _ => return,
+                };
+                t.progress_report = report;
+                t.progress_revision = t.progress_revision.wrapping_add(1);
                 return;
             }
             let Ok(body) = std::str::from_utf8(body) else {

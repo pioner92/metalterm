@@ -128,6 +128,9 @@ pub(super) fn dispatch(t: &mut TermState, intermediates: &[u8], ignore: bool, by
             t.cwd_mark_bytes = 0;
             t.forget_edit_line();
             t.link_id = NO_LINK;
+            t.progress_report = None;
+            t.progress_revision = t.progress_revision.wrapping_add(1);
+            t.reset_revision = t.reset_revision.wrapping_add(1);
             t.semantic = SemanticTracker::default();
             t.objects = ObjectTable::default();
             t.objects_trimmed_to = 0;

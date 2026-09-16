@@ -519,10 +519,10 @@ mod suite {
             .iter()
             .map(|p| p.drawable_retirement_for_test().3)
             .collect();
-        for index in 0..24 {
+        for (index, pane) in burst.iter().enumerate() {
             assert!(tabs::select_tab(&burst_window, index));
-            burst[index].start_display_link();
-            assert!(burst[index].display_link_resident_for_test());
+            pane.start_display_link();
+            assert!(pane.display_link_resident_for_test());
         }
         assert!(tabs::select_tab(&burst_window, 0));
         wait(

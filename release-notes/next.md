@@ -1,22 +1,36 @@
 ## What's new
 
-- Replaced native terminal tab groups with accessible custom tabs, including smooth create/close/reorder motion, live dragging between existing windows or into a new window without restarting the session, fast overflow navigation with a complete tab picker, runtime deep links for focusing an exact tab from another app, exact focus/session restoration, hover-close controls, and the Settings shortcut at the right edge.
+- Replaced native terminal tab groups with accessible custom tabs, with smooth create, close and reorder motion, hover-close controls, and the Settings shortcut at the right edge.
+- Added live tab dragging between windows without restarting sessions, a complete overflow tab picker, deep links for focusing tabs from other apps, and exact focus restoration.
 - Reduced the shipped universal app footprint while retaining a separate dSYM for profiling and crash symbolication.
+- Added Move Tab to New Window and Close Other Tabs to the Window menu, and Move Tab to New Window to each tab's context menu, so tabs can be managed without dragging.
+- Added a Close Tab action to each tab's VoiceOver element.
+- Added protocol-driven tab status indicators: badges pulse while work is running, briefly confirm success, and retain background failures, while explicit progress reports use a mutually exclusive lower bar.
 
 ## Changed
 
+- Softened tab transitions and drop settling, and added a shorter, centered insertion marker with smooth movement and fading.
 - Added a compact single-session header that gives unused tab-strip space back to the terminal grid, with global “Always show tabs” and per-window “Show Tab Bar” controls, grouped pinned tab actions, and the original top-aligned Settings shortcut.
 - Made multi-tab widths equal and adaptive from 180 to 120 points before scrolling, smoothly revealing the tab-list chevron only for real overflow without title changes shifting tabs or close animations clipping survivors.
 - Reduced graphics memory retained by hidden tabs while preserving their sessions and stable rendering layers, including tabs whose shells are still starting.
+- Removed the per-window tab and pane limit while window restoration is off; with restoration on, an oversized window now restores its selected tab and as many others as fit instead of a single fresh pane.
+- Right-clicking a background tab now opens its menu without switching to it, and Move Tab destinations are named by window title instead of internal window numbers.
 
 ## Fixed
 
-- Added a compact window preview when dragging a tab out and prevented cancelled or stale drags from moving or reopening their source window.
-
-- Kept tab transfers within restorable window limits, disabled unavailable tab and contextual close actions, and corrected the Show/Hide Tab Bar menu state.
+- Removed stale tab-overflow controls immediately when rapid mouse-closing leaves only tabs that fit, while preserving safe repeated close clicks.
+- Preserved dragged tabs' rounded tops and restored window transparency, blur, and material themes across the header and tab surfaces.
+- Added a compact window preview when dragging a tab out and prevented cancelled or stale drags from moving or reopening their source window, including when Escape cancels a drag.
+- Kept windows created or moved by dragging a tab within their destination display when they fit, kept oversized windows' title bars reachable, and stopped a slight horizontal overshoot while reordering from tearing a tab out.
+- Disabled unavailable tab and contextual close actions, corrected the Show/Hide Tab Bar menu state, and stopped a disabled New Tab button from dragging or zooming the window.
+- Made double-clicking empty tab-bar space follow the system titlebar setting, including its default Zoom.
+- Opened Finder “New Metalterm Tab Here” requests in a new window when the frontmost window cannot take another tab.
+- Kept a refused tab move from changing the source window's selected tab, and kept the blur fallback from covering earlier tabs.
+- Preserved the remaining tabs when one archived tab could not be rebuilt during window restoration.
 - Preserved paused rendering and refreshed display timing when moving a tab between windows on different displays.
 - Updated custom tab headers immediately when changing themes, without waiting for another tab or pointer interaction.
 - Fixed blank custom tabs after switching, including missing themed chrome and Input Dock content.
 - Fixed UI Scale changes so existing tab and control geometry updates immediately without requiring interaction.
 - Preserved native window-control positions during startup and resizing.
-- Preserved the working directory across burst-created tabs, blocked tab/window commands behind close confirmation, showed recoverable shell-start failures in the tab, and avoided false close warnings during transient shell startup without discarding typeahead or real jobs.
+- Preserved the working directory across burst-created tabs, blocked tab/window commands behind close confirmation, showed recoverable shell-start failures in the tab, and avoided false close warnings during transient shell startup without discarding typeahead or real jobs — now also for the window close button and Close Other Tabs.
+- Closing a tab whose shell is still starting no longer briefly stalls the interface.

@@ -35,227 +35,12 @@ type PendingSessionCallback = Box<dyn FnOnce() + Send + 'static>;
 
 static TAB_TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-#[cfg(debug_assertions)]
-#[derive(Default)]
-struct InitialSessionSpawnGateState {
-    blocked: bool,
-    arrivals: u64,
-    completions: u64,
-}
+#[path = "pending_spawn.rs"]
+mod pending_spawn;
 
 #[cfg(debug_assertions)]
-fn initial_session_spawn_gate() -> &'static (
-    std::sync::Mutex<InitialSessionSpawnGateState>,
-    std::sync::Condvar,
-) {
-    static GATE: std::sync::OnceLock<(
-        std::sync::Mutex<InitialSessionSpawnGateState>,
-        std::sync::Condvar,
-    )> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| {
-        (
-            std::sync::Mutex::new(InitialSessionSpawnGateState::default()),
-            std::sync::Condvar::new(),
-        )
-    })
-}
-
-/// Debug-only deterministic barrier immediately before an asynchronous initial session
-/// resolves its CWD and forks. A harness owns one gate at a time and Drop always releases
-/// every arrived worker, including while unwinding an assertion.
-#[cfg(debug_assertions)]
-pub struct InitialSessionSpawnGate {
-    arrival_before: u64,
-    completion_before: u64,
-    released: bool,
-}
-
-#[cfg(debug_assertions)]
-impl InitialSessionSpawnGate {
-    pub fn arm() -> Self {
-        let (lock, _) = initial_session_spawn_gate();
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert!(!state.blocked, "initial-session spawn gate already armed");
-        state.blocked = true;
-        Self {
-            arrival_before: state.arrivals,
-            completion_before: state.completions,
-            released: false,
-        }
-    }
-
-    pub fn wait_until_blocked(&self, timeout: std::time::Duration) -> bool {
-        let (lock, condition) = initial_session_spawn_gate();
-        let deadline = std::time::Instant::now() + timeout;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if state.arrivals > self.arrival_before {
-                return true;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let waited = condition
-                .wait_timeout(state, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = waited.0;
-            if waited.1.timed_out() && state.arrivals <= self.arrival_before {
-                return false;
-            }
-        }
-    }
-
-    pub fn release(&mut self) {
-        if self.released {
-            return;
-        }
-        let (lock, condition) = initial_session_spawn_gate();
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.blocked = false;
-        self.released = true;
-        condition.notify_all();
-    }
-
-    pub fn wait_until_completed(&self, timeout: std::time::Duration) -> bool {
-        let (lock, condition) = initial_session_spawn_gate();
-        let deadline = std::time::Instant::now() + timeout;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if state.completions > self.completion_before {
-                return true;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let waited = condition
-                .wait_timeout(state, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = waited.0;
-            if waited.1.timed_out() && state.completions <= self.completion_before {
-                return false;
-            }
-        }
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for InitialSessionSpawnGate {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-#[cfg(debug_assertions)]
-fn wait_at_initial_session_spawn_gate() {
-    let (lock, condition) = initial_session_spawn_gate();
-    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !state.blocked {
-        return;
-    }
-    state.arrivals = state.arrivals.saturating_add(1);
-    condition.notify_all();
-    while state.blocked {
-        state = condition
-            .wait(state)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
-}
-
-#[cfg(debug_assertions)]
-fn note_initial_session_spawn_completed() {
-    let (lock, condition) = initial_session_spawn_gate();
-    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.completions = state.completions.saturating_add(1);
-    condition.notify_all();
-}
-
-#[derive(Default)]
-struct PendingSessionCompletion {
-    completed: std::sync::atomic::AtomicBool,
-    callback: std::sync::Mutex<Option<PendingSessionCallback>>,
-}
-
-impl PendingSessionCompletion {
-    fn completed() -> Self {
-        Self {
-            completed: std::sync::atomic::AtomicBool::new(true),
-            callback: std::sync::Mutex::new(None),
-        }
-    }
-
-    fn schedule(callback: PendingSessionCallback) {
-        let Some(run_loop) = objc2_core_foundation::CFRunLoop::main() else {
-            dispatch2::DispatchQueue::main().exec_async(move || Self::invoke(callback));
-            return;
-        };
-        // SAFETY: Core Foundation publishes this immortal mode constant for work that
-        // must also run while AppKit temporarily changes the loop's concrete mode.
-        let Some(mode) = (unsafe { objc2_core_foundation::kCFRunLoopCommonModes }) else {
-            dispatch2::DispatchQueue::main().exec_async(move || Self::invoke(callback));
-            return;
-        };
-        let callback = std::sync::Mutex::new(Some(callback));
-        let block = block2::RcBlock::new(move || {
-            if let Some(callback) = callback
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-            {
-                Self::invoke(callback);
-            }
-        });
-        // SAFETY: `mode` is Core Foundation's own run-loop mode and `perform_block`
-        // copies the block before this retained handle leaves scope.
-        unsafe {
-            run_loop.perform_block(Some(mode.as_ref()), Some(&block));
-        }
-        // `perform_block` schedules but deliberately does not wake the loop. Do both so a
-        // completed shell is adopted now, not on the next 8–16 ms display turn.
-        run_loop.wake_up();
-    }
-
-    fn invoke(callback: PendingSessionCallback) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
-            let _ = std::io::Write::write_all(
-                &mut std::io::stderr().lock(),
-                b"mt-gpu: initial session completion callback panicked\n",
-            );
-        }
-    }
-
-    fn is_completed(&self) -> bool {
-        self.completed.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn register(&self, callback: PendingSessionCallback) {
-        let mut slot = self
-            .callback
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.completed.load(std::sync::atomic::Ordering::Acquire) {
-            drop(slot);
-            Self::schedule(callback);
-        } else {
-            debug_assert!(slot.is_none(), "completion callback registered twice");
-            *slot = Some(callback);
-        }
-    }
-
-    fn complete(&self) {
-        self.completed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let callback = self
-            .callback
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(callback) = callback {
-            Self::schedule(callback);
-        }
-    }
-}
+pub use pending_spawn::InitialSessionSpawnGate;
+use pending_spawn::*;
 
 enum PendingCwd {
     Policy(SessionStartPlan),
@@ -311,6 +96,25 @@ impl PendingSession {
     /// Register once: registration may race completion, and exactly one side schedules it.
     pub fn on_ready_main(&mut self, callback: impl FnOnce() + Send + 'static) {
         self.completion.register(Box::new(callback));
+    }
+
+    /// Abandons an unadopted session without ending it on the caller's thread.
+    ///
+    /// Once the worker has published its `Session`, dropping the receiver drops that
+    /// buffered value where the drop happens, and `Session`'s `Drop` is the synchronous
+    /// `shutdown`: up to 50 ms per I/O thread plus a 200 ms SIGHUP→SIGKILL grace. A tab
+    /// closed between publication and adoption must not stall the main thread for that.
+    /// An unfinished worker is simply waited for here, off the caller's thread, and its
+    /// result is dropped the same way.
+    pub fn discard(self) {
+        let PendingSessionTask::Running(receiver) = self.task else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("mt-session-discard".into())
+            .spawn(move || drop(receiver.recv()));
+        // Thread exhaustion leaves only the inline drop; it is still correct, just slow.
+        drop(spawned);
     }
 }
 
@@ -514,13 +318,13 @@ impl Renderer {
         header_visible: bool,
         header_controls_visible: bool,
     ) {
-        self.resize_with_header_controls_inset(
+        self.resize_with_header_controls_insets(
             width_px,
             height_px,
             scale,
             header_visible,
             header_controls_visible,
-            self.system_top_inset,
+            self.header_insets(),
         );
     }
 
@@ -536,6 +340,34 @@ impl Renderer {
         header_controls_visible: bool,
         system_top_inset: f64,
     ) {
+        self.resize_with_header_controls_insets(
+            width_px,
+            height_px,
+            scale,
+            header_visible,
+            header_controls_visible,
+            HeaderInsets {
+                system: system_top_inset,
+                custom: 0.0,
+            },
+        );
+    }
+
+    /// Recomputes the grid with independent AppKit and custom-header reservations.
+    ///
+    /// The AppKit inset is an obstruction reported by `contentLayoutRect`; the custom
+    /// tab header is painted by an overlaid AppKit view but its background comes from this
+    /// renderer.  Keeping them separate prevents a tab count change from masquerading as
+    /// a titlebar/accessory transition in lifecycle probes.
+    pub fn resize_with_header_controls_insets(
+        &mut self,
+        width_px: f64,
+        height_px: f64,
+        scale: f64,
+        header_visible: bool,
+        header_controls_visible: bool,
+        insets: HeaderInsets,
+    ) {
         self.geometry_ready = true;
         if self.header_controls_visible != header_controls_visible {
             self.header_controls_visible = header_controls_visible;
@@ -547,11 +379,15 @@ impl Renderer {
             self.mark_dirty();
         }
         self.header_visible = header_visible;
-        self.system_top_inset = if system_top_inset.is_finite() {
-            system_top_inset.max(0.0)
-        } else {
-            0.0
+        let normalized = |value: f64| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
         };
+        self.header_inset = normalized(insets.system).max(normalized(insets.custom));
+        self.custom_header_active = normalized(insets.custom) > 0.0;
         // A window dragged to a display with a different backing scale needs glyphs
         // rasterized for that scale. The context keys its atlases on scale, so this is
         // a lookup that usually finds an existing one rather than a rebuild.
@@ -581,14 +417,14 @@ impl Renderer {
             }
         }
         let chrome = self.chrome_wanted();
-        let layout = GridLayout::session_with_header_inset(
+        let layout = GridLayout::session_with_header_insets(
             &self.atlas(),
             width_px,
             height_px,
             chrome,
             self.ui_zoom,
             self.header_visible,
-            self.system_top_inset,
+            self.header_insets(),
         );
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
@@ -606,6 +442,23 @@ impl Renderer {
             // both resize the session without ever reaching this function.
         }
         self.flush_pty_resize();
+    }
+
+    #[inline]
+    pub(super) fn header_insets(&self) -> HeaderInsets {
+        // Only the effective height and its exact/custom policy need to survive a font
+        // or chrome rebuild; AppKit owns and supplies the independent inputs on resize.
+        if self.custom_header_active {
+            HeaderInsets {
+                system: 0.0,
+                custom: self.header_inset,
+            }
+        } else {
+            HeaderInsets {
+                system: self.header_inset,
+                custom: 0.0,
+            }
+        }
     }
 
     /// Reshapes the session, and decides what the rewrap leaves the selection pointing at.
@@ -1101,6 +954,7 @@ impl Renderer {
                 self.native_suggestion = "";
                 self.startup_prompt_input_sent = false;
                 self.native_resize = None;
+                self.reset_tab_activity();
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());
                 // The child was born at `spawned_at`. Window restoration, a backing-scale
@@ -1275,9 +1129,14 @@ impl Renderer {
         self.status_bar_cache.reset_session();
         self.chrome_dirty = true;
         self.native_suggestion = "";
+        self.reset_tab_activity();
         // Dropping the watcher drops the `Sender` its thread is parked on, which is the
         // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
         self.git_watcher = None;
+    }
+
+    pub(super) fn reset_tab_activity(&mut self) {
+        self.tab_activity.reset();
     }
 
     /// Debug probes own inert child processes and must reap them before their short-lived

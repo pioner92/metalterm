@@ -1002,6 +1002,22 @@ impl Renderer {
             .filter(|t| !t.is_empty())
     }
 
+    /// Stable native-tab label with an agent-owned Braille spinner prefix removed. The
+    /// matching activity edge is exposed separately through [`Self::tab_activity`].
+    pub fn tab_title(&self) -> Option<&str> {
+        self.title()
+            .map(stable_tab_title)
+            .filter(|title| !title.is_empty())
+    }
+
+    #[must_use]
+    pub fn tab_activity(&self) -> TabActivitySnapshot {
+        TabActivitySnapshot {
+            revision: self.tab_activity.revision,
+            activity: self.tab_activity.visible,
+        }
+    }
+
     pub fn application_cursor(&self) -> bool {
         self.session
             .as_ref()

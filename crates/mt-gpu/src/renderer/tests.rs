@@ -1808,6 +1808,72 @@ fn native_tab_inset_does_not_move_the_settings_gear_down() {
     );
 }
 
+#[test]
+fn custom_tab_header_reservation_keeps_the_renderer_full_size_and_controls_off() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize_with_header_controls_insets(
+        1200.0,
+        700.0,
+        2.0,
+        true,
+        false,
+        HeaderInsets {
+            system: 0.0,
+            custom: 45.0,
+        },
+    );
+    assert_eq!(renderer.layout.chrome_top, 90.0);
+    assert_eq!(renderer.layout.viewport, [1200.0, 700.0]);
+    assert!(!renderer.header_controls_visible());
+
+    // Resize, font and UI-scale relayouts must preserve the named reservation even
+    // though their legacy entry points do not receive it again from AppKit.
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.set_ui_scale(1.3);
+    renderer.set_font_size(15.0);
+    assert_eq!(renderer.layout.chrome_top, 90.0);
+    assert!(!renderer.header_controls_visible());
+
+    // A real AppKit obstruction is still independent and wins only when taller.
+    renderer.resize_with_header_controls_insets(
+        1200.0,
+        700.0,
+        2.0,
+        true,
+        false,
+        HeaderInsets {
+            system: 68.0,
+            custom: 45.0,
+        },
+    );
+    assert_eq!(renderer.layout.chrome_top, 136.0);
+    assert!(!renderer.header_controls_visible());
+
+    // A device-rounded compact header can be fractionally shorter than the legacy
+    // minimum. Keep its exact edge through subsequent font/chrome-driven relayouts.
+    renderer.resize_with_header_controls_insets(
+        1200.0,
+        700.0,
+        2.0,
+        true,
+        false,
+        HeaderInsets {
+            system: 0.0,
+            custom: 33.5,
+        },
+    );
+    renderer.set_ui_scale(1.0);
+    renderer.resize(1200.0, 700.0, 2.0);
+    assert_eq!(renderer.layout.chrome_top, 67.0);
+}
+
 /// The wash travels rather than snapping, and it stops costing anything the moment
 /// it arrives.
 ///
@@ -2933,6 +2999,20 @@ fn the_feed_lift_is_not_a_displacement() {
             (renderer.content_origin() - before).abs() < 1e-9,
             "the origin moved while the lift was in flight"
         );
+    }
+}
+
+#[test]
+fn activity_spinner_titles_are_recognized_without_eating_real_braille() {
+    for frame in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] {
+        let title = format!("{frame}  codex");
+        assert!(title_has_activity_spinner(&title));
+        assert_eq!(stable_tab_title(&title), "codex");
+    }
+
+    for title in ["⠋codex", "⣿ codex", "braille ⠋ title", "  ⠋ codex", ""] {
+        assert!(!title_has_activity_spinner(title), "{title:?}");
+        assert_eq!(stable_tab_title(title), title);
     }
 }
 

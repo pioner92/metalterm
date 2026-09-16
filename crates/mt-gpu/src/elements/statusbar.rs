@@ -743,7 +743,7 @@ fn fit_prefix<'a>(kit: &mut Kit<'_>, text: &'a str, max_width: f64) -> (&'a str,
     let mut low = 0;
     let mut high = char_count;
     while low < high {
-        let chars = (low + high + 1) / 2;
+        let chars = (low + high).div_ceil(2);
         let end = text
             .char_indices()
             .nth(chars)

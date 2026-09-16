@@ -189,6 +189,11 @@ fn trigger_for_panes(panes: &[Retained<TerminalView>], tab_count: usize) -> Opti
             None => return Some(Trigger::Process(mt_core::CloseRisk::UnknownAlive)),
             Some(mt_core::settings::ConfirmCloseMode::Never) => continue,
             Some(mt_core::settings::ConfirmCloseMode::Always) => return Some(Trigger::Always),
+            Some(mt_core::settings::ConfirmCloseMode::Running)
+                if pane.startup_input_uncommitted() =>
+            {
+                return Some(Trigger::Process(mt_core::CloseRisk::UnknownAlive));
+            }
             Some(mt_core::settings::ConfirmCloseMode::Running) if tab_count > 1 => {
                 return Some(Trigger::MultipleTabs(tab_count));
             }
@@ -383,6 +388,15 @@ pub(crate) fn window_should_close(window: &NSWindow) -> bool {
 
 fn request_single_native_window(window: &NSWindow) -> bool {
     let custom_tabs = crate::window_background::tab_count(window);
+    // The red button on a lone tab is Command-W on that tab: give a shell that is still
+    // running its startup helpers the same one bounded settle before sampling close risk.
+    if custom_tabs == 1
+        && let Some(id) = crate::window_background::selected_tab_id(window)
+        && startup_settle_requested(&crate::window_background::tab_panes(window, id))
+        && crate::window_background::defer_startup_tab_close(window, id)
+    {
+        return false;
+    }
     let multiple_tabs = if custom_tabs > 1 { custom_tabs } else { 0 };
     let Some((anchor, trigger)) =
         crate::app::first_close_trigger(Some(&[window.retain()]), multiple_tabs)
@@ -463,10 +477,13 @@ pub(crate) fn request_other_tabs_except(window: &NSWindow, keep: crate::tab_mode
         if !live.contains(&keep) {
             return;
         }
-        let ids: Vec<_> = crate::window_background::tab_ids(window)
-            .into_iter()
-            .filter(|id| *id != keep)
-            .collect();
+        let ids: Vec<_> = live.into_iter().filter(|id| *id != keep).collect();
+        // Closing the one other tab is closing a tab: route it through the single-tab
+        // policy so a starting shell gets the same bounded settle and typeahead guard.
+        if let [only] = ids[..] {
+            request_tab_id(window, only);
+            return;
+        }
         let panes: Vec<_> = ids
             .iter()
             .flat_map(|id| crate::window_background::tab_panes(window, *id))

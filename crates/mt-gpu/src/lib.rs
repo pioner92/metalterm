@@ -44,8 +44,9 @@ pub use overlay::{Key, KeyOutcome, Kind as OverlayKind, Mods, Overlay, ShellActi
 #[cfg(debug_assertions)]
 pub use renderer::InitialSessionSpawnGate;
 pub use renderer::{
-    PendingSession, Present, PromptClickCandidate, Renderer, RendererError, ResizeState,
-    SecondaryClickAction, SelectionMove, rgb_bytes, srgb_to_linear, theme_bg_srgb,
+    HeaderInsets, PendingSession, Present, PromptClickCandidate, Renderer, RendererError,
+    ResizeState, SecondaryClickAction, SelectionMove, TabActivity, TabActivitySnapshot, rgb_bytes,
+    srgb_to_linear, theme_bg_srgb,
 };
 pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use search::{Pattern, SearchOptions};

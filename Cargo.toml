@@ -46,6 +46,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "objc2-quartz-core",
     "NSAccessibility",
     "NSAccessibilityConstants",
+    "NSAccessibilityCustomAction",
     "NSAccessibilityProtocols",
     "NSAlert",
     "NSAppearance",

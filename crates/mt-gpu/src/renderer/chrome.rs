@@ -917,14 +917,14 @@ impl Renderer {
             return false;
         }
         let viewport = self.layout.viewport;
-        let layout = GridLayout::session_with_header_inset(
+        let layout = GridLayout::session_with_header_insets(
             &self.atlas(),
             viewport[0],
             viewport[1],
             wanted,
             self.ui_zoom,
             self.header_visible,
-            self.system_top_inset,
+            self.header_insets(),
         );
         let rewrapped = layout.cols != self.layout.cols;
         write_column_buckets(&layout, &mut self.column_buckets);

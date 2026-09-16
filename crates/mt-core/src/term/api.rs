@@ -144,6 +144,18 @@ impl Term {
         self.state.title_revision
     }
 
+    pub fn progress_report(&self) -> Option<ProgressReport> {
+        self.state.progress_report
+    }
+
+    pub fn progress_revision(&self) -> u64 {
+        self.state.progress_revision
+    }
+
+    pub fn reset_revision(&self) -> u64 {
+        self.state.reset_revision
+    }
+
     pub fn semantic_revision(&self) -> u64 {
         self.state.semantic.revision()
     }
@@ -153,6 +165,16 @@ impl Term {
     /// the same parser batch.
     pub fn take_committed_blocks(&mut self) -> Vec<u32> {
         self.state.semantic.take_committed_blocks()
+    }
+
+    pub fn completion_revision(&self) -> u64 {
+        self.state.semantic.completion_revision()
+    }
+
+    /// The latest completion retains an explicit `None` exit result, so consumers never
+    /// scan history and accidentally inherit an older command's status.
+    pub fn completion(&self) -> Option<crate::CommandCompletion> {
+        self.state.semantic.completion()
     }
 
     pub fn semantic_phase(&self) -> SemanticPhase {

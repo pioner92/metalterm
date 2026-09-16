@@ -1,6 +1,7 @@
 //! Main-thread ownership for custom tabs inside one terminal window.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
@@ -11,6 +12,7 @@ use crate::tab_model::{TabId, TabOrder};
 use crate::view::guard;
 
 const FALLBACK_TAB_TITLE: &str = "Terminal";
+pub(crate) const TAB_SUCCESS_LIFETIME: Duration = Duration::from_millis(1_200);
 
 pub(crate) struct RootIvars {
     id: TabId,
@@ -101,6 +103,35 @@ pub(crate) struct TabRecord {
     /// Last terminal pane that owned keyboard focus in this tab. Keeping the responder
     /// identity avoids sending users back to the first split whenever they switch tabs.
     pub(crate) focus: Option<Retained<NSView>>,
+    activity: TabActivityPresentation,
+    primary_activity: Option<TabActivitySource>,
+    extra_activities: Vec<TabActivitySource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabActivitySource {
+    owner: usize,
+    revision: u64,
+    activity: mt_gpu::TabActivity,
+    changed_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivitySourceUpdate {
+    Unchanged,
+    IgnoredIdle,
+    Updated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabActivityPresentation {
+    pub(crate) activity: mt_gpu::TabActivity,
+    pub(crate) changed_at: Instant,
+    /// Earliest success hidden anywhere under this aggregate (for example by a running
+    /// split). The header already walks visible presentations for animation, so carrying
+    /// this scalar lets it retire a masked success at the right time without rescanning
+    /// every pane source on every 15 Hz frame.
+    pub(crate) success_deadline: Option<Instant>,
 }
 
 pub(crate) struct RestoredTabRecord {
@@ -126,6 +157,48 @@ impl TabRecord {
             .filter(|value| !value.trim().is_empty())
             .or_else(|| (!self.title.trim().is_empty()).then_some(self.title.as_str()))
             .unwrap_or(FALLBACK_TAB_TITLE)
+    }
+
+    fn idle_activity() -> TabActivityPresentation {
+        TabActivityPresentation {
+            activity: mt_gpu::TabActivity::Idle,
+            changed_at: Instant::now(),
+            success_deadline: None,
+        }
+    }
+
+    fn aggregate_activity(&self) -> mt_gpu::TabActivity {
+        aggregate_activities(
+            self.primary_activity
+                .iter()
+                .chain(self.extra_activities.iter())
+                .map(|source| source.activity),
+        )
+    }
+
+    fn refresh_activity_with_edge(&mut self, now: Instant, force_edge: bool) -> bool {
+        let activity = self.aggregate_activity();
+        let success_deadline = next_success_deadline(
+            &self.primary_activity,
+            &self.extra_activities,
+            TAB_SUCCESS_LIFETIME,
+        );
+        update_activity_presentation(
+            &mut self.activity,
+            activity,
+            success_deadline,
+            now,
+            force_edge,
+        )
+    }
+
+    fn refresh_activity(&mut self, now: Instant) -> bool {
+        self.refresh_activity_with_edge(now, false)
+    }
+
+    fn acknowledge_completion(&mut self, now: Instant) -> bool {
+        clear_completion_sources(&mut self.primary_activity, &mut self.extra_activities);
+        self.refresh_activity(now)
     }
 }
 
@@ -170,6 +243,9 @@ impl TabController {
                 title,
                 rename: None,
                 focus: Some(pane_root.retain()),
+                activity: TabRecord::idle_activity(),
+                primary_activity: None,
+                extra_activities: Vec::new(),
             }],
         }
     }
@@ -189,6 +265,9 @@ impl TabController {
                 title: String::new(),
                 rename: None,
                 focus: None,
+                activity: TabRecord::idle_activity(),
+                primary_activity: None,
+                extra_activities: Vec::new(),
             }],
         }
     }
@@ -197,33 +276,24 @@ impl TabController {
     /// consuming the record when the seed is missing, so the source rollback stays whole.
     pub(crate) fn replace_seeded_selected(
         &mut self,
-        record: TabRecord,
+        mut record: TabRecord,
     ) -> Result<SelectionTransition, TabRecord> {
         if self.order.ids() != [record.id] || self.records.len() != 1 {
             return Err(record);
         }
         let previous = self.records.pop().map(|seed| seed.root);
+        let _ = record.acknowledge_completion(Instant::now());
         let selected = record.root.clone();
         let focus = record.focus.clone();
         self.records.push(record);
+        // The label, focus and pane tree all changed under the same order; a header that
+        // ever observed the seed generation must not treat this as a no-op.
+        self.order.mark_changed();
         Ok(SelectionTransition {
             previous,
             selected,
             focus,
         })
-    }
-
-    /// Legacy direct-adopt constructor kept for the one restoration helper that still
-    /// wraps an already-live record without a seeded window.
-    pub(crate) fn from_seeded_detached_for_record(
-        _mtm: MainThreadMarker,
-        _frame: NSRect,
-        record: TabRecord,
-    ) -> Self {
-        Self {
-            order: TabOrder::from_single(record.id),
-            records: vec![record],
-        }
     }
 
     pub(crate) fn from_restored(
@@ -245,6 +315,9 @@ impl TabController {
                 title: tab.title,
                 rename: tab.rename,
                 focus: tab.focus,
+                activity: TabRecord::idle_activity(),
+                primary_activity: None,
+                extra_activities: Vec::new(),
             });
         }
         let selected_id = *order.ids().get(selected)?;
@@ -303,17 +376,26 @@ impl TabController {
         }
     }
 
-    #[must_use]
-    pub(crate) fn state_snapshots(&self) -> Vec<TabStateSnapshot> {
-        let selected = self.selected_id();
+    /// Records in visible order. Every mutation keeps `records` aligned with `order`, so
+    /// the slot at the same index is the hit; a misalignment falls back to a lookup by
+    /// stable ID instead of silently dropping the tab — the zip this replaced would have
+    /// omitted it from the restoration archive and the header in a release build.
+    fn ordered_records(&self) -> impl Iterator<Item = &TabRecord> {
         self.order
             .ids()
             .iter()
-            .zip(&self.records)
-            .filter_map(|(id, record)| {
-                debug_assert_eq!(*id, record.id, "tab records must follow visible order");
-                (*id == record.id).then_some(record)
+            .enumerate()
+            .filter_map(move |(index, id)| {
+                let aligned = self.records.get(index).filter(|record| record.id == *id);
+                debug_assert!(aligned.is_some(), "tab records must follow visible order");
+                aligned.or_else(|| self.records.iter().find(|record| record.id == *id))
             })
+    }
+
+    #[must_use]
+    pub(crate) fn state_snapshots(&self) -> Vec<TabStateSnapshot> {
+        let selected = self.selected_id();
+        self.ordered_records()
             .filter_map(|record| {
                 Some(TabStateSnapshot {
                     pane_root: record.root.pane_root()?,
@@ -438,6 +520,9 @@ impl TabController {
             title,
             rename: None,
             focus: Some(pane_root.retain()),
+            activity: TabRecord::idle_activity(),
+            primary_activity: None,
+            extra_activities: Vec::new(),
         });
         (
             id,
@@ -456,7 +541,7 @@ impl TabController {
     pub(crate) fn insert_detached_selected(
         &mut self,
         insertion: usize,
-        record: TabRecord,
+        mut record: TabRecord,
     ) -> Result<SelectionTransition, TabRecord> {
         let previous = self.selected_root();
         let id = record.id;
@@ -466,12 +551,28 @@ impl TabController {
         if !self.order.insert_selected(id, insertion) {
             return Err(record);
         }
+        let _ = record.acknowledge_completion(Instant::now());
         self.records.insert(target, record);
         Ok(SelectionTransition {
             previous,
             selected,
             focus,
         })
+    }
+
+    /// Puts a live record back at `insertion` without selecting it. Transfer rollback uses
+    /// this for a background tab, so a refused move never changes what the user was on.
+    pub(crate) fn insert_detached(
+        &mut self,
+        insertion: usize,
+        record: TabRecord,
+    ) -> Result<(), TabRecord> {
+        let target = insertion.min(self.records.len());
+        if !self.order.insert(record.id, insertion) {
+            return Err(record);
+        }
+        self.records.insert(target, record);
+        Ok(())
     }
 
     pub(crate) fn select_index(&mut self, index: usize) -> Option<SelectionTransition> {
@@ -483,6 +584,9 @@ impl TabController {
         let previous = self.selected_root();
         if !self.order.select(id) {
             return None;
+        }
+        if let Some(record) = self.records.iter_mut().find(|record| record.id == id) {
+            let _ = record.acknowledge_completion(Instant::now());
         }
         Some(SelectionTransition {
             previous,
@@ -503,6 +607,20 @@ impl TabController {
             (current + 1) % len
         };
         self.select_index(target)
+    }
+
+    pub(crate) fn acknowledge_selected_activity(&mut self) -> bool {
+        let Some(selected) = self.selected_id() else {
+            return false;
+        };
+        let Some(record) = self.records.iter_mut().find(|record| record.id == selected) else {
+            return false;
+        };
+        if !record.acknowledge_completion(Instant::now()) {
+            return false;
+        }
+        self.order.mark_changed();
+        true
     }
 
     #[must_use]
@@ -605,11 +723,7 @@ impl TabController {
         let structure_changed = labels.len() != self.order.ids().len();
         labels.truncate(self.order.ids().len());
         changed_indices.reserve(self.order.ids().len());
-        for (index, (id, record)) in self.order.ids().iter().zip(&self.records).enumerate() {
-            debug_assert_eq!(*id, record.id, "tab records must follow visible order");
-            if *id != record.id {
-                continue;
-            }
+        for (index, record) in self.ordered_records().enumerate() {
             let label = record.label();
             if let Some(existing) = labels.get_mut(index) {
                 if existing != label {
@@ -623,6 +737,334 @@ impl TabController {
         }
         structure_changed || !changed_indices.is_empty()
     }
+
+    /// Applies one pane's protocol state. The common one-pane tab stays allocation-free;
+    /// split panes use retained overflow storage only when a second source first appears.
+    pub(crate) fn set_activity(
+        &mut self,
+        id: TabId,
+        owner: usize,
+        snapshot: mt_gpu::TabActivitySnapshot,
+        acknowledged: bool,
+    ) -> bool {
+        let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        let acknowledged_failure = acknowledged && snapshot.activity == mt_gpu::TabActivity::Failed;
+        let activity = if acknowledged_failure {
+            mt_gpu::TabActivity::Idle
+        } else {
+            snapshot.activity
+        };
+        let now = Instant::now();
+        let mut presentation_changed = false;
+        if clear_expired_succeeded_sources(
+            &mut record.primary_activity,
+            &mut record.extra_activities,
+            now,
+            TAB_SUCCESS_LIFETIME,
+        ) {
+            presentation_changed |= record.refresh_activity(now);
+        }
+        presentation_changed |= acknowledged_failure && record.acknowledge_completion(now);
+        let source = TabActivitySource {
+            owner,
+            revision: snapshot.revision,
+            activity,
+            changed_at: now,
+        };
+        let source_update = update_activity_source(
+            &mut record.primary_activity,
+            &mut record.extra_activities,
+            source,
+        );
+        match source_update {
+            ActivitySourceUpdate::Unchanged | ActivitySourceUpdate::IgnoredIdle => {
+                if presentation_changed {
+                    self.order.mark_changed();
+                }
+                return presentation_changed;
+            }
+            ActivitySourceUpdate::Updated => {}
+        }
+        let aggregate = record.aggregate_activity();
+        let repeated_completion = source_update == ActivitySourceUpdate::Updated
+            && matches!(
+                activity,
+                mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
+            )
+            && aggregate == activity;
+        debug_assert_eq!(aggregate, record.aggregate_activity());
+        presentation_changed |= record.refresh_activity_with_edge(now, repeated_completion);
+        if !presentation_changed {
+            return false;
+        }
+        self.order.mark_changed();
+        true
+    }
+
+    /// Retires the visual success state after its bounded presentation lifetime. Source
+    /// revisions stay intact, so a completed command cannot be republished by a later
+    /// unchanged 20 Hz pane pump.
+    pub(crate) fn expire_succeeded_activity(&mut self, now: Instant, lifetime: Duration) -> bool {
+        let mut changed = false;
+        for record in &mut self.records {
+            if clear_expired_succeeded_sources(
+                &mut record.primary_activity,
+                &mut record.extra_activities,
+                now,
+                lifetime,
+            ) {
+                changed |= record.refresh_activity(now);
+            }
+        }
+        if changed {
+            self.order.mark_changed();
+        }
+        changed
+    }
+
+    pub(crate) fn forget_activity_source(&mut self, id: TabId, owner: usize) -> bool {
+        let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut presentation_changed = false;
+        if clear_expired_succeeded_sources(
+            &mut record.primary_activity,
+            &mut record.extra_activities,
+            now,
+            TAB_SUCCESS_LIFETIME,
+        ) {
+            presentation_changed |= record.refresh_activity(now);
+        }
+        let removed = remove_activity_source(
+            &mut record.primary_activity,
+            &mut record.extra_activities,
+            owner,
+        );
+        if removed {
+            presentation_changed |= record.refresh_activity(now);
+        }
+        if !presentation_changed {
+            return false;
+        }
+        self.order.mark_changed();
+        true
+    }
+
+    pub(crate) fn sync_activities(
+        &self,
+        activities: &mut Vec<TabActivityPresentation>,
+        changed_indices: &mut Vec<usize>,
+    ) -> bool {
+        sync_activity_cache(
+            self.ordered_records().map(|record| record.activity),
+            self.order.ids().len(),
+            activities,
+            changed_indices,
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn backdate_activity_source_for_probe(
+        &mut self,
+        id: TabId,
+        owner: usize,
+        age: Duration,
+    ) -> bool {
+        let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        let Some(source) = record
+            .primary_activity
+            .iter_mut()
+            .chain(record.extra_activities.iter_mut())
+            .find(|source| source.owner == owner)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        source.changed_at = now.checked_sub(age).unwrap_or(now);
+        if record.refresh_activity(now) {
+            self.order.mark_changed();
+        }
+        true
+    }
+}
+
+fn activity_rank(activity: mt_gpu::TabActivity) -> u8 {
+    match activity {
+        mt_gpu::TabActivity::Idle => 0,
+        mt_gpu::TabActivity::Succeeded => 1,
+        mt_gpu::TabActivity::Failed => 2,
+        mt_gpu::TabActivity::Running => 3,
+        mt_gpu::TabActivity::Progress(report) => match report.state {
+            mt_core::ProgressState::Indeterminate => 4,
+            mt_core::ProgressState::Set => 5,
+            mt_core::ProgressState::Pause => 6,
+            mt_core::ProgressState::Error => 7,
+        },
+    }
+}
+
+fn update_activity_presentation(
+    presentation: &mut TabActivityPresentation,
+    activity: mt_gpu::TabActivity,
+    success_deadline: Option<Instant>,
+    now: Instant,
+    force_edge: bool,
+) -> bool {
+    let visible_edge = presentation.activity != activity || force_edge;
+    if !visible_edge && presentation.success_deadline == success_deadline {
+        return false;
+    }
+    presentation.activity = activity;
+    presentation.success_deadline = success_deadline;
+    if visible_edge {
+        presentation.changed_at = now;
+    }
+    true
+}
+
+fn update_activity_source(
+    primary: &mut Option<TabActivitySource>,
+    extra: &mut Vec<TabActivitySource>,
+    source: TabActivitySource,
+) -> ActivitySourceUpdate {
+    if let Some(existing) = primary
+        .as_mut()
+        .filter(|existing| existing.owner == source.owner)
+    {
+        if existing.revision == source.revision {
+            return ActivitySourceUpdate::Unchanged;
+        }
+        *existing = source;
+    } else if let Some(existing) = extra
+        .iter_mut()
+        .find(|existing| existing.owner == source.owner)
+    {
+        if existing.revision == source.revision {
+            return ActivitySourceUpdate::Unchanged;
+        }
+        *existing = source;
+    } else if source.activity == mt_gpu::TabActivity::Idle {
+        return ActivitySourceUpdate::IgnoredIdle;
+    } else if primary.is_none() {
+        *primary = Some(source);
+    } else {
+        extra.push(source);
+    }
+    ActivitySourceUpdate::Updated
+}
+
+fn clear_completion_sources(
+    primary: &mut Option<TabActivitySource>,
+    extra: &mut [TabActivitySource],
+) {
+    let clear = |source: &mut TabActivitySource| {
+        if matches!(
+            source.activity,
+            mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
+        ) {
+            source.activity = mt_gpu::TabActivity::Idle;
+        }
+    };
+    if let Some(source) = primary.as_mut() {
+        clear(source);
+    }
+    for source in extra {
+        clear(source);
+    }
+}
+
+fn clear_expired_succeeded_sources(
+    primary: &mut Option<TabActivitySource>,
+    extra: &mut [TabActivitySource],
+    now: Instant,
+    lifetime: Duration,
+) -> bool {
+    let mut cleared = false;
+    let mut clear = |source: &mut TabActivitySource| {
+        if source.activity == mt_gpu::TabActivity::Succeeded
+            && now.saturating_duration_since(source.changed_at) >= lifetime
+        {
+            source.activity = mt_gpu::TabActivity::Idle;
+            cleared = true;
+        }
+    };
+    if let Some(source) = primary.as_mut() {
+        clear(source);
+    }
+    for source in extra {
+        clear(source);
+    }
+    cleared
+}
+
+fn next_success_deadline(
+    primary: &Option<TabActivitySource>,
+    extra: &[TabActivitySource],
+    lifetime: Duration,
+) -> Option<Instant> {
+    primary
+        .iter()
+        .chain(extra.iter())
+        .filter(|source| source.activity == mt_gpu::TabActivity::Succeeded)
+        .filter_map(|source| source.changed_at.checked_add(lifetime))
+        .min()
+}
+
+fn remove_activity_source(
+    primary: &mut Option<TabActivitySource>,
+    extra: &mut Vec<TabActivitySource>,
+    owner: usize,
+) -> bool {
+    if primary.is_some_and(|source| source.owner == owner) {
+        *primary = extra.pop();
+        true
+    } else if let Some(index) = extra.iter().position(|source| source.owner == owner) {
+        extra.swap_remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+fn aggregate_activities(
+    activities: impl IntoIterator<Item = mt_gpu::TabActivity>,
+) -> mt_gpu::TabActivity {
+    activities
+        .into_iter()
+        .max_by_key(|activity| activity_rank(*activity))
+        .unwrap_or(mt_gpu::TabActivity::Idle)
+}
+
+fn sync_activity_cache(
+    wanted: impl IntoIterator<Item = TabActivityPresentation>,
+    wanted_len: usize,
+    activities: &mut Vec<TabActivityPresentation>,
+    changed_indices: &mut Vec<usize>,
+) -> bool {
+    changed_indices.clear();
+    let mut changed = activities.len() != wanted_len;
+    activities.truncate(wanted_len);
+    activities.reserve(wanted_len.saturating_sub(activities.len()));
+    changed_indices.reserve(wanted_len);
+    for (index, wanted) in wanted.into_iter().enumerate() {
+        if let Some(existing) = activities.get_mut(index) {
+            if *existing != wanted {
+                *existing = wanted;
+                changed = true;
+                changed_indices.push(index);
+            }
+        } else {
+            activities.push(wanted);
+            changed = true;
+            changed_indices.push(index);
+        }
+    }
+    changed
 }
 
 /// Finds tab identity by walking only the view's ancestor chain. This is bounded by split
@@ -642,4 +1084,308 @@ pub(crate) fn tab_root_for_view(view: &NSView) -> Option<Retained<TabRootView>> 
 #[must_use]
 pub(crate) fn tab_id_for_view(view: &NSView) -> Option<TabId> {
     tab_root_for_view(view).map(|root| root.id())
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    fn presentation(activity: mt_gpu::TabActivity, changed_at: Instant) -> TabActivityPresentation {
+        TabActivityPresentation {
+            activity,
+            changed_at,
+            success_deadline: None,
+        }
+    }
+
+    fn source(
+        owner: usize,
+        revision: u64,
+        activity: mt_gpu::TabActivity,
+        changed_at: Instant,
+    ) -> TabActivitySource {
+        TabActivitySource {
+            owner,
+            revision,
+            activity,
+            changed_at,
+        }
+    }
+
+    #[test]
+    fn split_activity_priority_keeps_progress_and_badges_mutually_exclusive() {
+        let progress = mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Set,
+            progress: Some(25),
+        });
+        assert_eq!(
+            aggregate_activities([
+                mt_gpu::TabActivity::Idle,
+                mt_gpu::TabActivity::Succeeded,
+                mt_gpu::TabActivity::Failed,
+                mt_gpu::TabActivity::Running,
+                progress,
+            ]),
+            progress
+        );
+        assert_eq!(
+            aggregate_activities([mt_gpu::TabActivity::Failed, mt_gpu::TabActivity::Succeeded,]),
+            mt_gpu::TabActivity::Failed
+        );
+        assert_eq!(
+            aggregate_activities([mt_gpu::TabActivity::Failed, mt_gpu::TabActivity::Running,]),
+            mt_gpu::TabActivity::Running
+        );
+        assert_eq!(
+            aggregate_activities(std::iter::empty()),
+            mt_gpu::TabActivity::Idle
+        );
+
+        let progress = |state, progress| {
+            mt_gpu::TabActivity::Progress(mt_core::ProgressReport { state, progress })
+        };
+        assert_eq!(
+            aggregate_activities([
+                progress(mt_core::ProgressState::Error, Some(20)),
+                progress(mt_core::ProgressState::Set, Some(90)),
+                progress(mt_core::ProgressState::Pause, Some(60)),
+                progress(mt_core::ProgressState::Indeterminate, Some(10)),
+            ]),
+            progress(mt_core::ProgressState::Error, Some(20)),
+            "a split error must not be hidden by a later ordinary progress source"
+        );
+    }
+
+    #[test]
+    fn activity_cache_tracks_exact_slots_and_only_changed_indices() {
+        let now = Instant::now();
+        let idle = presentation(mt_gpu::TabActivity::Idle, now);
+        let running = presentation(mt_gpu::TabActivity::Running, now);
+        let failed = presentation(mt_gpu::TabActivity::Failed, now);
+        let mut cache = Vec::new();
+        let mut changed_indices = Vec::new();
+
+        assert!(sync_activity_cache(
+            [idle, running],
+            2,
+            &mut cache,
+            &mut changed_indices
+        ));
+        assert_eq!(cache, [idle, running]);
+        assert_eq!(changed_indices, [0, 1]);
+
+        assert!(!sync_activity_cache(
+            [idle, running],
+            2,
+            &mut cache,
+            &mut changed_indices
+        ));
+        assert!(changed_indices.is_empty());
+
+        assert!(sync_activity_cache(
+            [idle, failed],
+            2,
+            &mut cache,
+            &mut changed_indices
+        ));
+        assert_eq!(cache, [idle, failed]);
+        assert_eq!(changed_indices, [1]);
+
+        assert!(sync_activity_cache(
+            [idle],
+            1,
+            &mut cache,
+            &mut changed_indices
+        ));
+        assert_eq!(cache, [idle]);
+        assert!(changed_indices.is_empty());
+
+        assert!(sync_activity_cache(
+            [idle, running],
+            2,
+            &mut cache,
+            &mut changed_indices
+        ));
+        assert_eq!(cache, [idle, running]);
+        assert_eq!(changed_indices, [1]);
+    }
+
+    #[test]
+    fn repeated_completion_edge_restarts_presentation_without_restarting_steady_states() {
+        let start = Instant::now();
+        let next = start + Duration::from_millis(50);
+        let mut success = presentation(mt_gpu::TabActivity::Succeeded, start);
+        assert!(!update_activity_presentation(
+            &mut success,
+            mt_gpu::TabActivity::Succeeded,
+            None,
+            next,
+            false
+        ));
+        assert_eq!(success.changed_at, start);
+        assert!(update_activity_presentation(
+            &mut success,
+            mt_gpu::TabActivity::Succeeded,
+            None,
+            next,
+            true
+        ));
+        assert_eq!(success.changed_at, next);
+
+        let mut running = presentation(mt_gpu::TabActivity::Running, start);
+        assert!(!update_activity_presentation(
+            &mut running,
+            mt_gpu::TabActivity::Running,
+            None,
+            next,
+            false
+        ));
+        assert_eq!(running.changed_at, start);
+
+        let masked_deadline = start + TAB_SUCCESS_LIFETIME;
+        assert!(update_activity_presentation(
+            &mut running,
+            mt_gpu::TabActivity::Running,
+            Some(masked_deadline),
+            next,
+            false
+        ));
+        assert_eq!(
+            running.changed_at, start,
+            "metadata must not restart the pulse"
+        );
+        assert_eq!(running.success_deadline, Some(masked_deadline));
+    }
+
+    #[test]
+    fn source_lifecycle_is_revision_gated_and_keeps_the_one_pane_idle_path_empty() {
+        let now = Instant::now();
+        let mut primary = None;
+        let mut extra = Vec::new();
+        assert_eq!(extra.capacity(), 0);
+        assert_eq!(
+            update_activity_source(
+                &mut primary,
+                &mut extra,
+                source(10, 1, mt_gpu::TabActivity::Idle, now)
+            ),
+            ActivitySourceUpdate::IgnoredIdle
+        );
+        assert!(primary.is_none());
+        assert!(extra.is_empty());
+        assert_eq!(extra.capacity(), 0, "idle must remain allocation-free");
+
+        assert_eq!(
+            update_activity_source(
+                &mut primary,
+                &mut extra,
+                source(10, 2, mt_gpu::TabActivity::Running, now)
+            ),
+            ActivitySourceUpdate::Updated
+        );
+        assert_eq!(
+            primary,
+            Some(source(10, 2, mt_gpu::TabActivity::Running, now))
+        );
+        assert!(extra.is_empty());
+
+        assert_eq!(
+            update_activity_source(
+                &mut primary,
+                &mut extra,
+                source(10, 2, mt_gpu::TabActivity::Failed, now)
+            ),
+            ActivitySourceUpdate::Unchanged
+        );
+        assert_eq!(
+            primary,
+            Some(source(10, 2, mt_gpu::TabActivity::Running, now)),
+            "the source revision is authoritative"
+        );
+
+        assert_eq!(
+            update_activity_source(
+                &mut primary,
+                &mut extra,
+                source(10, 3, mt_gpu::TabActivity::Failed, now)
+            ),
+            ActivitySourceUpdate::Updated
+        );
+        let progress = mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Indeterminate,
+            progress: Some(0),
+        });
+        assert_eq!(
+            update_activity_source(&mut primary, &mut extra, source(20, 1, progress, now)),
+            ActivitySourceUpdate::Updated
+        );
+        assert_eq!(extra, [source(20, 1, progress, now)]);
+
+        clear_completion_sources(&mut primary, &mut extra);
+        assert_eq!(primary, Some(source(10, 3, mt_gpu::TabActivity::Idle, now)));
+        assert_eq!(extra, [source(20, 1, progress, now)]);
+
+        assert!(remove_activity_source(&mut primary, &mut extra, 10));
+        assert_eq!(primary, Some(source(20, 1, progress, now)));
+        assert!(extra.is_empty());
+        assert!(!remove_activity_source(&mut primary, &mut extra, 999));
+    }
+
+    #[test]
+    fn masked_success_expires_from_its_source_time_without_touching_other_work() {
+        let started = Instant::now();
+        let expired = started + TAB_SUCCESS_LIFETIME;
+        let mut primary = Some(source(1, 1, mt_gpu::TabActivity::Succeeded, started));
+        let mut extra = vec![
+            source(2, 1, mt_gpu::TabActivity::Failed, started),
+            source(3, 1, mt_gpu::TabActivity::Running, started),
+        ];
+        assert_eq!(
+            aggregate_activities(
+                primary
+                    .iter()
+                    .chain(extra.iter())
+                    .map(|source| source.activity)
+            ),
+            mt_gpu::TabActivity::Running
+        );
+        assert_eq!(
+            next_success_deadline(&primary, &extra, TAB_SUCCESS_LIFETIME),
+            Some(expired),
+            "the visible aggregate must carry the masked source deadline"
+        );
+        assert!(!clear_expired_succeeded_sources(
+            &mut primary,
+            &mut extra,
+            expired - Duration::from_millis(1),
+            TAB_SUCCESS_LIFETIME
+        ));
+        assert!(clear_expired_succeeded_sources(
+            &mut primary,
+            &mut extra,
+            expired,
+            TAB_SUCCESS_LIFETIME
+        ));
+        assert_eq!(
+            primary,
+            Some(source(1, 1, mt_gpu::TabActivity::Idle, started))
+        );
+        assert_eq!(extra[0].activity, mt_gpu::TabActivity::Failed);
+        assert_eq!(extra[1].activity, mt_gpu::TabActivity::Running);
+
+        clear_completion_sources(&mut primary, &mut extra);
+        assert_eq!(extra[0].activity, mt_gpu::TabActivity::Idle);
+        assert_eq!(extra[1].activity, mt_gpu::TabActivity::Running);
+        extra[1].activity = mt_gpu::TabActivity::Idle;
+        assert_eq!(
+            aggregate_activities(
+                primary
+                    .iter()
+                    .chain(extra.iter())
+                    .map(|source| source.activity)
+            ),
+            mt_gpu::TabActivity::Idle,
+            "the old success must not reappear when the masking pane finishes"
+        );
+    }
 }

@@ -136,36 +136,51 @@ pub(crate) fn move_targets(mtm: MainThreadMarker, source: &NSWindow) -> Vec<Move
         return Vec::new();
     };
     let app = NSApplication::sharedApplication(mtm);
-    let mut targets = Vec::new();
-    let mut seen = Vec::new();
-    for window in app.orderedWindows().iter() {
-        if !is_move_target(source, id, &window) {
-            continue;
-        }
+    let mut numbers = Vec::new();
+    let mut titles = Vec::new();
+    let mut add = |window: &NSWindow| {
         let number = window.windowNumber();
-        if seen.contains(&number) {
-            continue;
+        if !numbers.contains(&number) && is_move_target(source, id, window) {
+            numbers.push(number);
+            titles.push(window.title().to_string());
         }
-        seen.push(number);
-        targets.push(MoveTarget {
-            number,
-            title: format!("{} — Window {number}", window_title(&window)),
-        });
+    };
+    for window in app.orderedWindows().iter() {
+        add(&window);
     }
-    crate::app::terminal_windows_newest_first()
+    for window in crate::app::terminal_windows_newest_first() {
+        add(&window);
+    }
+    numbers
         .into_iter()
-        .filter(|window| is_move_target(source, id, window))
-        .for_each(|window| {
-            let number = window.windowNumber();
-            if !seen.contains(&number) {
-                seen.push(number);
-                targets.push(MoveTarget {
-                    number,
-                    title: format!("{} — Window {number}", window_title(&window)),
-                });
+        .zip(disambiguated_window_titles(&titles))
+        .map(|(number, title)| MoveTarget { number, title })
+        .collect()
+}
+
+/// Names destinations by what the user sees on them. Equal titles (every idle shell is
+/// "zsh") get an ordinal in menu order; a WindowServer number means nothing to a person.
+pub(crate) fn disambiguated_window_titles(titles: &[String]) -> Vec<String> {
+    let base: Vec<&str> = titles
+        .iter()
+        .map(|title| match title.trim() {
+            "" => "Terminal Window",
+            title => title,
+        })
+        .collect();
+    base.iter()
+        .enumerate()
+        .map(|(index, title)| {
+            if base.iter().filter(|other| *other == title).count() == 1 {
+                return (*title).to_owned();
             }
-        });
-    targets
+            let ordinal = base[..=index]
+                .iter()
+                .filter(|other| *other == title)
+                .count();
+            format!("{title} ({ordinal})")
+        })
+        .collect()
 }
 
 fn is_move_target(source: &NSWindow, id: crate::tab_model::TabId, window: &NSWindow) -> bool {
@@ -179,15 +194,6 @@ fn is_live_terminal_window(window: &NSWindow) -> bool {
     crate::app::live_terminal_window(window)
         && window.styleMask().contains(NSWindowStyleMask::Closable)
         && crate::window_background::tab_count(window) > 0
-}
-
-fn window_title(window: &NSWindow) -> String {
-    let title = window.title().to_string();
-    if title.trim().is_empty() {
-        format!("Window {}", window.windowNumber())
-    } else {
-        title
-    }
 }
 
 /// Stores the captured source identity on a short-lived move-menu row. The destination
@@ -303,5 +309,25 @@ mod tests {
     fn move_targets_name_windows_distinctly() {
         assert!(!MOVE_TAB_TITLE.is_empty());
         assert!(MOVE_TAB_TITLE.contains("Window") || MOVE_TAB_TITLE.contains("Move"));
+    }
+
+    #[test]
+    fn equal_window_titles_are_numbered_without_window_server_ids() {
+        let titles = ["zsh", "build", "zsh", "", "zsh", ""].map(String::from);
+        assert_eq!(
+            super::disambiguated_window_titles(&titles),
+            [
+                "zsh (1)",
+                "build",
+                "zsh (2)",
+                "Terminal Window (1)",
+                "zsh (3)",
+                "Terminal Window (2)",
+            ]
+        );
+        assert_eq!(
+            super::disambiguated_window_titles(&["only".to_owned()]),
+            ["only"]
+        );
     }
 }

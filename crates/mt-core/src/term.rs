@@ -26,6 +26,20 @@ use crate::width::{GraphemeState, bulk_run_takes, char_width};
 const CWD_MARKS_MAX: usize = 512;
 const CWD_MARK_BYTES_MAX: usize = 64 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressState {
+    Set,
+    Error,
+    Indeterminate,
+    Pause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressReport {
+    pub state: ProgressState,
+    pub progress: Option<u8>,
+}
+
 #[derive(Debug)]
 struct CwdMark {
     line: u64,
@@ -403,6 +417,12 @@ pub struct TermState {
     keyboard: KeyboardProtocol,
     pub title: String,
     title_revision: u64,
+    progress_report: Option<ProgressReport>,
+    progress_revision: u64,
+    /// Full-terminal reset generation. Unlike semantic/progress revisions this never
+    /// returns to zero on RIS, so consumers can distinguish "no new event" from "all
+    /// protocol-owned activity was explicitly cleared".
+    reset_revision: u64,
     semantic: SemanticTracker,
     /// Absolute logical line represented by visible row zero on the primary screen.
     viewport_line: u64,

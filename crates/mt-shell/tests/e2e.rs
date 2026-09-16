@@ -1778,17 +1778,20 @@ fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Repor
         fixture.window.makeFirstResponder(Some(&fixture.pane));
         pump(0.25);
         insert_text(&fixture.pane, "printf '\\033[?1049h'\r");
+        let header_points = header.band_height_milli as f64 / 1_000.0;
         let mut snapshot = fixture.pane.resize_snapshot();
         let protected = wait_until(3.0, || {
             snapshot = fixture.pane.resize_snapshot();
             snapshot.alternate
-                && snapshot.chrome_top_pixels <= 1.0
-                && snapshot.feed_clip_pixels[0] <= 1.0
+                && (snapshot.chrome_top_pixels - header_points * snapshot.backing_scale).abs()
+                    <= 1.0
+                && (snapshot.feed_clip_pixels[0] - snapshot.chrome_top_pixels).abs() <= 1.0
+                && !snapshot.header_controls_visible
         });
         let geometry = if custom_geometry && selected && protected {
             Ok(format!(
                 "three custom tabs share window {}; alternate content starts at local {:.0}px \
-                 below the window-owned header",
+                 below the material-backed custom header",
                 fixture.window.windowNumber(),
                 snapshot.feed_clip_pixels[0]
             ))

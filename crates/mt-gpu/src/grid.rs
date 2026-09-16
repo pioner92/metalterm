@@ -38,6 +38,14 @@ pub const COMMAND_STATUS_TEXT_PREV_COL: u16 = 0xFFFD;
 /// row, so absence has to be spelled with the impossible value rather than with zero.
 pub const NO_TYPED_ROW: u32 = u32::MAX;
 
+/// Independent top-edge reservations supplied before a grid is laid out. `system` is
+/// AppKit's unobscured-content inset; `custom` is the window-owned custom-tab header.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HeaderInsets {
+    pub system: f64,
+    pub custom: f64,
+}
+
 impl Default for CellInstance {
     fn default() -> Self {
         Self::blank()
@@ -603,12 +611,42 @@ impl GridLayout {
         header_visible: bool,
         system_top_inset_pt: f64,
     ) -> Self {
+        Self::session_with_header_insets(
+            atlas,
+            width_px,
+            height_px,
+            chrome,
+            ui_scale,
+            header_visible,
+            HeaderInsets {
+                system: system_top_inset_pt,
+                custom: 0.0,
+            },
+        )
+    }
+
+    /// The live-window layout with separately named system and custom header bands.
+    /// A custom header is already device-rounded by AppKit, so it is exact rather than
+    /// being raised to the legacy scaled-header minimum.
+    pub fn session_with_header_insets(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        chrome: Chrome,
+        ui_scale: f64,
+        header_visible: bool,
+        insets: HeaderInsets,
+    ) -> Self {
         let ui_scale = effective_ui_scale(ui_scale);
-        let system_top_inset_pt = if system_top_inset_pt.is_finite() {
-            system_top_inset_pt.max(0.0)
-        } else {
-            0.0
+        let normalized = |value: f64| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
         };
+        let system_top_inset_pt = normalized(insets.system);
+        let custom_header_inset_pt = normalized(insets.custom);
         let band = if chrome.dock {
             // The same band `card_band` draws, from the same constants: this reserves the
             // space and that fills it, and a number written twice is how they came apart.
@@ -616,15 +654,16 @@ impl GridLayout {
         } else {
             0.0
         };
+        let header_top = if custom_header_inset_pt > 0.0 {
+            system_top_inset_pt.max(custom_header_inset_pt)
+        } else {
+            (CHROME_TOP_POINTS * ui_scale).max(system_top_inset_pt)
+        };
         Self::with_chrome_ui(
             atlas,
             width_px,
             height_px,
-            if header_visible {
-                (CHROME_TOP_POINTS * ui_scale).max(system_top_inset_pt)
-            } else {
-                0.0
-            },
+            if header_visible { header_top } else { 0.0 },
             if chrome.alt {
                 0.0
             } else {

@@ -604,11 +604,8 @@ pub(crate) fn decode_window(coder: &NSCoder) -> Option<WindowArchive> {
 
 fn capture_window(window: &NSWindow) -> Option<WindowArchive> {
     let snapshots = crate::window_background::tab_state_snapshots(window);
-    if snapshots.is_empty() || snapshots.len() > MAX_TABS {
-        return None;
-    }
     let selected = snapshots.iter().position(|tab| tab.selected)?;
-    let mut total_panes = 0usize;
+    let mut pane_counts = Vec::with_capacity(snapshots.len());
     let mut tabs = Vec::with_capacity(snapshots.len());
     for tab in snapshots {
         let maximized = find_maximized(&tab.pane_root);
@@ -620,17 +617,67 @@ fn capture_window(window: &NSWindow) -> Option<WindowArchive> {
             0,
             &mut limits,
         )?;
-        total_panes = total_panes.checked_add(limits.panes)?;
-        if total_panes > MAX_PANES {
-            return None;
-        }
-        tabs.push(TabState {
+        pane_counts.push(limits.panes);
+        tabs.push(Some(TabState {
             title: tab.title,
             rename: tab.rename,
             root,
-        });
+        }));
     }
+    let (kept, selected) = archive_tab_subset(&pane_counts, selected)?;
+    let tabs = kept
+        .into_iter()
+        .filter_map(|index| tabs.get_mut(index).and_then(Option::take))
+        .collect();
     Some(WindowArchive { tabs, selected })
+}
+
+/// The tabs one bounded archive keeps when a live window has outgrown it.
+///
+/// Live tab and pane admission no longer depends on the archive (restoration is opt-in and
+/// off by default), so a window can hold more than one archive describes. Degrading keeps
+/// the selected tab and then as many others as fit in visible order; refusing the whole
+/// archive instead would restore a single fresh pane in place of every tab.
+fn archive_tab_subset(pane_counts: &[usize], selected: usize) -> Option<(Vec<usize>, usize)> {
+    let selected_panes = *pane_counts.get(selected)?;
+    if selected_panes == 0 || selected_panes > MAX_PANES {
+        return None;
+    }
+    let mut keep = vec![false; pane_counts.len()];
+    keep[selected] = true;
+    let (mut tabs, mut panes) = (1usize, selected_panes);
+    for (index, &count) in pane_counts.iter().enumerate() {
+        if index == selected || count == 0 || tabs >= MAX_TABS {
+            continue;
+        }
+        if let Some(total) = panes.checked_add(count)
+            && total <= MAX_PANES
+        {
+            keep[index] = true;
+            tabs += 1;
+            panes = total;
+        }
+    }
+    let kept: Vec<usize> = (0..keep.len()).filter(|index| keep[*index]).collect();
+    let selected = kept.iter().position(|index| *index == selected)?;
+    Some((kept, selected))
+}
+
+/// Which surviving tab a restored window selects when some archived tabs cannot be rebuilt.
+///
+/// Returns its position among the survivors: the archived selection itself, else the next
+/// survivor after it, else the last one before it — the same neighbour a live close picks.
+pub(crate) fn surviving_tab_selection(built: &[bool], selected: usize) -> Option<usize> {
+    let survivors: Vec<usize> = (0..built.len()).filter(|index| built[*index]).collect();
+    if survivors.is_empty() {
+        return None;
+    }
+    Some(
+        survivors
+            .iter()
+            .position(|index| *index >= selected)
+            .unwrap_or(survivors.len() - 1),
+    )
 }
 
 fn find_maximized(view: &NSView) -> Option<Retained<TerminalView>> {
@@ -726,13 +773,37 @@ pub(crate) fn can_split(window: &NSWindow, pane: &TerminalView) -> bool {
     if !live_layout_stats(&root, pane, 0, &mut panes, &mut wanted_depth) {
         return false;
     }
-    let total_panes = crate::window_background::tab_pane_count(window);
-    wanted_depth.is_some_and(|depth| within_split_capacity(total_panes, depth))
+    let bounded = archive_bounds_live_windows();
+    let window_panes = if bounded {
+        crate::window_background::tab_pane_count(window)
+    } else {
+        panes
+    };
+    let budget = split_budget_panes(bounded, panes, window_panes);
+    wanted_depth.is_some_and(|depth| within_split_capacity(budget, depth))
 }
 
-/// New tabs and splits share the restoration-wide pane budget. Refusing one discrete
-/// creation at the boundary is preferable to accepting a live state that cannot be
-/// archived at all on the next quit/update.
+/// Whether the one-window archive's tab and pane budget constrains live creation now.
+///
+/// Restoration is opt-in and off by default, and a native tab used to be a window with a
+/// 64-pane budget of its own. Holding every tab of every window to one shared archive
+/// budget while nothing will ever be archived removed that capacity for no benefit; with
+/// restoration on, refusing one discrete creation at the boundary is still preferable to
+/// a live state the archive can only describe in part ([`archive_tab_subset`]).
+fn archive_bounds_live_windows() -> bool {
+    crate::app::window_restoration_enabled()
+}
+
+fn single_pane_tab_fits(bounded: bool, existing_tabs: usize, existing_panes: usize) -> bool {
+    !bounded || within_tab_capacity(existing_tabs, existing_panes, 1, 1)
+}
+
+/// The pane count a split is checked against: its own tab's, as each native tab-window
+/// had, or the whole window's while the archive bounds live windows.
+fn split_budget_panes(bounded: bool, tab_panes: usize, window_panes: usize) -> usize {
+    if bounded { window_panes } else { tab_panes }
+}
+
 pub(crate) fn can_add_tab(window: &NSWindow, root: &NSView) -> bool {
     can_admit_live_tab(window, root, false)
 }
@@ -741,34 +812,30 @@ pub(crate) fn can_add_tab(window: &NSWindow, root: &NSView) -> bool {
 /// view, session or PTY construction, and is also the shared enabled state for the
 /// custom plus control and the File menu.
 pub(crate) fn can_add_single_pane_tab(window: &NSWindow) -> bool {
-    let existing_tabs = crate::window_background::tab_count(window);
-    if existing_tabs >= MAX_TABS {
-        return false;
-    }
-    within_tab_capacity(
-        existing_tabs,
-        crate::window_background::tab_pane_count(window),
-        1,
-        1,
-    )
+    let bounded = archive_bounds_live_windows();
+    !bounded
+        || single_pane_tab_fits(
+            bounded,
+            crate::window_background::tab_count(window),
+            crate::window_background::tab_pane_count(window),
+        )
 }
 
 /// Validates the complete moved live tree before a cross-window transfer extracts it.
 /// A seeded detach destination already reserves the tab identity but owns no panes, so
 /// replacing that placeholder adds only the moved panes.
 pub(crate) fn can_admit_live_tab(window: &NSWindow, root: &NSView, seeded: bool) -> bool {
-    let existing_tabs = crate::window_background::tab_count(window);
-    let added_tabs = usize::from(!seeded);
-    if existing_tabs
-        .checked_add(added_tabs)
-        .is_none_or(|tabs| tabs > MAX_TABS)
-    {
-        return false;
-    }
+    // The moved tree's own shape (depth and per-tab pane count) is checked either way; it
+    // is the invariant every split already obeys.
     let mut added_panes = 0usize;
     if !count_live_panes(root, 0, &mut added_panes) || added_panes == 0 {
         return false;
     }
+    if !archive_bounds_live_windows() {
+        return true;
+    }
+    let existing_tabs = crate::window_background::tab_count(window);
+    let added_tabs = usize::from(!seeded);
     within_tab_capacity(
         existing_tabs,
         crate::window_background::tab_pane_count(window),
@@ -979,7 +1046,7 @@ mod tests {
                 };
             }
             LayoutNode::Split {
-                vertical: depth % 2 == 0,
+                vertical: depth.is_multiple_of(2),
                 ratio: 0.5,
                 first: Box::new(tree(depth - 1, surface)),
                 second: Box::new(tree(depth - 1, surface)),
@@ -1351,5 +1418,68 @@ mod tests {
             })
             .collect();
         assert!(WindowArchive { tabs, selected: 0 }.encode().is_none());
+    }
+
+    #[test]
+    fn an_over_budget_window_archives_the_selected_tab_first_then_visible_order() {
+        // 30 selected + 30 fit; neither remaining tab fits after them, so the archive keeps
+        // two tabs in their original relative order and remaps the selection to them.
+        assert_eq!(
+            super::archive_tab_subset(&[30, 20, 10, 30], 3),
+            Some((vec![0, 3], 1))
+        );
+        assert_eq!(
+            super::archive_tab_subset(&[1, 1, 1], 1),
+            Some((vec![0, 1, 2], 1))
+        );
+        let many = vec![1; super::MAX_TABS + 6];
+        let (kept, selected) =
+            super::archive_tab_subset(&many, many.len() - 1).expect("selected tab fits");
+        assert_eq!(kept.len(), super::MAX_TABS);
+        assert_eq!(kept.last(), Some(&(many.len() - 1)));
+        assert_eq!(selected, super::MAX_TABS - 1);
+        assert_eq!(super::archive_tab_subset(&[MAX_PANES + 1], 0), None);
+        assert_eq!(super::archive_tab_subset(&[], 0), None);
+    }
+
+    #[test]
+    fn live_windows_are_bounded_by_the_archive_only_while_restoration_is_on() {
+        assert!(super::single_pane_tab_fits(
+            false,
+            super::MAX_TABS,
+            MAX_PANES
+        ));
+        assert!(!super::single_pane_tab_fits(
+            true,
+            super::MAX_TABS,
+            MAX_PANES - 1
+        ));
+        assert!(!super::single_pane_tab_fits(true, 1, MAX_PANES));
+        assert!(super::single_pane_tab_fits(true, 1, MAX_PANES - 1));
+        // Splits always count their own tab, as each native tab-window did; only an
+        // enabled archive widens the budget to every tab in the window.
+        assert_eq!(super::split_budget_panes(false, 3, 60), 3);
+        assert_eq!(super::split_budget_panes(true, 3, 60), 60);
+    }
+
+    #[test]
+    fn a_tab_that_cannot_be_rebuilt_is_skipped_without_losing_the_window() {
+        assert_eq!(
+            super::surviving_tab_selection(&[true, false, true], 1),
+            Some(1)
+        );
+        assert_eq!(
+            super::surviving_tab_selection(&[true, true, false], 2),
+            Some(1)
+        );
+        assert_eq!(
+            super::surviving_tab_selection(&[false, true, true], 2),
+            Some(1)
+        );
+        assert_eq!(
+            super::surviving_tab_selection(&[true, true, true], 0),
+            Some(0)
+        );
+        assert_eq!(super::surviving_tab_selection(&[false, false], 0), None);
     }
 }

@@ -1,6 +1,94 @@
 use super::session::startup_input_must_reach_pty;
 use super::*;
 
+pub(super) const TAB_PROGRESS_TIMEOUT_SECONDS: f64 = 15.0;
+
+impl TabActivityTracker {
+    fn observe(
+        &mut self,
+        now: f64,
+        command_started: bool,
+        title_spinner: Option<bool>,
+        progress_revision: u64,
+        progress_report: Option<ProgressReport>,
+        phase: SemanticPhase,
+        completion: Option<CommandCompletion>,
+    ) {
+        if command_started {
+            self.title_protocol = false;
+            self.title_running = false;
+            self.completion = None;
+        }
+        if let Some(spinner) = title_spinner {
+            if spinner {
+                self.title_protocol = true;
+            }
+            if self.title_protocol {
+                self.title_running = spinner;
+            }
+        }
+        if let Some(completion) = completion {
+            // OSC 133 D is the authoritative end of the current command. The title may
+            // still contain its last spinner frame until the producer's next update.
+            self.title_running = false;
+            self.completion = Some(completion);
+        }
+        if self.progress_revision != progress_revision {
+            self.progress_revision = progress_revision;
+            self.progress_deadline = if progress_report.is_some() {
+                now + TAB_PROGRESS_TIMEOUT_SECONDS
+            } else {
+                0.0
+            };
+        }
+        if self.progress_deadline > 0.0 && now >= self.progress_deadline {
+            self.progress_deadline = 0.0;
+        }
+        // An explicit title protocol is useful even in shells that do not emit OSC 133.
+        // Once observed, its non-spinner title also deliberately suppresses the generic
+        // Output fallback: the producer is the more precise owner of its own activity.
+        let underlying = if let Some(completion) = self.completion {
+            match completion.exit_code {
+                Some(0) => TabActivity::Succeeded,
+                Some(_) => TabActivity::Failed,
+                None => TabActivity::Idle,
+            }
+        } else if self.title_protocol {
+            if self.title_running {
+                TabActivity::Running
+            } else {
+                TabActivity::Idle
+            }
+        } else if phase == SemanticPhase::Output {
+            TabActivity::Running
+        } else {
+            TabActivity::Idle
+        };
+        let activity = if self.progress_deadline > 0.0 {
+            progress_report.map_or(underlying, TabActivity::Progress)
+        } else {
+            underlying
+        };
+        let repeated_completion = completion.is_some()
+            && matches!(activity, TabActivity::Succeeded | TabActivity::Failed);
+        if self.visible != activity || repeated_completion {
+            self.visible = activity;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        let changed = self.visible != TabActivity::Idle;
+        let revision = self.revision;
+        *self = Self::default();
+        self.revision = if changed {
+            revision.wrapping_add(1)
+        } else {
+            revision
+        };
+    }
+}
+
 #[inline]
 pub(super) fn restoration_surface_may_yield(active: bool, update_changed: bool) -> bool {
     active && update_changed
@@ -68,6 +156,7 @@ impl Renderer {
         if self.session.is_some() {
             self.shutdown_session_for_probe();
         }
+        self.reset_tab_activity();
         self.session = Some(session);
         true
     }
@@ -146,6 +235,7 @@ impl Renderer {
         let mut semantic_changed = false;
         let mut semantic_event = None;
         let mut committed_blocks = Vec::new();
+        let mut tab_activity_observation = None;
         let mut content_changed = false;
         let mut restored_surface_yielded = false;
         let resize_anchor = self.native_resize.map(|_| {
@@ -257,6 +347,8 @@ impl Renderer {
                 || update.title_changed
                 || update.semantic_changed
                 || !update.committed_blocks.is_empty()
+                || update.completed_command.is_some()
+                || update.reset
             {
                 self.pacer.note_activity(now);
             }
@@ -267,6 +359,24 @@ impl Renderer {
                     .next_back()
                     .map(|block| (block.id, session.semantic_phase()));
             }
+            let command_started = !update.committed_blocks.is_empty();
+            let activity_reset = update.reset;
+            let title_spinner = update
+                .title_changed
+                .then(|| title_has_activity_spinner(session.title()));
+            let progress_revision = session.progress_revision();
+            let progress_report = session.progress_report();
+            let phase = session.semantic_phase();
+            let completion = update.completed_command;
+            tab_activity_observation = Some((
+                activity_reset,
+                command_started,
+                title_spinner,
+                progress_revision,
+                progress_report,
+                phase,
+                completion,
+            ));
             session.take_deletions_into(&mut deletions);
             self.last_batch_rewrites = session.max_batch_rewrites;
             self.repaints = session.repaints;
@@ -274,6 +384,29 @@ impl Renderer {
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
             committed_blocks = update.committed_blocks;
+        }
+        if let Some((
+            activity_reset,
+            command_started,
+            title_spinner,
+            progress_revision,
+            progress_report,
+            phase,
+            completion,
+        )) = tab_activity_observation
+        {
+            if activity_reset {
+                self.tab_activity.reset();
+            }
+            self.observe_tab_activity(
+                now,
+                command_started,
+                title_spinner,
+                progress_revision,
+                progress_report,
+                phase,
+                completion,
+            );
         }
         if restored_surface_yielded {
             self.restoration_surface = None;
@@ -755,6 +888,27 @@ impl Renderer {
         self.advance_search(now);
         self.poll_path_link(now);
         content_changed
+    }
+
+    pub(super) fn observe_tab_activity(
+        &mut self,
+        now: f64,
+        command_started: bool,
+        title_spinner: Option<bool>,
+        progress_revision: u64,
+        progress_report: Option<ProgressReport>,
+        phase: SemanticPhase,
+        completion: Option<CommandCompletion>,
+    ) {
+        self.tab_activity.observe(
+            now,
+            command_started,
+            title_spinner,
+            progress_revision,
+            progress_report,
+            phase,
+            completion,
+        );
     }
 
     /// Everything is stale: resize, first paint, a new glyph table.
@@ -1351,5 +1505,271 @@ impl Renderer {
         }
         self.matches_in_view = runs;
         self.current_in_view = current_range;
+    }
+}
+
+#[cfg(test)]
+mod tab_activity_tests {
+    use super::*;
+
+    fn completion(id: u32, exit_code: Option<i32>) -> CommandCompletion {
+        CommandCompletion { id, exit_code }
+    }
+
+    #[test]
+    fn title_spinner_is_a_complete_signal_without_osc_133() {
+        let mut tracker = TabActivityTracker::default();
+        tracker.observe(
+            1.0,
+            false,
+            Some(true),
+            0,
+            None,
+            SemanticPhase::Unknown,
+            None,
+        );
+        assert_eq!(tracker.visible, TabActivity::Running);
+        assert_eq!(tracker.revision, 1);
+
+        tracker.observe(
+            2.0,
+            false,
+            Some(false),
+            0,
+            None,
+            SemanticPhase::Unknown,
+            None,
+        );
+        assert_eq!(tracker.visible, TabActivity::Idle);
+        assert_eq!(tracker.revision, 2);
+    }
+
+    #[test]
+    fn authoritative_completion_ends_title_activity_until_the_next_command_boundary() {
+        let mut tracker = TabActivityTracker::default();
+        tracker.observe(
+            1.0,
+            false,
+            Some(true),
+            0,
+            None,
+            SemanticPhase::Unknown,
+            None,
+        );
+        tracker.observe(
+            2.0,
+            false,
+            None,
+            0,
+            None,
+            SemanticPhase::Unknown,
+            Some(completion(1, Some(0))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Succeeded);
+        assert!(!tracker.title_running);
+
+        tracker.observe(
+            3.0,
+            false,
+            Some(true),
+            0,
+            None,
+            SemanticPhase::Unknown,
+            None,
+        );
+        assert_eq!(
+            tracker.visible,
+            TabActivity::Succeeded,
+            "a late title frame must not reopen a command after authoritative D"
+        );
+        assert_eq!(tracker.completion, Some(completion(1, Some(0))));
+
+        tracker.observe(3.5, true, Some(true), 0, None, SemanticPhase::Output, None);
+        assert_eq!(tracker.visible, TabActivity::Running);
+        assert_eq!(tracker.completion, None);
+
+        tracker.observe(
+            4.0,
+            false,
+            Some(false),
+            0,
+            None,
+            SemanticPhase::Unknown,
+            Some(completion(2, Some(7))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Failed);
+
+        tracker.observe(
+            5.0,
+            false,
+            None,
+            0,
+            None,
+            SemanticPhase::Unknown,
+            Some(completion(3, None)),
+        );
+        assert_eq!(tracker.visible, TabActivity::Idle);
+    }
+
+    #[test]
+    fn completion_identity_republishes_equal_results_and_unknown_does_not_inherit() {
+        let mut tracker = TabActivityTracker::default();
+        tracker.observe(
+            1.0,
+            true,
+            None,
+            0,
+            None,
+            SemanticPhase::Input,
+            Some(completion(1, Some(0))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Succeeded);
+        let first_revision = tracker.revision;
+
+        tracker.observe(
+            2.0,
+            true,
+            None,
+            0,
+            None,
+            SemanticPhase::Input,
+            Some(completion(2, Some(0))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Succeeded);
+        assert_eq!(tracker.revision, first_revision + 1);
+
+        tracker.observe(
+            3.0,
+            true,
+            None,
+            0,
+            None,
+            SemanticPhase::Input,
+            Some(completion(3, None)),
+        );
+        assert_eq!(tracker.visible, TabActivity::Idle);
+        assert_eq!(tracker.completion, Some(completion(3, None)));
+    }
+
+    #[test]
+    fn command_start_clears_old_completion_but_a_same_batch_completion_wins() {
+        let mut tracker = TabActivityTracker::default();
+        tracker.observe(
+            1.0,
+            false,
+            None,
+            0,
+            None,
+            SemanticPhase::Complete,
+            Some(completion(1, Some(7))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Failed);
+
+        tracker.observe(2.0, true, None, 0, None, SemanticPhase::Input, None);
+        assert_eq!(tracker.visible, TabActivity::Idle);
+        assert_eq!(tracker.completion, None);
+
+        tracker.observe(
+            3.0,
+            true,
+            None,
+            0,
+            None,
+            SemanticPhase::Input,
+            Some(completion(2, Some(1))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Failed);
+    }
+
+    #[test]
+    fn progress_exclusively_masks_completion_until_remove_or_refreshed_timeout() {
+        let mut tracker = TabActivityTracker::default();
+        let report = ProgressReport {
+            state: mt_core::ProgressState::Set,
+            progress: Some(40),
+        };
+        tracker.observe(
+            10.0,
+            false,
+            None,
+            1,
+            Some(report),
+            SemanticPhase::Complete,
+            Some(completion(1, Some(1))),
+        );
+        assert_eq!(tracker.visible, TabActivity::Progress(report));
+
+        tracker.observe(
+            25.0,
+            false,
+            None,
+            2,
+            Some(report),
+            SemanticPhase::Complete,
+            None,
+        );
+        tracker.observe(
+            25.0 + TAB_PROGRESS_TIMEOUT_SECONDS - 0.001,
+            false,
+            None,
+            2,
+            Some(report),
+            SemanticPhase::Complete,
+            None,
+        );
+        assert_eq!(tracker.visible, TabActivity::Progress(report));
+
+        tracker.observe(
+            25.0 + TAB_PROGRESS_TIMEOUT_SECONDS,
+            false,
+            None,
+            2,
+            Some(report),
+            SemanticPhase::Complete,
+            None,
+        );
+        assert_eq!(tracker.visible, TabActivity::Failed);
+
+        tracker.observe(
+            50.0,
+            false,
+            None,
+            3,
+            Some(report),
+            SemanticPhase::Output,
+            None,
+        );
+        assert_eq!(tracker.visible, TabActivity::Progress(report));
+        tracker.observe(51.0, false, None, 4, None, SemanticPhase::Output, None);
+        assert_eq!(tracker.visible, TabActivity::Running);
+    }
+
+    #[test]
+    fn reset_clears_every_protocol_latch_and_only_emits_a_visible_edge_once() {
+        let mut tracker = TabActivityTracker::default();
+        tracker.observe(
+            1.0,
+            false,
+            Some(true),
+            1,
+            Some(ProgressReport {
+                state: mt_core::ProgressState::Indeterminate,
+                progress: Some(0),
+            }),
+            SemanticPhase::Unknown,
+            None,
+        );
+        let active_revision = tracker.revision;
+        tracker.reset();
+        assert_eq!(tracker.visible, TabActivity::Idle);
+        assert_eq!(tracker.revision, active_revision + 1);
+        assert!(!tracker.title_protocol);
+        assert!(!tracker.title_running);
+        assert_eq!(tracker.progress_revision, 0);
+        assert_eq!(tracker.progress_deadline, 0.0);
+        assert_eq!(tracker.completion, None);
+
+        tracker.reset();
+        assert_eq!(tracker.revision, active_revision + 1);
     }
 }

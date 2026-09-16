@@ -1304,6 +1304,27 @@ fn ris_resets_modes_bracketed_paste_and_mouse_tracking() {
     assert_eq!(t.state.mouse.mode(1000), Some(false));
 }
 
+#[test]
+fn ris_clears_progress_and_semantic_completion_with_an_explicit_reset_edge() {
+    let mut t = term(20, 5);
+    feed(
+        &mut t,
+        "\x1b]9;4;1;65\x07\x1b]133;C\x07work\x1b]133;D;1\x07",
+    );
+    assert!(t.progress_report().is_some());
+    assert!(t.completion().is_some());
+    let progress_revision = t.progress_revision();
+    let reset_revision = t.reset_revision();
+
+    feed(&mut t, "\x1bc");
+
+    assert_eq!(t.progress_report(), None);
+    assert_eq!(t.progress_revision(), progress_revision.wrapping_add(1));
+    assert_eq!(t.reset_revision(), reset_revision.wrapping_add(1));
+    assert_eq!(t.semantic_phase(), SemanticPhase::Unknown);
+    assert_eq!(t.completion(), None);
+}
+
 /// A stale DECSC save surviving RIS would let a later `ESC 8` resurrect the exact
 /// cursor position (and SGR state) `reset` was supposed to leave behind.
 #[test]

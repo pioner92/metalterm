@@ -39,6 +39,18 @@ const PARSE_BUDGET_MAX: Duration = Duration::from_millis(6);
 const READ_CHUNK: usize = 64 * 1024;
 const PARSE_CHUNK: usize = 16 * 1024;
 
+/// Debug-only count of `shutdown` runs on the process main thread. Its grace period can
+/// block for a quarter of a second, so AppKit tests assert that UI actions never pay it.
+#[cfg(debug_assertions)]
+static MAIN_THREAD_SHUTDOWNS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn main_thread_shutdowns_for_test() -> usize {
+    MAIN_THREAD_SHUTDOWNS.load(Ordering::Relaxed)
+}
+
 /// Prompt-end marker emitted by every shipped shell integration.
 ///
 /// The startup reader watches it only when tracing is enabled. That observation happens
@@ -185,6 +197,10 @@ pub struct Update {
     /// Blocks that crossed OSC 133 `C` during this pump. Unlike the final semantic
     /// phase, these events survive a fast C/D/A/B lifecycle in one parser batch.
     pub committed_blocks: Vec<u32>,
+    /// Newest OSC 133 `D` edge from this pump, including an absent exit status.
+    pub completed_command: Option<crate::CommandCompletion>,
+    /// RIS crossed this pump and cleared every protocol-owned activity source.
+    pub reset: bool,
     pub bell: bool,
 }
 
@@ -195,6 +211,8 @@ impl Update {
             && !self.title_changed
             && !self.semantic_changed
             && self.committed_blocks.is_empty()
+            && self.completed_command.is_none()
+            && !self.reset
             && !self.bell
     }
 }
@@ -233,6 +251,8 @@ pub struct Session {
     parse_buf: Vec<u8>,
     title_revision: u64,
     semantic_revision: u64,
+    completion_revision: u64,
+    reset_revision: u64,
     /// Set once the child is gone; the buffer stays visible.
     pub child_exited: bool,
     /// How it ended, once `waitpid` has said. Separate from `child_exited` because the
@@ -508,6 +528,8 @@ impl Session {
             parse_buf: Vec::with_capacity(READ_CHUNK),
             title_revision: 0,
             semantic_revision: 0,
+            completion_revision: 0,
+            reset_revision: 0,
             child_exited: false,
             child_status: None,
             last_batch_rewrites: 0,
@@ -645,10 +667,18 @@ impl Session {
         let next_title_revision = self.term.title_revision();
         let title_changed = next_title_revision != self.title_revision;
         self.title_revision = next_title_revision;
+        let next_reset_revision = self.term.reset_revision();
+        let reset = next_reset_revision != self.reset_revision;
+        self.reset_revision = next_reset_revision;
         let next_semantic_revision = self.term.semantic_revision();
-        let semantic_changed = next_semantic_revision != self.semantic_revision;
+        let semantic_changed = reset || next_semantic_revision != self.semantic_revision;
         self.semantic_revision = next_semantic_revision;
         let committed_blocks = self.term.take_committed_blocks();
+        let next_completion_revision = self.term.completion_revision();
+        let completed_command = (reset || next_completion_revision != self.completion_revision)
+            .then(|| self.term.completion())
+            .flatten();
+        self.completion_revision = next_completion_revision;
         self.last_parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.max_parse_ms = self.max_parse_ms.max(self.last_parse_ms);
         let changed = died
@@ -666,6 +696,8 @@ impl Session {
             title_changed,
             semantic_changed,
             committed_blocks,
+            completed_command,
+            reset,
             bell: std::mem::take(&mut self.term.state.bell),
         }
     }
@@ -819,6 +851,11 @@ impl Session {
     pub fn shutdown(&mut self) {
         if self.reader.is_none() && self.writer.is_none() && self.pty.is_reaped() {
             return;
+        }
+        // SAFETY: `pthread_main_np` only reads the calling thread's identity.
+        #[cfg(debug_assertions)]
+        if unsafe { libc::pthread_main_np() } == 1 {
+            MAIN_THREAD_SHUTDOWNS.fetch_add(1, Ordering::Relaxed);
         }
         self.stopping.store(true, Ordering::Release);
 
@@ -1110,6 +1147,14 @@ impl Session {
     /// the same banner on every pump.
     pub fn take_notification(&mut self) -> Option<crate::Notification> {
         self.term.state.notification.take()
+    }
+
+    pub fn progress_report(&self) -> Option<crate::ProgressReport> {
+        self.term.progress_report()
+    }
+
+    pub fn progress_revision(&self) -> u64 {
+        self.term.progress_revision()
     }
 
     /// Records light or dark as the app resolves it — the value `?996n` answers and

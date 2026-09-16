@@ -1,10 +1,5 @@
 use super::*;
 
-/// Groups the ordered suspend/flush/restore edge of one custom-tab mutation.
-pub(crate) fn with_presentation_layer_transition<R>(f: impl FnOnce() -> R) -> R {
-    f()
-}
-
 /// Publishes the old view's suspension before another NSView exposes its live layer.
 ///
 /// Merely committing the two implicit transactions in one run-loop turn lets AppKit and
@@ -25,6 +20,18 @@ pub(super) enum DrawableResidencyAction {
 
 const SUSPENDED_RETIREMENT_UPDATES: u8 = MAX_DRAWABLE_COUNT as u8;
 const SUSPENDED_RETIREMENT_TIMEOUT_SECONDS: f64 = 0.25;
+
+/// Dead-source rebuilds one tab activation may attempt before giving up on its verifier.
+///
+/// Each rebuild is a 50 ms one-shot. Without a bound, a restored layer that never yields a
+/// surface while its window reports itself visible turned the verifier into an endless
+/// 20 Hz invalidate/flush/recreate loop; six attempts cover a full 300 ms of Core
+/// Animation commits, after which the ordinary pacer and the next activation take over.
+pub(super) const ACTIVATION_VERIFIER_REBUILD_LIMIT: u8 = 6;
+
+pub(super) const fn activation_verifier_may_rearm(rebuilds: u8) -> bool {
+    rebuilds < ACTIVATION_VERIFIER_REBUILD_LIMIT
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SuspendedDrawableRetirement {
@@ -349,6 +356,7 @@ impl TerminalView {
             display_link_verify_armed: Cell::new(false),
             display_link_verify_on_visibility: Cell::new(false),
             display_link_verify_ticks: Cell::new(0),
+            display_link_verify_rebuilds: Cell::new(0),
             #[cfg(debug_assertions)]
             display_link_rebinds: Cell::new(0),
             #[cfg(debug_assertions)]
@@ -432,6 +440,7 @@ impl TerminalView {
             right_option_mode: Cell::new(EffectiveOptionMode::LegacyUs),
             ascii_shortcut_layout: Cell::new(true),
             last_title: RefCell::new(None),
+            published_tab_activity_revision: Cell::new(u64::MAX),
             link_cursor: Cell::new(false),
             maximized: RefCell::new(None),
         });
@@ -1036,31 +1045,42 @@ impl TerminalView {
         let scale = window.as_ref().map_or(2.0, |w| w.backingScaleFactor());
         let bounds = self.bounds();
         let px = NSSize::new(bounds.size.width * scale, bounds.size.height * scale);
-        let (header_visible, header_controls_visible, system_top_inset) = window
-            .as_ref()
-            .and_then(|window| window.contentView().map(|content| (window, content)))
-            .map_or((true, true, 0.0), |(window, content)| {
-                let pane = self.convertRect_toView(bounds, None);
-                let content_bounds = content.bounds();
-                let content = content.convertRect_toView(content_bounds, None);
-                let pane = [
-                    pane.origin.x,
-                    pane.origin.y,
-                    pane.size.width,
-                    pane.size.height,
-                ];
-                let content_rect = [
-                    content.origin.x,
-                    content.origin.y,
-                    content.size.width,
-                    content.size.height,
-                ];
-                (
-                    pane_owns_header(pane, content_rect),
-                    pane_owns_header_controls(pane, content_rect),
-                    content_layout_top_inset(content, window.contentLayoutRect()),
-                )
-            });
+        let (header_visible, header_controls_visible, system_top_inset, custom_header_reservation) =
+            window
+                .as_ref()
+                .and_then(|window| window.contentView().map(|content| (window, content)))
+                .map_or((true, true, 0.0, 0.0), |(window, content)| {
+                    let pane = self.convertRect_toView(bounds, None);
+                    let content_bounds = content.bounds();
+                    let content = content.convertRect_toView(content_bounds, None);
+                    let pane = [
+                        pane.origin.x,
+                        pane.origin.y,
+                        pane.size.width,
+                        pane.size.height,
+                    ];
+                    let content_rect = [
+                        content.origin.x,
+                        content.origin.y,
+                        content.size.width,
+                        content.size.height,
+                    ];
+                    let owns_header = pane_owns_header(pane, content_rect);
+                    let custom_header_reservation =
+                        crate::window_background::custom_header_reservation(self)
+                            .filter(|_| owns_header)
+                            .unwrap_or(0.0);
+                    (
+                        owns_header,
+                        if custom_header_reservation > 0.0 {
+                            false
+                        } else {
+                            pane_owns_header_controls(pane, content_rect)
+                        },
+                        content_layout_top_inset(content, window.contentLayoutRect()),
+                        custom_header_reservation,
+                    )
+                });
         // Store before changing the layer: if AppKit synchronously publishes another
         // layout notification, the KVO filter sees that this inset is already handled.
         iv.system_top_inset.set(system_top_inset);
@@ -1102,13 +1122,16 @@ impl TerminalView {
         // Before the resize, not after: this is the moment the stale texture stops
         // covering the whole layer, so the colour behind it has to be right already.
         self.sync_layer_background(renderer.theme.bg);
-        renderer.resize_with_header_controls_inset(
+        renderer.resize_with_header_controls_insets(
             px.width,
             px.height,
             scale,
             header_visible,
             header_controls_visible,
-            system_top_inset,
+            mt_gpu::HeaderInsets {
+                system: system_top_inset,
+                custom: custom_header_reservation,
+            },
         );
         let now = current_time();
         if drawable_ready {
@@ -1391,6 +1414,7 @@ impl TerminalView {
         iv.display_link_resume_armed.set(false);
         iv.display_link_verify_armed.set(false);
         iv.display_link_verify_on_visibility.set(false);
+        iv.display_link_verify_rebuilds.set(0);
         unsafe {
             NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(
                 self.as_ref(),

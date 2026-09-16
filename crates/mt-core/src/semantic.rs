@@ -86,6 +86,15 @@ pub struct CommandBlock {
     pub prompt_click: PromptClickTransport,
 }
 
+/// One authoritative OSC 133 `D` edge. Keeping the command identity alongside its
+/// optional result prevents consumers from borrowing an older block's known exit code
+/// when the newest command deliberately omits one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandCompletion {
+    pub id: u32,
+    pub exit_code: Option<i32>,
+}
+
 impl SemanticPoint {
     /// The later of two points, ordered by line then column.
     ///
@@ -167,6 +176,11 @@ pub struct SemanticTracker {
     /// last drained them. Kept as events rather than inferred from [`Self::phase`]: a
     /// fast command can emit C, D, A and B in one parser batch and finish back in Input.
     committed_blocks: VecDeque<u32>,
+    /// Last OSC 133 `D` edge plus its scalar generation. The native status UI needs only
+    /// the newest completion in a parser batch, so this preserves event identity without
+    /// allocating a second queue beside `committed_blocks`.
+    completion: Option<CommandCompletion>,
+    completion_revision: u64,
     phase: SemanticPhase,
     revision: u64,
     next_id: u32,
@@ -189,6 +203,14 @@ impl SemanticTracker {
     /// complete inside one parser batch.
     pub fn take_committed_blocks(&mut self) -> Vec<u32> {
         self.committed_blocks.drain(..).collect()
+    }
+
+    pub fn completion_revision(&self) -> u64 {
+        self.completion_revision
+    }
+
+    pub fn completion(&self) -> Option<CommandCompletion> {
+        self.completion
     }
 
     /// Follows every marker through a rewrap.
@@ -265,9 +287,18 @@ impl SemanticTracker {
             b'D' => {
                 let block = self.current_or_insert(point);
                 let point = block.furthest().max_of(point);
+                let first_completion = block.finished_at.is_none();
                 block.finished_at = Some(point);
                 block.finished_ms = Some(now_ms);
                 block.exit_code = status;
+                let completion = CommandCompletion {
+                    id: block.id,
+                    exit_code: status,
+                };
+                if first_completion {
+                    self.completion = Some(completion);
+                    self.completion_revision = self.completion_revision.wrapping_add(1);
+                }
                 self.phase = SemanticPhase::Complete;
             }
             _ => return,
@@ -598,6 +629,33 @@ mod tests {
             tracker.take_committed_blocks().is_empty(),
             "events must drain once"
         );
+        assert_eq!(
+            tracker.completion(),
+            Some(CommandCompletion {
+                id: committed,
+                exit_code: Some(0),
+            })
+        );
+        assert_eq!(tracker.completion_revision(), 1);
+    }
+
+    #[test]
+    fn completion_events_preserve_unknown_results_and_do_not_repeat_for_duplicate_d() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'C', point(2, 0), 50, None);
+        let id = tracker.blocks().back().unwrap().id;
+        tracker.marker(b'D', point(3, 0), 80, None);
+        tracker.marker(b'D', point(3, 0), 81, Some(7));
+
+        assert_eq!(
+            tracker.completion(),
+            Some(CommandCompletion {
+                id,
+                exit_code: None,
+            }),
+            "the first authoritative completion must not borrow or be replaced by history"
+        );
+        assert_eq!(tracker.completion_revision(), 1);
     }
 
     #[test]

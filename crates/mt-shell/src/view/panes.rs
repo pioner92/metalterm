@@ -159,8 +159,8 @@ impl TerminalView {
         let me: &NSView = self;
         let is_content_view = crate::window_background::tab_pane_root(self)
             .is_some_and(|content| std::ptr::eq(&*content, me));
-        // A content view's superview is the window's private frame view, so this is only
-        // ever consulted for a pane that is not the content view.
+        // A tab root pane's superview is its tab's `TabRootView` wrapper, so this is only
+        // ever consulted for a pane that is not the tab root.
         let parent = unsafe { self.superview() };
         let parent_split = parent
             .as_deref()
@@ -339,8 +339,8 @@ impl TerminalView {
         let me: &NSView = self;
         let is_content_view = crate::window_background::tab_pane_root(self)
             .is_some_and(|content| std::ptr::eq(&*content, me));
-        // A content view's superview is the window's private frame view, so this is only
-        // ever consulted for a pane that is not the content view.
+        // A tab root pane's superview is its tab's `TabRootView` wrapper, so this is only
+        // ever consulted for a pane that is not the tab root.
         let parent = unsafe { self.superview() };
         let parent_split = parent
             .as_deref()
@@ -402,6 +402,13 @@ impl TerminalView {
             .map(|index| panes[index].clone());
 
         let me_owned = self.retain();
+        if let Some(id) = tab_id {
+            crate::window_background::forget_tab_activity_source(
+                &window,
+                id,
+                self as *const Self as usize,
+            );
+        }
         self.teardown_window_runtime();
         self.removeFromSuperview();
         crate::app::unregister_view(self);
@@ -725,13 +732,12 @@ impl TerminalView {
         window.makeFirstResponder(Some(&panes[target]));
     }
 
-    /// The splits between this pane and the window's content view, innermost first, each
-    /// with the index of the child the walk came up through.
+    /// The splits between this pane and its tab's root, innermost first, each with the
+    /// index of the child the walk came up through.
     ///
-    /// Empty for an unsplit window: its pane is the content view and has nothing to take
-    /// space from. The walk stops at the first superview that is not a split — for the
-    /// content view that is the window's private frame view, which is exactly where it
-    /// should stop.
+    /// Empty for an unsplit tab: its pane is the tab root and has nothing to take space
+    /// from. The walk stops at the first superview that is not a split — for the tab root
+    /// that is its `TabRootView` wrapper, which is exactly where it should stop.
     fn split_chain(&self) -> Vec<(Retained<NSSplitView>, usize)> {
         let mut chain = Vec::new();
         let mut child: Retained<NSView> = Retained::into_super(self.retain());

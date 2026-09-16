@@ -71,7 +71,8 @@ impl Renderer {
             layout,
             geometry_ready: false,
             header_visible: true,
-            system_top_inset: 0.0,
+            header_inset: 0.0,
+            custom_header_active: false,
             header_controls_visible: true,
             column_buckets,
             cells: Vec::new(),
@@ -123,6 +124,7 @@ impl Renderer {
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
+            tab_activity: TabActivityTracker::default(),
             restoration_surface: None,
             dock_startup: DockStartupState::Hidden,
             inline_agent_dock: InlineAgentDock::default(),
@@ -936,9 +938,10 @@ impl Renderer {
 
     /// Rebuilds one complete frame after the host restores a suspended drawable surface.
     ///
-    /// The terminal model may be perfectly idle when a custom tab becomes visible. A new
-    /// The full-size CAMetalLayer surface has no current pixels, so ordinary model dirtiness cannot be the witness
-    /// for its first frame: mark both the grid slots and renderer-owned chrome explicitly.
+    /// The terminal model may be perfectly idle when a custom tab becomes visible, and the
+    /// restored full-size CAMetalLayer surface has no current pixels, so ordinary model
+    /// dirtiness cannot witness its first frame: mark both the grid slots and the
+    /// renderer-owned chrome explicitly.
     pub fn invalidate_presentation_surface(&mut self) {
         self.mark_dirty();
         self.chrome_dirty = true;
@@ -1035,14 +1038,14 @@ impl Renderer {
                 // `Ref` into the shared cell, and holding it across the write would
                 // borrow `self` twice.
                 let chrome = self.chrome_wanted();
-                let layout = GridLayout::session_with_header_inset(
+                let layout = GridLayout::session_with_header_insets(
                     &self.atlas(),
                     viewport[0],
                     viewport[1],
                     chrome,
                     self.ui_zoom,
                     self.header_visible,
-                    self.system_top_inset,
+                    self.header_insets(),
                 );
                 self.layout = layout;
                 write_column_buckets(&self.layout, &mut self.column_buckets);
@@ -1110,14 +1113,14 @@ impl Renderer {
         let chrome = self.chrome_wanted();
         let layout = {
             let atlas = self.atlas();
-            GridLayout::session_with_header_inset(
+            GridLayout::session_with_header_insets(
                 &atlas,
                 viewport[0],
                 viewport[1],
                 chrome,
                 ui_scale,
                 self.header_visible,
-                self.system_top_inset,
+                self.header_insets(),
             )
         };
         self.layout = layout;

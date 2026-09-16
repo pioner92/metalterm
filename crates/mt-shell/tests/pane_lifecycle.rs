@@ -869,17 +869,23 @@ fn main() {
         .iter()
         .map(|pane| pane.resize_snapshot().chrome_top_pixels)
         .collect();
+    let window_header = mt_shell::window_background::tab_header_snapshot(&window);
+    let expected_header =
+        f64::from(window_header.band_height_milli as i32) / 1_000.0 * window.backingScaleFactor();
     let visible_headers = pane_headers.iter().filter(|height| **height > 0.5).count();
     expect(
-        "the one window-owned header replaces every per-pane header",
-        visible_headers == 0,
-        format!("pane header heights {pane_headers:?} (want all zero)"),
+        "top panes reserve the window-owned header substrate",
+        visible_headers == 2
+            && pane_headers
+                .iter()
+                .filter(|height| **height > 0.5)
+                .all(|height| (*height - expected_header).abs() < 1e-6),
+        format!("pane header heights {pane_headers:?} (want two top owners and one lower pane)"),
     );
     let header_control_owners = panes(&window)
         .iter()
         .filter(|pane| pane.resize_snapshot().header_controls_visible)
         .count();
-    let window_header = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
         "the split tree leaves one window-owned header for tabs and Settings",
         header_control_owners == 0

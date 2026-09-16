@@ -133,6 +133,10 @@ jobs:
             crates/mt-oracle
       - name: check Rust formatting
         run: cargo fmt --all -- --check
+      - name: check Rust lints
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --release --lib --bins -- -D warnings
       - name: check Ghostty toolchain verifier regressions
         run: python3 -m unittest discover -s crates/mt-oracle/tools -p 'test_ghostty_sdk_safe*.py' -v
         env:

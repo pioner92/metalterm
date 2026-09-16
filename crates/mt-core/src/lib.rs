@@ -45,12 +45,12 @@ pub use screen::{
     NO_LINK, Reflowed, Screen, ScreenMode, SearchPoint, ViewAnchor, ext_flags, flags,
 };
 pub use semantic::{
-    CommandBlock, PROMPT_CLICK_LEFT, PROMPT_CLICK_RIGHT, PROMPT_DOCK_CURSOR,
+    CommandBlock, CommandCompletion, PROMPT_CLICK_LEFT, PROMPT_CLICK_RIGHT, PROMPT_DOCK_CURSOR,
     PROMPT_SELECTION_DELETE, PromptClickPlan, PromptClickTransport, SemanticPhase, SemanticPoint,
 };
 pub use session::{ChildExit, CloseRisk, PathBase, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};
 pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};
-pub use term::{CursorShape, Notification, Term};
+pub use term::{CursorShape, Notification, ProgressReport, ProgressState, Term};
 pub use theme::{THEMES, Theme, UPDATE_BADGE, default_theme};
 pub use width::{char_width, is_combining};

@@ -19,8 +19,9 @@ use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, BLANK_INDEX, FontError, Style};
 use mt_core::{
-    Button, CommandBlock, Deletion, GridSource, MouseEvent, MouseModifiers, RestorationSurface,
-    SemanticPhase, Session, Theme, WinSize, default_theme, mouse, screen::Settle,
+    Button, CommandBlock, CommandCompletion, Deletion, GridSource, MouseEvent, MouseModifiers,
+    ProgressReport, RestorationSurface, SemanticPhase, Session, Theme, WinSize, default_theme,
+    mouse, screen::Settle,
 };
 
 use crate::cadence::{Pacer, SyncGate};
@@ -33,6 +34,7 @@ use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Role, UiFaces};
 use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
+pub use crate::grid::HeaderInsets;
 use crate::grid::{
     CellInstance, Chrome, FlagRows, GridLayout, RowInfo, build_instance_rows_with_buckets,
     build_instances_with_buckets, fx, rgba8, row_flags, write_column_buckets,
@@ -266,6 +268,69 @@ fn settle_progress(start: Option<f64>, now: f64) -> f32 {
 pub enum Present {
     OnCommandBuffer,
     Deferred,
+}
+
+/// Lightweight activity state exported to the native tab header.
+///
+/// This is driven entirely by terminal protocols already parsed by the session. It must
+/// never grow a process poll or command-name lookup: every renderer is sampled by the
+/// model pump even while its tab is hidden.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TabActivity {
+    #[default]
+    Idle,
+    Running,
+    Succeeded,
+    Failed,
+    Progress(ProgressReport),
+}
+
+/// One allocation-free activity edge. `revision` changes when the visible state changes
+/// or when a new completion deliberately republishes the same result, so the AppKit
+/// controller can keep its 20 Hz unchanged path a pair of integer comparisons without
+/// losing back-to-back successes or failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabActivitySnapshot {
+    pub revision: u64,
+    pub activity: TabActivity,
+}
+
+/// Allocation-free protocol state behind one tab indicator. It is grouped so the state
+/// machine can be tested without constructing a Metal renderer and so reset cannot leave
+/// one protocol latch behind.
+#[derive(Debug, Clone, Copy, Default)]
+struct TabActivityTracker {
+    visible: TabActivity,
+    revision: u64,
+    title_protocol: bool,
+    title_running: bool,
+    progress_revision: u64,
+    progress_deadline: f64,
+    completion: Option<CommandCompletion>,
+}
+
+/// Codex's default terminal title puts one Braille spinner frame before the stable title.
+/// Ghostty displays those OSC 0/2 updates verbatim; Metalterm turns the same explicit
+/// signal into a badge and keeps the tab label stable instead of parsing process names.
+fn activity_spinner_prefix_len(title: &str) -> Option<usize> {
+    let spinner = title.chars().next()?;
+    if !matches!(
+        spinner,
+        '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+    ) {
+        return None;
+    }
+    let rest = &title[spinner.len_utf8()..];
+    let trimmed = rest.trim_start_matches(char::is_whitespace);
+    (trimmed.len() != rest.len()).then_some(title.len() - trimmed.len())
+}
+
+fn title_has_activity_spinner(title: &str) -> bool {
+    activity_spinner_prefix_len(title).is_some()
+}
+
+fn stable_tab_title(title: &str) -> &str {
+    activity_spinner_prefix_len(title).map_or(title, |prefix| &title[prefix..])
 }
 
 /// Observable state on both sides of a resize.
@@ -1390,120 +1455,6 @@ impl InlineAgentDock {
     }
 }
 
-/// The custom input dock's startup lifecycle.
-///
-/// The first frame is deliberately earlier than the PTY. `Pending` is the renderer's
-/// configuration-backed promise that a zsh edit-line report is coming, so the final band
-/// and empty input surface can be drawn immediately. `Active` means the report has
-/// actually arrived. Both reserve identical geometry; their transition can therefore
-/// never regrid the child. Unsupported/dockless shells are `Hidden` from frame one, and
-/// `Failed` withdraws a prediction when the child could not start or exited before it
-/// could make the promise real.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum DockStartupState {
-    #[default]
-    Hidden,
-    Pending,
-    Active,
-    Failed,
-}
-
-impl DockStartupState {
-    fn configured(expected: bool) -> Self {
-        if expected {
-            Self::Pending
-        } else {
-            Self::Hidden
-        }
-    }
-
-    fn reserves_dock(self) -> bool {
-        matches!(self, Self::Pending | Self::Active)
-    }
-
-    fn pending(self) -> bool {
-        self == Self::Pending
-    }
-}
-
-/// Keystrokes held while zsh is initializing. This is intentionally much smaller than
-/// the session writer's 1 MiB bound: it covers human typeahead, not bulk transport.
-const STARTUP_TYPEAHEAD_CAP: usize = 64 * 1024;
-const STARTUP_TYPEAHEAD_TAG: u8 = 1;
-const STARTUP_ERROR_TAG: u8 = 2;
-
-/// The one allocation-capable startup payload.
-///
-/// An error and pre-ZLE typeahead cannot coexist: the latter is discarded if spawn fails,
-/// and a successful child has no error. Sharing the existing 24-byte `Vec` representation
-/// keeps [`Renderer`] at its established size instead of charging every pane for a second
-/// idle buffer. The leading tag keeps arbitrary terminal bytes valid without pretending
-/// they are UTF-8; only the error arm is exposed as text.
-#[derive(Debug, Default)]
-pub struct StartupError(Vec<u8>);
-
-impl StartupError {
-    #[must_use]
-    pub fn is_some(&self) -> bool {
-        self.0.first() == Some(&STARTUP_ERROR_TAG)
-    }
-
-    #[must_use]
-    pub fn is_none(&self) -> bool {
-        !self.is_some()
-    }
-
-    #[must_use]
-    pub fn as_deref(&self) -> Option<&str> {
-        self.is_some()
-            .then(|| std::str::from_utf8(&self.0[1..]).ok())
-            .flatten()
-    }
-
-    fn typeahead(&self) -> &[u8] {
-        if self.0.first() == Some(&STARTUP_TYPEAHEAD_TAG) {
-            &self.0[1..]
-        } else {
-            &[]
-        }
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    fn set_error(&mut self, message: &str) {
-        self.0.clear();
-        self.0.reserve(message.len() + 1);
-        self.0.push(STARTUP_ERROR_TAG);
-        self.0.extend_from_slice(message.as_bytes());
-    }
-}
-
-fn append_startup_typeahead(payload: &mut StartupError, bytes: &[u8]) -> bool {
-    let queued = payload.typeahead().len();
-    if bytes.len() > STARTUP_TYPEAHEAD_CAP.saturating_sub(queued) {
-        return false;
-    }
-    if queued == 0 {
-        payload.0.clear();
-        payload.0.push(STARTUP_TYPEAHEAD_TAG);
-    }
-    payload.0.extend_from_slice(bytes);
-    true
-}
-
-fn flush_startup_typeahead(payload: &mut StartupError, session: &Session) -> bool {
-    if payload.typeahead().is_empty() {
-        return true;
-    }
-    if !session.write(payload.typeahead()) {
-        return false;
-    }
-    payload.clear();
-    true
-}
-
 fn status_context(value: &str) -> (&str, &str) {
     value.split_once('\0').unwrap_or((value, ""))
 }
@@ -1565,9 +1516,11 @@ pub struct Renderer {
     /// Stored because font, UI-scale, dock, and alternate-screen changes all rebuild the
     /// layout independently of AppKit geometry callbacks.
     header_visible: bool,
-    /// Titlebar area AppKit places over the full-size content view, in window points.
-    /// Native tabs enlarge it after the renderer has already been constructed.
-    system_top_inset: f64,
+    /// Effective top reservation in window points.
+    header_inset: f64,
+    /// Whether that reservation is the device-rounded custom header rather than the
+    /// legacy scaled-header minimum.
+    custom_header_active: bool,
     /// Whether this pane owns controls in the window-wide header. Top-row split panes
     /// still reserve the band, but only the rightmost one draws and hit-tests Settings.
     header_controls_visible: bool,
@@ -1708,6 +1661,9 @@ pub struct Renderer {
     /// The live terminal. `None` when the pty could not be spawned; the window still
     /// opens and says so rather than vanishing.
     session: Option<Session>,
+    /// Protocol-derived native-tab state. The two title booleans distinguish an
+    /// agent-owned OSC title spinner from an ordinary long-running foreground command.
+    tab_activity: TabActivityTracker,
     /// A cold visual source restored before a new shell has painted. It is never consulted
     /// after the first real content, so ordinary rendering keeps its existing session path.
     restoration_surface: Option<Box<RestorationSurface>>,
@@ -2151,6 +2107,10 @@ mod session;
 #[cfg(debug_assertions)]
 pub use session::InitialSessionSpawnGate;
 pub use session::PendingSession;
+
+#[path = "renderer/startup_dock.rs"]
+mod startup_dock;
+use startup_dock::*;
 
 mod dock_selection;
 mod prompt_click;

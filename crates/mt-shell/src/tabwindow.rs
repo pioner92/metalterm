@@ -70,9 +70,22 @@ define_class!(
             });
         }
 
-        /// The custom context menu targets this window explicitly. Handling its multi-tab
-        /// action here gives the whole operation one confirmation and preserves the tab
-        /// selected by the right click.
+        /// AppKit's own `moveTabToNewWindow:` addresses native tab groups, which these
+        /// windows never form, so it answered and did nothing. Handling it here gives the
+        /// Window menu and keyboard users the same live transfer the pointer tear-off
+        /// performs: the session, scrollback and splits move; nothing is respawned.
+        #[unsafe(method(moveTabToNewWindow:))]
+        fn move_tab_to_new_window(&self, _sender: Option<&AnyObject>) {
+            guard("moveTabToNewWindow:", || {
+                if let Some(id) = crate::window_background::selected_tab_id(self) {
+                    let _ = crate::app::move_tab_to_new_window(self, id);
+                }
+            });
+        }
+
+        /// Window › Close Other Tabs keeps the selected tab. Handling the batch here gives
+        /// it one confirmation; a tab's context menu targets its own tab instead, through
+        /// `closeOtherContextTabs:` on the header.
         #[unsafe(method(performCloseOtherTabs:))]
         fn perform_close_other_tabs(&self, _sender: Option<&AnyObject>) {
             guard("performCloseOtherTabs:", || {
@@ -110,6 +123,18 @@ define_class!(
                         MainThreadMarker::new().is_some_and(|mtm| {
                             crate::tabmenu::has_move_tab_destination(mtm, self)
                         }),
+                    );
+                }
+                if action == sel!(moveTabToNewWindow:) {
+                    return Bool::new(crate::app::can_move_tab_to_new_window(self));
+                }
+                // NSWindow answers NO for selectors it does not know, which would leave
+                // this item permanently disabled; the rule matches the context menu's.
+                if action == sel!(performCloseOtherTabs:) {
+                    return Bool::new(
+                        !crate::close::confirmation_pending()
+                            && self.attachedSheet().is_none()
+                            && crate::window_background::tab_count(self) > 1,
                     );
                 }
                 // NSWindow implements NSMenuItemValidation for its standard Close,

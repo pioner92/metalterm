@@ -193,6 +193,8 @@ const STEPS: &[Step] = &[
         cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --test tab_title \
               --test close_confirmation --test window_restoration --test nushell_e2e \
               --test retirement_lifecycle --test pending_tab_lifecycle --test native_drag_end \
+              --test tab_regressions \
+              --test tab_visuals \
               --no-fail-fast -- --nocapture",
     },
     Step {

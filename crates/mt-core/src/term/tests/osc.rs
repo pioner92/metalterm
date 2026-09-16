@@ -240,22 +240,179 @@ fn osc_9_and_777_surface_a_notification_the_shell_can_post() {
 /// **`OSC 9 ; 4` is ConEmu progress, not a notification.** A terminal that does not
 /// separate the two hands the user a banner reading `4;50` every time a program
 /// reports a percentage. rio tests for the progress form first and falls back; so do
-/// we, and the reading is what the slot stays empty for.
+/// we. The report is retained separately for native chrome and never occupies the
+/// notification slot.
 #[test]
-fn osc_9_progress_reports_do_not_become_notifications() {
+fn osc_9_progress_reports_are_model_state_not_notifications() {
     let mut t = term(20, 5);
-    for sequence in [
-        "\x1b]9;4;1;50\x07",
-        "\x1b]9;4;0;0\x07",
-        "\x1b]9\x07",
-        "\x1b]777;notify\x07",
+    let mut expected_revision = t.progress_revision();
+    for (sequence, expected) in [
+        (
+            "\x1b]9;4;1;50\x07",
+            Some(ProgressReport {
+                state: ProgressState::Set,
+                progress: Some(50),
+            }),
+        ),
+        (
+            "\x1b]9;4;1\x07",
+            Some(ProgressReport {
+                state: ProgressState::Set,
+                progress: Some(0),
+            }),
+        ),
+        (
+            "\x1b]9;4;1;35\x07",
+            Some(ProgressReport {
+                state: ProgressState::Set,
+                progress: Some(35),
+            }),
+        ),
+        (
+            "\x1b]9;4;2;999\x07",
+            Some(ProgressReport {
+                state: ProgressState::Error,
+                progress: Some(100),
+            }),
+        ),
+        (
+            "\x1b]9;4;1;35\x07",
+            Some(ProgressReport {
+                state: ProgressState::Set,
+                progress: Some(35),
+            }),
+        ),
+        (
+            "\x1b]9;4;2\x07",
+            Some(ProgressReport {
+                state: ProgressState::Error,
+                progress: Some(35),
+            }),
+        ),
+        (
+            "\x1b]9;4;3\x07",
+            Some(ProgressReport {
+                state: ProgressState::Indeterminate,
+                progress: Some(35),
+            }),
+        ),
+        (
+            "\x1b]9;4;4\x07",
+            Some(ProgressReport {
+                state: ProgressState::Pause,
+                progress: Some(35),
+            }),
+        ),
+        (
+            "\x1b]9;4;4;60\x07",
+            Some(ProgressReport {
+                state: ProgressState::Pause,
+                progress: Some(60),
+            }),
+        ),
+        ("\x1b]9;4;0;0\x07", None),
     ] {
         feed(&mut t, sequence);
+        expected_revision = expected_revision.wrapping_add(1);
+        assert_eq!(t.progress_report(), expected, "{sequence:?}");
+        assert_eq!(
+            t.progress_revision(),
+            expected_revision,
+            "every valid report is an event, even when its value repeats"
+        );
         assert_eq!(
             t.state.notification, None,
             "{sequence:?} must not raise a notification"
         );
     }
+
+    feed(&mut t, "\x1b]9;4;0\x07");
+    expected_revision = expected_revision.wrapping_add(1);
+    assert_eq!(t.progress_report(), None);
+    assert_eq!(t.progress_revision(), expected_revision);
+
+    // Remove and Indeterminate ignore their value field, including empty or arbitrary
+    // extensions. This matches Ghostty's state-specific parser and prevents a common
+    // trailing semicolon from holding stale progress for the full timeout.
+    for remove in [
+        "\x1b]9;4;0;\x07",
+        "\x1b]9;4;0;;\x07",
+        "\x1b]9;4;0;ignored\x07",
+    ] {
+        feed(&mut t, "\x1b]9;4;1;70\x07");
+        expected_revision = expected_revision.wrapping_add(1);
+        feed(&mut t, remove);
+        expected_revision = expected_revision.wrapping_add(1);
+        assert_eq!(t.progress_report(), None, "{remove:?}");
+        assert_eq!(t.progress_revision(), expected_revision, "{remove:?}");
+    }
+    feed(&mut t, "\x1b]9;4;1;42\x07");
+    expected_revision = expected_revision.wrapping_add(1);
+    feed(&mut t, "\x1b]9;4;3;ignored\x07");
+    expected_revision = expected_revision.wrapping_add(1);
+    assert_eq!(
+        t.progress_report(),
+        Some(ProgressReport {
+            state: ProgressState::Indeterminate,
+            progress: Some(42),
+        })
+    );
+    assert_eq!(t.progress_revision(), expected_revision);
+
+    // A malformed optional value is an absent value, not a malformed report: Set starts
+    // at zero while Error/Pause preserve the previous percentage.
+    feed(&mut t, "\x1b]9;4;1;not-a-number\x07");
+    expected_revision = expected_revision.wrapping_add(1);
+    assert_eq!(
+        t.progress_report(),
+        Some(ProgressReport {
+            state: ProgressState::Set,
+            progress: Some(0),
+        })
+    );
+    feed(&mut t, "\x1b]9;4;1;42\x07");
+    expected_revision = expected_revision.wrapping_add(1);
+    for (sequence, state) in [
+        ("\x1b]9;4;2;not-a-number\x07", ProgressState::Error),
+        ("\x1b]9;4;4;not-a-number\x07", ProgressState::Pause),
+    ] {
+        feed(&mut t, sequence);
+        expected_revision = expected_revision.wrapping_add(1);
+        assert_eq!(
+            t.progress_report(),
+            Some(ProgressReport {
+                state,
+                progress: Some(42),
+            }),
+            "{sequence:?}"
+        );
+        assert_eq!(t.progress_revision(), expected_revision);
+    }
+
+    let before_invalid = (t.progress_report(), t.progress_revision());
+    for sequence in ["\x1b]9;4\x07", "\x1b]9;4;9;50\x07"] {
+        feed(&mut t, sequence);
+        assert_eq!(
+            (t.progress_report(), t.progress_revision()),
+            before_invalid,
+            "malformed progress must not mutate or refresh state: {sequence:?}"
+        );
+        assert_eq!(t.state.notification, None);
+    }
+
+    // Repeating an identical non-empty report refreshes the renderer's bounded lease.
+    feed(&mut t, "\x1b]9;4;3\x07");
+    let first_repeat_revision = t.progress_revision();
+    feed(&mut t, "\x1b]9;4;3\x07");
+    assert_eq!(t.progress_revision(), first_repeat_revision.wrapping_add(1));
+    assert_eq!(
+        t.progress_report(),
+        Some(ProgressReport {
+            state: ProgressState::Indeterminate,
+            progress: Some(0),
+        })
+    );
+
     // The control: the arm is reached and does fire for a real one.
     feed(&mut t, "\x1b]9;real\x07");
     assert!(

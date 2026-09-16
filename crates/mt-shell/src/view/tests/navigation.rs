@@ -44,6 +44,18 @@ fn only_panes_touching_the_window_top_own_a_header() {
         pane_owns_header([0.0, 300.0, 800.0, 299.5], content),
         "sub-point AppKit rounding at the shared edge is tolerated"
     );
+
+    // A vertical top row and a horizontal lower pane are the mixed tree custom tabs
+    // retain behind one full-size header overlay. Both top leaves reserve substrate;
+    // the lower leaf must retain its terminal row.
+    let mixed = [
+        [0.0, 300.5, 399.5, 299.5],
+        [400.5, 300.5, 399.5, 299.5],
+        [0.0, 0.0, 800.0, 299.5],
+    ];
+    assert!(pane_owns_header(mixed[0], content));
+    assert!(pane_owns_header(mixed[1], content));
+    assert!(!pane_owns_header(mixed[2], content));
 }
 
 #[test]

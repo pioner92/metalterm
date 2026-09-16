@@ -167,15 +167,12 @@ mod suite {
                 && near(pane_frame.origin.x, bounds.origin.x)
                 && near(pane_frame.origin.y, bounds.origin.y)
                 && near(pane_frame.size.width, bounds.size.width)
-                && near(
-                    pane_frame.origin.y + pane_frame.size.height,
-                    header_frame.origin.y
-                )
+                && near(pane_frame.size.height, bounds.size.height)
                 && near(
                     header_frame.origin.y + header_frame.size.height,
                     bounds.origin.y + bounds.size.height
                 ),
-            "{label}: header/pane must partition the captured content bounds without a gap or overlap; \
+            "{label}: full-size pane must remain behind the overlaid header; \
              header={header_frame:?}, pane={pane_frame:?}, bounds={bounds:?}, zoom={zoom}, \
              backing_scale={backing_scale}, expected_height={expected_height}"
         );

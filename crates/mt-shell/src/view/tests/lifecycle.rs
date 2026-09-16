@@ -18,6 +18,18 @@ fn a_stale_display_timestamp_does_not_teleport_an_animation() {
 }
 
 #[test]
+fn a_silent_restored_display_link_is_rebuilt_a_bounded_number_of_times() {
+    assert!(activation_verifier_may_rearm(0));
+    assert!(activation_verifier_may_rearm(
+        ACTIVATION_VERIFIER_REBUILD_LIMIT - 1
+    ));
+    assert!(!activation_verifier_may_rearm(
+        ACTIVATION_VERIFIER_REBUILD_LIMIT
+    ));
+    assert!(!activation_verifier_may_rearm(u8::MAX));
+}
+
+#[test]
 fn a_selected_tab_waits_for_real_geometry_before_restoring_its_drawable() {
     use DrawableResidencyAction::{KeepResident, Restore, StaySuspended, Suspend};
 

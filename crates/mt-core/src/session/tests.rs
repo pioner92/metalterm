@@ -237,6 +237,13 @@ fn native_resize_pump_preserves_suffix_events_replies_and_buffer_capacity() {
     assert_eq!(calls, 1, "the second CPR cannot apply a second resize");
     assert!(update.changed && update.semantic_changed && update.title_changed && update.bell);
     assert_eq!(update.committed_blocks, [id]);
+    assert_eq!(
+        update.completed_command,
+        Some(crate::CommandCompletion {
+            id,
+            exit_code: Some(0),
+        })
+    );
     assert_eq!(s.semantic_phase(), SemanticPhase::Input);
     assert_eq!(s.term.command_blocks().len(), 2);
     assert_eq!(line(&s, 1), "output");
@@ -247,6 +254,41 @@ fn native_resize_pump_preserves_suffix_events_replies_and_buffer_capacity() {
         (allocation, capacity)
     );
     assert!(!s.has_pending());
+}
+
+#[test]
+fn ris_is_a_distinct_activity_reset_and_new_completions_still_publish_after_it() {
+    let mut s = Session::spawn(size()).expect("could not spawn a session");
+    s.stopping.store(true, Ordering::Release);
+    s.queue.1.notify_all();
+    s.write_queue.1.notify_all();
+    s.reader.take().unwrap().join().unwrap();
+    s.writer.take().unwrap().join().unwrap();
+    {
+        let mut queue = s.queue.0.lock().unwrap();
+        queue.bytes.clear();
+        queue.finished = false;
+    }
+    s.term = Term::new(80, 24);
+
+    enqueue_child_output(&s, b"\x1b]9;4;1;55\x07\x1b]133;C\x07old\x1b]133;D;1\x07");
+    let old = s.pump(100);
+    assert!(!old.reset);
+    assert_eq!(old.completed_command.unwrap().exit_code, Some(1));
+
+    // The new tracker also reaches completion revision 1. Reset identity, rather than
+    // equality of the restarted counter, must make this completion observable.
+    enqueue_child_output(&s, b"\x1bc\x1b]133;C\x07new\x1b]133;D;0\x07");
+    let next = s.pump(101);
+    assert!(next.reset);
+    assert_eq!(s.progress_report(), None);
+    assert_eq!(
+        next.completed_command,
+        Some(crate::CommandCompletion {
+            id: s.command_blocks().next_back().unwrap().id,
+            exit_code: Some(0),
+        })
+    );
 }
 
 #[test]

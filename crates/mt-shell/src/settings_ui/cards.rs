@@ -1012,7 +1012,7 @@ mod tests {
 
     #[test]
     fn custom_actions_fit_without_overlap_at_narrow_widths() {
-        assert!(ACTION_BUTTON_H >= MIN_HIT);
+        const { assert!(ACTION_BUTTON_H >= MIN_HIT) };
         let natural = [148.0, 116.0, 98.0];
         assert_eq!(fit_action_widths(natural, 500.0), natural);
 

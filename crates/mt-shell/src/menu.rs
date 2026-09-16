@@ -998,6 +998,15 @@ pub const WINDOW: &[Item] = &[
         children: &[],
     },
     Item {
+        title: "Move Tab to New Window",
+        selector: "moveTabToNewWindow:",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
         title: "Show Tab Bar",
         selector: "toggleTabBar:",
         key: "",
@@ -1022,6 +1031,15 @@ pub const WINDOW: &[Item] = &[
         key: "w",
         shift: false,
         option: true,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Close Other Tabs",
+        selector: "performCloseOtherTabs:",
+        key: "",
+        shift: false,
+        option: false,
         control: false,
         children: &[],
     },
@@ -1072,6 +1090,7 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "toggleMaximizePane:" => sel!(toggleMaximizePane:),
         "performClose:" => sel!(performClose:),
         "closeTab:" => sel!(closeTab:),
+        "performCloseOtherTabs:" => sel!(performCloseOtherTabs:),
         "closeWindow:" => sel!(closeWindow:),
         "closeAllWindows:" => sel!(closeAllWindows:),
         "selectPreviousSplit:" => sel!(selectPreviousSplit:),
@@ -1096,6 +1115,7 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "toggleCommandPalette:" => sel!(toggleCommandPalette:),
         "showAllTabs:" => sel!(showAllTabs:),
         "moveTabToWindow:" => sel!(moveTabToWindow:),
+        "moveTabToNewWindow:" => sel!(moveTabToNewWindow:),
         "toggleTabBar:" => sel!(toggleTabBar:),
         _ => return None,
     })
@@ -1696,7 +1716,12 @@ mod tests {
     /// without forcing the global always-show setting.
     #[test]
     fn the_window_menu_carries_move_tab_and_tab_bar_toggle() {
-        for selector in ["showAllTabs:", "moveTabToWindow:", "toggleTabBar:"] {
+        for selector in [
+            "showAllTabs:",
+            "moveTabToWindow:",
+            "moveTabToNewWindow:",
+            "toggleTabBar:",
+        ] {
             let entry = item(WINDOW, selector);
             assert!(!entry.title.is_empty(), "{selector} needs a title");
             assert!(
@@ -1704,6 +1729,15 @@ mod tests {
                 "{selector} must resolve"
             );
         }
+    }
+
+    /// The window-scoped batch close had a responder method but no menu item, which
+    /// left it reachable only by pointer from a tab's context menu.
+    #[test]
+    fn the_window_menu_carries_close_other_tabs() {
+        let entry = item(WINDOW, "performCloseOtherTabs:");
+        assert_eq!(entry.title, "Close Other Tabs");
+        assert!(selector_of(entry.selector).is_some());
     }
 
     /// The chords that were live before `R9f-01` and had no menu home. Ghostty lists

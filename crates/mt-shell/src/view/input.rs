@@ -1,6 +1,8 @@
 use super::lifecycle::DrawableResidencyAction;
 use super::*;
 
+use super::session_start::{discard_pending_session, has_pending_initial_session};
+
 const DEFAULT_LATENCY_AUTORUN_INTERVAL_SECONDS: f64 = 0.060;
 type LinkHoverTarget = Option<(Retained<TerminalView>, Option<(u16, u16)>)>;
 
@@ -83,14 +85,6 @@ pub(super) fn latency_autorun_delay_seconds(value: Option<&str>) -> f64 {
 }
 
 thread_local! {
-    /// Off-main-thread first-session work waiting to be adopted by its view.
-    ///
-    /// This state exists only between first-frame submission and spawn completion. Keeping
-    /// it in the per-view ivars permanently charged every pane for a startup-only handle
-    /// and broke the repository's RAM baseline. All access is on AppKit's main thread;
-    /// teardown and the completion callback both remove by the stable Objective-C address.
-    static PENDING_INITIAL_SESSIONS: RefCell<Vec<PendingInitialSession>> =
-        const { RefCell::new(Vec::new()) };
     /// One synchronous `keyDown:` -> text-input transaction, plus the last plain-text
     /// commit that is safe to repeat when AppKit's ApplePressAndHold policy consumes an
     /// OS repeat without calling `insertText:`. Main-thread and owner-tagged so this does
@@ -149,7 +143,7 @@ pub(crate) fn seed_restoration_cwd_cache(view: &TerminalView, cwd: &str) {
     });
 }
 
-fn cached_restoration_cwd(owner: usize) -> Option<String> {
+pub(super) fn cached_restoration_cwd(owner: usize) -> Option<String> {
     RESTORATION_CWDS.with_borrow(|entries| {
         entries
             .iter()
@@ -158,7 +152,7 @@ fn cached_restoration_cwd(owner: usize) -> Option<String> {
     })
 }
 
-fn resolve_session_cwd(
+pub(super) fn resolve_session_cwd(
     local: Option<&str>,
     remote: bool,
     cached: impl FnOnce() -> Option<String>,
@@ -379,88 +373,6 @@ impl TextInputState {
     fn repeat_text(&self) -> Option<&str> {
         self.repeat.as_ref().map(|repeat| repeat.text.as_str())
     }
-}
-
-struct PendingInitialSession {
-    key: usize,
-    view: Retained<TerminalView>,
-    session: mt_gpu::PendingSession,
-    tab_open_started: Option<std::time::Instant>,
-}
-
-#[cfg(debug_assertions)]
-static INITIAL_SESSION_ADOPTION_CALLBACKS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-fn pending_session_key(view: &TerminalView) -> usize {
-    std::ptr::from_ref(view).addr()
-}
-
-fn replace_pending_session(
-    view: &TerminalView,
-    session: mt_gpu::PendingSession,
-    tab_open_started: Option<std::time::Instant>,
-) -> Option<mt_gpu::PendingSession> {
-    let key = pending_session_key(view);
-    PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
-        if let Some(previous) = pending.iter_mut().find(|candidate| candidate.key == key) {
-            // AppKit may reuse a freed TerminalView address while an old worker's queued
-            // completion is still pending. The numeric key then matches by ABA, but the
-            // retained owner does not. Always move ownership to the current view before
-            // replacing the session; a stale callback can only observe the new entry and
-            // its `is_finished` guard, so it cannot adopt unfinished work.
-            previous.view = view.retain();
-            previous.tab_open_started = tab_open_started;
-            return Some(std::mem::replace(&mut previous.session, session));
-        }
-        pending.push(PendingInitialSession {
-            key,
-            view: view.retain(),
-            session,
-            tab_open_started,
-        });
-        None
-    })
-}
-
-fn adopt_initial_session_for_key(key: usize) {
-    #[cfg(debug_assertions)]
-    INITIAL_SESSION_ADOPTION_CALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let view = PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
-        pending
-            .iter()
-            .find(|candidate| candidate.key == key)
-            .map(|candidate| candidate.view.clone())
-    });
-    if let Some(view) = view {
-        guard("initial session completion", || {
-            view.on_initial_session_adoption()
-        });
-    }
-}
-
-fn pending_session_is_finished(view: &TerminalView) -> bool {
-    let key = pending_session_key(view);
-    PENDING_INITIAL_SESSIONS.with_borrow(|pending| {
-        pending
-            .iter()
-            .find(|candidate| candidate.key == key)
-            .is_some_and(|candidate| candidate.session.is_finished())
-    })
-}
-
-fn has_pending_initial_session(view: &TerminalView) -> bool {
-    let key = pending_session_key(view);
-    PENDING_INITIAL_SESSIONS
-        .with_borrow(|pending| pending.iter().any(|candidate| candidate.key == key))
-}
-
-fn take_pending_session(view: &TerminalView) -> Option<PendingInitialSession> {
-    let key = pending_session_key(view);
-    PENDING_INITIAL_SESSIONS.with_borrow_mut(|pending| {
-        let index = pending.iter().position(|candidate| candidate.key == key)?;
-        Some(pending.swap_remove(index))
-    })
 }
 
 pub(super) struct EventGridLocation {
@@ -891,7 +803,7 @@ impl TerminalView {
         }
     }
 
-    fn text_input_owner(&self) -> usize {
+    pub(super) fn text_input_owner(&self) -> usize {
         std::ptr::from_ref(self).addr()
     }
 
@@ -1464,374 +1376,6 @@ impl TerminalView {
         }
     }
 
-    /// Starts the animation clock, so the epoch is the first visible frame rather than
-    /// process start.
-    pub fn start_clock(&self) {
-        self.start_clock_in(None);
-    }
-
-    /// Establishes real drawable geometry, then dispatches the first shell.
-    pub(crate) fn spawn_initial_session_async(&self) -> mt_gpu::PendingSession {
-        if !self.ivars().sized.get() {
-            self.resize_drawable();
-        }
-        if let Some(cwd) = self
-            .ivars()
-            .renderer
-            .borrow()
-            .session_start_inheritance_hint(None)
-        {
-            seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
-        }
-        let tab_url =
-            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
-        tab_url.as_deref().map_or_else(
-            || self.ivars().renderer.borrow().spawn_initial_session_async(),
-            |tab_url| {
-                self.ivars()
-                    .renderer
-                    .borrow()
-                    .spawn_initial_session_async_in_with_tab_url(None, tab_url)
-            },
-        )
-    }
-
-    /// As [`Self::spawn_initial_session_async`], inheriting the opening pane's directory.
-    pub(crate) fn spawn_initial_session_async_in(
-        &self,
-        cwd: Option<&std::path::Path>,
-    ) -> mt_gpu::PendingSession {
-        if !self.ivars().sized.get() {
-            self.resize_drawable();
-        }
-        if let Some(cwd) = self
-            .ivars()
-            .renderer
-            .borrow()
-            .session_start_inheritance_hint(cwd)
-        {
-            seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
-        }
-        let tab_url =
-            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
-        tab_url.as_deref().map_or_else(
-            || {
-                self.ivars()
-                    .renderer
-                    .borrow()
-                    .spawn_initial_session_async_in(cwd)
-            },
-            |tab_url| {
-                self.ivars()
-                    .renderer
-                    .borrow()
-                    .spawn_initial_session_async_in_with_tab_url(cwd, tab_url)
-            },
-        )
-    }
-
-    /// As [`Self::spawn_initial_session_async`], preserving an exact external directory.
-    pub(crate) fn spawn_initial_session_async_at(
-        &self,
-        cwd: &std::path::Path,
-    ) -> mt_gpu::PendingSession {
-        if !self.ivars().sized.get() {
-            self.resize_drawable();
-        }
-        seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
-        let tab_url =
-            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
-        tab_url.as_deref().map_or_else(
-            || {
-                self.ivars()
-                    .renderer
-                    .borrow()
-                    .spawn_initial_session_async_at(cwd)
-            },
-            |tab_url| {
-                self.ivars()
-                    .renderer
-                    .borrow()
-                    .spawn_initial_session_async_at_with_tab_url(cwd, tab_url)
-            },
-        )
-    }
-
-    /// Adopts a ready first shell or schedules its completion without blocking AppKit.
-    pub(crate) fn start_clock_with_pending_session(&self, pending: mt_gpu::PendingSession) -> bool {
-        self.start_clock_with_pending_session_from(pending, None)
-    }
-
-    /// The new-tab form retains the request timestamp only until the worker is adopted,
-    /// keeping diagnostics out of every live pane's permanent ivars.
-    pub(crate) fn start_clock_with_pending_session_from(
-        &self,
-        mut pending: mt_gpu::PendingSession,
-        tab_open_started: Option<std::time::Instant>,
-    ) -> bool {
-        self.prepare_session_start();
-        // The tab path overlaps spawn with the custom selection/layout work. Most shells
-        // are ready by the time its first frame is committed; avoid allocating a registry
-        // entry and scheduling a redundant run-loop wake in that hot case.
-        if pending.is_finished() {
-            if take_pending_session(self).is_some() {
-                eprintln!("mt-shell: replaced an unfinished initial session");
-            }
-            self.finish_pending_initial_session(pending, tab_open_started);
-            return true;
-        }
-        let key = pending_session_key(self);
-        pending.on_ready_main(move || adopt_initial_session_for_key(key));
-        if replace_pending_session(self, pending, tab_open_started).is_some() {
-            eprintln!("mt-shell: replaced an unfinished initial session");
-        }
-        // Completion may have raced registration. Adopt without waiting for the queued
-        // callback; that callback will find no registry entry and become a cheap no-op.
-        if pending_session_is_finished(self) {
-            self.on_initial_session_adoption();
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn on_initial_session_adoption(&self) {
-        // The pending registry retains its view until completion. If the window closed
-        // during filesystem preparation, detach the worker; its eventual Session result
-        // is then dropped on that worker and closes its child without touching this view.
-        if self.window().is_none() {
-            take_pending_session(self);
-            return;
-        }
-        if !pending_session_is_finished(self) {
-            // Completion owns the next wake-up. Polling every millisecond made a quiet
-            // run loop wait until its next display turn and spent timers while it waited.
-            return;
-        }
-        let Some(pending) = take_pending_session(self) else {
-            return;
-        };
-        self.finish_pending_initial_session(pending.session, pending.tab_open_started);
-    }
-
-    fn finish_pending_initial_session(
-        &self,
-        session: mt_gpu::PendingSession,
-        tab_open_started: Option<std::time::Instant>,
-    ) {
-        let failed = {
-            let mut renderer = self.ivars().renderer.borrow_mut();
-            renderer.finish_initial_session(session);
-            renderer.startup_error.is_some()
-        };
-        if failed {
-            let _ = crate::window_background::update_tab_title(self, "Shell failed to start");
-        }
-        crate::app::startup_mark("PTY session attached");
-        if let Some(started) = tab_open_started {
-            eprintln!(
-                "mt-tab-open: {:>8.3} ms PTY session attached asynchronously",
-                started.elapsed().as_secs_f64() * 1_000.0
-            );
-        }
-        self.start_model_pump();
-    }
-
-    /// As [`Self::start_clock`], with the directory the new shell should start in.
-    ///
-    /// The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current. `None`
-    /// falls back to `$HOME` — see [`mt_gpu::Renderer::start_session_in`].
-    pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
-        self.prepare_session_start();
-        if let Some(cwd) = self
-            .ivars()
-            .renderer
-            .borrow()
-            .session_start_inheritance_hint(cwd)
-        {
-            seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
-        }
-        let tab_url =
-            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
-        if let Some(tab_url) = tab_url.as_deref() {
-            self.ivars()
-                .renderer
-                .borrow_mut()
-                .start_session_in_with_tab_url(cwd, tab_url);
-        } else {
-            self.ivars().renderer.borrow_mut().start_session_in(cwd);
-        }
-        self.start_model_pump();
-    }
-
-    fn prepare_session_start(&self) {
-        let now = current_time();
-        let mut renderer = self.ivars().renderer.borrow_mut();
-        renderer.start_clock(now);
-        renderer.motion_enabled = !reduce_motion();
-        renderer.pacer.note_activity(now);
-    }
-
-    /// As [`Self::start_clock_in`], but the directory is an explicit external target.
-    ///
-    /// Finder Services promise “Here”, so the renderer must not reinterpret this path
-    /// through the `shell.working_directory` policy used by ordinary new tabs.
-    pub fn start_clock_at(&self, cwd: &std::path::Path) {
-        self.prepare_session_start();
-        seed_restoration_cwd_cache(self, &cwd.to_string_lossy());
-        let tab_url =
-            crate::window_background::tab_id_for_view(self).map(crate::tab_model::TabId::deep_link);
-        if let Some(tab_url) = tab_url.as_deref() {
-            self.ivars()
-                .renderer
-                .borrow_mut()
-                .start_session_at_with_tab_url(cwd, tab_url);
-        } else {
-            self.ivars().renderer.borrow_mut().start_session_at(cwd);
-        }
-        self.start_model_pump();
-    }
-
-    /// Where this pane's shell currently is, for a new pane to inherit.
-    pub fn session_cwd(&self) -> Option<String> {
-        let renderer = self.ivars().renderer.borrow();
-        let local = renderer.session_cwd();
-        let remote = renderer.has_remote_session_cwd();
-        resolve_session_cwd(local, remote, || {
-            cached_restoration_cwd(self.text_input_owner())
-        })
-    }
-
-    pub(crate) fn startup_close_should_settle(&self) -> bool {
-        let renderer = self.ivars().renderer.borrow();
-        renderer.startup_close_should_settle()
-            && (renderer.startup_session_attached() || has_pending_initial_session(self))
-    }
-
-    pub(crate) fn startup_input_uncommitted(&self) -> bool {
-        self.ivars().renderer.borrow().startup_input_uncommitted()
-    }
-
-    /// Captures the visible grid only when AppKit is already encoding an opted-in
-    /// restoration archive. No copy is retained by an ordinary live pane.
-    pub(crate) fn restoration_surface(
-        &self,
-        max_bytes: usize,
-    ) -> Option<mt_core::RestorationSurface> {
-        self.ivars()
-            .renderer
-            .borrow()
-            .capture_restoration_surface(max_bytes)
-    }
-
-    /// Installs a cold visual surface before the replacement shell starts.
-    pub(crate) fn install_restoration_surface(&self, surface: mt_core::RestorationSurface) {
-        self.ivars()
-            .renderer
-            .borrow_mut()
-            .install_restoration_surface(surface);
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn has_pending_initial_session_for_probe(&self) -> bool {
-        has_pending_initial_session(self)
-    }
-
-    /// Counts main-run-loop delivery of asynchronous initial-session completion callbacks.
-    /// Tests use the delta to distinguish a dropped late result from a callback that never
-    /// ran; release builds contain neither the counter nor this accessor.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn initial_session_adoption_callbacks_for_probe() -> u64 {
-        INITIAL_SESSION_ADOPTION_CALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Counts bounded watchdog callbacks while the first PTY worker is pending.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn pending_retirement_pump_callbacks_for_probe(&self) -> u64 {
-        self.ivars().pending_retirement_pump_callbacks.get()
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn install_restoration_surface_for_probe(&self, surface: mt_core::RestorationSurface) {
-        self.install_restoration_surface(surface);
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn restoration_surface_active_for_probe(&self) -> bool {
-        self.ivars()
-            .renderer
-            .borrow()
-            .restoration_surface_active_for_probe()
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn restoration_surface_text_for_probe(&self) -> String {
-        use mt_core::GridSource;
-
-        let surface = self
-            .ivars()
-            .renderer
-            .borrow()
-            .capture_restoration_surface(192 * 1024);
-        let Some(surface) = surface else {
-            return String::new();
-        };
-        let mut text = String::new();
-        for row in 0..surface.rows() {
-            for col in 0..surface.cols() {
-                text.push(surface.cell(col, row).map_or(' ', |cell| cell.ch));
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    /// Installs a real Session with a deterministic first PTY batch. Debug-only: the
-    /// shipped app has no synthetic-output entry point.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn install_session_output_for_restoration_probe(&self, bytes: &[u8]) -> bool {
-        self.ivars()
-            .renderer
-            .borrow_mut()
-            .install_session_output_for_probe(bytes)
-    }
-
-    /// Queues another real parser batch for a restoration integration probe.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn enqueue_session_output_for_restoration_probe(&self, bytes: &[u8]) -> bool {
-        self.ivars()
-            .renderer
-            .borrow()
-            .enqueue_session_output_for_probe(bytes)
-    }
-
-    /// Executes the shipped model-pump body once. `on_model_pump` schedules its normal
-    /// successor; clearing the latch makes that delayed call terminate without chaining.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn pump_session_once_for_restoration_probe(&self) {
-        self.ivars().model_pump_started.set(true);
-        self.on_model_pump();
-        self.ivars().model_pump_started.set(false);
-    }
-
-    /// Reaps the inert probe child before a short-lived integration process can exit.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn shutdown_session_for_restoration_probe(&self) {
-        self.ivars()
-            .renderer
-            .borrow_mut()
-            .shutdown_session_for_probe();
-    }
-
     /// A presentation-independent main-runloop pump. CADisplayLink stops when a window
     /// is fully offscreen; without this, a hidden `yes` fills the bounded queue and
     /// blocks the child indefinitely. At 20 Hz the worst-case parser budget is 4% of
@@ -2366,7 +1910,7 @@ impl TerminalView {
         let iv = self.ivars();
         iv.runtime_torn_down.set(true);
         self.stop_observing_content_layout();
-        take_pending_session(self);
+        discard_pending_session(self);
         iv.model_pump_started.set(false);
         // `performSelector:afterDelay:` retains its target. Cancel both activation
         // requests before invalidating the live source; their latches are a second
@@ -2455,6 +1999,12 @@ impl TerminalView {
         &self,
         tab_context: Option<crate::window_background::TabPumpContext>,
     ) {
+        enum PendingTitle {
+            Unchanged,
+            Forget,
+            Set(String),
+        }
+
         let iv = self.ivars();
         let Some(window) = self.window() else { return };
         let is_custom_tab = tab_context.is_some();
@@ -2463,28 +2013,47 @@ impl TerminalView {
         // The renderer borrow ends before AppKit is touched: updating custom header state
         // can lay out the window and come back through `resize_drawable`, which borrows the
         // renderer again.
-        let wanted = {
+        let (pending_title, activity) = {
             let renderer = iv.renderer.borrow();
             let last = iv.last_title.borrow();
             let folder = renderer
                 .session_cwd()
                 .and_then(|cwd| folder_label(cwd, home_dir()));
-            let has_terminal_label = super::tab_title(renderer.title(), None, folder).is_some();
-            if preserve_custom_initial_title(has_terminal_label, is_custom_tab) {
+            let terminal_title = renderer.tab_title();
+            let has_terminal_label = super::tab_title(terminal_title, None, folder).is_some();
+            let pending = if preserve_custom_initial_title(has_terminal_label, is_custom_tab) {
                 // The controller already owns a synchronous initial path/blank label. Do
                 // not even allocate the product fallback while PTY metadata is pending.
-                None
+                PendingTitle::Forget
             } else {
-                match title_update(owns_title, renderer.title(), None, folder, last.as_deref()) {
-                    TitleUpdate::Unchanged => return,
-                    TitleUpdate::Forget => None,
-                    TitleUpdate::Set(title) => Some(title.to_owned()),
+                match title_update(owns_title, terminal_title, None, folder, last.as_deref()) {
+                    TitleUpdate::Unchanged => PendingTitle::Unchanged,
+                    TitleUpdate::Forget => PendingTitle::Forget,
+                    TitleUpdate::Set(title) => PendingTitle::Set(title.to_owned()),
                 }
-            }
+            };
+            (pending, renderer.tab_activity())
         };
-        let Some(wanted) = wanted else {
-            iv.last_title.borrow_mut().take();
-            return;
+        if let Some(context) = tab_context {
+            if iv.published_tab_activity_revision.get() != activity.revision {
+                let owner = self as *const Self as usize;
+                let _ = crate::window_background::update_tab_activity(
+                    &window,
+                    context.id,
+                    owner,
+                    activity,
+                    context.selected,
+                );
+                iv.published_tab_activity_revision.set(activity.revision);
+            }
+        }
+        let wanted = match pending_title {
+            PendingTitle::Unchanged => return,
+            PendingTitle::Forget => {
+                iv.last_title.borrow_mut().take();
+                return;
+            }
+            PendingTitle::Set(wanted) => wanted,
         };
         let set_directly = !crate::window_background::update_tab_title(self, &wanted)
             && crate::window_background::is_selected_tab_view(self);

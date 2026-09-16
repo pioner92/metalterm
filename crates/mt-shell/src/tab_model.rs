@@ -158,6 +158,20 @@ impl TabOrder {
         true
     }
 
+    /// Inserts an already-live ID without changing the selection (transfer rollback of a
+    /// background tab). An empty order has nothing else to select, so the ID becomes it.
+    pub(crate) fn insert(&mut self, id: TabId, insertion: usize) -> bool {
+        if self.ids.contains(&id) {
+            return false;
+        }
+        self.ids.insert(insertion.min(self.ids.len()), id);
+        if self.selected.is_none() {
+            self.selected = Some(id);
+        }
+        self.bump_generation();
+        true
+    }
+
     /// Pure preflight for a cross-window move: the source must own the ID, the
     /// destination must not, and both windows must differ. Unit tests cover the rule
     /// without constructing AppKit windows.
@@ -363,6 +377,26 @@ mod tests {
         assert_eq!(destination.ids(), &[kept, moved]);
         assert!(source.remove(moved).is_some());
         assert_eq!(source.ids(), &[first]);
+    }
+
+    #[test]
+    fn a_rolled_back_background_tab_returns_to_its_slot_without_taking_selection() {
+        let mut tabs = TabOrder::new();
+        let first = tabs.push_selected();
+        let moved = tabs.push_selected();
+        let last = tabs.push_selected();
+        tabs.select(first);
+        tabs.remove(moved).unwrap();
+        let generation = tabs.generation();
+        assert!(tabs.insert(moved, 1));
+        assert_eq!(tabs.ids(), &[first, moved, last]);
+        assert_eq!(tabs.selected(), Some(first));
+        assert_eq!(tabs.generation(), generation + 1);
+        assert!(!tabs.insert(moved, 0), "a live ID is never inserted twice");
+
+        let mut empty = TabOrder::new();
+        assert!(empty.insert(moved, 7));
+        assert_eq!(empty.selected(), Some(moved));
     }
 
     #[test]

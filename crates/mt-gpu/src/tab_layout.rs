@@ -11,6 +11,8 @@ pub const BAND_HEIGHT: f64 = 45.0;
 pub const TAB_HEIGHT: f64 = 34.0;
 /// Horizontal padding on each side of a tab in UI-scaled points.
 pub const TAB_PADDING: f64 = 20.0;
+pub const TAB_STATUS_DOT_WIDTH: f64 = 5.0;
+pub const TAB_STATUS_DOT_GAP: f64 = 10.0;
 /// Space between adjacent tabs in UI-scaled points.
 pub const TAB_GAP: f64 = 3.0;
 /// Smallest ordinary tab width before horizontal scrolling begins.
@@ -174,7 +176,6 @@ impl TabLayout {
 
     /// Rebuilds all retained tab rectangles. Capacity is retained between calls.
     pub fn rebuild(&mut self, input: LayoutInput, tabs: &[TabInput], scroll_offset: f64) {
-        let previous_overview_visible = self.overview_rect.width > 0.0;
         let u = positive_or(input.ui_scale, 1.0);
         self.ui_scale = u;
         self.scale = positive_or(input.backing_scale, 1.0);
@@ -216,15 +217,11 @@ impl TabLayout {
         let minimum_content_px = minimum_tab_content_px(tabs.len(), u, self.scale);
         let available_without_overview_px =
             (available_without_overview * self.scale).round().max(0.0) as i64;
-        let overview_visible = show_tabs
-            && if input.fixed_tab_width.is_some() {
-                // Pointer-close freezes widths while survivors animate. Preserve the
-                // already-settled overflow mode until that series ends so one transient
-                // presentation frame cannot toggle the control or shrink its clip.
-                previous_overview_visible
-            } else {
-                minimum_content_px > available_without_overview_px
-            };
+        // Pointer-close may freeze survivor widths so repeated clicks keep targeting the
+        // same close button, but overflow must always follow the current tab population.
+        // Otherwise the chevron and pinned New Tab control can outlive the overflow they
+        // represent until an unrelated pointer or window event ends the close series.
+        let overview_visible = show_tabs && minimum_content_px > available_without_overview_px;
         let overview_width = if overview_visible { plus_width } else { 0.0 };
         let action_group_width = actions_without_overview
             + if overview_visible {
@@ -597,13 +594,11 @@ impl EqualTabWidths {
 }
 
 fn tab_presentation(tab: TabInput, width: f64, u: f64) -> TabPresentation {
-    const DOT_WIDTH: f64 = 5.0;
-    const DOT_GAP: f64 = 10.0;
     const SUBTITLE_GAP: f64 = 10.0;
     let label = non_negative(tab.label_width);
     let subtitle = non_negative(tab.subtitle_width);
     let dot = if tab.has_dot {
-        (DOT_WIDTH + DOT_GAP) * u
+        (TAB_STATUS_DOT_WIDTH + TAB_STATUS_DOT_GAP) * u
     } else {
         0.0
     };
@@ -1146,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_close_freeze_preserves_overview_mode_until_the_series_settles() {
+    fn pointer_close_freeze_releases_overview_as_soon_as_survivors_fit() {
         let mut layout = TabLayout::new();
         layout.rebuild(input_for_available_tabs(500.0, 1.0, 2.0), &tabs(8), 0.0);
         assert_eq!(layout.overview_rect().width, ACTION_SIZE);
@@ -1154,7 +1149,14 @@ mod tests {
         let mut frozen = input_for_available_tabs(500.0, 1.0, 2.0);
         frozen.fixed_tab_width = Some(MIN_TAB_WIDTH);
         layout.rebuild(frozen, &tabs(3), 0.0);
-        assert_eq!(layout.overview_rect().width, ACTION_SIZE);
+        assert_eq!(layout.overview_rect().width, 0.0);
+        assert_eq!(layout.max_scroll(), 0.0);
+        assert!(
+            layout
+                .tabs()
+                .iter()
+                .all(|tab| tab.rect.width == MIN_TAB_WIDTH)
+        );
 
         layout.rebuild(input_for_available_tabs(500.0, 1.0, 2.0), &tabs(3), 0.0);
         assert_eq!(layout.overview_rect().width, 0.0);

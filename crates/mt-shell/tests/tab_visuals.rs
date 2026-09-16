@@ -1,0 +1,383 @@
+//! Focused AppKit coverage for custom-tab visual state.
+//!
+//! `harness = false` keeps every AppKit call on the process main thread.
+
+#[cfg(not(debug_assertions))]
+fn main() {}
+
+#[cfg(debug_assertions)]
+mod suite {
+    use std::rc::Rc;
+
+    use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
+    use mt_shell::{TerminalView, window_background as tabs};
+    use objc2::rc::Retained;
+    use objc2::{AnyThread, msg_send};
+    use objc2_app_kit::NSBitmapImageFileType;
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSBitmapImageRep, NSEvent,
+        NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
+        NSWindowTabbingMode,
+    };
+    use objc2_foundation::{
+        MainThreadMarker, NSDate, NSDictionary, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+    };
+
+    fn pump(seconds: f64) {
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+    }
+
+    fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+        let window = Retained::into_super(mt_shell::tabwindow::TerminalWindow::new(
+            mtm,
+            NSRect::new(NSPoint::new(-9_000.0, -9_000.0), NSSize::new(720.0, 420.0)),
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
+        ));
+        window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        unsafe { window.setReleasedWhenClosed(false) };
+        window
+    }
+
+    fn pane(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        window: &NSWindow,
+    ) -> Retained<TerminalView> {
+        TerminalView::new(
+            mtm,
+            NSRect::new(NSPoint::ZERO, window.contentLayoutRect().size),
+            Renderer::new(Rc::clone(context), 2.0).expect("renderer"),
+        )
+    }
+
+    fn fixture(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) -> (Retained<NSWindow>, Retained<TerminalView>) {
+        let window = window(mtm);
+        let first = pane(mtm, context, &window);
+        tabs::install(&window, &first, mtm);
+        window.makeKeyAndOrderFront(None);
+        (window, first)
+    }
+
+    fn append(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        window: &NSWindow,
+        title: &str,
+    ) -> Retained<TerminalView> {
+        let pane = pane(mtm, context, window);
+        assert!(tabs::append_tab(window, &pane, mtm, title));
+        pane
+    }
+
+    fn header_bitmap(window: &NSWindow) -> Retained<NSBitmapImageRep> {
+        let view = tabs::tab_header_view_for_probe(window).expect("header view");
+        let rect = view.bounds();
+        let rep: Option<Retained<NSBitmapImageRep>> =
+            unsafe { msg_send![&*view, bitmapImageRepForCachingDisplayInRect: rect] };
+        let rep = rep.expect("header bitmap rep");
+        unsafe {
+            let _: () = msg_send![&*view, cacheDisplayInRect: rect, toBitmapImageRep: &*rep];
+        }
+        rep
+    }
+
+    fn alpha(rep: &NSBitmapImageRep, x: usize, y: usize) -> u8 {
+        let width = usize::try_from(rep.pixelsWide()).expect("width");
+        let height = usize::try_from(rep.pixelsHigh()).expect("height");
+        let row = usize::try_from(rep.bytesPerRow()).expect("row");
+        let samples = usize::try_from(rep.samplesPerPixel()).expect("samples");
+        assert!(x < width && y < height && samples >= 4);
+        let bytes =
+            unsafe { std::slice::from_raw_parts(rep.bitmapData().cast_const(), row * height) };
+        bytes[y * row + x * samples + 3]
+    }
+
+    fn alpha_at_view(rep: &NSBitmapImageRep, view: &NSView, point: NSPoint) -> u8 {
+        let bounds = view.bounds();
+        let width = rep.pixelsWide() as f64;
+        let height = rep.pixelsHigh() as f64;
+        let x = ((point.x - bounds.origin.x) * width / bounds.size.width).floor() as usize;
+        let y = ((point.y - bounds.origin.y) * height / bounds.size.height).floor() as usize;
+        alpha(rep, x, y)
+    }
+
+    fn mouse(
+        window: &NSWindow,
+        kind: NSEventType,
+        point: NSPoint,
+        number: isize,
+    ) -> Retained<NSEvent> {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, number, 1, 1.0).expect("mouse event")
+    }
+
+    fn send_mouse(view: &NSView, kind: NSEventType, event: &NSEvent) {
+        unsafe {
+            match kind {
+                NSEventType::LeftMouseDown => {
+                    let _: () = msg_send![view, mouseDown: event];
+                }
+                NSEventType::LeftMouseDragged => {
+                    let _: () = msg_send![view, mouseDragged: event];
+                }
+                NSEventType::LeftMouseUp => {
+                    let _: () = msg_send![view, mouseUp: event];
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn header_bitmap_keeps_the_background_clear(mtm: MainThreadMarker, context: &Rc<GpuContext>) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        let snapshot = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        let bitmap = header_bitmap(&window);
+        let tab = snapshot.tabs.first().expect("tab");
+        assert_eq!(
+            alpha(&bitmap, 0, 0),
+            0,
+            "header background must remain transparent"
+        );
+        let capsule = alpha_at_view(
+            &bitmap,
+            &tabs::tab_header_view_for_probe(&window).expect("header"),
+            NSPoint::new(
+                (tab.0 + tab.2 / 2) as f64 / 1_000.0,
+                (tab.1 + 5_000) as f64 / 1_000.0,
+            ),
+        );
+        assert!(
+            capsule > 0 && capsule < u8::MAX,
+            "tab capsule must be visibly translucent"
+        );
+        let settings = mt_gpu::settings_store::shared();
+        let original_opacity = settings.borrow().get(mt_core::Field::WindowOpacity).clone();
+        settings
+            .borrow_mut()
+            .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(0.6));
+        tabs::sync(&window);
+        let transparent = header_bitmap(&window);
+        let lower_alpha = alpha_at_view(
+            &transparent,
+            &tabs::tab_header_view_for_probe(&window).expect("header"),
+            NSPoint::new(
+                (tab.0 + tab.2 / 2) as f64 / 1_000.0,
+                (tab.1 + 5_000) as f64 / 1_000.0,
+            ),
+        );
+        assert!(
+            lower_alpha > 0 && lower_alpha < capsule,
+            "opacity must also reduce the capsule wash"
+        );
+        settings
+            .borrow_mut()
+            .set(mt_core::Field::WindowOpacity, &original_opacity);
+        tabs::sync(&window);
+        println!("ok   header bitmap preserves clear background and responds to opacity");
+        window.close();
+    }
+
+    fn native_drag_ghost_has_visible_lifted_top_center(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        let (image, _) = tabs::native_tab_drag_preview_for_probe(&window, 0).expect("ghost");
+        let tiff = image.TIFFRepresentation().expect("ghost TIFF");
+        let bitmap =
+            NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff).expect("ghost bitmap");
+        if let Some(dir) = std::env::var_os("MT_TAB_VISUAL_ARTIFACTS") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("artifact directory");
+            let path = dir.join("tab-ghost.png");
+            let png = unsafe {
+                bitmap.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+            }
+            .expect("ghost PNG");
+            assert!(png.writeToFile_atomically(&NSString::from_str(&path.to_string_lossy()), true));
+        }
+        let width = usize::try_from(bitmap.pixelsWide()).expect("width");
+        let height = usize::try_from(bitmap.pixelsHigh()).expect("height");
+        assert!(
+            height > 4 && alpha(&bitmap, width / 2, 1) > 0,
+            "rounded ghost top must not be clipped"
+        );
+        println!("ok   native preview retains its rounded top pixels");
+        window.close();
+    }
+
+    fn marker_geometry_and_timer(mtm: MainThreadMarker, context: &Rc<GpuContext>) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        assert!(tabs::set_external_drop_preview_for_probe(&window, true));
+        assert!(tabs::update_external_drop_marker_for_probe(&window, 1));
+        let entered = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        pump(0.08);
+        let middle = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        assert!(entered.marker.is_some() && middle.marker.is_some());
+        let (rect, alpha) = middle.marker.expect("marker");
+        assert!(rect.2 > 0 && rect.3 > 0 && alpha > 0 && alpha < 1_000);
+        pump(0.2);
+        assert!(tabs::set_external_drop_preview_for_probe(&window, false));
+        let leaving = tabs::visual_motion_snapshot_for_probe(&window).expect("leaving");
+        assert!(
+            leaving.marker.is_some() && leaving.timer_active,
+            "exit must retain a fading marker"
+        );
+        pump(0.08);
+        let fading = tabs::visual_motion_snapshot_for_probe(&window).expect("fading");
+        assert!(
+            fading
+                .marker
+                .is_some_and(|(_, alpha)| alpha > 0 && alpha < 1_000)
+        );
+        pump(0.2);
+        let idle = tabs::visual_motion_snapshot_for_probe(&window).expect("idle");
+        assert!(idle.marker.is_none() && !idle.timer_active);
+        assert!(tabs::set_external_drop_preview_for_probe(&window, true));
+        assert!(tabs::update_external_drop_marker_for_probe(&window, 1));
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        let reduced = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        assert!(reduced.marker.is_some_and(|(_, alpha)| alpha == 1_000) && !reduced.timer_active);
+        let (rect, _) = reduced.marker.expect("settled marker");
+        let left = reduced.tabs[0];
+        let right = reduced.tabs[1];
+        assert_eq!(rect.0 + rect.2 / 2, (left.0 + left.2 + right.0) / 2);
+        assert_eq!(rect.1 + rect.3 / 2, left.1 + left.3 / 2);
+        assert_eq!(rect.3, left.3 * 3 / 5);
+        assert!(tabs::set_external_drop_preview_for_probe(&window, false));
+        pump(0.25);
+        let exited = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        assert!(exited.marker.is_none() && !exited.timer_active);
+        println!("ok   insertion marker is centered, fades both ways and respects Reduce Motion");
+        window.close();
+    }
+
+    fn synthetic_pointer_release_preserves_presented_x(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        let _third = append(mtm, context, &window, "third");
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let source = tabs::tab_drag_point_for_probe(&window, 1).expect("source point");
+        let target = tabs::tab_drag_point_for_probe(&window, 0).expect("target point");
+        let down = mouse(&window, NSEventType::LeftMouseDown, source, 70_001);
+        send_mouse(&header, NSEventType::LeftMouseDown, &down);
+        let dragged = mouse(&window, NSEventType::LeftMouseDragged, target, 70_002);
+        send_mouse(&header, NSEventType::LeftMouseDragged, &dragged);
+        let before = tabs::visual_motion_snapshot_for_probe(&window).expect("before");
+        let ghost_x = before.drag_ghost_x_milli.expect("active ghost");
+        let old = before.tabs[1];
+        let ghost_center = NSPoint::new(
+            (ghost_x + old.2 / 2) as f64 / 1_000.0,
+            (old.1 - 1_000) as f64 / 1_000.0,
+        );
+        // Let the production lift transition reach its two-point presentation offset.
+        pump(0.2);
+        let held = tabs::visual_motion_snapshot_for_probe(&window).expect("held");
+        let bitmap = header_bitmap(&window);
+        assert!(
+            alpha_at_view(&bitmap, &header, ghost_center) > 0,
+            "lifted in-header ghost top must escape the old tab strip"
+        );
+        let up = mouse(&window, NSEventType::LeftMouseUp, target, 70_003);
+        send_mouse(&header, NSEventType::LeftMouseUp, &up);
+        let after = tabs::visual_motion_snapshot_for_probe(&window).expect("after");
+        assert_eq!(tabs::tab_header_snapshot(&window).labels[0], "second");
+        assert!(
+            (after.tabs[0].0 - ghost_x).abs() <= 1_000,
+            "release must start from the painted ghost x"
+        );
+        assert!(
+            (after.tabs[0].1 - held.tabs[1].1).abs() <= 100,
+            "release must preserve the lifted y"
+        );
+        assert_eq!(
+            tabs::tab_header_hit_for_probe(&window, ghost_center),
+            Some("tab"),
+            "the visible lifted top must remain a tab hit target after release"
+        );
+        println!("ok   synthetic pointer release preserves ghost x and lifted header pixels");
+        window.close();
+    }
+
+    fn synthetic_noop_release_settles_instead_of_snapping(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        pump(0.25);
+        let source = tabs::tab_drag_point_for_probe(&window, 0).expect("source");
+        let target = NSPoint::new(source.x + 20.0, source.y);
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDown,
+            &mouse(&window, NSEventType::LeftMouseDown, source, 71_001),
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, target, 71_002),
+        );
+        pump(0.2);
+        let held = tabs::visual_motion_snapshot_for_probe(&window).expect("held");
+        let ghost_x = held.drag_ghost_x_milli.expect("ghost");
+        assert!(ghost_x > held.tabs[0].0 + 10_000);
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseUp,
+            &mouse(&window, NSEventType::LeftMouseUp, target, 71_003),
+        );
+        let released = tabs::visual_motion_snapshot_for_probe(&window).expect("released");
+        assert!(
+            (released.tabs[0].0 - ghost_x).abs() <= 1_000,
+            "no-op release must start from ghost x"
+        );
+        assert!(
+            (released.tabs[0].1 - held.tabs[0].1).abs() <= 100,
+            "no-op release must preserve lifted y"
+        );
+        pump(0.3);
+        let settled = tabs::visual_motion_snapshot_for_probe(&window).expect("settled");
+        assert_eq!(settled.tabs[0].0, held.tabs[0].0);
+        assert!(!settled.timer_active);
+        println!("ok   synthetic no-op drop settles continuously and stops its timer");
+        window.close();
+    }
+
+    pub(super) fn run() {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        let context = GpuContext::new(DRAWABLE_FORMAT).expect("Metal device");
+        header_bitmap_keeps_the_background_clear(mtm, &context);
+        native_drag_ghost_has_visible_lifted_top_center(mtm, &context);
+        marker_geometry_and_timer(mtm, &context);
+        synthetic_pointer_release_preserves_presented_x(mtm, &context);
+        synthetic_noop_release_settles_instead_of_snapping(mtm, &context);
+        println!("tab visuals: focused visual state passed");
+    }
+}
+
+#[cfg(debug_assertions)]
+fn main() {
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("tab_visuals: test");
+        return;
+    }
+    suite::run();
+}

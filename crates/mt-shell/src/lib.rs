@@ -24,6 +24,7 @@ pub mod tabwindow;
 pub mod updater;
 pub mod view;
 pub mod window_background;
+mod window_placement;
 mod window_restore;
 
 pub use app::run;

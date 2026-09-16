@@ -30,6 +30,9 @@ pub(crate) struct Palette {
     pub settings_hover_text: Retained<NSColor>,
     pub fg: Retained<NSColor>,
     pub accent: Retained<NSColor>,
+    pub status_ok: Retained<NSColor>,
+    pub status_error: Retained<NSColor>,
+    pub status_warn: Retained<NSColor>,
     pub line: Retained<NSColor>,
     pub line2: Retained<NSColor>,
 }
@@ -125,6 +128,9 @@ impl Palette {
             settings_hover_text,
             fg,
             accent: colour(theme.accent),
+            status_ok: colour(theme.ok),
+            status_error: colour(theme.err),
+            status_warn: colour(theme.warn),
             line: colour(theme.line()),
             line2: colour(theme.line2()),
         }

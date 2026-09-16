@@ -381,7 +381,7 @@ pub(crate) mod test_support {
         assert!(
             pasteboard.writeObjects(objects),
             "AppKit refused to write named pasteboard {}",
-            pasteboard.name().to_string()
+            pasteboard.name()
         );
     }
 }
