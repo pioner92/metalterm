@@ -419,6 +419,12 @@ impl Renderer {
         )
     }
 
+    /// Whether a feed lift is in flight, for integration tests that cannot see `scroll`.
+    #[doc(hidden)]
+    pub fn feed_lift_active_for_probe(&self) -> bool {
+        self.scroll.feed_is_animating()
+    }
+
     /// Takes the layout the resize moved away from and starts a width-reflow settle.
     ///
     /// **Not armed during a drag.** A drag rewraps at every column count, so the stamp

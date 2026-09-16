@@ -17,8 +17,8 @@ use super::*;
 /// scenarios that matter here (a `clear`, a rewrap, a full screen) are exactly the
 /// ones whose timing a shell will not reproduce twice.
 #[cfg(test)]
-struct FeedProbe {
-    renderer: Renderer,
+pub(super) struct FeedProbe {
+    pub(super) renderer: Renderer,
     now: f64,
     /// The absolute buffer line being watched, and where it was last frame — with
     /// the lift subtracted back out, so what is left is the part of the motion no
@@ -48,13 +48,46 @@ struct FeedProbe {
     worst_detail: String,
     /// Set while the harness is doing something whose motion is not the feed's.
     excluded: bool,
+    /// Frames drawn, and those with a lift in flight — `feed_cost`'s denominators.
+    pub(super) frames_drawn: u32,
+    pub(super) lift_frames: u32,
+    rebuilds_at_mark: u32,
+    /// Runs after each prepare; `feed_cost`'s timed probe encodes and times the frame here.
+    pub(super) after_prepare: Option<FrameHook>,
+    /// Frame intervals: `dt_ramp` for the frames after each `emit` (a display waking up),
+    /// then `dt_cycle` repeated. Default is a steady 60 Hz.
+    pub(super) dt_ramp: Vec<f64>,
+    pub(super) dt_cycle: Vec<f64>,
+    ramp_at: usize,
+    cycle_at: usize,
+    /// Per-frame record for `feed_smooth`, when `Some`.
+    pub(super) samples: Option<Vec<FrameSample>>,
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameSample {
+    pub(super) dt: f64,
+    /// `feed_origin()`: where the text is drawn this frame, lift included.
+    pub(super) origin: f64,
+    pub(super) lifting: bool,
+    /// The tracked block's drawn row, when the same row is comparable with last frame.
+    pub(super) drawn_y: Option<f64>,
+}
+
+pub(super) struct FrameCost {
+    pub(super) poll: std::time::Duration,
+    pub(super) prepare: std::time::Duration,
+    pub(super) cpu_start: Option<std::time::Instant>,
+    pub(super) lifting: bool,
+}
+
+pub(super) type FrameHook = Box<dyn FnMut(&mut Renderer, f64, &FrameCost)>;
 
 #[cfg(test)]
 impl FeedProbe {
     const DT: f64 = 1.0 / 60.0;
 
-    fn new(width: f64, height: f64) -> Option<Self> {
+    pub(super) fn new(width: f64, height: f64) -> Option<Self> {
         let ctx = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT).ok()?;
         let mut renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).ok()?;
         renderer.resize(width, height, 2.0);
@@ -84,6 +117,15 @@ impl FeedProbe {
             trace: false,
             worst_detail: String::new(),
             excluded: true,
+            frames_drawn: 0,
+            lift_frames: 0,
+            rebuilds_at_mark: 0,
+            after_prepare: None,
+            dt_ramp: Vec::new(),
+            dt_cycle: vec![Self::DT],
+            ramp_at: 0,
+            cycle_at: 0,
+            samples: None,
         };
         // Let the shell's own prompt land and settle, so the only bytes after this are
         // the harness's. Nothing is written to the child, so it stays quiet.
@@ -93,15 +135,39 @@ impl FeedProbe {
     }
 
     /// One frame: the pump and every animator, exactly as the app runs them.
-    fn frame(&mut self) {
-        self.now += Self::DT;
+    pub(super) fn frame(&mut self) {
+        let dt = if let Some(&dt) = self.dt_ramp.get(self.ramp_at) {
+            dt
+        } else {
+            self.cycle_at += 1;
+            self.dt_cycle[(self.cycle_at - 1) % self.dt_cycle.len()]
+        };
+        self.ramp_at += 1;
+        self.now += dt;
         let joined = self
             .renderer
             .session
             .as_ref()
             .is_some_and(mt_core::Session::history_joins_screen);
+        let polled = std::time::Instant::now();
         self.renderer.poll_session(self.now);
-        self.renderer.prepare_frame_unpaced(self.now, Self::DT);
+        let prepared = std::time::Instant::now();
+        let cpu_start = self.renderer.prepare_frame_unpaced(self.now, dt);
+        let done = std::time::Instant::now();
+        let lifting = self.renderer.scroll.feed_is_animating();
+        self.frames_drawn += 1;
+        if lifting {
+            self.lift_frames += 1;
+        }
+        if let Some(hook) = self.after_prepare.as_mut() {
+            let cost = FrameCost {
+                poll: prepared - polled,
+                prepare: done - prepared,
+                cpu_start,
+                lifting,
+            };
+            hook(&mut self.renderer, self.now, &cost);
+        }
         let now_joined = self
             .renderer
             .session
@@ -155,6 +221,7 @@ impl FeedProbe {
             .count();
         let same_span = block_rows == self.last_block_rows;
         self.last_block_rows = block_rows;
+        let mut drawn_y = None;
         if let Some(row) = self
             .renderer
             .rows
@@ -163,6 +230,7 @@ impl FeedProbe {
             .filter(|_| same_span)
         {
             let y = f64::from(row.y);
+            drawn_y = Some(y);
             if let Some(previous) = self.last_block_y {
                 let jump = (y - previous).abs() / cell;
                 if !self.excluded && jump > self.worst_block.0 {
@@ -205,12 +273,33 @@ impl FeedProbe {
         } else {
             self.last_block_y = None;
         }
+        if let Some(samples) = self.samples.as_mut() {
+            samples.push(FrameSample {
+                dt,
+                origin: self.renderer.feed_origin(),
+                lifting,
+                drawn_y,
+            });
+        }
     }
 
-    fn frames(&mut self, n: usize) {
+    pub(super) fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame();
         }
+    }
+
+    /// Starts a cost window, so setup rebuilds (e.g. a `burst`) are not charged to it.
+    pub(super) fn mark(&mut self) {
+        self.frames_drawn = 0;
+        self.lift_frames = 0;
+        self.rebuilds_at_mark = self.renderer.scroll_rebuilds();
+    }
+
+    pub(super) fn rebuilds(&self) -> u32 {
+        self.renderer
+            .scroll_rebuilds()
+            .wrapping_sub(self.rebuilds_at_mark)
     }
 
     /// Queues output and runs it out, including the feed lift it arms.
@@ -224,6 +313,7 @@ impl FeedProbe {
         if let Some(session) = self.renderer.session.as_mut() {
             session.feed_bytes(bytes);
         }
+        self.ramp_at = 0;
         // A couple of frames for the pump to see the bytes at all.
         self.frames(3);
         for _ in 0..600 {
@@ -238,7 +328,7 @@ impl FeedProbe {
 
     /// Re-reads the tracked line. Used after a rewrap, where the line the harness was
     /// watching is not the same line any more.
-    fn reanchor(&mut self) {
+    pub(super) fn reanchor(&mut self) {
         self.tracked = self.renderer.scrollback_lines();
         self.last_y = None;
         // The newest block on screen: it stays there while short commands run below
@@ -266,7 +356,7 @@ impl FeedProbe {
     /// Input and Output, which reserves and reclaims the dock's band, which changes
     /// the grid's row count on **every command**. That is the geometry change the feed
     /// has to absorb, and a test that skipped the markers would not exercise it.
-    fn command(&mut self, typed: &str, output_lines: usize) {
+    pub(super) fn command(&mut self, typed: &str, output_lines: usize) {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07");
         bytes.extend_from_slice(
@@ -322,7 +412,7 @@ impl FeedProbe {
         }
     }
 
-    fn rows(&self) -> usize {
+    pub(super) fn rows(&self) -> usize {
         usize::from(self.renderer.layout.rows)
     }
 
@@ -401,7 +491,7 @@ impl FeedProbe {
     /// Output big enough to replace the screen. §2 degrades there by design — nothing
     /// the eye was following is still on it — so the burst itself is excluded and what
     /// is asserted is that everything *after* it is smooth again.
-    fn burst(&mut self, lines: usize) {
+    pub(super) fn burst(&mut self, lines: usize) {
         self.excluded = true;
         self.command("seq", lines);
         self.reanchor();
@@ -553,130 +643,6 @@ fn probe_r0x05_feed_moves_the_quantity_the_scroll_assertion_reads() {
             );
         }
     }
-}
-
-/// What the per-frame additions cost, in nanoseconds, against a 16.7 ms frame.
-///
-/// Two things now run on every frame that did not before: `apply_scroll`, which
-/// pushes the anchor's fill and the scroll position into the model, and
-/// `note_feed_displacement`, which measures how far the content moved. Min-of-N
-/// rather than the mean — the mean measures the machine's other work.
-#[test]
-#[ignore = "diagnostic; prints timings"]
-fn probe_per_frame_cost() {
-    let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
-        return;
-    };
-    let rows = probe.rows();
-    probe.burst(rows * 2);
-
-    // A batch per sample: one call is under the timer's resolution. Min of the batch
-    // means, so the machine's other work cannot make this look worse than it is.
-    const BATCH: u32 = 2_000;
-    let time = |label: &str, mut f: Box<dyn FnMut(&mut Renderer)>, probe: &mut FeedProbe| {
-        for _ in 0..BATCH {
-            f(&mut probe.renderer);
-        }
-        let mut best = f64::MAX;
-        for _ in 0..20 {
-            let start = std::time::Instant::now();
-            for _ in 0..BATCH {
-                f(&mut probe.renderer);
-            }
-            best = best.min(start.elapsed().as_secs_f64() / f64::from(BATCH) * 1e9);
-        }
-        println!("  {label:28} {best:8.1} ns");
-    };
-
-    println!("per-frame additions, quiet terminal, {} rows:", rows);
-    time(
-        "content_origin",
-        Box::new(|r| {
-            std::hint::black_box(r.content_origin());
-        }),
-        &mut probe,
-    );
-    time(
-        "apply_scroll",
-        Box::new(|r| r.apply_scroll(1.0)),
-        &mut probe,
-    );
-    time(
-        "note_feed_displacement",
-        Box::new(|r| r.note_feed_displacement(1.0)),
-        &mut probe,
-    );
-    // Not per frame — per scroll event and once per pump — but it is the one thing a
-    // wheel notch newly pays for, so it belongs on the same scale as the frame budget.
-    time(
-        "max_scroll",
-        Box::new(|r| {
-            std::hint::black_box(r.max_scroll());
-        }),
-        &mut probe,
-    );
-    // Does the anchor's fill flicker? Every change re-pushes the model's view offset,
-    // which marks every row dirty and rebuilds the grid — cheap once, not per frame.
-    let mut changes = 0u32;
-    let mut previous = probe.renderer.applied_scroll_lines;
-    let before = probe.renderer.scrollback_lines();
-    probe.command("echo", 4);
-    for _ in 0..120 {
-        probe.frame();
-        if probe.renderer.applied_scroll_lines != previous {
-            changes += 1;
-            previous = probe.renderer.applied_scroll_lines;
-        }
-    }
-    println!(
-        "  view offset changed {changes}x across one command ({} -> {} lines of history)",
-        before,
-        probe.renderer.scrollback_lines()
-    );
-
-    // What the dock's band used to cost twice per command. Measured on a scrollback
-    // worth having, because that is what the cost scales with.
-    for chunk in 0..12 {
-        let mut bytes = Vec::new();
-        for line in 0..200 {
-            bytes.extend_from_slice(
-                format!("history line {chunk}-{line} with some text on it\r\n").as_bytes(),
-            );
-        }
-        if let Some(session) = probe.renderer.session.as_mut() {
-            session.feed_bytes(&bytes);
-        }
-        probe.frames(4);
-    }
-    let size = probe.renderer.win_size();
-    let mut best = f64::MAX;
-    for _ in 0..20 {
-        let start = std::time::Instant::now();
-        if let Some(session) = probe.renderer.session.as_mut() {
-            session.resize(size, false);
-        }
-        best = best.min(start.elapsed().as_secs_f64() * 1e6);
-    }
-    println!(
-        "  one buffer rewrap            {best:8.1} us ({} lines of history)",
-        probe.renderer.scrollback_lines()
-    );
-
-    let mut frames = 0u32;
-    let start = std::time::Instant::now();
-    let mut best = std::time::Duration::from_secs(1);
-    while frames < 400 {
-        let at = std::time::Instant::now();
-        probe.frame();
-        best = best.min(at.elapsed());
-        frames += 1;
-    }
-    println!(
-        "  {:28} {:6} ns (min of {frames}, {:.1} ms total)",
-        "whole frame",
-        best.as_nanos(),
-        start.elapsed().as_secs_f64() * 1000.0
-    );
 }
 
 /// `clear` on a real shell, with no completion list in the way to swallow the keys.

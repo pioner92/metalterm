@@ -2945,6 +2945,10 @@ mod animation;
 mod duration;
 #[path = "tests/feed.rs"]
 mod feed;
+#[path = "tests/feed_cost.rs"]
+mod feed_cost;
+#[path = "tests/feed_smooth.rs"]
+mod feed_smooth;
 #[path = "tests/interaction.rs"]
 mod interaction;
 #[path = "tests/regrid.rs"]

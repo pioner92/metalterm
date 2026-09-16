@@ -2108,6 +2108,8 @@ pub struct Renderer {
     in_flight: Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
     dropped_drawables: u32,
     last_dirty_rows: u32,
+    /// Full rebuilds `apply_scroll` has paid for; see `Renderer::scroll_rebuilds`.
+    scroll_rebuilds: u32,
     queue_high_water: u32,
     parse_ms: f64,
 }

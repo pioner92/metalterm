@@ -448,6 +448,19 @@ impl TerminalView {
         (self.ivars().submitted.get(), self.ivars().ticks.get())
     }
 
+    /// `(scroll rebuilds, lift in flight, submitted, ticks)` for the e2e lift scenario.
+    #[doc(hidden)]
+    pub fn lift_probe_for_test(&self) -> (u32, bool, u64, u64) {
+        let (submitted, ticks) = self.frame_counts();
+        let renderer = self.ivars().renderer.borrow();
+        (
+            renderer.scroll_rebuilds(),
+            renderer.feed_lift_active_for_probe(),
+            submitted,
+            ticks,
+        )
+    }
+
     /// Makes an offscreen AppKit fixture eligible to render. Production derives these
     /// two flags from window notifications; lifecycle tests deliberately keep their
     /// windows away from the user's active app and therefore need an explicit witness.

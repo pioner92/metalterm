@@ -432,6 +432,8 @@ impl Renderer {
             // Different content in every row: the instance buffer has to be rebuilt.
             self.grid_dirty = true;
             self.mark_dirty();
+            // Counted here: `model_moved` rebuilds without changing `applied_scroll_lines`.
+            self.scroll_rebuilds = self.scroll_rebuilds.wrapping_add(1);
         } else if !self.grid_dirty {
             // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
             // the one a smooth gesture spends almost all of its time on. Every row and
@@ -459,6 +461,12 @@ impl Renderer {
                 self.slot_dirty.mark_row_info();
             }
         }
+    }
+
+    /// Monotonic count of full grid rebuilds paid by `apply_scroll` — a lift's cost, load-free.
+    #[must_use]
+    pub fn scroll_rebuilds(&self) -> u32 {
+        self.scroll_rebuilds
     }
 
     /// Adopts an offset the model moved on its own.

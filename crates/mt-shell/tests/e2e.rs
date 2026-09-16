@@ -657,7 +657,7 @@ fn keyboard_repeat_scenario(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report:
         || {
             const EVENTS: usize = 33;
             const KEY_CODE_X: u16 = 7;
-            let fixture = Fixture::new(mtm, ctx, "keyboard-repeat");
+            let fixture = Fixture::compact(mtm, ctx, "keyboard-repeat");
             let outcome = (|| {
                 let text = NSString::from_str("x");
                 for index in 0..EVENTS {
@@ -711,7 +711,7 @@ fn layout_independent_shortcut_scenarios(
     report: &mut Report,
 ) {
     report.run("Russian-layout Cmd+K clears screen and scrollback", || {
-        let fixture = Fixture::new(mtm, ctx, "russian-clear-buffer");
+        let fixture = Fixture::compact(mtm, ctx, "russian-clear-buffer");
         let outcome = (|| {
             fill_shell_buffer(&fixture.pane)?;
             // `fill_shell_buffer` returns once enough history exists, while its producer
@@ -753,7 +753,7 @@ fn layout_independent_shortcut_scenarios(
     });
 
     report.run("Russian-layout Ctrl+C interrupts the foreground process", || {
-        let fixture = Fixture::new(mtm, ctx, "russian-control-c");
+        let fixture = Fixture::compact(mtm, ctx, "russian-control-c");
         let outcome = (|| {
             const FAILURE: &str = "MT-RUSSIAN-CTRL-C-FAILED";
             const RECOVERED: &str = "MT-RUSSIAN-CTRL-C-RECOVERED";
@@ -814,7 +814,7 @@ fn layout_independent_shortcut_scenarios(
     report.run(
         "Russian menu fallback acts only on the focused split pane",
         || {
-            let fixture = Fixture::new(mtm, ctx, "russian-focused-split");
+            let fixture = Fixture::compact(mtm, ctx, "russian-focused-split");
             let outcome = (|| {
                 let _: () = unsafe {
                     objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()]
@@ -877,7 +877,7 @@ fn layout_independent_shortcut_scenarios(
 
     report.run("background split declines Russian Cmd+W", || {
         menu::install(mtm, &NSApplication::sharedApplication(mtm));
-        let fixture = Fixture::new(mtm, ctx, "russian-focused-close");
+        let fixture = Fixture::compact(mtm, ctx, "russian-focused-close");
         let outcome = (|| {
             let _: () = unsafe {
                 objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()]
@@ -1056,7 +1056,7 @@ fn menu_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) 
             continue;
         }
         report.run(&scenario, || {
-            let fixture = Fixture::new(mtm, ctx, "menu-sweep");
+            let fixture = Fixture::compact(mtm, ctx, "menu-sweep");
             let handled = match &entry.target {
                 // Explicitly targeted: exactly what AppKit does for these application actions.
                 Some(target) => unsafe {
@@ -1125,7 +1125,7 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
             continue;
         }
         report.run(&scenario, || {
-            let fixture = Fixture::new(mtm, ctx, "chord-sweep");
+            let fixture = Fixture::compact(mtm, ctx, "chord-sweep");
             let sent = send_chord(mtm, &fixture, &entry.key, entry.mask);
             pump(ACTION_PUMP);
             for window in app.windows().iter() {
@@ -1141,7 +1141,7 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
     for chord in PANE_CHORDS {
         let mask = flags(chord.shift, chord.option, chord.control, chord.command);
         report.run(&format!("chord pane › {}", chord.name), || {
-            let fixture = Fixture::new(mtm, ctx, "chord-sweep");
+            let fixture = Fixture::compact(mtm, ctx, "chord-sweep");
             // Two panes, because half of these mean nothing in a single-pane window, and
             // the split's right-hand pane is where the last routing bug lived.
             let _: () = unsafe {
@@ -3103,6 +3103,9 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
 
 // ---------------------------------------------------------------- main
 
+#[path = "e2e/lift_contention.rs"]
+mod lift_contention;
+
 fn main() {
     // `cargo nextest` asks every test binary for `--list --format terse` before running it
     // and expects libtest's `<name>: test` lines back; without this the probe ran the whole
@@ -3130,6 +3133,7 @@ fn main() {
         &mt_core::settings::Value::Text(String::from("never")),
     );
     mt_gpu::settings_store::replace_for_tests(settings);
+    mt_shell::settings_ui::open_compact_for_tests();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     let ctx = GpuContext::new(DRAWABLE_FORMAT).expect("no Metal device");
@@ -3146,6 +3150,7 @@ fn main() {
     menu_sweep(mtm, &ctx, &mut report);
     window_scenarios(mtm, &ctx, &mut report);
     tab_scenarios(mtm, &ctx, &mut report);
+    lift_contention::lift_contention_scenarios(mtm, &ctx, &mut report);
 
     report.write_and_exit();
 }

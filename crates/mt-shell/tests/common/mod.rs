@@ -84,7 +84,15 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, title: &str) -> Self {
-        let size = NSSize::new(900.0, 600.0);
+        Self::with_size(mtm, ctx, title, NSSize::new(900.0, 600.0))
+    }
+
+    /// The product's minimum window (`app.rs`), for scenarios whose checks ignore geometry.
+    pub fn compact(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, title: &str) -> Self {
+        Self::with_size(mtm, ctx, title, NSSize::new(400.0, 240.0))
+    }
+
+    fn with_size(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, title: &str, size: NSSize) -> Self {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),

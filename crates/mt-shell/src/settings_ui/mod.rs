@@ -508,6 +508,13 @@ thread_local! {
     /// clone of the pointer, not a copy of the list, to every row that draws this frame.
     static MONOSPACE_FAMILIES: RefCell<Option<std::rc::Rc<Vec<String>>>> =
         const { RefCell::new(None) };
+    static COMPACT_FOR_TESTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Opens Settings at `DESIGN_MIN` and ignores the saved frame, for tests that only fire it.
+#[doc(hidden)]
+pub fn open_compact_for_tests() {
+    COMPACT_FOR_TESTS.with(|compact| compact.set(true));
 }
 
 /// The picker's installed-family list, enumerated once and cached until the window
@@ -528,7 +535,9 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
         return;
     }
 
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), window_size(mtm, DESIGN_SIZE));
+    let compact = COMPACT_FOR_TESTS.with(Cell::get);
+    let design = if compact { DESIGN_MIN } else { DESIGN_SIZE };
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), window_size(mtm, design));
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -553,7 +562,8 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     unsafe { window.setReleasedWhenClosed(false) };
     let name = NSString::from_str("metalterm-settings-appkit");
-    let restored = window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name);
+    let restored =
+        !compact && window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name);
     // Settings are application UI, not a terminal session. Keeping this explicit also
     // prevents an old AppKit archive from ever mistaking it for a restorable terminal.
     window.setRestorable(false);
