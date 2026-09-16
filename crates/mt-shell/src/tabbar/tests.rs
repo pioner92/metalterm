@@ -457,15 +457,52 @@ fn external_drop_slots_follow_tab_midpoints_and_keep_end_markers_exact() {
 #[test]
 fn external_drop_marker_is_centered_on_tabs_and_not_half_clipped_at_end_slots() {
     let tabs = [geometry(80.0), geometry(183.0), geometry(286.0)];
-    let between = external_insertion_marker_rect(&tabs, 1, 1.0, 2.0).expect("marker");
+    let strip = mt_gpu::tab_layout::Rect {
+        x: 79.0,
+        y: 0.0,
+        width: 308.0,
+        height: 34.0,
+    };
+    let between = external_insertion_marker_rect(&tabs, strip, 1, 1.0, 2.0).expect("marker");
     assert!((between.origin.x + between.size.width / 2.0 - 181.5).abs() < f64::EPSILON);
     assert!((between.origin.y + between.size.height / 2.0 - 17.0).abs() < f64::EPSILON);
     assert!((between.size.height - 20.4).abs() < f64::EPSILON);
-    let first = external_insertion_marker_rect(&tabs, 0, 1.0, 2.0).expect("marker");
-    let last = external_insertion_marker_rect(&tabs, 3, 1.0, 2.0).expect("marker");
+    let first = external_insertion_marker_rect(&tabs, strip, 0, 1.0, 2.0).expect("marker");
+    let last = external_insertion_marker_rect(&tabs, strip, 3, 1.0, 2.0).expect("marker");
     // Drawing these after the tab-strip clip keeps both rounded end caps visible.
     assert_eq!(first.origin.x + first.size.width / 2.0, 80.0);
     assert_eq!(last.origin.x + last.size.width / 2.0, 386.0);
+}
+
+#[test]
+fn external_drop_marker_clamps_its_full_rect_to_an_overflowed_strip() {
+    let left_clipped = [geometry(40.0), geometry(143.0), geometry(246.0)];
+    let strip = mt_gpu::tab_layout::Rect {
+        x: 80.0,
+        y: 0.0,
+        width: 220.0,
+        height: 34.0,
+    };
+    let left =
+        external_insertion_marker_rect(&left_clipped, strip, 0, 1.0, 2.0).expect("left marker");
+    assert_eq!(left.origin.x, strip.x);
+    assert!(left.origin.x + left.size.width <= strip.right());
+
+    let right_clipped = [geometry(140.0), geometry(243.0), geometry(346.0)];
+    let right =
+        external_insertion_marker_rect(&right_clipped, strip, 3, 1.0, 2.0).expect("right marker");
+    assert_eq!(right.origin.x + right.size.width, strip.right());
+    assert!(right.origin.x >= strip.x);
+
+    assert_eq!(external_insertion_at_x(&left_clipped, 0.0), 0);
+    assert_eq!(external_insertion_at_x(&right_clipped, 1_000.0), 3);
+
+    let animated_outside = NSRect::new(
+        NSPoint::new(strip.right() + 20.0, 7.0),
+        objc2_foundation::NSSize::new(2.0, 20.0),
+    );
+    let animated = clamp_external_insertion_marker_rect(animated_outside, strip);
+    assert_eq!(animated.origin.x + animated.size.width, strip.right());
 }
 
 #[test]
@@ -821,6 +858,19 @@ fn progress_visuals_cover_determinate_pause_and_indeterminate_contracts() {
         progress_visual(paused_with_preserved_percentage, now, false).expect("paused progress");
     assert_eq!(visual.start_fraction, 0.0);
     assert_eq!(visual.width_fraction, 0.35);
+
+    let paused_without_percentage = activity_presentation(
+        mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Pause,
+            progress: None,
+        }),
+        now,
+    );
+    let visual =
+        progress_visual(paused_without_percentage, now, false).expect("unknown paused progress");
+    assert_eq!(visual.start_fraction, 0.0);
+    assert_eq!(visual.width_fraction, 1.0);
+    assert!(!status_is_animated(paused_without_percentage, now, false));
 
     let indeterminate = activity_presentation(
         mt_gpu::TabActivity::Progress(mt_core::ProgressReport {

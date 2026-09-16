@@ -27,11 +27,99 @@ pub struct PendingSession {
 }
 
 enum PendingSessionTask {
-    Running(std::sync::mpsc::Receiver<std::io::Result<Session>>),
+    Running(PendingSessionReceiver),
     Failed(std::io::Error),
 }
 
+type PendingSessionReceiver = std::sync::mpsc::Receiver<std::io::Result<Session>>;
 type PendingSessionCallback = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct PendingSessionDiscardState {
+    worker_alive: bool,
+    pending: std::collections::VecDeque<PendingSessionReceiver>,
+}
+
+#[derive(Default)]
+struct PendingSessionDiscardReaper {
+    state: std::sync::Mutex<PendingSessionDiscardState>,
+    wake: std::sync::Condvar,
+}
+
+impl PendingSessionDiscardReaper {
+    fn enqueue(
+        &self,
+        receiver: PendingSessionReceiver,
+        spawn_worker: impl FnOnce() -> std::io::Result<()>,
+    ) {
+        let should_spawn = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.pending.push_back(receiver);
+            if state.worker_alive {
+                self.wake.notify_one();
+                false
+            } else {
+                // Publish the reservation before leaving the lock. Concurrent discards
+                // then join this queue instead of racing a second worker into existence.
+                state.worker_alive = true;
+                true
+            }
+        };
+        if should_spawn && spawn_worker().is_err() {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Keep every receiver owned by the reaper. Dropping one here could destroy
+            // an already-buffered Session (and synchronously shut it down) on main.
+            state.worker_alive = false;
+        }
+    }
+
+    fn run(&self) -> ! {
+        loop {
+            let receiver = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while state.pending.is_empty() {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                state
+                    .pending
+                    .pop_front()
+                    .expect("discard queue is non-empty")
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receiver.recv())))
+                .is_err()
+            {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    b"mt-gpu: pending session reaper contained a shutdown panic\n",
+                );
+            }
+        }
+    }
+}
+
+fn pending_session_discard_reaper() -> &'static PendingSessionDiscardReaper {
+    static REAPER: std::sync::OnceLock<PendingSessionDiscardReaper> = std::sync::OnceLock::new();
+    REAPER.get_or_init(PendingSessionDiscardReaper::default)
+}
+
+fn spawn_pending_session_discard_worker() -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("mt-session-reaper".into())
+        .spawn(|| pending_session_discard_reaper().run())
+        .map(drop)
+}
 
 static TAB_TRACE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -110,11 +198,7 @@ impl PendingSession {
         let PendingSessionTask::Running(receiver) = self.task else {
             return;
         };
-        let spawned = std::thread::Builder::new()
-            .name("mt-session-discard".into())
-            .spawn(move || drop(receiver.recv()));
-        // Thread exhaustion leaves only the inline drop; it is still correct, just slow.
-        drop(spawned);
+        pending_session_discard_reaper().enqueue(receiver, spawn_pending_session_discard_worker);
     }
 }
 
@@ -1763,7 +1847,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod pending_completion_tests {
-    use super::{PendingSessionCallback, PendingSessionCompletion};
+    use super::{PendingSessionCallback, PendingSessionCompletion, PendingSessionDiscardReaper};
 
     #[test]
     fn completion_state_changes_only_when_the_worker_finishes() {
@@ -1777,5 +1861,37 @@ mod pending_completion_tests {
     fn a_callback_panic_does_not_cross_the_system_callback_boundary() {
         let callback: PendingSessionCallback = Box::new(|| panic!("contained callback panic"));
         PendingSessionCompletion::invoke(callback);
+    }
+
+    #[test]
+    fn discard_reaper_retains_a_ready_receiver_when_worker_creation_fails() {
+        let reaper = PendingSessionDiscardReaper::default();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        assert!(
+            sender
+                .send(Err(std::io::Error::other("ready result")))
+                .is_ok(),
+            "receiver is live"
+        );
+        drop(sender);
+
+        reaper.enqueue(receiver, || {
+            Err(std::io::Error::other("injected thread exhaustion"))
+        });
+
+        let retained = {
+            let mut state = reaper
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(!state.worker_alive);
+            assert_eq!(state.pending.len(), 1);
+            state.pending.pop_front().expect("receiver retained")
+        };
+        match retained.recv() {
+            Ok(Err(error)) => assert_eq!(error.kind(), std::io::ErrorKind::Other),
+            Ok(Ok(_)) => panic!("test queue unexpectedly contained a Session"),
+            Err(error) => panic!("retained receiver disconnected: {error}"),
+        }
     }
 }

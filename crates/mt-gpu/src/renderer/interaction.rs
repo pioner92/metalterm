@@ -1014,6 +1014,7 @@ impl Renderer {
     pub fn tab_activity(&self) -> TabActivitySnapshot {
         TabActivitySnapshot {
             revision: self.tab_activity.revision,
+            completion_epoch: self.tab_activity.completion_epoch,
             activity: self.tab_activity.visible,
         }
     }

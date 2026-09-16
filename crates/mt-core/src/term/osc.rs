@@ -225,42 +225,23 @@ pub(super) fn dispatch(t: &mut TermState, params: &[&[u8]], bell_terminated: boo
                 let Some(state) = params.get(2).copied() else {
                     return;
                 };
-                let previous = t
-                    .progress_report
-                    .and_then(|report| report.progress)
-                    .unwrap_or(0);
                 let report = match state {
                     b"0" => None,
                     b"1" => Some(ProgressReport {
                         state: ProgressState::Set,
-                        progress: Some(
-                            params
-                                .get(3)
-                                .and_then(|raw| progress_value(raw))
-                                .unwrap_or(0),
-                        ),
+                        progress: params.get(3).and_then(|raw| progress_value(raw)),
                     }),
                     b"2" => Some(ProgressReport {
                         state: ProgressState::Error,
-                        progress: Some(
-                            params
-                                .get(3)
-                                .and_then(|raw| progress_value(raw))
-                                .unwrap_or(previous),
-                        ),
+                        progress: params.get(3).and_then(|raw| progress_value(raw)),
                     }),
                     b"3" => Some(ProgressReport {
                         state: ProgressState::Indeterminate,
-                        progress: Some(previous),
+                        progress: None,
                     }),
                     b"4" => Some(ProgressReport {
                         state: ProgressState::Pause,
-                        progress: Some(
-                            params
-                                .get(3)
-                                .and_then(|raw| progress_value(raw))
-                                .unwrap_or(previous),
-                        ),
+                        progress: params.get(3).and_then(|raw| progress_value(raw)),
                     }),
                     _ => return,
                 };

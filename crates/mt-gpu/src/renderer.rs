@@ -286,12 +286,14 @@ pub enum TabActivity {
 }
 
 /// One allocation-free activity edge. `revision` changes when the visible state changes
-/// or when a new completion deliberately republishes the same result, so the AppKit
-/// controller can keep its 20 Hz unchanged path a pair of integer comparisons without
-/// losing back-to-back successes or failures.
+/// or when a new completion deliberately republishes the same result. `completion_epoch`
+/// identifies the authoritative OSC 133 D result independently of temporary progress
+/// masking, so the AppKit controller can dismiss one result without reviving it when the
+/// visible state changes later.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TabActivitySnapshot {
     pub revision: u64,
+    pub completion_epoch: u64,
     pub activity: TabActivity,
 }
 
@@ -302,6 +304,7 @@ pub struct TabActivitySnapshot {
 struct TabActivityTracker {
     visible: TabActivity,
     revision: u64,
+    completion_epoch: u64,
     active_command: Option<u32>,
     title_protocol: bool,
     title_running: bool,

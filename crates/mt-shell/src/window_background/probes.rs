@@ -462,6 +462,14 @@ pub fn set_tab_activity_for_probe(
     revision: u64,
     activity: mt_gpu::TabActivity,
 ) -> bool {
+    let completion_epoch = if matches!(
+        activity,
+        mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
+    ) {
+        revision
+    } else {
+        0
+    };
     let Some(id) = tab_id_at(window, index) else {
         return false;
     };
@@ -469,7 +477,11 @@ pub fn set_tab_activity_for_probe(
         window,
         id,
         owner,
-        mt_gpu::TabActivitySnapshot { revision, activity },
+        mt_gpu::TabActivitySnapshot {
+            revision,
+            completion_epoch,
+            activity,
+        },
         selected_tab_id(window) == Some(id),
     )
 }

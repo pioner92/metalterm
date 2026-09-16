@@ -112,6 +112,9 @@ pub(crate) struct TabRecord {
 struct TabActivitySource {
     owner: usize,
     revision: u64,
+    completion_epoch: u64,
+    dismissed_completion_epoch: u64,
+    success_seen_at: Option<Instant>,
     activity: mt_gpu::TabActivity,
     changed_at: Instant,
 }
@@ -754,11 +757,6 @@ impl TabController {
             return false;
         };
         let acknowledged_failure = acknowledged && snapshot.activity == mt_gpu::TabActivity::Failed;
-        let activity = if acknowledged_failure {
-            mt_gpu::TabActivity::Idle
-        } else {
-            snapshot.activity
-        };
         let now = Instant::now();
         let mut presentation_changed = false;
         if clear_expired_succeeded_sources(
@@ -770,12 +768,11 @@ impl TabController {
             presentation_changed |= record.refresh_activity(now);
         }
         presentation_changed |= acknowledged_failure && record.acknowledge_completion(now);
-        let source = TabActivitySource {
-            owner,
-            revision: snapshot.revision,
-            activity,
-            changed_at: now,
-        };
+        let previous =
+            activity_source(&record.primary_activity, &record.extra_activities, owner).copied();
+        let source =
+            activity_source_from_snapshot(owner, snapshot, previous, acknowledged_failure, now);
+        let activity = source.activity;
         let source_update = update_activity_source(
             &mut record.primary_activity,
             &mut record.extra_activities,
@@ -951,7 +948,8 @@ fn update_activity_source(
             return ActivitySourceUpdate::Unchanged;
         }
         *existing = source;
-    } else if source.activity == mt_gpu::TabActivity::Idle {
+    } else if source.activity == mt_gpu::TabActivity::Idle && source.dismissed_completion_epoch == 0
+    {
         return ActivitySourceUpdate::IgnoredIdle;
     } else if primary.is_none() {
         *primary = Some(source);
@@ -959,6 +957,54 @@ fn update_activity_source(
         extra.push(source);
     }
     ActivitySourceUpdate::Updated
+}
+
+fn activity_source_from_snapshot(
+    owner: usize,
+    snapshot: mt_gpu::TabActivitySnapshot,
+    previous: Option<TabActivitySource>,
+    acknowledged_failure: bool,
+    changed_at: Instant,
+) -> TabActivitySource {
+    let previously_dismissed = previous.map_or(0, |source| source.dismissed_completion_epoch);
+    let dismissed_completion_epoch = if acknowledged_failure {
+        snapshot.completion_epoch
+    } else {
+        previously_dismissed
+    };
+    let stale_completion = snapshot.completion_epoch != 0
+        && snapshot.completion_epoch == dismissed_completion_epoch
+        && matches!(
+            snapshot.activity,
+            mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
+        );
+    let activity = if acknowledged_failure || stale_completion {
+        mt_gpu::TabActivity::Idle
+    } else {
+        snapshot.activity
+    };
+    let same_completion = previous.is_some_and(|source| {
+        snapshot.completion_epoch != 0 && source.completion_epoch == snapshot.completion_epoch
+    });
+    let success_seen_at = match activity {
+        mt_gpu::TabActivity::Succeeded => previous
+            .filter(|_| same_completion)
+            .and_then(|source| source.success_seen_at)
+            .or(Some(changed_at)),
+        mt_gpu::TabActivity::Progress(_) if same_completion => {
+            previous.and_then(|source| source.success_seen_at)
+        }
+        _ => None,
+    };
+    TabActivitySource {
+        owner,
+        revision: snapshot.revision,
+        completion_epoch: snapshot.completion_epoch,
+        dismissed_completion_epoch,
+        success_seen_at,
+        activity,
+        changed_at,
+    }
 }
 
 fn clear_completion_sources(
@@ -971,6 +1017,8 @@ fn clear_completion_sources(
             mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
         ) {
             source.activity = mt_gpu::TabActivity::Idle;
+            source.dismissed_completion_epoch = source.completion_epoch;
+            source.success_seen_at = None;
         }
     };
     if let Some(source) = primary.as_mut() {
@@ -989,10 +1037,15 @@ fn clear_expired_succeeded_sources(
 ) -> bool {
     let mut cleared = false;
     let mut clear = |source: &mut TabActivitySource| {
-        if source.activity == mt_gpu::TabActivity::Succeeded
-            && now.saturating_duration_since(source.changed_at) >= lifetime
+        if source
+            .success_seen_at
+            .is_some_and(|seen| now.saturating_duration_since(seen) >= lifetime)
         {
-            source.activity = mt_gpu::TabActivity::Idle;
+            if source.activity == mt_gpu::TabActivity::Succeeded {
+                source.activity = mt_gpu::TabActivity::Idle;
+            }
+            source.dismissed_completion_epoch = source.completion_epoch;
+            source.success_seen_at = None;
             cleared = true;
         }
     };
@@ -1013,9 +1066,19 @@ fn next_success_deadline(
     primary
         .iter()
         .chain(extra.iter())
-        .filter(|source| source.activity == mt_gpu::TabActivity::Succeeded)
-        .filter_map(|source| source.changed_at.checked_add(lifetime))
+        .filter_map(|source| source.success_seen_at?.checked_add(lifetime))
         .min()
+}
+
+fn activity_source<'a>(
+    primary: &'a Option<TabActivitySource>,
+    extra: &'a [TabActivitySource],
+    owner: usize,
+) -> Option<&'a TabActivitySource> {
+    primary
+        .iter()
+        .chain(extra.iter())
+        .find(|source| source.owner == owner)
 }
 
 fn remove_activity_source(
@@ -1110,8 +1173,30 @@ mod activity_tests {
         TabActivitySource {
             owner,
             revision,
+            completion_epoch: if matches!(
+                activity,
+                mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
+            ) {
+                revision
+            } else {
+                0
+            },
+            dismissed_completion_epoch: 0,
+            success_seen_at: (activity == mt_gpu::TabActivity::Succeeded).then_some(changed_at),
             activity,
             changed_at,
+        }
+    }
+
+    fn snapshot(
+        revision: u64,
+        completion_epoch: u64,
+        activity: mt_gpu::TabActivity,
+    ) -> mt_gpu::TabActivitySnapshot {
+        mt_gpu::TabActivitySnapshot {
+            revision,
+            completion_epoch,
+            activity,
         }
     }
 
@@ -1325,7 +1410,9 @@ mod activity_tests {
         assert_eq!(extra, [source(20, 1, progress, now)]);
 
         clear_completion_sources(&mut primary, &mut extra);
-        assert_eq!(primary, Some(source(10, 3, mt_gpu::TabActivity::Idle, now)));
+        let cleared = primary.expect("primary source remains retained");
+        assert_eq!(cleared.activity, mt_gpu::TabActivity::Idle);
+        assert_eq!(cleared.dismissed_completion_epoch, 3);
         assert_eq!(extra, [source(20, 1, progress, now)]);
 
         assert!(remove_activity_source(&mut primary, &mut extra, 10));
@@ -1369,10 +1456,9 @@ mod activity_tests {
             expired,
             TAB_SUCCESS_LIFETIME
         ));
-        assert_eq!(
-            primary,
-            Some(source(1, 1, mt_gpu::TabActivity::Idle, started))
-        );
+        let cleared = primary.expect("expired source remains retained");
+        assert_eq!(cleared.activity, mt_gpu::TabActivity::Idle);
+        assert_eq!(cleared.dismissed_completion_epoch, 1);
         assert_eq!(extra[0].activity, mt_gpu::TabActivity::Failed);
         assert_eq!(extra[1].activity, mt_gpu::TabActivity::Running);
 
@@ -1390,5 +1476,137 @@ mod activity_tests {
             mt_gpu::TabActivity::Idle,
             "the old success must not reappear when the masking pane finishes"
         );
+    }
+
+    #[test]
+    fn dismissed_completion_identity_survives_progress_remove_timeout_and_new_results() {
+        let now = Instant::now();
+        let progress = mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Set,
+            progress: Some(40),
+        });
+
+        let acknowledged_on_arrival = activity_source_from_snapshot(
+            6,
+            snapshot(1, 1, mt_gpu::TabActivity::Failed),
+            None,
+            true,
+            now,
+        );
+        let mut empty_primary = None;
+        let mut empty_extra = Vec::new();
+        assert_eq!(
+            update_activity_source(
+                &mut empty_primary,
+                &mut empty_extra,
+                acknowledged_on_arrival
+            ),
+            ActivitySourceUpdate::Updated,
+            "an acknowledged idle source must retain its completion identity"
+        );
+        assert_eq!(
+            empty_primary
+                .expect("dismissal source retained")
+                .dismissed_completion_epoch,
+            1
+        );
+
+        let mut failed = Some(activity_source_from_snapshot(
+            7,
+            snapshot(1, 1, mt_gpu::TabActivity::Failed),
+            None,
+            false,
+            now,
+        ));
+        clear_completion_sources(&mut failed, &mut []);
+        // Exercise the retained value explicitly: both a protocol remove and the
+        // renderer's progress timeout publish this same underlying completion snapshot.
+        let failed = failed.expect("dismissed source stays retained");
+        let during_progress =
+            activity_source_from_snapshot(7, snapshot(2, 1, progress), Some(failed), false, now);
+        assert_eq!(during_progress.activity, progress);
+        let after_remove = activity_source_from_snapshot(
+            7,
+            snapshot(3, 1, mt_gpu::TabActivity::Failed),
+            Some(during_progress),
+            false,
+            now,
+        );
+        assert_eq!(after_remove.activity, mt_gpu::TabActivity::Idle);
+
+        let new_failure = activity_source_from_snapshot(
+            7,
+            snapshot(4, 2, mt_gpu::TabActivity::Failed),
+            Some(after_remove),
+            false,
+            now,
+        );
+        assert_eq!(new_failure.activity, mt_gpu::TabActivity::Failed);
+
+        let hidden_progress =
+            activity_source_from_snapshot(8, snapshot(0, 1, progress), None, false, now);
+        let first_hidden_completion = activity_source_from_snapshot(
+            8,
+            snapshot(1, 1, mt_gpu::TabActivity::Failed),
+            Some(hidden_progress),
+            false,
+            now,
+        );
+        assert_eq!(
+            first_hidden_completion.activity,
+            mt_gpu::TabActivity::Failed
+        );
+
+        let shown_before_progress = activity_source_from_snapshot(
+            9,
+            snapshot(1, 1, mt_gpu::TabActivity::Succeeded),
+            None,
+            false,
+            now,
+        );
+        let mut masked_success = Some(activity_source_from_snapshot(
+            9,
+            snapshot(2, 1, progress),
+            Some(shown_before_progress),
+            false,
+            now + Duration::from_millis(100),
+        ));
+        assert!(clear_expired_succeeded_sources(
+            &mut masked_success,
+            &mut [],
+            now + TAB_SUCCESS_LIFETIME,
+            TAB_SUCCESS_LIFETIME,
+        ));
+        let masked_success = masked_success.expect("progress remains visible");
+        assert_eq!(masked_success.activity, progress);
+        assert_eq!(masked_success.dismissed_completion_epoch, 1);
+        assert_eq!(masked_success.success_seen_at, None);
+        let after_success_progress = activity_source_from_snapshot(
+            9,
+            snapshot(3, 1, mt_gpu::TabActivity::Succeeded),
+            Some(masked_success),
+            false,
+            now + TAB_SUCCESS_LIFETIME,
+        );
+        assert_eq!(after_success_progress.activity, mt_gpu::TabActivity::Idle);
+
+        let mut shown_success = Some(shown_before_progress);
+        clear_completion_sources(&mut shown_success, &mut []);
+        let expired_success = activity_source_from_snapshot(
+            9,
+            snapshot(4, 1, mt_gpu::TabActivity::Succeeded),
+            shown_success,
+            false,
+            now,
+        );
+        assert_eq!(expired_success.activity, mt_gpu::TabActivity::Idle);
+        let new_success = activity_source_from_snapshot(
+            9,
+            snapshot(5, 2, mt_gpu::TabActivity::Succeeded),
+            Some(expired_success),
+            false,
+            now,
+        );
+        assert_eq!(new_success.activity, mt_gpu::TabActivity::Succeeded);
     }
 }

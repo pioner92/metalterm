@@ -146,23 +146,45 @@ pub(super) fn external_insertion_marker_x(tabs: &[TabGeometry], insertion: usize
     (previous + next) / 2.0
 }
 
+pub(super) fn clamp_external_insertion_marker_rect(
+    mut rect: NSRect,
+    strip: mt_gpu::tab_layout::Rect,
+) -> NSRect {
+    rect.size.width = rect.size.width.min(strip.width.max(0.0));
+    let max_x = (strip.right() - rect.size.width).max(strip.x);
+    rect.origin.x = rect.origin.x.clamp(strip.x, max_x);
+    rect
+}
+
 /// Presentation rect for the external-drop insertion marker.
 ///
 /// The marker is centered on a real tab, so UI scale and device rounding cannot move it
 /// vertically away from the tab row. Internal slots use the exact midpoint of their gap.
 pub(super) fn external_insertion_marker_rect(
     tabs: &[TabGeometry],
+    strip: mt_gpu::tab_layout::Rect,
     insertion: usize,
     zoom: f64,
     backing_scale: f64,
 ) -> Option<NSRect> {
     let tab = tabs.get(insertion).or_else(|| tabs.last())?.rect;
-    let width = (2.0 * zoom).max(1.0 / backing_scale.max(1.0));
+    let width = (2.0 * zoom)
+        .max(1.0 / backing_scale.max(1.0))
+        .min(strip.width.max(0.0));
+    if width <= 0.0 {
+        return None;
+    }
     let height = (tab.height * 0.6).max(width).min(tab.height);
     let x = external_insertion_marker_x(tabs, insertion);
-    Some(NSRect::new(
-        NSPoint::new(x - width / 2.0, tab.y + (tab.height - height) / 2.0),
-        objc2_foundation::NSSize::new(width, height),
+    // The marker is painted after restoring the tab-strip clip so both rounded caps are
+    // visible. Clamp the complete presentation rect to the strip instead of clamping its
+    // logical slot: overflow scrolling and edge autoscroll still use the true insertion.
+    Some(clamp_external_insertion_marker_rect(
+        NSRect::new(
+            NSPoint::new(x - width / 2.0, tab.y + (tab.height - height) / 2.0),
+            objc2_foundation::NSSize::new(width, height),
+        ),
+        strip,
     ))
 }
 
@@ -650,6 +672,7 @@ impl TabHeaderView {
             let layout = self.ivars().layout.borrow();
             external_insertion_marker_rect(
                 layout.tabs(),
+                layout.strip_rect(),
                 insertion,
                 crate::settings_ui::zoom(),
                 window_scale(self),

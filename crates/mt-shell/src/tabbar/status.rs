@@ -45,6 +45,9 @@ pub(super) fn progress_visual(
     if !progress_is_indeterminate(report) {
         let progress = match (report.state, report.progress) {
             (_, Some(progress)) => progress,
+            // Ghostty presents an unknown paused value as a fully held bar. Unknown
+            // Set/Error values take the indeterminate branch above instead.
+            (mt_core::ProgressState::Pause, None) => 100,
             (_, None) => 0,
         };
         return Some(ProgressVisual {

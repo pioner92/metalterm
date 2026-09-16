@@ -37,6 +37,10 @@ impl TabActivityTracker {
             self.active_command = None;
             self.title_running = false;
             self.completion = Some(completion);
+            self.completion_epoch = self.completion_epoch.wrapping_add(1);
+            if self.completion_epoch == 0 {
+                self.completion_epoch = 1;
+            }
         }
         // A/B is the reliable fallback boundary when a command returned without D.
         // Preserve the last completion badge, but never let a stale title spinner keep
@@ -100,12 +104,17 @@ impl TabActivityTracker {
     pub(super) fn reset(&mut self) {
         let changed = self.visible != TabActivity::Idle;
         let revision = self.revision;
+        let completion_epoch = self.completion_epoch;
         *self = Self::default();
         self.revision = if changed {
             revision.wrapping_add(1)
         } else {
             revision
         };
+        // A renderer owner is stable across session replacement. Reusing an old epoch
+        // could make the controller mistake the next command's result for a dismissed
+        // result from the previous session.
+        self.completion_epoch = completion_epoch;
     }
 }
 
@@ -1668,6 +1677,7 @@ mod tab_activity_tests {
         );
         assert_eq!(tracker.visible, TabActivity::Succeeded);
         let first_revision = tracker.revision;
+        assert_eq!(tracker.completion_epoch, 1);
 
         tracker.observe(
             2.0,
@@ -1681,6 +1691,7 @@ mod tab_activity_tests {
         );
         assert_eq!(tracker.visible, TabActivity::Succeeded);
         assert_eq!(tracker.revision, first_revision + 1);
+        assert_eq!(tracker.completion_epoch, 2);
 
         tracker.observe(
             3.0,
@@ -1694,6 +1705,7 @@ mod tab_activity_tests {
         );
         assert_eq!(tracker.visible, TabActivity::Idle);
         assert_eq!(tracker.completion, Some(completion(3, None)));
+        assert_eq!(tracker.completion_epoch, 3);
     }
 
     #[test]
@@ -1841,6 +1853,7 @@ mod tab_activity_tests {
             false,
         );
         assert_eq!(tracker.visible, TabActivity::Progress(report));
+        assert_eq!(tracker.completion_epoch, 1);
 
         tracker.observe(
             25.0,
@@ -1875,6 +1888,7 @@ mod tab_activity_tests {
             false,
         );
         assert_eq!(tracker.visible, TabActivity::Failed);
+        assert_eq!(tracker.completion_epoch, 1);
 
         tracker.observe(
             50.0,
@@ -1929,5 +1943,34 @@ mod tab_activity_tests {
 
         tracker.reset();
         assert_eq!(tracker.revision, active_revision + 1);
+    }
+
+    #[test]
+    fn reset_never_reuses_a_completion_identity_for_the_same_renderer_owner() {
+        let mut tracker = TabActivityTracker::default();
+        tracker.observe(
+            1.0,
+            Some(1),
+            None,
+            0,
+            None,
+            SemanticPhase::Complete,
+            Some(completion(1, Some(7))),
+            false,
+        );
+        assert_eq!(tracker.completion_epoch, 1);
+        tracker.reset();
+        assert_eq!(tracker.completion_epoch, 1);
+        tracker.observe(
+            2.0,
+            Some(1),
+            None,
+            0,
+            None,
+            SemanticPhase::Complete,
+            Some(completion(1, Some(7))),
+            false,
+        );
+        assert_eq!(tracker.completion_epoch, 2);
     }
 }

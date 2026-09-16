@@ -258,7 +258,7 @@ fn osc_9_progress_reports_are_model_state_not_notifications() {
             "\x1b]9;4;1\x07",
             Some(ProgressReport {
                 state: ProgressState::Set,
-                progress: Some(0),
+                progress: None,
             }),
         ),
         (
@@ -286,21 +286,21 @@ fn osc_9_progress_reports_are_model_state_not_notifications() {
             "\x1b]9;4;2\x07",
             Some(ProgressReport {
                 state: ProgressState::Error,
-                progress: Some(35),
+                progress: None,
             }),
         ),
         (
             "\x1b]9;4;3\x07",
             Some(ProgressReport {
                 state: ProgressState::Indeterminate,
-                progress: Some(35),
+                progress: None,
             }),
         ),
         (
             "\x1b]9;4;4\x07",
             Some(ProgressReport {
                 state: ProgressState::Pause,
-                progress: Some(35),
+                progress: None,
             }),
         ),
         (
@@ -354,20 +354,21 @@ fn osc_9_progress_reports_are_model_state_not_notifications() {
         t.progress_report(),
         Some(ProgressReport {
             state: ProgressState::Indeterminate,
-            progress: Some(42),
+            progress: None,
         })
     );
     assert_eq!(t.progress_revision(), expected_revision);
 
-    // A malformed optional value is an absent value, not a malformed report: Set starts
-    // at zero while Error/Pause preserve the previous percentage.
+    // A malformed optional value is an absent value, not a malformed report. Preserve
+    // that distinction exactly: the native UI decides how each state presents unknown
+    // progress instead of inventing a percentage or leaking one from an older report.
     feed(&mut t, "\x1b]9;4;1;not-a-number\x07");
     expected_revision = expected_revision.wrapping_add(1);
     assert_eq!(
         t.progress_report(),
         Some(ProgressReport {
             state: ProgressState::Set,
-            progress: Some(0),
+            progress: None,
         })
     );
     feed(&mut t, "\x1b]9;4;1;42\x07");
@@ -382,11 +383,27 @@ fn osc_9_progress_reports_are_model_state_not_notifications() {
             t.progress_report(),
             Some(ProgressReport {
                 state,
-                progress: Some(42),
+                progress: None,
             }),
             "{sequence:?}"
         );
         assert_eq!(t.progress_revision(), expected_revision);
+    }
+
+    for (sequence, state) in [
+        ("\x1b]9;4;2\x07", ProgressState::Error),
+        ("\x1b]9;4;4\x07", ProgressState::Pause),
+    ] {
+        let mut fresh = term(20, 5);
+        feed(&mut fresh, sequence);
+        assert_eq!(
+            fresh.progress_report(),
+            Some(ProgressReport {
+                state,
+                progress: None,
+            }),
+            "a fresh session must preserve unknown progress for {sequence:?}"
+        );
     }
 
     let before_invalid = (t.progress_report(), t.progress_revision());
@@ -409,7 +426,7 @@ fn osc_9_progress_reports_are_model_state_not_notifications() {
         t.progress_report(),
         Some(ProgressReport {
             state: ProgressState::Indeterminate,
-            progress: Some(42),
+            progress: None,
         })
     );
 

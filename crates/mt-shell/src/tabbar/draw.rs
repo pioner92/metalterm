@@ -511,12 +511,14 @@ impl TabHeaderView {
             CGContext::end_transparency_layer(Some(&context));
         }
         graphics.restoreGraphicsState();
-        // The marker intentionally paints outside the horizontal tab clip at the first and
-        // last slot, otherwise exactly half of its rounded stroke disappears at the edge.
+        // Paint after the tab transparency layer so overflow fades do not erase the
+        // insertion affordance. Both target geometry and this animated presentation rect
+        // are clamped as complete shapes, so no rounded cap can escape the live strip.
         if let Some(marker) = self.ivars().external_drop_marker.get()
             && marker.fade.value > 0.0
         {
-            let rect = marker.presented_rect();
+            let rect =
+                clamp_external_insertion_marker_rect(marker.presented_rect(), layout.strip_rect());
             if NSIntersectsRect(rect, dirty) {
                 Palette::wash(&palette.accent, marker.fade.value).setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(

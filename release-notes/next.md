@@ -18,6 +18,7 @@
 
 ## Fixed
 
+- Kept acknowledged or expired command results from reappearing after progress ended, preserved unknown progress values for accurate error and paused states, and kept drag insertion markers fully inside an overflowed tab strip.
 - Removed stale tab-overflow controls immediately when rapid mouse-closing leaves only tabs that fit, while preserving safe repeated close clicks.
 - Preserved dragged tabs' rounded tops and restored window transparency, blur, and material themes across the header and tab surfaces.
 - Added a compact window preview when dragging a tab out and prevented cancelled or stale drags from moving or reopening their source window, including when Escape cancels a drag.
@@ -33,4 +34,4 @@
 - Fixed UI Scale changes so existing tab and control geometry updates immediately without requiring interaction.
 - Preserved native window-control positions during startup and resizing.
 - Preserved the working directory across burst-created tabs, blocked tab/window commands behind close confirmation, showed recoverable shell-start failures in the tab, and avoided false close warnings during transient shell startup without discarding typeahead or real jobs — now also for the window close button and Close Other Tabs.
-- Closing a tab whose shell is still starting no longer briefly stalls the interface.
+- Closing tabs whose shells are still starting now uses one resilient background reaper and no longer briefly stalls the interface.

@@ -71,6 +71,7 @@ use draw::*;
 use model_sync::*;
 #[cfg(test)]
 use motion::*;
+use native_drag::clamp_external_insertion_marker_rect;
 #[cfg(any(debug_assertions, test))]
 use native_drag::*;
 use pointer::*;

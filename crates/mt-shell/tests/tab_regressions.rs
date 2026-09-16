@@ -778,6 +778,73 @@ mod suite {
         pump(0.05);
     }
 
+    fn real_protocol_status_pipeline_preserves_completion_identity(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        report: &mut Report,
+    ) {
+        let window = make_window(mtm, 18.0);
+        let first = install(mtm, context, &window);
+        let _second = append(mtm, context, &window, "second");
+        assert!(tabs::select_tab(&window, 1));
+
+        assert!(first.install_session_output_for_restoration_probe(b"\x1b]133;C\x07work"));
+        first.pump_session_once_for_restoration_probe();
+        let running = tabs::accessibility_tab_help_for_probe(&window, 0);
+
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]133;D;7\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let failed = tabs::accessibility_tab_help_for_probe(&window, 0);
+
+        assert!(tabs::select_tab(&window, 0));
+        let acknowledged = tabs::accessibility_tab_help_for_probe(&window, 0);
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]9;4;1;50\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let progress = tabs::accessibility_tab_help_for_probe(&window, 0);
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]9;4;2\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let unknown_error = tabs::accessibility_tab_help_for_probe(&window, 0);
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]9;4;4\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let unknown_pause = tabs::accessibility_tab_help_for_probe(&window, 0);
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]9;4;0\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let after_remove = tabs::accessibility_tab_help_for_probe(&window, 0);
+
+        assert!(tabs::select_tab(&window, 1));
+        assert!(
+            first.enqueue_session_output_for_restoration_probe(b"\x1b]133;C\x07\x1b]9;4;1;60\x07")
+        );
+        first.pump_session_once_for_restoration_probe();
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]133;D;7\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let masked = tabs::accessibility_tab_help_for_probe(&window, 0);
+        assert!(first.enqueue_session_output_for_restoration_probe(b"\x1b]9;4;0\x07"));
+        first.pump_session_once_for_restoration_probe();
+        let first_reveal = tabs::accessibility_tab_help_for_probe(&window, 0);
+
+        report.expect(
+            "real PTY bytes reach renderer tracking, controller dismissal, progress, and AX",
+            running == Some("Terminal tab 1 of 2 — Running".to_owned())
+                && failed == Some("Terminal tab 1 of 2 — Failed".to_owned())
+                && acknowledged == Some("Terminal tab 1 of 2".to_owned())
+                && progress == Some("Terminal tab 1 of 2 — Progress 50%".to_owned())
+                && unknown_error == Some("Terminal tab 1 of 2 — Progress error".to_owned())
+                && unknown_pause == Some("Terminal tab 1 of 2 — Progress paused".to_owned())
+                && after_remove == Some("Terminal tab 1 of 2".to_owned())
+                && masked == Some("Terminal tab 1 of 2 — Progress 60%".to_owned())
+                && first_reveal == Some("Terminal tab 1 of 2 — Failed".to_owned()),
+            format!(
+                "running={running:?}, failed={failed:?}, acknowledged={acknowledged:?}, \
+                 progress={progress:?}, error={unknown_error:?}, pause={unknown_pause:?}, \
+                 after_remove={after_remove:?}, masked={masked:?}, first_reveal={first_reveal:?}"
+            ),
+        );
+        first.shutdown_session_for_restoration_probe();
+        window.close();
+        pump(0.05);
+    }
+
     pub fn run() {
         let args: Vec<_> = std::env::args().collect();
         if args.iter().any(|arg| arg == "--list") {
@@ -816,6 +883,7 @@ mod suite {
             &context,
             &mut report,
         );
+        real_protocol_status_pipeline_preserves_completion_identity(mtm, &context, &mut report);
 
         let guard_after = mt_shell::view::guard_failures();
         report.expect(
