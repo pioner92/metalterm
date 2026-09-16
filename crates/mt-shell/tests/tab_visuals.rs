@@ -342,6 +342,72 @@ mod suite {
         window.close();
     }
 
+    fn release_overlap_hit_routes_to_the_visually_top_stable_tab(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        let _third = append(mtm, context, &window, "third");
+        assert!(tabs::set_reduce_motion_for_probe(&window, false));
+        let moved = tabs::tab_deep_link_for_probe(&window, 0).expect("moved tab id");
+        let covered = tabs::tab_deep_link_for_probe(&window, 1).expect("covered tab id");
+        let (base, _, _, _) = tabs::tab_presentation_geometry_for_probe(&window);
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let source = tabs::tab_drag_point_for_probe(&window, 0).expect("source point");
+        // Cross tab 1's midpoint by only 8 pt. The drop commits [tab 1, tab 0, tab 2]
+        // while the moved tab is still roughly half a width short of its final slot.
+        let target = NSPoint::new(
+            source.x + (base[1].0 + 8_000 - (base[0].0 + base[0].2 / 2)) as f64 / 1_000.0,
+            source.y,
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDown,
+            &mouse(&window, NSEventType::LeftMouseDown, source, 74_001),
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, target, 74_002),
+        );
+        assert_eq!(
+            tabs::tab_drag_snapshot_for_probe(&window),
+            Some((0, 1, true))
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseUp,
+            &mouse(&window, NSEventType::LeftMouseUp, target, 74_003),
+        );
+
+        assert_eq!(
+            tabs::tab_deep_link_for_probe(&window, 1),
+            Some(moved.clone())
+        );
+        assert_eq!(
+            tabs::tab_deep_link_for_probe(&window, 0),
+            Some(covered.clone())
+        );
+        let presented = tabs::visual_motion_snapshot_for_probe(&window).expect("release overlap");
+        let left = presented.tabs[0].0.max(presented.tabs[1].0);
+        let right = (presented.tabs[0].0 + presented.tabs[0].2)
+            .min(presented.tabs[1].0 + presented.tabs[1].2);
+        assert!(right - left > 1_000, "fixture must retain a real overlap");
+        let overlap = NSPoint::new(
+            (left + (right - left) / 2) as f64 / 1_000.0,
+            (presented.tabs[1].1 + presented.tabs[1].3 / 2) as f64 / 1_000.0,
+        );
+        let hit = tabs::tab_header_hit_link_for_probe(&window, overlap);
+        assert_eq!(
+            hit,
+            Some(moved),
+            "overlap input must follow the later-painted stable tab, not {covered}"
+        );
+        println!("ok   release overlap hit follows the visually top stable tab");
+        window.close();
+    }
+
     fn synthetic_noop_release_settles_instead_of_snapping(
         mtm: MainThreadMarker,
         context: &Rc<GpuContext>,
@@ -590,6 +656,7 @@ mod suite {
         native_drag_ghost_has_visible_lifted_top_center(mtm, &context);
         marker_geometry_and_timer(mtm, &context);
         synthetic_pointer_release_preserves_presented_x(mtm, &context);
+        release_overlap_hit_routes_to_the_visually_top_stable_tab(mtm, &context);
         synthetic_noop_release_settles_instead_of_snapping(mtm, &context);
         reduced_motion_drag_reconciles_status_and_exact_ax_geometry(mtm, &context);
         ordinary_drag_motion_reconciles_status_on_animation_ticks(mtm, &context);

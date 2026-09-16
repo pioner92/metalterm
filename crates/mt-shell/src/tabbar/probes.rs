@@ -588,6 +588,14 @@ impl TabHeaderView {
         })
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn hit_tab_index_for_probe(&self, point: NSPoint) -> Option<usize> {
+        match self.hit_at(point) {
+            TabHit::Tab(index) => Some(index),
+            TabHit::Plus | TabHit::Overview | TabHit::DragRegion | TabHit::None => None,
+        }
+    }
+
     /// Names of the custom actions VoiceOver offers on accessibility control `index`.
     #[cfg(debug_assertions)]
     pub(crate) fn accessibility_action_names_for_probe(&self, index: usize) -> Vec<String> {

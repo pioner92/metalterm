@@ -229,6 +229,13 @@ pub fn tab_header_hit_for_probe(window: &NSWindow, point: NSPoint) -> Option<&'s
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+pub fn tab_header_hit_link_for_probe(window: &NSWindow, point: NSPoint) -> Option<String> {
+    let index = header_for_probe(window)?.hit_tab_index_for_probe(point)?;
+    tab_deep_link_for_probe(window, index)
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
 pub fn tab_accessibility_actions_for_probe(window: &NSWindow, index: usize) -> Vec<String> {
     header_for_probe(window).map_or_else(Vec::new, |header| {
         header.accessibility_action_names_for_probe(index)

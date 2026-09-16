@@ -21,7 +21,7 @@
 - Removed stale tab-overflow controls immediately when rapid mouse-closing leaves only tabs that fit, while preserving safe repeated close clicks.
 - Preserved dragged tabs' rounded tops and restored window transparency, blur, and material themes across the header and tab surfaces.
 - Added a compact window preview when dragging a tab out and prevented cancelled or stale drags from moving or reopening their source window, including when Escape cancels a drag.
-- Kept windows created or moved by dragging a tab within their destination display when they fit, kept oversized windows' title bars reachable, and stopped a slight horizontal overshoot while reordering from tearing a tab out.
+- Kept windows created or moved by dragging a tab within their destination display when they fit, kept oversized windows' title bars reachable, stopped a slight horizontal overshoot while reordering from tearing a tab out, and routed clicks on overlapping settling tabs to the visually top tab.
 - Disabled unavailable tab and contextual close actions, corrected the Show/Hide Tab Bar menu state, and stopped a disabled New Tab button from dragging or zooming the window.
 - Made double-clicking empty tab-bar space follow the system titlebar setting, including its default Zoom.
 - Opened Finder “New Metalterm Tab Here” requests in a new window when the frontmost window cannot take another tab.

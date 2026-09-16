@@ -271,19 +271,41 @@ impl TabHeaderView {
         if point_in_half_open_rect(point, self.rendered_overview_rect()) {
             return TabHit::Overview;
         }
-        let (count, strip) = {
+        let (count, strip, dragged_source, drag_ghost) = {
             let layout = self.ivars().layout.borrow();
+            let dragged_source = self
+                .ivars()
+                .drag
+                .get()
+                .filter(|drag| drag.active)
+                .map(|drag| drag.source);
             (
                 layout.tabs().len(),
                 structure_clip_rect(layout.strip_rect(), self.ivars().plus_slide.get().value),
+                dragged_source,
+                dragged_source.and_then(|source| self.internal_drag_ghost_rect(&layout, source)),
             )
         };
-        for index in 0..count {
+        let inside_strip = point.x >= strip.x && point.x < strip.right();
+        // Drawing paints the active ghost last, above every ordinary tab.
+        if inside_strip
+            && let (Some(source), Some(ghost)) = (dragged_source, drag_ghost)
+            && NSPointInRect(point, ghost)
+        {
+            return TabHit::Tab(source);
+        }
+        // Ordinary tabs are painted from low to high index, so the last intersecting tab
+        // is visually on top during release-seeded structure transitions. Route input in
+        // the exact reverse order and skip the source whose base rect is replaced by the
+        // active ghost.
+        for index in (0..count).rev() {
+            if dragged_source == Some(index) {
+                continue;
+            }
             if self
                 .rendered_tab_rect(index)
                 .is_some_and(|rect| NSPointInRect(point, rect))
-                && point.x >= strip.x
-                && point.x < strip.right()
+                && inside_strip
             {
                 return TabHit::Tab(index);
             }
