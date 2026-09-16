@@ -466,7 +466,7 @@ pub fn set_tab_activity_for_probe(
         activity,
         mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
     ) {
-        revision
+        u32::try_from(revision).unwrap_or(u32::MAX)
     } else {
         0
     };

@@ -112,8 +112,8 @@ pub(crate) struct TabRecord {
 struct TabActivitySource {
     owner: usize,
     revision: u64,
-    completion_epoch: u64,
-    dismissed_completion_epoch: u64,
+    completion_epoch: u32,
+    dismissed_completion_epoch: u32,
     success_seen_at: Option<Instant>,
     activity: mt_gpu::TabActivity,
     changed_at: Instant,
@@ -885,7 +885,11 @@ impl TabController {
             return false;
         };
         let now = Instant::now();
-        source.changed_at = now.checked_sub(age).unwrap_or(now);
+        let backdated = now.checked_sub(age).unwrap_or(now);
+        source.changed_at = backdated;
+        if source.success_seen_at.is_some() {
+            source.success_seen_at = Some(backdated);
+        }
         if record.refresh_activity(now) {
             self.order.mark_changed();
         }
@@ -1177,7 +1181,7 @@ mod activity_tests {
                 activity,
                 mt_gpu::TabActivity::Succeeded | mt_gpu::TabActivity::Failed
             ) {
-                revision
+                u32::try_from(revision).unwrap_or(u32::MAX)
             } else {
                 0
             },
@@ -1190,7 +1194,7 @@ mod activity_tests {
 
     fn snapshot(
         revision: u64,
-        completion_epoch: u64,
+        completion_epoch: u32,
         activity: mt_gpu::TabActivity,
     ) -> mt_gpu::TabActivitySnapshot {
         mt_gpu::TabActivitySnapshot {

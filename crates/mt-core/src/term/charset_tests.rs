@@ -35,8 +35,10 @@ fn charset_state_is_compact_and_has_pinned_defaults() {
     assert_eq!(size_of::<crate::screen::Cell>(), 12);
     assert_eq!(size_of::<crate::SourceCell>(), 40);
     assert_eq!(size_of::<Screen>(), 576);
-    assert_eq!(size_of::<TermState>(), 2800);
-    assert_eq!(size_of::<Term>(), 4232);
+    // Progress/reset generations and the authoritative command-completion scalar add 48
+    // bytes to the per-session terminal model without adding heap ownership.
+    assert_eq!(size_of::<TermState>(), 2848);
+    assert_eq!(size_of::<Term>(), 4280);
 
     let state = CharsetState::default();
     for slot in [

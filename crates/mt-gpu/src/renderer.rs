@@ -293,7 +293,7 @@ pub enum TabActivity {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TabActivitySnapshot {
     pub revision: u64,
-    pub completion_epoch: u64,
+    pub completion_epoch: u32,
     pub activity: TabActivity,
 }
 
@@ -304,7 +304,7 @@ pub struct TabActivitySnapshot {
 struct TabActivityTracker {
     visible: TabActivity,
     revision: u64,
-    completion_epoch: u64,
+    completion_epoch: u32,
     active_command: Option<u32>,
     title_protocol: bool,
     title_running: bool,
