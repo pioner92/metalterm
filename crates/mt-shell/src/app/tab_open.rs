@@ -208,7 +208,9 @@ pub(super) fn open_tab_starting(parent: &NSWindow, directory: TabDirectory<'_>) 
     // filesystem, shell-integration, fork/exec and I/O-thread setup step. This mirrors the
     // cold-window path and keeps even a pathological spawn from making the custom tab
     // switch feel hung.
-    let _ = view.present_initial_frame();
+    if !view.has_submitted_frame() {
+        let _ = view.present_initial_frame();
+    }
     if let Some(trace) = trace.as_mut() {
         trace.mark("first frame submitted");
     }

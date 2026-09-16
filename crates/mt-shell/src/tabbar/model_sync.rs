@@ -223,6 +223,12 @@ impl TabHeaderView {
             )
         };
         let new_ids = controller.ids().to_vec();
+        // A newly created tab is appended and selected in one controller generation.
+        // Publish that final state in one paint: opacity/geometry transitions here make
+        // every existing capsule redraw for 200 ms and, in compact 1→2, misclassify the
+        // previously hidden survivor as another new tab because it had no old geometry.
+        let direct_append = new_ids.len() == old_ids.len().saturating_add(1)
+            && new_ids.get(..old_ids.len()) == Some(old_ids.as_slice());
         let hovered_id = self
             .ivars()
             .hovered
@@ -249,14 +255,14 @@ impl TabHeaderView {
         let selected_id = controller.selected_id();
         let initialized = self.ivars().model_generation.get() != u64::MAX;
         let selection_changed = initialized && self.ivars().selected_id.get() != selected_id;
-        if selection_changed {
+        if selection_changed && !direct_append {
             let previous = self
                 .ivars()
                 .selected_id
                 .get()
                 .and_then(|id| new_ids.iter().position(|candidate| *candidate == id));
             self.begin_selection_transition(previous, selected);
-        } else if !initialized || self.ivars().selected.get() != selected {
+        } else if direct_append || !initialized || self.ivars().selected.get() != selected {
             // An unchanged stable ID can still move to a new index after reorder/removal.
             // That is geometry, not a selection change, so do not animate a false switch.
             self.reset_selection_animation();
@@ -284,7 +290,7 @@ impl TabHeaderView {
         }
         self.sync_accessibility_controls();
         self.sync_status_animation();
-        if tabs_visible && initialized && !self.ivars().reduce_motion.get() {
+        if tabs_visible && initialized && !self.ivars().reduce_motion.get() && !direct_append {
             self.begin_structure_transition(
                 StructureTransition {
                     ids: &old_ids,

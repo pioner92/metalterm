@@ -133,7 +133,7 @@ pub(crate) struct TabActivityPresentation {
     /// Earliest success hidden anywhere under this aggregate (for example by a running
     /// split). The header already walks visible presentations for animation, so carrying
     /// this scalar lets it retire a masked success at the right time without rescanning
-    /// every pane source on every 15 Hz frame.
+    /// every pane source on every display-synchronised frame.
     pub(crate) success_deadline: Option<Instant>,
 }
 

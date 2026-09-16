@@ -205,6 +205,22 @@ impl TerminalView {
     /// turns without changing the frame. Steady state still belongs exclusively to the
     /// display link started immediately after this returns.
     pub(crate) fn present_initial_frame(&self) -> bool {
+        self.present_initial_frame_with(mt_gpu::Present::OnCommandBuffer)
+    }
+
+    /// Submits a new tab's first themed frame into the caller's Core Animation
+    /// transaction. This is used only by the one-shot tab handoff; steady-state frames
+    /// continue to present directly from their command buffers.
+    pub(crate) fn present_initial_frame_transactional(&self) -> bool {
+        self.present_initial_frame_with(mt_gpu::Present::Deferred)
+    }
+
+    #[must_use]
+    pub(crate) fn has_submitted_frame(&self) -> bool {
+        self.ivars().submitted.get() > 0
+    }
+
+    fn present_initial_frame_with(&self, present: mt_gpu::Present) -> bool {
         if !self.ivars().sized.get() {
             self.resize_drawable();
         }
@@ -241,7 +257,7 @@ impl TerminalView {
             crate::app::startup_mark("initial drawable unavailable");
             return false;
         };
-        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
+        renderer.encode_frame(now, cpu_start, &drawable, present);
         iv.submitted.set(iv.submitted.get() + 1);
         drop(renderer);
         crate::app::startup_mark_first_frame();
@@ -262,6 +278,13 @@ impl TerminalView {
     /// changes this pane's bounds. This affects presentation only: the renderer keeps its
     /// ordinary discrete-resize reflow settle. The asynchronous path remains steady state.
     pub(super) fn set_split_resize_transactional(&self, transactional: bool) {
+        self.ivars()
+            .layer
+            .borrow()
+            .setPresentsWithTransaction(transactional);
+    }
+
+    pub(crate) fn set_tab_handoff_transactional(&self, transactional: bool) {
         self.ivars()
             .layer
             .borrow()

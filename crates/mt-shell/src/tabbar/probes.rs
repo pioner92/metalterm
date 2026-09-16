@@ -123,7 +123,25 @@ impl TabHeaderView {
 
     #[cfg(debug_assertions)]
     pub(crate) fn status_timer_active_for_probe(&self) -> bool {
-        self.ivars().status_timer.borrow().is_some()
+        self.ivars().status_display_link.borrow().is_some()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn status_clock_metrics_for_probe(&self) -> (bool, bool, u64, u64) {
+        (
+            self.ivars().status_display_link.borrow().is_some(),
+            self.ivars().status_wake_timer.borrow().is_some(),
+            self.ivars().status_display_link_arms.get(),
+            self.ivars().status_display_link_callbacks.get(),
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn status_display_timing_for_probe(&self) -> (f64, f64) {
+        (
+            self.ivars().status_display_link_duration.get(),
+            self.ivars().status_display_link_target_delta.get(),
+        )
     }
 
     #[cfg(debug_assertions)]

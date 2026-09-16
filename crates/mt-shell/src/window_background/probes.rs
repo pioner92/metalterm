@@ -526,6 +526,18 @@ pub fn status_timer_active_for_probe(window: &NSWindow) -> bool {
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+pub fn status_clock_metrics_for_probe(window: &NSWindow) -> Option<(bool, bool, u64, u64)> {
+    header_for_probe(window).map(|header| header.status_clock_metrics_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn status_display_timing_for_probe(window: &NSWindow) -> Option<(f64, f64)> {
+    header_for_probe(window).map(|header| header.status_display_timing_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
 pub fn stop_status_timer_for_probe(window: &NSWindow) -> bool {
     header_for_probe(window).is_some_and(|header| {
         header.stop_status_timer_for_probe();

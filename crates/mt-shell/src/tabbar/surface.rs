@@ -41,6 +41,16 @@ impl HeaderSurface {
     }
 }
 
+/// Make the lifted tab a little easier to distinguish without adding a second view or
+/// compositor effect. This colour is cached on palette changes, so dragging keeps the
+/// existing allocation-free paint path.
+pub(super) fn drag_ghost_fill(palette: &Palette) -> Retained<NSColor> {
+    let alpha = palette.tab_selected.alphaComponent();
+    palette
+        .tab_selected
+        .colorWithAlphaComponent(alpha + (1.0 - alpha) * 0.12)
+}
+
 fn surface_opacity(raw: f64, transparent_bars: bool, reduce_transparency: bool) -> f64 {
     if !transparent_bars || reduce_transparency || !raw.is_finite() {
         return 1.0;

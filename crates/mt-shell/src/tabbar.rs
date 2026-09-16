@@ -24,10 +24,11 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSIntersectsRect, NSMutableAttributedString, NSPoint,
-    NSPointInRect, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+    MainThreadMarker, NSArray, NSDate, NSDictionary, NSIntersectsRect, NSMutableAttributedString,
+    NSPoint, NSPointInRect, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
     NSUserDefaults,
 };
+use objc2_quartz_core::CADisplayLink;
 
 use mt_core::Theme;
 use mt_gpu::grid::UI_BASE_SCALE;
@@ -114,7 +115,6 @@ const STRUCTURE_SLIDE: Duration = Duration::from_millis(200);
 const DROP_MARKER_FADE: Duration = Duration::from_millis(150);
 const DETACH_DISTANCE: f64 = 24.0;
 const HOVER_FRAME_INTERVAL: f64 = 1.0 / 60.0;
-const STATUS_FRAME_INTERVAL: f64 = 1.0 / 15.0;
 const EDGE_SCROLL_BASE_PPS: f64 = 480.0;
 const EDGE_SCROLL_MAX_PPS: f64 = 1_800.0;
 const EDGE_SCROLL_RAMP_SECONDS: f64 = 0.7;
@@ -276,9 +276,18 @@ pub struct Ivars {
     cross_fades: RefCell<Vec<Fade>>,
     close_target_fade: Cell<Fade>,
     animation_timer: RefCell<Option<Retained<NSTimer>>>,
-    status_timer: RefCell<Option<Retained<NSTimer>>>,
+    status_display_link: RefCell<Option<Retained<CADisplayLink>>>,
+    status_wake_timer: RefCell<Option<Retained<NSTimer>>>,
     #[cfg(debug_assertions)]
     status_surface_visible_override: Cell<Option<bool>>,
+    #[cfg(debug_assertions)]
+    status_display_link_arms: Cell<u64>,
+    #[cfg(debug_assertions)]
+    status_display_link_callbacks: Cell<u64>,
+    #[cfg(debug_assertions)]
+    status_display_link_duration: Cell<f64>,
+    #[cfg(debug_assertions)]
+    status_display_link_target_delta: Cell<f64>,
     close_hovered: Cell<bool>,
     plus_hovered: Cell<bool>,
     new_tab_enabled: Cell<bool>,
@@ -312,6 +321,7 @@ pub struct Ivars {
     release_structure_seed: RefCell<Option<ReleaseStructureSeed>>,
     drag_elevation: Cell<Option<DragElevation>>,
     drag: Cell<Option<DragState>>,
+    drag_ghost_fill: RefCell<Retained<NSColor>>,
     drag_mouse_down: RefCell<Option<Retained<NSEvent>>>,
     drag_edge_direction: Cell<i8>,
     drag_edge_started: Cell<Option<Instant>>,
@@ -767,9 +777,32 @@ define_class!(
             });
         }
 
-        #[unsafe(method(tickStatusAnimation))]
-        fn tick_status_animation(&self) {
+        #[unsafe(method(tickStatusAnimation:))]
+        fn tick_status_animation(&self, link: &CADisplayLink) {
             guard("tab header tickStatusAnimation", || {
+                #[cfg(debug_assertions)]
+                {
+                    self.ivars().status_display_link_callbacks.set(
+                        self.ivars()
+                            .status_display_link_callbacks
+                            .get()
+                            .saturating_add(1),
+                    );
+                    self.ivars()
+                        .status_display_link_duration
+                        .set(link.duration());
+                    self.ivars()
+                        .status_display_link_target_delta
+                        .set((link.targetTimestamp() - link.timestamp()).max(0.0));
+                }
+                self.advance_status_animation();
+            });
+        }
+
+        #[unsafe(method(wakeStatusFade:))]
+        fn wake_status_fade(&self, _timer: &NSTimer) {
+            guard("tab header wakeStatusFade", || {
+                self.ivars().status_wake_timer.borrow_mut().take();
                 self.advance_status_animation();
             });
         }
@@ -793,6 +826,7 @@ impl TabHeaderView {
     pub(crate) fn new(mtm: MainThreadMarker, frame: NSRect, theme: &Theme) -> Retained<Self> {
         let surface = HeaderSurface::current();
         let palette = surface.palette(theme);
+        let drag_ghost_fill = drag_ghost_fill(&palette);
         let zoom = crate::settings_ui::zoom();
         let tab_font = fonts::medium(13.0 / UI_BASE_SCALE);
         let settings_font = fonts::body(SETTINGS_GLYPH_SIZE / UI_BASE_SCALE);
@@ -831,9 +865,18 @@ impl TabHeaderView {
             cross_fades: RefCell::new(Vec::new()),
             close_target_fade: Cell::new(Fade::OFF),
             animation_timer: RefCell::new(None),
-            status_timer: RefCell::new(None),
+            status_display_link: RefCell::new(None),
+            status_wake_timer: RefCell::new(None),
             #[cfg(debug_assertions)]
             status_surface_visible_override: Cell::new(None),
+            #[cfg(debug_assertions)]
+            status_display_link_arms: Cell::new(0),
+            #[cfg(debug_assertions)]
+            status_display_link_callbacks: Cell::new(0),
+            #[cfg(debug_assertions)]
+            status_display_link_duration: Cell::new(0.0),
+            #[cfg(debug_assertions)]
+            status_display_link_target_delta: Cell::new(0.0),
             close_hovered: Cell::new(false),
             plus_hovered: Cell::new(false),
             new_tab_enabled: Cell::new(true),
@@ -874,6 +917,7 @@ impl TabHeaderView {
             release_structure_seed: RefCell::new(None),
             drag_elevation: Cell::new(None),
             drag: Cell::new(None),
+            drag_ghost_fill: RefCell::new(drag_ghost_fill),
             drag_mouse_down: RefCell::new(None),
             drag_edge_direction: Cell::new(0),
             drag_edge_started: Cell::new(None),
@@ -906,7 +950,9 @@ impl TabHeaderView {
         }
         if theme_changed || surface_changed {
             self.ivars().theme.set(*theme);
-            *self.ivars().palette.borrow_mut() = surface.palette(theme);
+            let palette = surface.palette(theme);
+            *self.ivars().drag_ghost_fill.borrow_mut() = drag_ghost_fill(&palette);
+            *self.ivars().palette.borrow_mut() = palette;
         }
         if zoom_changed || always_show_changed {
             if always_show_changed {

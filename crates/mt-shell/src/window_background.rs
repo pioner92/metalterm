@@ -25,6 +25,7 @@ use objc2_app_kit::{NSDragOperation, NSImage};
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
 };
+use objc2_quartz_core::CATransaction;
 
 use crate::tab_controller::{
     RestoredTabRecord, SelectionTransition, TabController, TabRecord, TabStateSnapshot,
@@ -89,6 +90,49 @@ struct SurfaceInputs {
     blur_radius: u32,
     opacity: f64,
     theme_bg: u32,
+}
+
+/// Panic-safe ownership of the one Core Animation transaction used to publish a new tab.
+/// A failed or unwinding handoff restores the old visible hierarchy and always returns
+/// the CAMetalLayer to ordinary command-buffer presentation.
+struct TabHandoffTransaction {
+    pane: Retained<TerminalView>,
+    incoming: Retained<NSView>,
+    previous: Option<Retained<NSView>>,
+    open: bool,
+}
+
+impl TabHandoffTransaction {
+    fn begin(pane: &TerminalView, incoming: &NSView, previous: Option<&NSView>) -> Self {
+        pane.set_tab_handoff_transactional(true);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        Self {
+            pane: pane.retain(),
+            incoming: incoming.retain(),
+            previous: previous.map(NSView::retain),
+            open: true,
+        }
+    }
+
+    fn finish(&mut self, publish: bool) {
+        if !self.open {
+            return;
+        }
+        self.incoming.setHidden(!publish);
+        if let Some(previous) = self.previous.as_ref() {
+            previous.setHidden(publish);
+        }
+        CATransaction::commit();
+        self.open = false;
+        self.pane.set_tab_handoff_transactional(false);
+    }
+}
+
+impl Drop for TabHandoffTransaction {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
 }
 
 impl BackgroundInputs {
@@ -603,10 +647,56 @@ impl WindowContentView {
             };
             tabs.push_selected(mtm, pane_frame, pane_root, initial_title.to_owned())
         };
-        self.present_selection(&window, transition, true, false);
+        self.present_new_tab_selection(&window, transition);
         sync_new_tab_admission(&window);
         crate::app::invalidate_window_restoration(&window);
         true
+    }
+
+    /// Atomically replaces the substrate under the transparent header when a newly
+    /// created tab becomes selected. The incoming root is attached hidden, then made
+    /// drawable and presented in the same Core Animation transaction that hides the old
+    /// root. No intermediate hierarchy is flushed, and the CAMetalLayer returns to its
+    /// ordinary asynchronous presentation mode immediately afterwards.
+    fn present_new_tab_selection(&self, window: &NSWindow, transition: SelectionTransition) {
+        let incoming = transition
+            .selected
+            .pane_root()
+            .and_then(|root| root.downcast::<TerminalView>().ok());
+        let Some(incoming) = incoming else {
+            self.present_selection(window, transition, true, false);
+            return;
+        };
+
+        transition.selected.setHidden(true);
+        let header = self.ivars().header.borrow().clone();
+        self.addSubview_positioned_relativeTo(
+            &transition.selected,
+            NSWindowOrderingMode::Below,
+            header.as_deref().map(|view| &**view),
+        );
+
+        let mut handoff = TabHandoffTransaction::begin(
+            &incoming,
+            &transition.selected,
+            transition.previous.as_deref().map(|view| &**view),
+        );
+        transition.selected.setHidden(false);
+        self.layout_children_forcing(true);
+        let ready = incoming.present_initial_frame_transactional();
+        // Drawable starvation must never expose a blank incoming layer. A false result
+        // restores the already-presented hierarchy in this still-uncommitted transaction.
+        handoff.finish(ready);
+
+        if !ready {
+            self.present_selection(window, transition, false, false);
+            return;
+        }
+        if let Some(previous) = transition.previous.as_ref() {
+            sync_terminals(previous);
+        }
+        self.sync_public_window_title();
+        activate_tab(window, &transition.selected, transition.focus.as_deref());
     }
 
     /// Completes one selection transaction in the only order that keeps presentation honest.

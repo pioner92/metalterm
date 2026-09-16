@@ -565,7 +565,12 @@ impl TabHeaderView {
             .external_drop_insertion
             .replace(Some(insertion))
             != Some(insertion);
-        if insertion_changed || delta != 0.0 {
+        // The preview rebuild needs a placeholder insertion to reveal a hidden
+        // single-tab strip, but it must not create presentation geometry at that
+        // placeholder. The first real marker therefore lands directly at the pointer's
+        // computed slot; only later slot changes slide from their presented position.
+        let marker_missing = self.ivars().external_drop_marker.get().is_none();
+        if insertion_changed || delta != 0.0 || marker_missing {
             self.update_external_drop_marker(insertion);
             self.invalidate();
         }
@@ -582,7 +587,6 @@ impl TabHeaderView {
         let anchor = self.scroll_anchor();
         self.ivars().external_drop_insertion.set(Some(0));
         self.rebuild_layout_geometry(window, false, anchor);
-        self.update_external_drop_marker(0);
         self.reset_tab_structure_animation();
         self.sync_accessibility_controls();
         self.invalidate();

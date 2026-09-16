@@ -237,8 +237,8 @@ impl TabHeaderView {
         if geometry_was_active {
             self.sync_accessibility_frames();
             // Presented tab geometry can reveal the only animated status without a new
-            // activity revision. Reconcile its independent 15 Hz clock before the 60 Hz
-            // interaction clock is allowed to stop at the settled drag target.
+            // activity revision. Reconcile its independent display-synchronised clock
+            // before the interaction clock is allowed to stop at the settled drag target.
             self.sync_status_animation();
         }
         let active = self.hover_animation_active()

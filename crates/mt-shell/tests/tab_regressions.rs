@@ -845,6 +845,248 @@ mod suite {
         pump(0.05);
     }
 
+    fn status_display_link_callbacks_and_wake_lifecycle(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        report: &mut Report,
+    ) {
+        let window = make_window(mtm, 18.0);
+        window.setFrameOrigin(NSPoint::new(24.0, 24.0));
+        window.setAlphaValue(0.001);
+        let _first = install(mtm, context, &window);
+        let _second = append(mtm, context, &window, "observer");
+        assert!(tabs::select_tab(&window, 1));
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+
+        let before = tabs::status_clock_metrics_for_probe(&window).expect("status clock");
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            505,
+            1,
+            mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+                state: mt_core::ProgressState::Indeterminate,
+                progress: None,
+            }),
+        ));
+        let armed = tabs::status_clock_metrics_for_probe(&window).expect("armed clock");
+        let callback_arrived = wait_until(1.5, || {
+            tabs::status_clock_metrics_for_probe(&window).is_some_and(|metrics| metrics.3 > armed.3)
+        });
+        let display_timing =
+            tabs::status_display_timing_for_probe(&window).expect("display-link timing");
+        let timing_ratio = display_timing.1 / display_timing.0;
+        let display_timing_valid = display_timing.0.is_normal()
+            && display_timing.1.is_normal()
+            && (0.25..=2.0).contains(&timing_ratio);
+        for _ in 0..3 {
+            assert!(tabs::sync_status_surface_visibility_for_probe(
+                &window, true
+            ));
+        }
+        let deduplicated = tabs::status_clock_metrics_for_probe(&window).expect("live clock");
+
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            505,
+            2,
+            mt_gpu::TabActivity::Idle,
+        ));
+        let stopped = tabs::status_clock_metrics_for_probe(&window).expect("stopped clock");
+        pump(0.1);
+        let after_stop = tabs::status_clock_metrics_for_probe(&window).expect("quiet clock");
+
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            505,
+            3,
+            mt_gpu::TabActivity::Succeeded,
+        ));
+        let held_success = tabs::status_clock_metrics_for_probe(&window).expect("success hold");
+        pump(0.35);
+        let held_later = tabs::status_clock_metrics_for_probe(&window).expect("success held");
+        let fade_started = wait_until(0.7, || {
+            tabs::status_clock_metrics_for_probe(&window)
+                .is_some_and(|metrics| metrics.3 > held_success.3)
+        });
+        let success_expired = wait_until(0.7, || {
+            tabs::accessibility_tab_help_for_probe(&window, 0)
+                == Some("Terminal tab 1 of 2".to_owned())
+        });
+        let after_success = tabs::status_clock_metrics_for_probe(&window).expect("expired success");
+
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            505,
+            4,
+            mt_gpu::TabActivity::Succeeded,
+        ));
+        let reduced_success = tabs::status_clock_metrics_for_probe(&window).expect("reduced hold");
+        let reduced_expired = wait_until(1.5, || {
+            tabs::accessibility_tab_help_for_probe(&window, 0)
+                == Some("Terminal tab 1 of 2".to_owned())
+        });
+        let after_reduced = tabs::status_clock_metrics_for_probe(&window).expect("reduced expiry");
+
+        assert!(tabs::set_reduce_motion_for_probe(&window, false));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            505,
+            5,
+            mt_gpu::TabActivity::Running,
+        ));
+        let resumed = tabs::status_clock_metrics_for_probe(&window).expect("resumed clock");
+        assert!(wait_until(0.5, || {
+            tabs::status_clock_metrics_for_probe(&window)
+                .is_some_and(|metrics| metrics.3 > resumed.3)
+        }));
+        assert!(tabs::sync_status_surface_visibility_for_probe(
+            &window, false
+        ));
+        let hidden = tabs::status_clock_metrics_for_probe(&window).expect("hidden clock");
+        pump(0.1);
+        let hidden_later = tabs::status_clock_metrics_for_probe(&window).expect("quiet hidden");
+        assert!(tabs::sync_status_surface_visibility_for_probe(
+            &window, true
+        ));
+        let shown = tabs::status_clock_metrics_for_probe(&window).expect("shown clock");
+        let shown_callback = wait_until(0.5, || {
+            tabs::status_clock_metrics_for_probe(&window).is_some_and(|metrics| metrics.3 > shown.3)
+        });
+
+        window.close();
+        let closed = tabs::status_clock_metrics_for_probe(&window).expect("closed clock");
+        pump(0.1);
+        let closed_later = tabs::status_clock_metrics_for_probe(&window).expect("quiet close");
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+
+        report.expect(
+            "real display-link callbacks drive status motion and stop across every lifecycle edge",
+            !before.0
+                && !before.1
+                && armed.0
+                && armed.2 == before.2 + 1
+                && callback_arrived
+                && display_timing_valid
+                && deduplicated.2 == armed.2
+                && !stopped.0
+                && !stopped.1
+                && after_stop.3 == stopped.3
+                && !held_success.0
+                && held_success.1
+                && held_later.3 == held_success.3
+                && fade_started
+                && success_expired
+                && !after_success.0
+                && !after_success.1
+                && !reduced_success.0
+                && reduced_success.1
+                && reduced_expired
+                && after_reduced.3 == reduced_success.3
+                && !after_reduced.0
+                && !after_reduced.1
+                && resumed.0
+                && !hidden.0
+                && !hidden.1
+                && hidden_later.3 == hidden.3
+                && shown.0
+                && shown.2 == resumed.2 + 1
+                && shown_callback
+                && !closed.0
+                && !closed.1
+                && closed_later.3 == closed.3,
+            format!(
+                "before={before:?}, armed={armed:?}, callback={callback_arrived}, display_timing={display_timing:?}, dedup={deduplicated:?}, \
+                 stopped={stopped:?}->{after_stop:?}, held={held_success:?}->{held_later:?}, \
+                 fade={fade_started}, expired={success_expired}/{after_success:?}, \
+                 reduced={reduced_success:?}/{reduced_expired}/{after_reduced:?}, \
+                 resumed={resumed:?}, hidden={hidden:?}->{hidden_later:?}, \
+                 shown={shown:?}/{shown_callback}, closed={closed:?}->{closed_later:?}"
+            ),
+        );
+    }
+
+    fn masked_success_keeps_its_original_fade_and_expiry_deadline(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        report: &mut Report,
+    ) {
+        let window = make_window(mtm, 19.0);
+        window.setFrameOrigin(NSPoint::new(24.0, 24.0));
+        window.setAlphaValue(0.001);
+        let _first = install(mtm, context, &window);
+        let _second = append(mtm, context, &window, "observer");
+        assert!(tabs::select_tab(&window, 1));
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            710,
+            1,
+            mt_gpu::TabActivity::Succeeded,
+        ));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            711,
+            1,
+            mt_gpu::TabActivity::Running,
+        ));
+        pump(0.5);
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            711,
+            2,
+            mt_gpu::TabActivity::Idle,
+        ));
+
+        let revealed_help = tabs::accessibility_tab_help_for_probe(&window, 0);
+        let revealed = tabs::status_clock_metrics_for_probe(&window).expect("revealed success");
+        let fade_started = wait_until(0.7, || {
+            tabs::status_clock_metrics_for_probe(&window)
+                .is_some_and(|metrics| metrics.0 && metrics.3 > revealed.3)
+        });
+        let expired = wait_until(0.8, || {
+            tabs::accessibility_tab_help_for_probe(&window, 0)
+                == Some("Terminal tab 1 of 2".to_owned())
+        });
+        let finished = tabs::status_clock_metrics_for_probe(&window).expect("expired success");
+
+        report.expect(
+            "an unmasked success fades and expires on its original completion deadline",
+            revealed_help == Some("Terminal tab 1 of 2 — Completed".to_owned())
+                && !revealed.0
+                && revealed.1
+                && fade_started
+                && expired
+                && !finished.0
+                && !finished.1,
+            format!(
+                "help={revealed_help:?}, revealed={revealed:?}, fade={fade_started}, expired={expired}, finished={finished:?}"
+            ),
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        window.close();
+        pump(0.05);
+    }
+
     pub fn run() {
         let args: Vec<_> = std::env::args().collect();
         if args.iter().any(|arg| arg == "--list") {
@@ -884,6 +1126,8 @@ mod suite {
             &mut report,
         );
         real_protocol_status_pipeline_preserves_completion_identity(mtm, &context, &mut report);
+        masked_success_keeps_its_original_fade_and_expiry_deadline(mtm, &context, &mut report);
+        status_display_link_callbacks_and_wake_lifecycle(mtm, &context, &mut report);
 
         let guard_after = mt_shell::view::guard_failures();
         report.expect(

@@ -251,6 +251,12 @@ mod suite {
         assert!(tabs::set_external_drop_preview_for_probe(&window, true));
         assert!(tabs::update_external_drop_marker_for_probe(&window, 1));
         let entered = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        let (entered_rect, _) = entered.marker.expect("marker at entered slot");
+        assert_eq!(
+            entered_rect.0 + entered_rect.2 / 2,
+            (entered.tabs[0].0 + entered.tabs[0].2 + entered.tabs[1].0) / 2,
+            "the first marker frame must start at the hovered slot, not slide in from the left"
+        );
         pump(0.08);
         let middle = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
         assert!(entered.marker.is_some() && middle.marker.is_some());
@@ -480,7 +486,11 @@ mod suite {
             mt_gpu::TabActivity::Succeeded,
         ));
         let source = candidate + 1;
-        assert!(!tabs::status_timer_active_for_probe(&window));
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
+            Some((false, false)),
+            "a fully clipped success needs neither a display link nor a deferred wake"
+        );
 
         let header = tabs::tab_header_view_for_probe(&window).expect("header");
         let source_point = tabs::tab_drag_point_for_probe(&window, source).expect("source point");
@@ -507,9 +517,10 @@ mod suite {
         );
         let first_drag = tabs::tab_drag_snapshot_for_probe(&window).expect("active drag");
         assert_eq!(first_drag, (source, candidate, true));
-        assert!(
-            tabs::status_timer_active_for_probe(&window),
-            "the first Reduced Motion drag must arm a newly revealed success"
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
+            Some((false, true)),
+            "Reduced Motion must schedule only the newly revealed success expiry"
         );
 
         let first_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("visual");
@@ -551,9 +562,10 @@ mod suite {
         );
         assert_eq!(stable_ax[source].2, clip_milli(stable_ghost, strip));
         pump(0.08);
-        assert!(
-            tabs::status_timer_active_for_probe(&window),
-            "the settled interaction tick must preserve the independent status clock"
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
+            Some((false, true)),
+            "the settled interaction tick must preserve the deferred expiry without animation"
         );
 
         send_mouse(
@@ -592,7 +604,10 @@ mod suite {
             1,
             mt_gpu::TabActivity::Succeeded,
         ));
-        assert!(!tabs::status_timer_active_for_probe(&window));
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
+            Some((false, false)),
+        );
 
         let source = candidate + 1;
         let header = tabs::tab_header_view_for_probe(&window).expect("header");
@@ -619,15 +634,17 @@ mod suite {
             tabs::tab_drag_snapshot_for_probe(&window),
             Some((source, candidate, true))
         );
-        assert!(
-            !tabs::status_timer_active_for_probe(&window),
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
+            Some((false, false)),
             "the first ordinary-motion event must not see the still-zero slide"
         );
 
         pump(0.3);
-        assert!(
-            tabs::status_timer_active_for_probe(&window),
-            "interaction ticks must arm and retain status animation after the slide reveals it"
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
+            Some((false, true)),
+            "revealing a held success must defer its fade instead of animating the static hold"
         );
         let settled = tabs::visual_motion_snapshot_for_probe(&window).expect("settled");
         let settled_ax = tabs::accessibility_tab_frames_for_probe(&window);

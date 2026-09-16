@@ -946,7 +946,17 @@ fn only_visible_motion_arms_the_status_animation_clock() {
     ));
 
     let success = status(mt_gpu::TabActivity::Succeeded);
-    assert!(status_is_animated(success, now, false));
+    assert!(!status_is_animated(success, now, false));
+    assert!(status_is_animated(
+        success,
+        now + SUCCESS_LIFETIME - SUCCESS_FADE,
+        false
+    ));
+    assert!(!status_is_animated(
+        success,
+        now + SUCCESS_LIFETIME - SUCCESS_FADE,
+        true
+    ));
     assert!(!status_is_animated(success, now + SUCCESS_LIFETIME, false));
 
     let mut masked_success = status(mt_gpu::TabActivity::Running);
@@ -973,6 +983,31 @@ fn success_badge_has_a_bounded_hold_and_fade() {
         .expect("fading success");
     assert!((halfway.core_alpha - 0.5).abs() < 1e-12);
     assert!(badge_visual(success, start + SUCCESS_LIFETIME, false).is_none());
+}
+
+#[test]
+fn revealed_success_uses_its_original_deadline_for_fade_and_expiry() {
+    let seen_at = Instant::now();
+    let deadline = seen_at + SUCCESS_LIFETIME;
+    let mut revealed = activity_presentation(
+        mt_gpu::TabActivity::Succeeded,
+        seen_at + Duration::from_millis(500),
+    );
+    revealed.success_deadline = Some(deadline);
+
+    let fade_start = deadline - SUCCESS_FADE;
+    assert!(status_is_animated(revealed, fade_start, false));
+    assert_eq!(
+        badge_visual(revealed, fade_start, false)
+            .expect("revealed success at fade start")
+            .core_alpha,
+        1.0,
+    );
+    let halfway = badge_visual(revealed, deadline - SUCCESS_FADE / 2, false)
+        .expect("revealed success during fade");
+    assert!((halfway.core_alpha - 0.5).abs() < 1e-12);
+    assert!(!status_is_animated(revealed, deadline, false));
+    assert!(badge_visual(revealed, deadline, false).is_none());
 }
 
 #[test]
@@ -1108,4 +1143,66 @@ fn accessibility_status_help_follows_reordered_activity_slots() {
     assert_eq!(before[1], "Terminal tab 2 of 2 — Failed");
     assert_eq!(after[0], "Terminal tab 1 of 2 — Failed");
     assert_eq!(after[1], "Terminal tab 2 of 2 — Running");
+}
+
+#[test]
+fn progress_band_dirty_region_excludes_static_tab_content() {
+    let tab = NSRect::new(
+        NSPoint::new(20.0, 10.0),
+        objc2_foundation::NSSize::new(180.0, 34.0),
+    );
+    let progress = tab_progress_rect(tab, 1.0);
+    let title = NSRect::new(
+        NSPoint::new(62.0, 19.0),
+        objc2_foundation::NSSize::new(92.0, 16.0),
+    );
+    let content = tab_dirty_content(
+        progress,
+        progress,
+        status_badge_rect(tab, 1.0, 2.2),
+        title,
+        close_ink_rect(tab, 1.0),
+    );
+
+    assert_eq!(
+        content,
+        TabDirtyContent {
+            progress: true,
+            badge: false,
+            title: false,
+            close: false,
+        },
+        "a display-link progress frame must not redraw static badge, title, or close ink"
+    );
+}
+
+#[test]
+fn status_frame_math_is_rust_allocation_free() {
+    let start = Instant::now();
+    let status = activity_presentation(
+        mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Indeterminate,
+            progress: None,
+        }),
+        start,
+    );
+    let mut success = activity_presentation(mt_gpu::TabActivity::Succeeded, start);
+    success.success_deadline = Some(start + SUCCESS_LIFETIME);
+    let tab = NSRect::new(
+        NSPoint::new(20.0, 10.0),
+        objc2_foundation::NSSize::new(180.0, 34.0),
+    );
+
+    let (allocations, requested_bytes) = crate::keys::tests::s070f_measure_allocations(|| {
+        for frame in 0..10_000_u64 {
+            let now = start + Duration::from_nanos(frame * 8_333_333);
+            std::hint::black_box(progress_visual(status, now, false));
+            std::hint::black_box(status_is_animated(status, now, false));
+            std::hint::black_box(status_indicator_rect(tab, status.activity, 1.0));
+            std::hint::black_box(badge_visual(success, now, false));
+            std::hint::black_box(status_is_animated(success, now, false));
+        }
+    });
+
+    assert_eq!((allocations, requested_bytes), (0, 0));
 }

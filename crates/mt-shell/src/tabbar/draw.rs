@@ -2,6 +2,54 @@
 
 use super::*;
 
+struct TabTitleDrawLayout {
+    origin: NSPoint,
+    clip: Option<NSRect>,
+    bounds: NSRect,
+}
+
+fn tab_title_draw_layout(
+    measured_width: f64,
+    tab: NSRect,
+    leading_reserved: f64,
+    trailing_reserved: f64,
+    font: &objc2_app_kit::NSFont,
+) -> TabTitleDrawLayout {
+    let width = measured_width.max(0.0);
+    let inset = TAB_PADDING * crate::settings_ui::zoom();
+    let content_left = tab.origin.x + inset + leading_reserved;
+    let available_right = tab.origin.x + tab.size.width - trailing_reserved;
+    let content_width = (available_right - content_left).max(0.0);
+    let centred_x = content_left + (content_width - width) / 2.0;
+    let y = centred_ink_origin_y(tab, font, font.capHeight());
+    let height = (font.ascender() - font.descender()).max(font.pointSize());
+    let fits =
+        width <= content_width && centred_x >= content_left && centred_x + width <= available_right;
+    let clip = (!fits).then(|| {
+        NSRect::new(
+            NSPoint::new(content_left, y),
+            objc2_foundation::NSSize::new(content_width, height),
+        )
+    });
+    let origin = NSPoint::new(if fits { centred_x } else { content_left }, y);
+    let raw = clip.unwrap_or_else(|| {
+        NSRect::new(
+            origin,
+            objc2_foundation::NSSize::new(width.min(content_width), height),
+        )
+    });
+    // Keep culling conservative around antialiased glyph edges.
+    let bounds = NSRect::new(
+        NSPoint::new(raw.origin.x - 1.0, raw.origin.y - 1.0),
+        objc2_foundation::NSSize::new(raw.size.width + 2.0, raw.size.height + 2.0),
+    );
+    TabTitleDrawLayout {
+        origin,
+        clip,
+        bounds,
+    }
+}
+
 pub(super) fn draw_tab_title(
     run: &mut TabTitleRun,
     measured_width: f64,
@@ -12,27 +60,70 @@ pub(super) fn draw_tab_title(
     ink: &objc2_app_kit::NSColor,
 ) {
     // CoreText width is retained with the tab layout and changes only with label/zoom.
-    // Animations redraw at 60 Hz, so measuring every visible title here would turn a
-    // short hover into dozens of NSString/attribute-dictionary allocations per tab.
-    let width = measured_width.max(0.0);
-    let inset = TAB_PADDING * crate::settings_ui::zoom();
-    let content_left = tab.origin.x + inset + leading_reserved;
-    let available_right = tab.origin.x + tab.size.width - trailing_reserved;
-    let content_width = (available_right - content_left).max(0.0);
-    let centred_x = content_left + (content_width - width) / 2.0;
-    let y = centred_ink_origin_y(tab, font, font.capHeight());
-    if width <= content_width && centred_x >= content_left && centred_x + width <= available_right {
-        run.draw(NSPoint::new(centred_x, y), None, ink);
-        return;
-    }
-    let rect = NSRect::new(
-        NSPoint::new(content_left, y),
-        objc2_foundation::NSSize::new(
-            content_width,
-            (font.ascender() - font.descender()).max(font.pointSize()),
-        ),
+    // Animations redraw at display cadence, so measuring every visible title here would
+    // turn a short hover into dozens of NSString/attribute-dictionary allocations per tab.
+    let layout = tab_title_draw_layout(
+        measured_width,
+        tab,
+        leading_reserved,
+        trailing_reserved,
+        font,
     );
-    run.draw(rect.origin, Some(rect), ink);
+    run.draw(layout.origin, layout.clip, ink);
+}
+
+pub(super) fn tab_title_dirty_rect(
+    measured_width: f64,
+    tab: NSRect,
+    leading_reserved: f64,
+    trailing_reserved: f64,
+    font: &objc2_app_kit::NSFont,
+) -> NSRect {
+    tab_title_draw_layout(
+        measured_width,
+        tab,
+        leading_reserved,
+        trailing_reserved,
+        font,
+    )
+    .bounds
+}
+
+pub(super) fn close_ink_rect(tab: NSRect, zoom: f64) -> NSRect {
+    let close = close_rect(tab, zoom);
+    let centre = NSPoint::new(
+        close.origin.x + close.size.width / 2.0,
+        close.origin.y + close.size.height / 2.0,
+    );
+    let extent = (3.5 + 0.75) * zoom + 1.0;
+    NSRect::new(
+        NSPoint::new(centre.x - extent, centre.y - extent),
+        objc2_foundation::NSSize::new(2.0 * extent, 2.0 * extent),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabDirtyContent {
+    pub(super) progress: bool,
+    pub(super) badge: bool,
+    pub(super) title: bool,
+    pub(super) close: bool,
+}
+
+#[inline]
+pub(super) fn tab_dirty_content(
+    dirty: NSRect,
+    progress: NSRect,
+    badge: NSRect,
+    title: NSRect,
+    close: NSRect,
+) -> TabDirtyContent {
+    TabDirtyContent {
+        progress: NSIntersectsRect(progress, dirty),
+        badge: NSIntersectsRect(badge, dirty),
+        title: NSIntersectsRect(title, dirty),
+        close: NSIntersectsRect(close, dirty),
+    }
 }
 
 pub(super) fn draw_status_badge(
@@ -354,32 +445,41 @@ impl TabHeaderView {
                 progress_visual(status, now, self.ivars().reduce_motion.get())
                     .map(|visual| (status, visual))
             });
-            if let Some((status, visual)) = progress {
+            let status_track = tab_progress_rect(rect, zoom);
+            let measured_width = tab_inputs.get(index).map_or(0.0, |input| input.label_width);
+            let title_dirty = tab_title_dirty_rect(
+                measured_width,
+                rect,
+                (TAB_STATUS_DOT_WIDTH + TAB_STATUS_DOT_GAP) * zoom,
+                CLOSE_HIT_WIDTH * zoom,
+                &font,
+            );
+            let dirty_content = tab_dirty_content(
+                dirty,
+                status_track,
+                status_badge_rect(rect, zoom, 2.2),
+                title_dirty,
+                close_ink_rect(rect, zoom),
+            );
+            if let Some((status, visual)) = progress
+                && dirty_content.progress
+            {
                 let mt_gpu::TabActivity::Progress(report) = status.activity else {
                     unreachable!();
                 };
                 let colour = progress_colour(&palette, report.state);
                 draw_tab_progress(&context, rect, zoom, colour, visual, tab_opacity);
-            } else if selection_alpha > 0.0 {
+            } else if progress.is_none() && selection_alpha > 0.0 && dirty_content.progress {
                 if selection_alpha >= 1.0 && tab_opacity >= 1.0 {
                     palette.accent.setFill();
                 } else {
                     Palette::wash(&palette.accent, selection_alpha * tab_opacity).setFill();
                 }
-                NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(rect.origin.x, rect.origin.y + rect.size.height - 2.0 * zoom),
-                    objc2_foundation::NSSize::new(rect.size.width, 2.0 * zoom),
-                ));
+                NSBezierPath::fillRect(status_track);
             }
-            let ink = if tab_opacity >= 1.0 && selection_alpha <= 0.0 {
-                palette.tab_text.clone()
-            } else if tab_opacity >= 1.0 && selection_alpha >= 1.0 {
-                palette.fg.clone()
-            } else {
-                palette.tier((0.55 + 0.45 * selection_alpha) * tab_opacity)
-            };
             if let Some(status) = status
                 && let Some(visual) = badge_visual(status, now, self.ivars().reduce_motion.get())
+                && dirty_content.badge
             {
                 let colour = match status.activity {
                     mt_gpu::TabActivity::Idle => &palette.tab_text,
@@ -390,8 +490,16 @@ impl TabHeaderView {
                 };
                 draw_status_badge(&context, rect, zoom, colour, visual, tab_opacity);
             }
-            let measured_width = tab_inputs.get(index).map_or(0.0, |input| input.label_width);
-            if let Some(run) = title_runs.get_mut(index).and_then(Option::as_mut) {
+            if dirty_content.title
+                && let Some(run) = title_runs.get_mut(index).and_then(Option::as_mut)
+            {
+                let ink = if tab_opacity >= 1.0 && selection_alpha <= 0.0 {
+                    palette.tab_text.clone()
+                } else if tab_opacity >= 1.0 && selection_alpha >= 1.0 {
+                    palette.fg.clone()
+                } else {
+                    palette.tier((0.55 + 0.45 * selection_alpha) * tab_opacity)
+                };
                 draw_tab_title(
                     run,
                     measured_width,
@@ -402,7 +510,7 @@ impl TabHeaderView {
                     &ink,
                 );
             }
-            if cross_alpha > 0.0 && tab_opacity > 0.0 {
+            if cross_alpha > 0.0 && tab_opacity > 0.0 && dirty_content.close {
                 let close = close_rect(rect, zoom);
                 let close_target_alpha = if self.ivars().hovered.get() == Some(index) {
                     self.ivars().close_target_fade.get().value
@@ -434,13 +542,17 @@ impl TabHeaderView {
         if let Some(drag) = self.ivars().drag.get()
             && drag.active
             && let Some(ghost) = self.internal_drag_ghost_rect(&layout, drag.source)
+            && NSIntersectsRect(ghost, dirty)
         {
-            palette.tab_selected.setFill();
+            self.ivars().drag_ghost_fill.borrow().setFill();
             fill_tab_shape(&context, ghost, TAB_RADIUS * zoom);
             let status = tab_activities.get(drag.source).copied();
+            let progress_rect = tab_progress_rect(ghost, zoom);
+            let badge_rect = status_badge_rect(ghost, zoom, 2.2);
             if let Some(status) = status
                 && let Some(visual) = progress_visual(status, now, self.ivars().reduce_motion.get())
                 && let mt_gpu::TabActivity::Progress(report) = status.activity
+                && NSIntersectsRect(progress_rect, dirty)
             {
                 draw_tab_progress(
                     &context,
@@ -451,17 +563,14 @@ impl TabHeaderView {
                     1.0,
                 );
             } else {
-                palette.accent.setFill();
-                NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(
-                        ghost.origin.x,
-                        ghost.origin.y + ghost.size.height - 2.0 * zoom,
-                    ),
-                    objc2_foundation::NSSize::new(ghost.size.width, 2.0 * zoom),
-                ));
+                if NSIntersectsRect(progress_rect, dirty) {
+                    palette.accent.setFill();
+                    NSBezierPath::fillRect(progress_rect);
+                }
                 if let Some(status) = status
                     && let Some(visual) =
                         badge_visual(status, now, self.ivars().reduce_motion.get())
+                    && NSIntersectsRect(badge_rect, dirty)
                 {
                     let colour = match status.activity {
                         mt_gpu::TabActivity::Idle | mt_gpu::TabActivity::Progress(_) => {
@@ -474,12 +583,23 @@ impl TabHeaderView {
                     draw_status_badge(&context, ghost, zoom, colour, visual, 1.0);
                 }
             }
-            if let Some(run) = title_runs.get_mut(drag.source).and_then(Option::as_mut) {
+            let measured_width = tab_inputs
+                .get(drag.source)
+                .map_or(0.0, |input| input.label_width);
+            if NSIntersectsRect(
+                tab_title_dirty_rect(
+                    measured_width,
+                    ghost,
+                    (TAB_STATUS_DOT_WIDTH + TAB_STATUS_DOT_GAP) * zoom,
+                    0.0,
+                    &font,
+                ),
+                dirty,
+            ) && let Some(run) = title_runs.get_mut(drag.source).and_then(Option::as_mut)
+            {
                 draw_tab_title(
                     run,
-                    tab_inputs
-                        .get(drag.source)
-                        .map_or(0.0, |input| input.label_width),
+                    measured_width,
                     ghost,
                     (TAB_STATUS_DOT_WIDTH + TAB_STATUS_DOT_GAP) * zoom,
                     0.0,

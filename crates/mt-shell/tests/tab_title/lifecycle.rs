@@ -26,9 +26,9 @@ pub(super) fn run(fixture: &mut Fixture) {
     let header = mt_shell::window_background::tab_header_snapshot(&window);
     expect(
         problems,
-        "adding a tab animates its appearance while the pinned action group stays fixed",
-        append_motion.motion_active
-            && append_motion.appearing_tabs == 2
+        "adding a tab publishes one settled header frame without opacity or geometry motion",
+        !append_motion.motion_active
+            && append_motion.appearing_tabs == 0
             && !append_motion.plus_moving,
         format!("motion={append_motion:?}"),
     );

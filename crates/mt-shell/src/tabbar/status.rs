@@ -1,9 +1,9 @@
 //! Protocol-driven tab status indicators.
 //!
-//! One 15 Hz timer is shared by every animated badge or indeterminate progress bar in a
-//! window and exists only while motion is visible (plus one deferred cleanup tick for an
-//! expired visible success). Determinate progress, static failures and idle tabs cost no
-//! timer, no process polling and no per-frame allocation.
+//! One display-synchronised link is shared by every animated badge or indeterminate
+//! progress bar in a window and exists only while motion is visible (plus one deferred
+//! cleanup tick for an expired visible success). Determinate progress, static failures and
+//! idle tabs cost no display link, no process polling and no per-frame allocation.
 
 use super::*;
 
@@ -12,6 +12,20 @@ pub(super) const SUCCESS_FADE: Duration = Duration::from_millis(400);
 const PULSE_PERIOD_SECONDS: f64 = 1.4;
 pub(super) const PROGRESS_BOUNCE_PERIOD_SECONDS: f64 = 2.4;
 const PROGRESS_SEGMENT_FRACTION: f64 = 0.25;
+
+#[inline]
+fn success_deadline(status: crate::tab_controller::TabActivityPresentation) -> Instant {
+    status
+        .success_deadline
+        .unwrap_or(status.changed_at + SUCCESS_LIFETIME)
+}
+
+#[inline]
+fn success_fade_start(status: crate::tab_controller::TabActivityPresentation) -> Instant {
+    success_deadline(status)
+        .checked_sub(SUCCESS_FADE)
+        .unwrap_or_else(|| success_deadline(status))
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct BadgeVisual {
@@ -83,15 +97,19 @@ pub(super) fn badge_visual(
         }),
         mt_gpu::TabActivity::Progress(_) => None,
         mt_gpu::TabActivity::Succeeded => {
-            let elapsed = now.saturating_duration_since(status.changed_at);
-            if elapsed >= SUCCESS_LIFETIME {
+            let deadline = success_deadline(status);
+            if now >= deadline {
                 return None;
             }
-            let fade_start = SUCCESS_LIFETIME.saturating_sub(SUCCESS_FADE);
-            let alpha = if elapsed <= fade_start {
+            let fade_start = success_fade_start(status);
+            let alpha = if now <= fade_start {
                 1.0
             } else {
-                1.0 - elapsed.saturating_sub(fade_start).as_secs_f64() / SUCCESS_FADE.as_secs_f64()
+                deadline.saturating_duration_since(now).as_secs_f64()
+                    / deadline
+                        .saturating_duration_since(fade_start)
+                        .as_secs_f64()
+                        .max(f64::EPSILON)
             };
             Some(BadgeVisual {
                 core_alpha: alpha.clamp(0.0, 1.0),
@@ -172,7 +190,7 @@ pub(super) fn status_is_animated(
     match status.activity {
         mt_gpu::TabActivity::Running => !reduce_motion,
         mt_gpu::TabActivity::Succeeded => {
-            now.saturating_duration_since(status.changed_at) < SUCCESS_LIFETIME
+            !reduce_motion && now >= success_fade_start(status) && now < success_deadline(status)
         }
         mt_gpu::TabActivity::Progress(report) => {
             progress_is_indeterminate(report) && !reduce_motion
@@ -282,16 +300,43 @@ impl TabHeaderView {
             })
     }
 
-    fn status_animation_active(&self, now: Instant) -> bool {
-        self.status_animation_active_on_surface(now, self.status_surface_visible())
+    fn next_status_wake_on_surface(&self, now: Instant, surface_visible: bool) -> Option<Duration> {
+        if !surface_visible {
+            return None;
+        }
+        let reduce_motion = self.ivars().reduce_motion.get();
+        let zoom = crate::settings_ui::zoom();
+        let layout = self.ivars().layout.borrow();
+        self.ivars()
+            .tab_activities
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(index, status)| self.status_tab_visible(&layout, *index, **status, zoom))
+            .filter_map(|(_, status)| {
+                let deadline = status.success_deadline?;
+                let wake = if status.activity == mt_gpu::TabActivity::Succeeded && !reduce_motion {
+                    success_fade_start(*status)
+                } else {
+                    deadline
+                };
+                (wake > now).then_some(wake.saturating_duration_since(now))
+            })
+            .min()
     }
 
     pub(super) fn sync_status_animation_on_surface(&self, surface_visible: bool) {
         let now = Instant::now();
         if self.status_animation_active_on_surface(now, surface_visible) {
-            self.arm_status_timer();
+            self.cancel_status_wake_timer();
+            self.arm_status_display_link();
         } else {
-            self.stop_status_animation();
+            self.stop_status_display_link();
+            if let Some(delay) = self.next_status_wake_on_surface(now, surface_visible) {
+                self.arm_status_wake_timer(delay);
+            } else {
+                self.cancel_status_wake_timer();
+            }
         }
     }
 
@@ -299,25 +344,53 @@ impl TabHeaderView {
         // This method is called while `controller_changed` may still hold an immutable
         // RefCell borrow of the tab model. Never mutate that model synchronously here.
         // An already-expired visible deadline counts as pending work above and arms one
-        // timer tick; `advance_status_animation` performs cleanup after the borrow ends.
+        // display-link tick; `advance_status_animation` performs cleanup after the borrow
+        // ends.
         self.sync_status_animation_on_surface(self.status_surface_visible());
     }
 
-    fn arm_status_timer(&self) {
-        if self.ivars().status_timer.borrow().is_some() {
+    fn arm_status_display_link(&self) {
+        if self.ivars().status_display_link.borrow().is_some() {
+            return;
+        }
+        // `NSView`'s display link follows the view across screens and delivers callbacks
+        // aligned to the cadence AppKit selects for that display. A fixed 15 Hz timer made
+        // the continuous bounce visibly step, while a fixed 60/120 Hz timer would still
+        // drift against vsync or overschedule a slower panel. The link is retained only
+        // while visible motion needs frames.
+        let link = unsafe { self.displayLinkWithTarget_selector(self, sel!(tickStatusAnimation:)) };
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        *self.ivars().status_display_link.borrow_mut() = Some(link);
+        #[cfg(debug_assertions)]
+        self.ivars().status_display_link_arms.set(
+            self.ivars()
+                .status_display_link_arms
+                .get()
+                .saturating_add(1),
+        );
+    }
+
+    fn arm_status_wake_timer(&self, delay: Duration) {
+        let seconds = delay.as_secs_f64().max(0.000_1);
+        if let Some(timer) = self.ivars().status_wake_timer.borrow().as_ref() {
+            let remaining = timer.fireDate().timeIntervalSinceNow().max(0.0);
+            if remaining <= seconds + 0.001 {
+                return;
+            }
+            timer.setFireDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
             return;
         }
         let timer = unsafe {
             NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                STATUS_FRAME_INTERVAL,
+                seconds,
                 self,
-                sel!(tickStatusAnimation),
+                sel!(wakeStatusFade:),
                 None,
-                true,
+                false,
             )
         };
         unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
-        *self.ivars().status_timer.borrow_mut() = Some(timer);
+        *self.ivars().status_wake_timer.borrow_mut() = Some(timer);
     }
 
     pub(super) fn advance_status_animation(&self) {
@@ -331,9 +404,7 @@ impl TabHeaderView {
                 SUCCESS_LIFETIME,
             );
         }
-        if !self.status_animation_active(now) {
-            self.stop_status_animation();
-        }
+        self.sync_status_animation();
     }
 
     fn invalidate_status_badges(&self, now: Instant) -> bool {
@@ -379,10 +450,21 @@ impl TabHeaderView {
         expired_success
     }
 
-    pub(crate) fn stop_status_animation(&self) {
-        if let Some(timer) = self.ivars().status_timer.borrow_mut().take() {
+    fn stop_status_display_link(&self) {
+        if let Some(link) = self.ivars().status_display_link.borrow_mut().take() {
+            link.invalidate();
+        }
+    }
+
+    fn cancel_status_wake_timer(&self) {
+        if let Some(timer) = self.ivars().status_wake_timer.borrow_mut().take() {
             timer.invalidate();
         }
+    }
+
+    pub(crate) fn stop_status_animation(&self) {
+        self.stop_status_display_link();
+        self.cancel_status_wake_timer();
     }
 }
 
