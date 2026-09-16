@@ -75,6 +75,10 @@ const GEOMETRY_REBUILDS: u32 = 8;
 
 #[test]
 fn a_lift_rebuilds_the_grid_per_line_it_crosses_not_per_frame() {
+    if !cfg!(debug_assertions) {
+        eprintln!("scroll_rebuilds is debug-only; skipping");
+        return;
+    }
     let mut failures = Vec::new();
     let mut check = |scenario: &str, reading: &Reading, ok: bool, rule: &str| {
         println!("{}", reading.report(scenario));

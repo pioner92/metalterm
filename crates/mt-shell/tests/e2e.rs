@@ -3103,6 +3103,7 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
 
 // ---------------------------------------------------------------- main
 
+#[cfg(debug_assertions)]
 #[path = "e2e/lift_contention.rs"]
 mod lift_contention;
 
@@ -3133,6 +3134,7 @@ fn main() {
         &mt_core::settings::Value::Text(String::from("never")),
     );
     mt_gpu::settings_store::replace_for_tests(settings);
+    #[cfg(debug_assertions)]
     mt_shell::settings_ui::open_compact_for_tests();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
@@ -3150,6 +3152,7 @@ fn main() {
     menu_sweep(mtm, &ctx, &mut report);
     window_scenarios(mtm, &ctx, &mut report);
     tab_scenarios(mtm, &ctx, &mut report);
+    #[cfg(debug_assertions)]
     lift_contention::lift_contention_scenarios(mtm, &ctx, &mut report);
 
     report.write_and_exit();

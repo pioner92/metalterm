@@ -191,9 +191,9 @@ fn s082_mouse_layout_baseline_is_visible() {
         // The two reusable search vectors live behind one Scan-owned pointer, so an idle
         // Renderer is 16 bytes smaller than the former 10,048-byte pre-Unicode baseline.
         // With Find closed `scan` is None and owns no search scratch allocation.
-        // +8 for `scroll_rebuilds`, the lift-cost counter the feed tests assert on.
+        // Debug builds carry `scroll_rebuilds` (+8), the lift-cost counter tests assert on.
         renderer,
-        10_040,
+        if cfg!(debug_assertions) { 10_040 } else { 10_032 },
         "Renderer layout changed from the search-closed zero-overhead baseline"
     );
     assert!(release_owed <= 30, "ReleaseOwed grew from S082 baseline");

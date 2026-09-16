@@ -449,6 +449,7 @@ impl TerminalView {
     }
 
     /// `(scroll rebuilds, lift in flight, submitted, ticks)` for the e2e lift scenario.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn lift_probe_for_test(&self) -> (u32, bool, u64, u64) {
         let (submitted, ticks) = self.frame_counts();

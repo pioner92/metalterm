@@ -433,7 +433,10 @@ impl Renderer {
             self.grid_dirty = true;
             self.mark_dirty();
             // Counted here: `model_moved` rebuilds without changing `applied_scroll_lines`.
-            self.scroll_rebuilds = self.scroll_rebuilds.wrapping_add(1);
+            #[cfg(debug_assertions)]
+            {
+                self.scroll_rebuilds = self.scroll_rebuilds.wrapping_add(1);
+            }
         } else if !self.grid_dirty {
             // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
             // the one a smooth gesture spends almost all of its time on. Every row and
@@ -464,9 +467,13 @@ impl Renderer {
     }
 
     /// Monotonic count of full grid rebuilds paid by `apply_scroll` — a lift's cost, load-free.
+    /// Debug builds only; release has no counter and reports 0.
     #[must_use]
     pub fn scroll_rebuilds(&self) -> u32 {
-        self.scroll_rebuilds
+        #[cfg(debug_assertions)]
+        return self.scroll_rebuilds;
+        #[cfg(not(debug_assertions))]
+        0
     }
 
     /// Adopts an offset the model moved on its own.

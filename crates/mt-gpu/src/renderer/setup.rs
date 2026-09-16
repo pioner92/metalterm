@@ -225,6 +225,7 @@ impl Renderer {
             in_flight: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
             dropped_drawables: 0,
             last_dirty_rows: 0,
+            #[cfg(debug_assertions)]
             scroll_rebuilds: 0,
             queue_high_water: 0,
             parse_ms: 0.0,

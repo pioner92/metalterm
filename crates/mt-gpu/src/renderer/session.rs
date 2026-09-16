@@ -420,6 +420,7 @@ impl Renderer {
     }
 
     /// Whether a feed lift is in flight, for integration tests that cannot see `scroll`.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn feed_lift_active_for_probe(&self) -> bool {
         self.scroll.feed_is_animating()

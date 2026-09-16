@@ -508,10 +508,12 @@ thread_local! {
     /// clone of the pointer, not a copy of the list, to every row that draws this frame.
     static MONOSPACE_FAMILIES: RefCell<Option<std::rc::Rc<Vec<String>>>> =
         const { RefCell::new(None) };
+    #[cfg(debug_assertions)]
     static COMPACT_FOR_TESTS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Opens Settings at `DESIGN_MIN` and ignores the saved frame, for tests that only fire it.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn open_compact_for_tests() {
     COMPACT_FOR_TESTS.with(|compact| compact.set(true));
@@ -535,7 +537,10 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
         return;
     }
 
+    #[cfg(debug_assertions)]
     let compact = COMPACT_FOR_TESTS.with(Cell::get);
+    #[cfg(not(debug_assertions))]
+    let compact = false;
     let design = if compact { DESIGN_MIN } else { DESIGN_SIZE };
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), window_size(mtm, design));
     let window = unsafe {
