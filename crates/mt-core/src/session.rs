@@ -197,7 +197,8 @@ pub struct Update {
     /// Blocks that crossed OSC 133 `C` during this pump. Unlike the final semantic
     /// phase, these events survive a fast C/D/A/B lifecycle in one parser batch.
     pub committed_blocks: Vec<u32>,
-    /// Newest OSC 133 `D` edge from this pump, including an absent exit status.
+    /// Newest authoritative OSC 133 `D` edge from this pump, including an absent exit
+    /// status. A completion is authoritative only after the same block crossed `C`.
     pub completed_command: Option<crate::CommandCompletion>,
     /// RIS crossed this pump and cleared every protocol-owned activity source.
     pub reset: bool,

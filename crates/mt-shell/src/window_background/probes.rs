@@ -525,6 +525,27 @@ pub fn set_status_surface_hidden_for_probe(window: &NSWindow, hidden: bool) -> b
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+pub fn sync_status_surface_visibility_for_probe(window: &NSWindow, visible: bool) -> bool {
+    header_for_probe(window).is_some_and(|header| {
+        header.sync_status_surface_visibility_for_probe(visible);
+        true
+    })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_status_surface_visibility_override_for_probe(
+    window: &NSWindow,
+    visible: Option<bool>,
+) -> bool {
+    header_for_probe(window).is_some_and(|header| {
+        header.set_status_surface_visibility_override_for_probe(visible);
+        true
+    })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
 pub fn advance_status_animation_for_probe(window: &NSWindow) -> bool {
     header_for_probe(window).is_some_and(|header| {
         header.advance_status_animation_for_probe();

@@ -210,18 +210,8 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _note: &NSNotification) {
             guard("terminal window became key", || {
-                let changed = self
-                    .ivars()
-                    .tabs
-                    .borrow_mut()
-                    .as_mut()
-                    .is_some_and(TabController::acknowledge_selected_activity);
-                if changed
-                    && let Some(window) = self.window()
-                    && let Some(header) = self.ivars().header.borrow().as_ref()
-                    && let Some(tabs) = self.ivars().tabs.borrow().as_ref()
-                {
-                    header.controller_changed(&window, tabs);
+                if let Some(window) = self.window() {
+                    self.acknowledge_selected_tab_activity(&window);
                 }
             });
         }
@@ -713,6 +703,25 @@ impl WindowContentView {
             if let Some(window) = self.window() {
                 crate::app::invalidate_window_restoration(&window);
             }
+        }
+        changed
+    }
+
+    /// Acknowledges completion only after a selection transition is committed. Transfer
+    /// extraction is reversible, so its temporary neighbour is deliberately left intact
+    /// until the destination accepts the moved tab.
+    fn acknowledge_selected_tab_activity(&self, window: &NSWindow) -> bool {
+        let changed = self
+            .ivars()
+            .tabs
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(TabController::acknowledge_selected_activity);
+        if changed
+            && let Some(header) = self.ivars().header.borrow().as_ref()
+            && let Some(tabs) = self.ivars().tabs.borrow().as_ref()
+        {
+            header.controller_changed(window, tabs);
         }
         changed
     }

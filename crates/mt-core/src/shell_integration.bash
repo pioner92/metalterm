@@ -24,9 +24,9 @@ if [ -z "${METALTERM_SHELL_INTEGRATION_ACTIVE-}" ]; then
   # D is emitted unconditionally rather than only after a command. The obvious guard — a
   # flag set by the PS0 hook — cannot work: PS0's command substitution runs in a
   # **subshell**, so the assignment is thrown away with it, and D then never fires at
-  # all. That was the first version, and it failed against a real bash. An extra D on an
-  # empty Enter is the price, and the tracker treats a D with nothing between it and the
-  # previous A as the empty block it is.
+  # all. That was the first version, and it failed against a real bash. D therefore stays
+  # unconditional; the terminal accepts it as a completion only for a block that has
+  # crossed C, so startup and an empty Enter remain harmless protocol noise.
   _metalterm_precmd() {
     local command_status=$?
     printf '\033]133;D;%d\a' "$command_status"

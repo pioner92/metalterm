@@ -276,6 +276,8 @@ pub struct Ivars {
     close_target_fade: Cell<Fade>,
     animation_timer: RefCell<Option<Retained<NSTimer>>>,
     status_timer: RefCell<Option<Retained<NSTimer>>>,
+    #[cfg(debug_assertions)]
+    status_surface_visible_override: Cell<Option<bool>>,
     close_hovered: Cell<bool>,
     plus_hovered: Cell<bool>,
     new_tab_enabled: Cell<bool>,
@@ -829,6 +831,8 @@ impl TabHeaderView {
             close_target_fade: Cell::new(Fade::OFF),
             animation_timer: RefCell::new(None),
             status_timer: RefCell::new(None),
+            #[cfg(debug_assertions)]
+            status_surface_visible_override: Cell::new(None),
             close_hovered: Cell::new(false),
             plus_hovered: Cell::new(false),
             new_tab_enabled: Cell::new(true),

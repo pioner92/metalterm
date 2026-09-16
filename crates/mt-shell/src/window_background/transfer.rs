@@ -159,6 +159,11 @@ pub(super) fn transfer_tab_into(
         }
         return false;
     }
+    if was_selected {
+        // Extraction is reversible until adoption succeeds. Only now is the neighbour's
+        // automatic selection durable and therefore allowed to acknowledge its status.
+        source_content.acknowledge_selected_tab_activity(source);
+    }
     // `activate_tab` installs the destination pane as first responder, but it cannot
     // make a background or miniaturized NSWindow visible. Complete the user-visible move
     // before an emptied source is allowed to close so keyboard focus never falls through

@@ -224,11 +224,7 @@ impl TabHeaderView {
         zoom: f64,
     ) -> bool {
         let strip = layout.strip_rect();
-        layout.tabs().get(index).is_some_and(|tab| {
-            let tab = NSRect::new(
-                NSPoint::new(tab.rect.x, tab.rect.y),
-                objc2_foundation::NSSize::new(tab.rect.width, tab.rect.height),
-            );
+        self.rendered_tab_rect(index).is_some_and(|tab| {
             let indicator = status_indicator_rect(tab, status.activity, zoom);
             status_rect_visible_in_strip(indicator, strip)
                 || self
@@ -239,6 +235,10 @@ impl TabHeaderView {
     }
 
     fn status_surface_visible(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(visible) = self.ivars().status_surface_visible_override.get() {
+            return visible;
+        }
         !self.isHiddenOrHasHiddenAncestor()
             && self.window().is_some_and(|window| {
                 window
@@ -251,11 +251,8 @@ impl TabHeaderView {
         let layout = self.ivars().layout.borrow();
         let changed = self.ivars().changed_activity_indices.borrow();
         for index in changed.iter().copied() {
-            if let Some(tab) = layout.tabs().get(index) {
-                self.setNeedsDisplayInRect(NSRect::new(
-                    NSPoint::new(tab.rect.x, tab.rect.y),
-                    objc2_foundation::NSSize::new(tab.rect.width, tab.rect.height),
-                ));
+            if let Some(tab) = self.rendered_tab_rect(index) {
+                self.setNeedsDisplayInRect(tab);
             }
             if let Some(ghost) = self.internal_drag_ghost_rect(&layout, index) {
                 self.setNeedsDisplayInRect(ghost);
@@ -263,8 +260,8 @@ impl TabHeaderView {
         }
     }
 
-    fn status_animation_active(&self, now: Instant) -> bool {
-        if !self.status_surface_visible() {
+    fn status_animation_active_on_surface(&self, now: Instant, surface_visible: bool) -> bool {
+        if !surface_visible {
             return false;
         }
         let reduce_motion = self.ivars().reduce_motion.get();
@@ -276,23 +273,31 @@ impl TabHeaderView {
             .iter()
             .enumerate()
             .any(|(index, status)| {
-                self.status_tab_visible(&layout, index, *status, zoom)
-                    && (status_is_animated(*status, now, reduce_motion)
-                        || status_success_expired(*status, now))
+                (status_is_animated(*status, now, reduce_motion)
+                    || status_success_expired(*status, now))
+                    && self.status_tab_visible(&layout, index, *status, zoom)
             })
     }
 
-    pub(crate) fn sync_status_animation(&self) {
+    fn status_animation_active(&self, now: Instant) -> bool {
+        self.status_animation_active_on_surface(now, self.status_surface_visible())
+    }
+
+    pub(super) fn sync_status_animation_on_surface(&self, surface_visible: bool) {
         let now = Instant::now();
-        // This method is called while `controller_changed` may still hold an immutable
-        // RefCell borrow of the tab model. Never mutate that model synchronously here.
-        // An already-expired visible deadline counts as pending work above and arms one
-        // timer tick; `advance_status_animation` performs cleanup after the borrow ends.
-        if self.status_animation_active(now) {
+        if self.status_animation_active_on_surface(now, surface_visible) {
             self.arm_status_timer();
         } else {
             self.stop_status_animation();
         }
+    }
+
+    pub(crate) fn sync_status_animation(&self) {
+        // This method is called while `controller_changed` may still hold an immutable
+        // RefCell borrow of the tab model. Never mutate that model synchronously here.
+        // An already-expired visible deadline counts as pending work above and arms one
+        // timer tick; `advance_status_animation` performs cleanup after the borrow ends.
+        self.sync_status_animation_on_surface(self.status_surface_visible());
     }
 
     fn arm_status_timer(&self) {
@@ -335,22 +340,21 @@ impl TabHeaderView {
         let activities = self.ivars().tab_activities.borrow();
         let mut expired_success = false;
         for (index, status) in activities.iter().enumerate() {
+            let animated = status_is_animated(*status, now, reduce_motion);
+            let expired = status_success_expired(*status, now);
+            if !animated && !expired {
+                continue;
+            }
             if !self.status_tab_visible(&layout, index, *status, zoom) {
                 continue;
             }
             // This deadline also represents a success masked by a higher-priority split
             // state. Expire it while that tab is visible so stopping the masking work can
             // never reveal a completion from minutes ago.
-            expired_success |= status_success_expired(*status, now);
+            expired_success |= expired;
             let ghost = self.internal_drag_ghost_rect(&layout, index);
             if matches!(status.activity, mt_gpu::TabActivity::Progress(_)) {
-                if status_is_animated(*status, now, reduce_motion)
-                    && let Some(tab) = layout.tabs().get(index)
-                {
-                    let rect = NSRect::new(
-                        NSPoint::new(tab.rect.x, tab.rect.y),
-                        objc2_foundation::NSSize::new(tab.rect.width, tab.rect.height),
-                    );
+                if animated && let Some(rect) = self.rendered_tab_rect(index) {
                     self.setNeedsDisplayInRect(tab_progress_rect(rect, zoom));
                     if let Some(ghost) = ghost {
                         self.setNeedsDisplayInRect(tab_progress_rect(ghost, zoom));
@@ -359,14 +363,10 @@ impl TabHeaderView {
                 continue;
             }
             let success = status.activity == mt_gpu::TabActivity::Succeeded;
-            if !success && !status_is_animated(*status, now, reduce_motion) {
+            if !success && !animated {
                 continue;
             }
-            if let Some(tab) = layout.tabs().get(index) {
-                let rect = NSRect::new(
-                    NSPoint::new(tab.rect.x, tab.rect.y),
-                    objc2_foundation::NSSize::new(tab.rect.width, tab.rect.height),
-                );
+            if let Some(rect) = self.rendered_tab_rect(index) {
                 self.setNeedsDisplayInRect(status_badge_rect(rect, zoom, 2.2));
                 if let Some(ghost) = ghost {
                     self.setNeedsDisplayInRect(status_badge_rect(ghost, zoom, 2.2));

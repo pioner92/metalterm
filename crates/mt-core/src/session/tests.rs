@@ -292,6 +292,34 @@ fn ris_is_a_distinct_activity_reset_and_new_completions_still_publish_after_it()
 }
 
 #[test]
+fn a_newer_command_start_remains_ordered_after_an_older_completion_in_one_pump() {
+    let mut s = Session::spawn(size()).expect("could not spawn a session");
+    s.stopping.store(true, Ordering::Release);
+    s.queue.1.notify_all();
+    s.write_queue.1.notify_all();
+    s.reader.take().unwrap().join().unwrap();
+    s.writer.take().unwrap().join().unwrap();
+    {
+        let mut queue = s.queue.0.lock().unwrap();
+        queue.bytes.clear();
+        queue.finished = false;
+    }
+    s.term = Term::new(80, 24);
+
+    enqueue_child_output(
+        &s,
+        b"\x1b]133;C\x07old\x1b]133;D;7\x07\x1b]133;A\x07$ \x1b]133;B\x07new\x1b]133;C\x07",
+    );
+    let update = s.pump(200);
+    let newest = s.command_blocks().next_back().unwrap().id;
+
+    assert_eq!(s.semantic_phase(), SemanticPhase::Output);
+    assert_eq!(update.committed_blocks.len(), 2);
+    assert_eq!(update.committed_blocks.last(), Some(&newest));
+    assert_ne!(update.completed_command.unwrap().id, newest);
+}
+
+#[test]
 fn startup_prompt_boundary_scanner_survives_read_boundaries() {
     let mut matched = 0;
     assert!(!reaches_startup_prompt_boundary(

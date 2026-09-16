@@ -1177,6 +1177,8 @@ fn osc_133_survives_parser_chunk_boundaries_and_bad_status() {
 
     assert_eq!(t.command_blocks().len(), 1);
     assert_eq!(t.command_blocks()[0].exit_code, None);
+    assert_eq!(t.completion(), None, "D without C became a completion");
+    assert_eq!(t.semantic_phase(), SemanticPhase::Prompt);
     assert_eq!(t.cursor(), (0, 0));
     assert_eq!(line(&t, 0), "");
 }

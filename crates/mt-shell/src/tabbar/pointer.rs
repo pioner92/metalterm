@@ -474,11 +474,22 @@ impl TabHeaderView {
                 layout.tabs(),
             )
         };
-        if next_target != drag.target {
+        let target_changed = next_target != drag.target;
+        if target_changed {
             drag.target = next_target;
+        }
+        // Publish the pointer position before any consumer derives the ghost or neighbour
+        // frames from it. In particular, Reduced Motion settles slide offsets immediately,
+        // so there may be no later animation tick to repair a stale first-drag snapshot.
+        self.ivars().drag.set(Some(drag));
+        if target_changed {
             self.aim_drag_slides(drag.source, drag.target);
         }
-        self.ivars().drag.set(Some(drag));
+        // The ghost keeps following the pointer after the insertion target has settled.
+        // AX and status visibility must therefore follow every drag event, not only target
+        // transitions.
+        self.sync_accessibility_frames();
+        self.sync_status_animation();
         self.arm_animation_timer();
         self.invalidate();
     }
@@ -616,6 +627,8 @@ impl TabHeaderView {
     pub(super) fn reset_drag_slides(&self) {
         self.ivars().drag_slides.borrow_mut().clear();
         self.reset_drag_edge_scroll();
+        self.sync_accessibility_frames();
+        self.sync_status_animation();
         self.stop_animation_timer_if_idle();
     }
 

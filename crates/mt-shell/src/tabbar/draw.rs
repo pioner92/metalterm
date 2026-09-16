@@ -312,18 +312,14 @@ impl TabHeaderView {
                 .get(index)
                 .map_or(0.0, |slide| slide.value);
             let tab_opacity = structure_fades.get(index).map_or(1.0, |fade| fade.value);
-            let rect = NSRect::new(
-                NSPoint::new(
-                    geometry.rect.x + structure_slide + drag_slide,
-                    geometry.rect.y
-                        + tab_ids
-                            .get(index)
-                            .map_or(0.0, |id| self.drag_elevation_for(*id)),
-                ),
-                objc2_foundation::NSSize::new(
-                    (geometry.rect.width + structure_width_slide).max(0.0),
-                    geometry.rect.height,
-                ),
+            let rect = presented_tab_rect(
+                geometry.rect,
+                structure_slide,
+                drag_slide,
+                structure_width_slide,
+                tab_ids
+                    .get(index)
+                    .map_or(0.0, |id| self.drag_elevation_for(*id)),
             );
             if rect.origin.x + rect.size.width <= strip.x || rect.origin.x >= strip.right() {
                 continue;

@@ -236,6 +236,10 @@ impl TabHeaderView {
         }
         if geometry_was_active {
             self.sync_accessibility_frames();
+            // Presented tab geometry can reveal the only animated status without a new
+            // activity revision. Reconcile its independent 15 Hz clock before the 60 Hz
+            // interaction clock is allowed to stop at the settled drag target.
+            self.sync_status_animation();
         }
         let active = self.hover_animation_active()
             || ivars.close_target_fade.get().active()
@@ -510,12 +514,18 @@ impl TabHeaderView {
         if !changed {
             return;
         }
-        self.sync_accessibility_frames();
-        if next_target != drag.target {
+        let target_changed = next_target != drag.target;
+        if target_changed {
             drag.target = next_target;
+        }
+        // Commit the scrolled pointer state before deriving ghost or shifted-neighbour
+        // frames. This also makes immediate Reduced Motion offsets observable here.
+        self.ivars().drag.set(Some(drag));
+        if target_changed {
             self.aim_drag_slides(drag.source, drag.target);
         }
-        self.ivars().drag.set(Some(drag));
+        self.sync_accessibility_frames();
+        self.sync_status_animation();
     }
 
     pub(super) fn finish_all_motion(&self) {
@@ -584,5 +594,6 @@ impl TabHeaderView {
             timer.invalidate();
         }
         self.sync_accessibility_frames();
+        self.sync_status_animation();
     }
 }

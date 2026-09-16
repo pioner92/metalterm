@@ -23,6 +23,8 @@ mod suite {
         MainThreadMarker, NSDate, NSDictionary, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
     };
 
+    type MilliRect = (i64, i64, i64, i64);
+
     fn pump(seconds: f64) {
         NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
     }
@@ -105,6 +107,33 @@ mod suite {
         let x = ((point.x - bounds.origin.x) * width / bounds.size.width).floor() as usize;
         let y = ((point.y - bounds.origin.y) * height / bounds.size.height).floor() as usize;
         alpha(rep, x, y)
+    }
+
+    fn clip_milli(rect: MilliRect, strip: MilliRect) -> MilliRect {
+        let left = rect.0.max(strip.0);
+        let right = (rect.0 + rect.2).min(strip.0 + strip.2);
+        (left, rect.1, (right - left).max(0), rect.3)
+    }
+
+    fn align_reachable_left_clipped_tab(window: &NSWindow) -> (Vec<MilliRect>, MilliRect, usize) {
+        let (initial_tabs, initial_strip, _, _) = tabs::tab_presentation_geometry_for_probe(window);
+        // Keep the whole expanded badge outside the strip at any UI zoom, while leaving
+        // the tab midpoint inside so an ordinary in-strip drag can cross it.
+        let scaled_clip = 40_000 * initial_tabs[0].3 / 34_000;
+        let desired_left = initial_strip.0 - scaled_clip;
+        let candidate = (0..initial_tabs.len() - 1)
+            .rev()
+            .find(|&index| initial_tabs[index].0 <= desired_left)
+            .expect("overflowed tab far enough left for a reachable clipped fixture");
+        let shift_right = desired_left - initial_tabs[candidate].0;
+        let current_scroll = tabs::tab_header_snapshot(window).scroll_offset_milli as f64 / 1_000.0;
+        assert!(tabs::scroll_tabs_for_probe(
+            window,
+            current_scroll - shift_right as f64 / 1_000.0,
+        ));
+        let (base_tabs, strip, _, _) = tabs::tab_presentation_geometry_for_probe(window);
+        assert!((base_tabs[candidate].0 - desired_left).abs() <= 2);
+        (base_tabs, strip, candidate)
     }
 
     fn mouse(
@@ -359,6 +388,199 @@ mod suite {
         window.close();
     }
 
+    fn reduced_motion_drag_reconciles_status_and_exact_ax_geometry(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        for index in 1..12 {
+            let _ = append(mtm, context, &window, &format!("tab {index}"));
+        }
+        assert!(tabs::select_tab(&window, 11));
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+        pump(0.05);
+
+        let (base_tabs, strip, candidate) = align_reachable_left_clipped_tab(&window);
+        assert!(tabs::stop_status_timer_for_probe(&window));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            candidate,
+            8_000 + candidate,
+            1,
+            mt_gpu::TabActivity::Succeeded,
+        ));
+        let source = candidate + 1;
+        assert!(!tabs::status_timer_active_for_probe(&window));
+
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let source_point = tabs::tab_drag_point_for_probe(&window, source).expect("source point");
+        let source_rect = base_tabs[source];
+        let candidate_midpoint = base_tabs[candidate].0 + base_tabs[candidate].2 / 2;
+        let source_centre = source_rect.0 + source_rect.2 / 2;
+        let crossing_x = candidate_midpoint + source_rect.2 / 2;
+        let point_at = |header_x_milli: i64| {
+            NSPoint::new(
+                source_point.x + (header_x_milli - source_centre) as f64 / 1_000.0,
+                source_point.y,
+            )
+        };
+        let first_point = point_at(crossing_x - 20_000);
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDown,
+            &mouse(&window, NSEventType::LeftMouseDown, source_point, 72_001),
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, first_point, 72_002),
+        );
+        let first_drag = tabs::tab_drag_snapshot_for_probe(&window).expect("active drag");
+        assert_eq!(first_drag, (source, candidate, true));
+        assert!(
+            tabs::status_timer_active_for_probe(&window),
+            "the first Reduced Motion drag must arm a newly revealed success"
+        );
+
+        let first_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("visual");
+        let first_ax = tabs::accessibility_tab_frames_for_probe(&window);
+        let ghost_x = first_visual.drag_ghost_x_milli.expect("ghost x");
+        let ghost = (
+            ghost_x,
+            first_visual.tabs[source].1,
+            first_visual.tabs[source].2,
+            first_visual.tabs[source].3,
+        );
+        assert_eq!(first_ax[source].2, clip_milli(ghost, strip));
+        assert_eq!(
+            first_ax[candidate].2,
+            clip_milli(first_visual.tabs[candidate], strip),
+            "shifted neighbour AX frame must match its presented drag rect"
+        );
+
+        let stable_point = point_at(crossing_x - 2_000);
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, stable_point, 72_003),
+        );
+        assert_eq!(
+            tabs::tab_drag_snapshot_for_probe(&window),
+            Some((source, candidate, true)),
+            "the second pointer move must stay inside the same insertion target"
+        );
+        let stable_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("visual");
+        let stable_ax = tabs::accessibility_tab_frames_for_probe(&window);
+        let stable_ghost_x = stable_visual.drag_ghost_x_milli.expect("stable ghost x");
+        assert_ne!(stable_ghost_x, ghost_x, "the ghost must follow the pointer");
+        let stable_ghost = (
+            stable_ghost_x,
+            stable_visual.tabs[source].1,
+            stable_visual.tabs[source].2,
+            stable_visual.tabs[source].3,
+        );
+        assert_eq!(stable_ax[source].2, clip_milli(stable_ghost, strip));
+        pump(0.08);
+        assert!(
+            tabs::status_timer_active_for_probe(&window),
+            "the settled interaction tick must preserve the independent status clock"
+        );
+
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseUp,
+            &mouse(&window, NSEventType::LeftMouseUp, stable_point, 72_004),
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        window.close();
+    }
+
+    fn ordinary_drag_motion_reconciles_status_on_animation_ticks(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        for index in 1..12 {
+            let _ = append(mtm, context, &window, &format!("tab {index}"));
+        }
+        assert!(tabs::select_tab(&window, 11));
+        assert!(tabs::set_reduce_motion_for_probe(&window, false));
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+        pump(0.05);
+
+        let (base_tabs, strip, candidate) = align_reachable_left_clipped_tab(&window);
+        assert!(tabs::stop_status_timer_for_probe(&window));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            candidate,
+            9_000 + candidate,
+            1,
+            mt_gpu::TabActivity::Succeeded,
+        ));
+        assert!(!tabs::status_timer_active_for_probe(&window));
+
+        let source = candidate + 1;
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let source_point = tabs::tab_drag_point_for_probe(&window, source).expect("source point");
+        let source_rect = base_tabs[source];
+        let candidate_midpoint = base_tabs[candidate].0 + base_tabs[candidate].2 / 2;
+        let source_centre = source_rect.0 + source_rect.2 / 2;
+        let crossing_x = candidate_midpoint + source_rect.2 / 2;
+        let drag_point = NSPoint::new(
+            source_point.x + (crossing_x - 20_000 - source_centre) as f64 / 1_000.0,
+            source_point.y,
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDown,
+            &mouse(&window, NSEventType::LeftMouseDown, source_point, 73_001),
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, drag_point, 73_002),
+        );
+        assert_eq!(
+            tabs::tab_drag_snapshot_for_probe(&window),
+            Some((source, candidate, true))
+        );
+        assert!(
+            !tabs::status_timer_active_for_probe(&window),
+            "the first ordinary-motion event must not see the still-zero slide"
+        );
+
+        pump(0.3);
+        assert!(
+            tabs::status_timer_active_for_probe(&window),
+            "interaction ticks must arm and retain status animation after the slide reveals it"
+        );
+        let settled = tabs::visual_motion_snapshot_for_probe(&window).expect("settled");
+        let settled_ax = tabs::accessibility_tab_frames_for_probe(&window);
+        assert_eq!(
+            settled_ax[candidate].2,
+            clip_milli(settled.tabs[candidate], strip),
+            "the settled ordinary-motion neighbour AX frame must match presentation"
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseUp,
+            &mouse(&window, NSEventType::LeftMouseUp, drag_point, 73_003),
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        window.close();
+    }
+
     pub(super) fn run() {
         let mtm = MainThreadMarker::new().expect("main thread");
         let app = NSApplication::sharedApplication(mtm);
@@ -369,6 +591,8 @@ mod suite {
         marker_geometry_and_timer(mtm, &context);
         synthetic_pointer_release_preserves_presented_x(mtm, &context);
         synthetic_noop_release_settles_instead_of_snapping(mtm, &context);
+        reduced_motion_drag_reconciles_status_and_exact_ax_geometry(mtm, &context);
+        ordinary_drag_motion_reconciles_status_on_animation_ticks(mtm, &context);
         println!("tab visuals: focused visual state passed");
     }
 }

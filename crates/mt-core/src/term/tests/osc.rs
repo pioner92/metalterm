@@ -409,7 +409,7 @@ fn osc_9_progress_reports_are_model_state_not_notifications() {
         t.progress_report(),
         Some(ProgressReport {
             state: ProgressState::Indeterminate,
-            progress: Some(0),
+            progress: Some(42),
         })
     );
 

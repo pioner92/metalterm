@@ -38,29 +38,8 @@ impl TabHeaderView {
                 .iter()
                 .map(|fade| (fade.value * 1_000.0).round() as i64)
                 .collect(),
-            tabs: self
-                .ivars()
-                .layout
-                .borrow()
-                .tabs()
-                .iter()
-                .enumerate()
-                .map(|(index, tab)| {
-                    let mut rect = tab.rect;
-                    rect.x += self
-                        .ivars()
-                        .structure_slides
-                        .borrow()
-                        .get(index)
-                        .map_or(0.0, |slide| slide.value);
-                    rect.y += self
-                        .ivars()
-                        .tab_ids
-                        .borrow()
-                        .get(index)
-                        .map_or(0.0, |id| self.drag_elevation_for(*id));
-                    rect_milli(rect)
-                })
+            tabs: (0..self.ivars().layout.borrow().tabs().len())
+                .filter_map(|index| self.rendered_tab_rect(index).map(ns_rect_milli))
                 .collect(),
             drag_ghost_x_milli: self.ivars().drag.get().and_then(|drag| {
                 let layout = self.ivars().layout.borrow();
@@ -155,6 +134,17 @@ impl TabHeaderView {
     #[cfg(debug_assertions)]
     pub(crate) fn set_status_surface_hidden_for_probe(&self, hidden: bool) {
         self.setHidden(hidden);
+        self.sync_status_animation();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn sync_status_surface_visibility_for_probe(&self, visible: bool) {
+        self.sync_status_animation_on_surface(visible);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_status_surface_visibility_override_for_probe(&self, visible: Option<bool>) {
+        self.ivars().status_surface_visible_override.set(visible);
         self.sync_status_animation();
     }
 

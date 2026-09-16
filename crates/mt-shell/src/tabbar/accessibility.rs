@@ -308,6 +308,12 @@ impl TabHeaderView {
             height: layout.band_rect().height,
             ..structure_clip_rect(layout.strip_rect(), plus_slide)
         };
+        let dragged_source = ivars
+            .drag
+            .get()
+            .filter(|drag| drag.active)
+            .map(|drag| drag.source);
+        let drag_slides = ivars.drag_slides.borrow();
         let structure_slides = ivars.structure_slides.borrow();
         let structure_width_slides = ivars.structure_width_slides.borrow();
         let tab_ids = ivars.tab_ids.borrow();
@@ -315,15 +321,34 @@ impl TabHeaderView {
         for index in 0..model_tabs {
             if let Some(button) = buttons.get(index) {
                 if let Some(frame) = layout.tabs().get(index).and_then(|geometry| {
-                    let mut rect = geometry.rect;
-                    rect.x += structure_slides.get(index).map_or(0.0, |slide| slide.value);
-                    rect.width += structure_width_slides
-                        .get(index)
-                        .map_or(0.0, |slide| slide.value);
-                    rect.y += tab_ids
-                        .get(index)
-                        .map_or(0.0, |id| self.drag_elevation_for(*id));
-                    accessibility_tab_frame(rect, strip)
+                    let rect = if dragged_source == Some(index) {
+                        self.internal_drag_ghost_rect(&layout, index)?
+                    } else {
+                        presented_tab_rect(
+                            geometry.rect,
+                            structure_slides.get(index).map_or(0.0, |slide| slide.value),
+                            if dragged_source.is_some() {
+                                drag_slides.get(index).map_or(0.0, |slide| slide.value)
+                            } else {
+                                0.0
+                            },
+                            structure_width_slides
+                                .get(index)
+                                .map_or(0.0, |slide| slide.value),
+                            tab_ids
+                                .get(index)
+                                .map_or(0.0, |id| self.drag_elevation_for(*id)),
+                        )
+                    };
+                    accessibility_tab_frame(
+                        mt_gpu::tab_layout::Rect {
+                            x: rect.origin.x,
+                            y: rect.origin.y,
+                            width: rect.size.width,
+                            height: rect.size.height,
+                        },
+                        strip,
+                    )
                 }) {
                     if button.isHidden() {
                         button.setHidden(false);

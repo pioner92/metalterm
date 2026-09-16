@@ -389,6 +389,60 @@ fn geometry(x: f64) -> TabGeometry {
 }
 
 #[test]
+fn presented_tab_geometry_is_shared_by_drawing_hit_testing_and_status_damage() {
+    let base = mt_gpu::tab_layout::Rect {
+        x: 100.0,
+        y: 4.0,
+        width: 120.0,
+        height: 34.0,
+    };
+    let presented = presented_tab_rect(base, 12.0, -18.0, -20.0, 3.0);
+    assert_eq!(presented.origin, NSPoint::new(94.0, 7.0));
+    assert_eq!(presented.size.width, 100.0);
+    assert_eq!(presented.size.height, 34.0);
+
+    let badge = status_indicator_rect(presented, mt_gpu::TabActivity::Running, 1.0);
+    let progress = status_indicator_rect(
+        presented,
+        mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Set,
+            progress: Some(50),
+        }),
+        1.0,
+    );
+    assert!(badge.origin.x >= presented.origin.x);
+    assert_eq!(progress.origin.x, presented.origin.x);
+    assert_eq!(progress.size.width, presented.size.width);
+
+    let strip = mt_gpu::tab_layout::Rect {
+        x: 100.0,
+        y: 0.0,
+        width: 300.0,
+        height: 34.0,
+    };
+    let clipped = presented_tab_rect(base, -36.0, 0.0, 0.0, 0.0);
+    let revealed = presented_tab_rect(base, -36.0, 40.0, 0.0, 0.0);
+    assert!(!status_rect_visible_in_strip(
+        status_indicator_rect(clipped, mt_gpu::TabActivity::Running, 1.0),
+        strip,
+    ));
+    assert!(status_rect_visible_in_strip(
+        status_indicator_rect(revealed, mt_gpu::TabActivity::Running, 1.0),
+        strip,
+    ));
+    let revealed_layout = mt_gpu::tab_layout::Rect {
+        x: revealed.origin.x,
+        y: revealed.origin.y,
+        width: revealed.size.width,
+        height: revealed.size.height,
+    };
+    assert!(
+        accessibility_tab_frame(revealed_layout, strip).is_some(),
+        "AX must consume the same non-zero drag offset as drawing and status damage"
+    );
+}
+
+#[test]
 fn external_drop_slots_follow_tab_midpoints_and_keep_end_markers_exact() {
     let tabs = [geometry(80.0), geometry(183.0), geometry(286.0)];
     assert_eq!(external_insertion_at_x(&tabs, 80.0), 0);

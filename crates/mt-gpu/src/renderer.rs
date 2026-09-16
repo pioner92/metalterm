@@ -302,6 +302,7 @@ pub struct TabActivitySnapshot {
 struct TabActivityTracker {
     visible: TabActivity,
     revision: u64,
+    active_command: Option<u32>,
     title_protocol: bool,
     title_running: bool,
     progress_revision: u64,

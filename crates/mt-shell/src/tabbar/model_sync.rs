@@ -762,11 +762,20 @@ impl TabHeaderView {
         let ivars = self.ivars();
         let layout = ivars.layout.borrow();
         let rect = layout.tabs().get(index)?.rect;
-        let offset = ivars
+        let structure_offset = ivars
             .structure_slides
             .borrow()
             .get(index)
             .map_or(0.0, |slide| slide.value);
+        let drag_offset = if ivars.drag.get().is_some_and(|drag| drag.active) {
+            ivars
+                .drag_slides
+                .borrow()
+                .get(index)
+                .map_or(0.0, |slide| slide.value)
+        } else {
+            0.0
+        };
         let width_offset = ivars
             .structure_width_slides
             .borrow()
@@ -778,9 +787,12 @@ impl TabHeaderView {
             .get(index)
             .copied()
             .map_or(0.0, |id| self.drag_elevation_for(id));
-        Some(NSRect::new(
-            NSPoint::new(rect.x + offset, rect.y + elevation),
-            objc2_foundation::NSSize::new((rect.width + width_offset).max(0.0), rect.height),
+        Some(presented_tab_rect(
+            rect,
+            structure_offset,
+            drag_offset,
+            width_offset,
+            elevation,
         ))
     }
 
@@ -807,4 +819,17 @@ impl TabHeaderView {
             objc2_foundation::NSSize::new(overview.width, overview.height),
         )
     }
+}
+
+pub(super) fn presented_tab_rect(
+    rect: mt_gpu::tab_layout::Rect,
+    structure_offset: f64,
+    drag_offset: f64,
+    width_offset: f64,
+    elevation: f64,
+) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.x + structure_offset + drag_offset, rect.y + elevation),
+        objc2_foundation::NSSize::new((rect.width + width_offset).max(0.0), rect.height),
+    )
 }

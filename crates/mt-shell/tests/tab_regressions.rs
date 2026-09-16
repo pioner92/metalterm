@@ -238,6 +238,45 @@ mod suite {
                 moved.isHiddenOrHasHiddenAncestor(),
             ),
         );
+
+        assert!(tabs::set_tab_activity_for_probe(
+            &source,
+            1,
+            77,
+            1,
+            mt_gpu::TabActivity::Failed,
+        ));
+        let failure_before = tabs::accessibility_tab_help_for_probe(&source, 1);
+        tabs::fail_next_tab_adoption_for_probe();
+        let selected_transfer = tabs::transfer_tab_id_for_probe(&source, 0, &destination, 1);
+        let failure_after = tabs::accessibility_tab_help_for_probe(&source, 1);
+        report.expect(
+            "rollback of a selected transfer preserves the temporary neighbour's unread failure",
+            !selected_transfer
+                && tabs::tab_header_snapshot(&source).selected == Some(0)
+                && failure_before == Some("Terminal tab 2 of 2 — Failed".to_owned())
+                && failure_after == failure_before,
+            format!(
+                "transferred={selected_transfer}, selected={:?}, before={failure_before:?}, after={failure_after:?}",
+                tabs::tab_header_snapshot(&source).selected,
+            ),
+        );
+        let accepted_transfer = tabs::transfer_tab_id_for_probe(&source, 0, &destination, 1);
+        let acknowledged_after_commit = tabs::accessibility_tab_help_for_probe(&source, 0);
+        report.expect(
+            "a committed selected transfer acknowledges the neighbour selected in its place",
+            accepted_transfer
+                && tabs::tab_count(&source) == 1
+                && tabs::tab_count(&destination) == 2
+                && tabs::tab_header_snapshot(&source).selected == Some(0)
+                && acknowledged_after_commit == Some("Terminal tab 1 of 1".to_owned()),
+            format!(
+                "transferred={accepted_transfer}, source_tabs={}, destination_tabs={}, selected={:?}, help={acknowledged_after_commit:?}",
+                tabs::tab_count(&source),
+                tabs::tab_count(&destination),
+                tabs::tab_header_snapshot(&source).selected,
+            ),
+        );
         source.close();
         destination.close();
         pump(0.05);
@@ -674,22 +713,68 @@ mod suite {
         assert!(tabs::advance_status_animation_for_probe(&expiry));
         let guard_after = mt_shell::view::guard_failures();
         let expired_help = tabs::accessibility_tab_help_for_probe(&expiry, 0);
-        let visible_timer = tabs::status_timer_active_for_probe(&expiry);
-        assert!(tabs::set_status_surface_hidden_for_probe(&expiry, true));
-        let hidden_timer = tabs::status_timer_active_for_probe(&expiry);
-        assert!(tabs::set_status_surface_hidden_for_probe(&expiry, false));
-        let revealed_timer = tabs::status_timer_active_for_probe(&expiry);
+        assert!(tabs::set_tab_activity_for_probe(
+            &expiry,
+            0,
+            303,
+            2,
+            mt_gpu::TabActivity::Succeeded,
+        ));
+        assert!(tabs::sync_status_surface_visibility_for_probe(
+            &expiry, true
+        ));
+        let armed_timer = tabs::status_timer_active_for_probe(&expiry);
+        assert!(tabs::sync_status_surface_visibility_for_probe(
+            &expiry, false
+        ));
+        let stopped_timer = tabs::status_timer_active_for_probe(&expiry);
+        assert!(tabs::sync_status_surface_visibility_for_probe(
+            &expiry, true
+        ));
+        let rearmed_timer = tabs::status_timer_active_for_probe(&expiry);
         report.expect(
             "expired success cleanup is borrow-safe and the status clock follows visibility",
             guard_after == guard_before
                 && expired_help == Some("Terminal tab 1 of 2".to_owned())
-                && !hidden_timer
-                && revealed_timer == visible_timer,
+                && armed_timer
+                && !stopped_timer
+                && rearmed_timer,
             format!(
-                "guard={guard_before}->{guard_after}, help={expired_help:?}, timers={visible_timer}/{hidden_timer}/{revealed_timer}"
+                "guard={guard_before}->{guard_after}, help={expired_help:?}, timers={armed_timer}/{stopped_timer}/{rearmed_timer}"
             ),
         );
         expiry.close();
+        pump(0.05);
+
+        let close_select = make_window(mtm, 17.0);
+        let _first = install(mtm, context, &close_select);
+        let _second = append(mtm, context, &close_select, "second");
+        let _third = append(mtm, context, &close_select, "third");
+        assert!(tabs::select_tab(&close_select, 0));
+        assert!(tabs::set_tab_activity_for_probe(
+            &close_select,
+            1,
+            505,
+            1,
+            mt_gpu::TabActivity::Failed,
+        ));
+        assert!(tabs::set_tab_activity_for_probe(
+            &close_select,
+            2,
+            606,
+            1,
+            mt_gpu::TabActivity::Failed,
+        ));
+        assert!(tabs::close_tab_for_probe(&close_select, 0));
+        let selected_help = tabs::accessibility_tab_help_for_probe(&close_select, 0);
+        let background_help = tabs::accessibility_tab_help_for_probe(&close_select, 1);
+        report.expect(
+            "closing the selected tab acknowledges only the neighbour selected in its place",
+            selected_help == Some("Terminal tab 1 of 2".to_owned())
+                && background_help == Some("Terminal tab 2 of 2 — Failed".to_owned()),
+            format!("selected={selected_help:?}, background={background_help:?}"),
+        );
+        close_select.close();
         pump(0.05);
     }
 

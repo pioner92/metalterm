@@ -176,9 +176,10 @@ pub struct SemanticTracker {
     /// last drained them. Kept as events rather than inferred from [`Self::phase`]: a
     /// fast command can emit C, D, A and B in one parser batch and finish back in Input.
     committed_blocks: VecDeque<u32>,
-    /// Last OSC 133 `D` edge plus its scalar generation. The native status UI needs only
-    /// the newest completion in a parser batch, so this preserves event identity without
-    /// allocating a second queue beside `committed_blocks`.
+    /// Last authoritative OSC 133 `D` for a block that crossed `C`, plus its scalar
+    /// generation. The native status UI needs only the newest completion in a parser
+    /// batch, so this preserves event identity without allocating a second queue beside
+    /// `committed_blocks`. Startup, empty-enter and duplicate `D` noise never reaches it.
     completion: Option<CommandCompletion>,
     completion_revision: u64,
     phase: SemanticPhase,
@@ -285,9 +286,17 @@ impl SemanticTracker {
                 self.phase = SemanticPhase::Output;
             }
             b'D' => {
-                let block = self.current_or_insert(point);
+                // D is meaningful only for the command that crossed C. Bash emits D
+                // unconditionally before every prompt (including startup and an empty
+                // Enter), and integrations may repeat it. Neither case is a command
+                // completion and neither may allocate a synthetic history block.
+                let Some(block) = self.blocks.back_mut() else {
+                    return;
+                };
+                if block.output_start.is_none() || block.finished_at.is_some() {
+                    return;
+                }
                 let point = block.furthest().max_of(point);
-                let first_completion = block.finished_at.is_none();
                 block.finished_at = Some(point);
                 block.finished_ms = Some(now_ms);
                 block.exit_code = status;
@@ -295,10 +304,8 @@ impl SemanticTracker {
                     id: block.id,
                     exit_code: status,
                 };
-                if first_completion {
-                    self.completion = Some(completion);
-                    self.completion_revision = self.completion_revision.wrapping_add(1);
-                }
+                self.completion = Some(completion);
+                self.completion_revision = self.completion_revision.wrapping_add(1);
                 self.phase = SemanticPhase::Complete;
             }
             _ => return,
@@ -645,6 +652,7 @@ mod tests {
         tracker.marker(b'C', point(2, 0), 50, None);
         let id = tracker.blocks().back().unwrap().id;
         tracker.marker(b'D', point(3, 0), 80, None);
+        let semantic_revision = tracker.revision();
         tracker.marker(b'D', point(3, 0), 81, Some(7));
 
         assert_eq!(
@@ -656,6 +664,31 @@ mod tests {
             "the first authoritative completion must not borrow or be replaced by history"
         );
         assert_eq!(tracker.completion_revision(), 1);
+        assert_eq!(tracker.revision(), semantic_revision);
+        assert_eq!(tracker.blocks().len(), 1, "duplicate D created a block");
+    }
+
+    #[test]
+    fn d_without_a_started_command_is_not_a_completion_or_history_block() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'D', point(0, 0), 10, Some(0));
+        assert!(tracker.blocks().is_empty());
+        assert_eq!(tracker.phase(), SemanticPhase::Unknown);
+        assert_eq!(tracker.completion(), None);
+        assert_eq!(tracker.completion_revision(), 0);
+        assert_eq!(tracker.revision(), 0);
+
+        tracker.marker(b'A', point(1, 0), 20, None);
+        let prompt_id = tracker.blocks().back().unwrap().id;
+        let revision = tracker.revision();
+        tracker.marker(b'D', point(1, 0), 21, Some(0));
+        assert_eq!(tracker.blocks().len(), 1);
+        assert_eq!(tracker.blocks().back().unwrap().id, prompt_id);
+        assert_eq!(tracker.blocks().back().unwrap().finished_at, None);
+        assert_eq!(tracker.phase(), SemanticPhase::Prompt);
+        assert_eq!(tracker.completion(), None);
+        assert_eq!(tracker.completion_revision(), 0);
+        assert_eq!(tracker.revision(), revision);
     }
 
     #[test]

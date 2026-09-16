@@ -673,6 +673,9 @@ impl TabController {
 
     pub(crate) fn remove(&mut self, id: TabId) -> Option<RemovalTransition> {
         let detached = self.detach(id)?;
+        if detached.selection_changed {
+            let _ = self.acknowledge_selected_activity();
+        }
         Some(RemovalTransition {
             removed: detached.record.root,
         })
