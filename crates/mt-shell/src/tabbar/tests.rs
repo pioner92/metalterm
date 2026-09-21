@@ -909,7 +909,7 @@ fn progress_visuals_cover_determinate_pause_and_indeterminate_contracts() {
 }
 
 #[test]
-fn only_visible_motion_arms_the_status_animation_clock() {
+fn only_continuous_motion_uses_a_compositor_animation() {
     let now = Instant::now();
     let status = |activity| activity_presentation(activity, now);
     let determinate = mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
@@ -969,6 +969,84 @@ fn only_visible_motion_arms_the_status_animation_clock() {
         masked_success,
         now + SUCCESS_LIFETIME
     ));
+}
+
+#[test]
+fn compositor_identity_preserves_phase_and_original_success_deadlines() {
+    let now = Instant::now();
+    let running = activity_presentation(mt_gpu::TabActivity::Running, now);
+    let mut running_with_masked_success = running;
+    running_with_masked_success.success_deadline = Some(now + SUCCESS_LIFETIME);
+    assert_eq!(
+        status_animation_identity(running, now, false),
+        status_animation_identity(running_with_masked_success, now, false),
+        "masked success metadata must not restart the visible running pulse",
+    );
+
+    let progress = activity_presentation(
+        mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+            state: mt_core::ProgressState::Indeterminate,
+            progress: None,
+        }),
+        now,
+    );
+    assert_eq!(
+        status_animation_identity(progress, now + Duration::from_secs(10), false),
+        Some(StatusAnimationIdentity::Progress {
+            started_at: now,
+            state: mt_core::ProgressState::Indeterminate,
+        }),
+        "geometry or visibility resync must retain the source-derived bounce phase",
+    );
+
+    let deadline = now + SUCCESS_LIFETIME;
+    let mut success = activity_presentation(mt_gpu::TabActivity::Succeeded, now);
+    success.success_deadline = Some(deadline);
+    assert_eq!(
+        status_animation_identity(success, deadline - SUCCESS_FADE / 2, false),
+        Some(StatusAnimationIdentity::Success { deadline }),
+    );
+    assert_eq!(
+        status_animation_identity(success, deadline - SUCCESS_FADE / 2, true),
+        None,
+        "Reduce Motion must keep the bounded success lifetime without compositor motion",
+    );
+}
+
+#[test]
+fn compositor_geometry_keeps_the_appkit_bottom_edge_at_the_layer_bottom() {
+    let parent = NSRect::new(
+        NSPoint::new(10.0, 20.0),
+        objc2_foundation::NSSize::new(200.0, 40.0),
+    );
+    let lower_bar = NSRect::new(
+        NSPoint::new(30.0, 56.0),
+        objc2_foundation::NSSize::new(120.0, 4.0),
+    );
+
+    let inherited_layer = appkit_rect_in_inherited_layer(lower_bar, parent);
+    assert_eq!(inherited_layer.origin, NSPoint::new(20.0, 36.0));
+    assert_eq!(inherited_layer.size, lower_bar.size);
+
+    let ordinary_root = appkit_rect_in_root_layer(lower_bar, parent, false);
+    assert_eq!(ordinary_root.origin, NSPoint::new(20.0, 0.0));
+    assert_eq!(
+        layer_rect_in_appkit(ordinary_root, parent, false),
+        lower_bar,
+        "an ordinary root backing layer must invert AppKit's downward y-axis once",
+    );
+
+    let flipped_root = appkit_rect_in_root_layer(lower_bar, parent, true);
+    assert_eq!(flipped_root.origin, NSPoint::new(20.0, 36.0));
+    assert_eq!(
+        layer_rect_in_appkit(flipped_root, parent, true),
+        lower_bar,
+        "a flipped root backing layer and its unflipped descendants retain AppKit-local y",
+    );
+    assert_ne!(
+        inherited_layer.origin.y, ordinary_root.origin.y,
+        "reapplying the root conversion inside a descendant would reproduce the top-edge bug",
+    );
 }
 
 #[test]
@@ -1172,7 +1250,7 @@ fn progress_band_dirty_region_excludes_static_tab_content() {
             title: false,
             close: false,
         },
-        "a display-link progress frame must not redraw static badge, title, or close ink"
+        "progress-only damage must not redraw static badge, title, or close ink"
     );
 }
 

@@ -9,6 +9,7 @@
 
 ## Changed
 
+- Moved continuous tab-status motion to display-synchronised compositor animations, keeping pulses and lower-edge indeterminate progress smooth without per-frame AppKit redraw work.
 - Softened tab transitions and drop settling, and added a shorter, centered insertion marker that appears at the hovered slot, moves smoothly between slots, and fades.
 - Added a compact single-session header that gives unused tab-strip space back to the terminal grid, with global “Always show tabs” and per-window “Show Tab Bar” controls, grouped pinned tab actions, and the original top-aligned Settings shortcut.
 - Made multi-tab widths equal and adaptive from 180 to 120 points before scrolling, smoothly revealing the tab-list chevron only for real overflow without title changes shifting tabs or close animations clipping survivors.

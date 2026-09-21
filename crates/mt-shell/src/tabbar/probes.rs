@@ -123,25 +123,63 @@ impl TabHeaderView {
 
     #[cfg(debug_assertions)]
     pub(crate) fn status_timer_active_for_probe(&self) -> bool {
-        self.ivars().status_display_link.borrow().is_some()
+        self.ivars().status_wake_timer.borrow().is_some()
     }
 
     #[cfg(debug_assertions)]
     pub(crate) fn status_clock_metrics_for_probe(&self) -> (bool, bool, u64, u64) {
+        let layers = self.ivars().status_layers.borrow();
         (
-            self.ivars().status_display_link.borrow().is_some(),
+            !layers.is_empty(),
             self.ivars().status_wake_timer.borrow().is_some(),
-            self.ivars().status_display_link_arms.get(),
-            self.ivars().status_display_link_callbacks.get(),
+            self.ivars().status_layer_starts.get(),
+            layers
+                .iter()
+                .map(StatusAnimationLayer::animation_count)
+                .sum::<usize>() as u64,
         )
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn status_display_timing_for_probe(&self) -> (f64, f64) {
+    pub(crate) fn status_layer_backing_for_probe(&self) -> (bool, bool) {
         (
-            self.ivars().status_display_link_duration.get(),
-            self.ivars().status_display_link_target_delta.get(),
+            self.wantsLayer(),
+            self.ivars().status_layer_container.borrow().is_some(),
         )
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn status_layer_motion_for_probe(&self, index: usize) -> Option<f64> {
+        let id = *self.ivars().tab_ids.borrow().get(index)?;
+        self.ivars()
+            .status_layers
+            .borrow()
+            .iter()
+            .find(|layer| layer.belongs_to(id))
+            .map(StatusAnimationLayer::presentation_scalar)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn status_layer_frame_for_probe(&self, index: usize) -> Option<MilliRect> {
+        let id = *self.ivars().tab_ids.borrow().get(index)?;
+        self.ivars()
+            .status_layers
+            .borrow()
+            .iter()
+            .find(|layer| layer.belongs_to(id))
+            .map(|layer| ns_rect_milli(layer.view_frame()))
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn status_layer_rendered_frame_for_probe(&self, index: usize) -> Option<MilliRect> {
+        let id = *self.ivars().tab_ids.borrow().get(index)?;
+        let root = self.layer()?;
+        self.ivars()
+            .status_layers
+            .borrow()
+            .iter()
+            .find(|layer| layer.belongs_to(id))
+            .map(|layer| ns_rect_milli(layer.rendered_view_frame(&root, self.bounds())))
     }
 
     #[cfg(debug_assertions)]

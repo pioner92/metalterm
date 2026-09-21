@@ -1,8 +1,8 @@
 //! On-demand window-owned tab header.
 //!
 //! This is deliberately an ordinary AppKit view owned by the one terminal `NSWindow`.
-//! [`TabController`] is the source of truth; the header has neither a Metal layer nor an
-//! idle clock, so hidden tabs cannot acquire a drawable merely to paint chrome.
+//! [`TabController`] is the source of truth; the header owns no `CAMetalLayer` or idle
+//! main-thread clock, so hidden tabs cannot acquire a drawable merely to paint chrome.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,10 +25,13 @@ use objc2_app_kit::{
 use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDate, NSDictionary, NSIntersectsRect, NSMutableAttributedString,
-    NSPoint, NSPointInRect, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
-    NSUserDefaults,
+    NSNumber, NSPoint, NSPointInRect, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSString,
+    NSTimer, NSUserDefaults,
 };
-use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{
+    CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CATransaction, CATransform3D,
+};
 
 use mt_core::Theme;
 use mt_gpu::grid::UI_BASE_SCALE;
@@ -276,18 +279,15 @@ pub struct Ivars {
     cross_fades: RefCell<Vec<Fade>>,
     close_target_fade: Cell<Fade>,
     animation_timer: RefCell<Option<Retained<NSTimer>>>,
-    status_display_link: RefCell<Option<Retained<CADisplayLink>>>,
     status_wake_timer: RefCell<Option<Retained<NSTimer>>>,
+    status_layer_container: RefCell<Option<Retained<CALayer>>>,
+    status_layers: RefCell<Vec<StatusAnimationLayer>>,
+    status_layer_generation: Cell<u64>,
+    status_style_revision: Cell<u64>,
     #[cfg(debug_assertions)]
     status_surface_visible_override: Cell<Option<bool>>,
     #[cfg(debug_assertions)]
-    status_display_link_arms: Cell<u64>,
-    #[cfg(debug_assertions)]
-    status_display_link_callbacks: Cell<u64>,
-    #[cfg(debug_assertions)]
-    status_display_link_duration: Cell<f64>,
-    #[cfg(debug_assertions)]
-    status_display_link_target_delta: Cell<f64>,
+    status_layer_starts: Cell<u64>,
     close_hovered: Cell<bool>,
     plus_hovered: Cell<bool>,
     new_tab_enabled: Cell<bool>,
@@ -777,28 +777,6 @@ define_class!(
             });
         }
 
-        #[unsafe(method(tickStatusAnimation:))]
-        fn tick_status_animation(&self, link: &CADisplayLink) {
-            guard("tab header tickStatusAnimation", || {
-                #[cfg(debug_assertions)]
-                {
-                    self.ivars().status_display_link_callbacks.set(
-                        self.ivars()
-                            .status_display_link_callbacks
-                            .get()
-                            .saturating_add(1),
-                    );
-                    self.ivars()
-                        .status_display_link_duration
-                        .set(link.duration());
-                    self.ivars()
-                        .status_display_link_target_delta
-                        .set((link.targetTimestamp() - link.timestamp()).max(0.0));
-                }
-                self.advance_status_animation();
-            });
-        }
-
         #[unsafe(method(wakeStatusFade:))]
         fn wake_status_fade(&self, _timer: &NSTimer) {
             guard("tab header wakeStatusFade", || {
@@ -865,18 +843,15 @@ impl TabHeaderView {
             cross_fades: RefCell::new(Vec::new()),
             close_target_fade: Cell::new(Fade::OFF),
             animation_timer: RefCell::new(None),
-            status_display_link: RefCell::new(None),
             status_wake_timer: RefCell::new(None),
+            status_layer_container: RefCell::new(None),
+            status_layers: RefCell::new(Vec::new()),
+            status_layer_generation: Cell::new(0),
+            status_style_revision: Cell::new(0),
             #[cfg(debug_assertions)]
             status_surface_visible_override: Cell::new(None),
             #[cfg(debug_assertions)]
-            status_display_link_arms: Cell::new(0),
-            #[cfg(debug_assertions)]
-            status_display_link_callbacks: Cell::new(0),
-            #[cfg(debug_assertions)]
-            status_display_link_duration: Cell::new(0.0),
-            #[cfg(debug_assertions)]
-            status_display_link_target_delta: Cell::new(0.0),
+            status_layer_starts: Cell::new(0),
             close_hovered: Cell::new(false),
             plus_hovered: Cell::new(false),
             new_tab_enabled: Cell::new(true),
@@ -928,6 +903,9 @@ impl TabHeaderView {
             tracking_area: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // Keep the ordinary event-driven tab chrome on AppKit's original non-layer-backed
+        // startup path. The first visible continuous status enables backing lazily so an
+        // idle header pays no Core Animation allocation or initial compositing setup.
         this.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
         let drag_type = NSString::from_str(INTERNAL_TAB_DRAG_TYPE);
         this.registerForDraggedTypes(&NSArray::from_slice(&[&*drag_type]));
@@ -953,6 +931,9 @@ impl TabHeaderView {
             let palette = surface.palette(theme);
             *self.ivars().drag_ghost_fill.borrow_mut() = drag_ghost_fill(&palette);
             *self.ivars().palette.borrow_mut() = palette;
+            self.ivars()
+                .status_style_revision
+                .set(self.ivars().status_style_revision.get().wrapping_add(1));
         }
         if zoom_changed || always_show_changed {
             if always_show_changed {
@@ -966,6 +947,7 @@ impl TabHeaderView {
                 self.ivars().label_metrics_dirty.set(true);
             }
         }
+        self.sync_status_animation();
         self.invalidate();
     }
 

@@ -532,8 +532,26 @@ pub fn status_clock_metrics_for_probe(window: &NSWindow) -> Option<(bool, bool, 
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn status_display_timing_for_probe(window: &NSWindow) -> Option<(f64, f64)> {
-    header_for_probe(window).map(|header| header.status_display_timing_for_probe())
+pub fn status_layer_backing_for_probe(window: &NSWindow) -> Option<(bool, bool)> {
+    header_for_probe(window).map(|header| header.status_layer_backing_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn status_layer_motion_for_probe(window: &NSWindow, index: usize) -> Option<f64> {
+    header_for_probe(window).and_then(|header| header.status_layer_motion_for_probe(index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn status_layer_frame_for_probe(window: &NSWindow, index: usize) -> Option<MilliRect> {
+    header_for_probe(window).and_then(|header| header.status_layer_frame_for_probe(index))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn status_layer_rendered_frame_for_probe(window: &NSWindow, index: usize) -> Option<MilliRect> {
+    header_for_probe(window).and_then(|header| header.status_layer_rendered_frame_for_probe(index))
 }
 
 #[cfg(debug_assertions)]

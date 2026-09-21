@@ -156,7 +156,7 @@ impl TabHeaderView {
                     .restore_scroll_anchor(index, offset);
             }
             // Selection and anchor restoration can reveal an animated tab without an
-            // activity edge. Reconcile the visibility-aware status clock on that geometry
+            // activity edge. Reconcile the visibility-aware status layers on that geometry
             // transition as well as on model changes.
             self.sync_status_animation();
             if selection_changed || !initialized {

@@ -733,7 +733,7 @@ mod suite {
         ));
         let rearmed_timer = tabs::status_timer_active_for_probe(&expiry);
         report.expect(
-            "expired success cleanup is borrow-safe and the status clock follows visibility",
+            "expired success cleanup is borrow-safe and status work follows visibility",
             guard_after == guard_before
                 && expired_help == Some("Terminal tab 1 of 2".to_owned())
                 && armed_timer
@@ -845,7 +845,7 @@ mod suite {
         pump(0.05);
     }
 
-    fn status_display_link_callbacks_and_wake_lifecycle(
+    fn status_compositor_layers_and_wake_lifecycle(
         mtm: MainThreadMarker,
         context: &Rc<GpuContext>,
         report: &mut Report,
@@ -861,7 +861,9 @@ mod suite {
             Some(true),
         ));
 
-        let before = tabs::status_clock_metrics_for_probe(&window).expect("status clock");
+        let before = tabs::status_clock_metrics_for_probe(&window).expect("status metrics");
+        let backing_before =
+            tabs::status_layer_backing_for_probe(&window).expect("idle backing state");
         assert!(tabs::set_tab_activity_for_probe(
             &window,
             0,
@@ -872,22 +874,24 @@ mod suite {
                 progress: None,
             }),
         ));
-        let armed = tabs::status_clock_metrics_for_probe(&window).expect("armed clock");
-        let callback_arrived = wait_until(1.5, || {
-            tabs::status_clock_metrics_for_probe(&window).is_some_and(|metrics| metrics.3 > armed.3)
+        let armed = tabs::status_clock_metrics_for_probe(&window).expect("armed compositor");
+        let backing_armed =
+            tabs::status_layer_backing_for_probe(&window).expect("animated backing state");
+        pump(0.05);
+        let initial_motion = tabs::status_layer_motion_for_probe(&window, 0)
+            .expect("indeterminate presentation layer");
+        let draws_before_motion = tabs::tab_header_snapshot(&window).draw_calls;
+        let compositor_motion_arrived = wait_until(0.5, || {
+            tabs::status_layer_motion_for_probe(&window, 0)
+                .is_some_and(|motion| (motion - initial_motion).abs() > 0.25)
         });
-        let display_timing =
-            tabs::status_display_timing_for_probe(&window).expect("display-link timing");
-        let timing_ratio = display_timing.1 / display_timing.0;
-        let display_timing_valid = display_timing.0.is_normal()
-            && display_timing.1.is_normal()
-            && (0.25..=2.0).contains(&timing_ratio);
+        let draws_after_motion = tabs::tab_header_snapshot(&window).draw_calls;
         for _ in 0..3 {
             assert!(tabs::sync_status_surface_visibility_for_probe(
                 &window, true
             ));
         }
-        let deduplicated = tabs::status_clock_metrics_for_probe(&window).expect("live clock");
+        let deduplicated = tabs::status_clock_metrics_for_probe(&window).expect("live compositor");
 
         assert!(tabs::set_tab_activity_for_probe(
             &window,
@@ -897,6 +901,8 @@ mod suite {
             mt_gpu::TabActivity::Idle,
         ));
         let stopped = tabs::status_clock_metrics_for_probe(&window).expect("stopped clock");
+        let backing_stopped =
+            tabs::status_layer_backing_for_probe(&window).expect("retained backing state");
         pump(0.1);
         let after_stop = tabs::status_clock_metrics_for_probe(&window).expect("quiet clock");
 
@@ -911,9 +917,18 @@ mod suite {
         pump(0.35);
         let held_later = tabs::status_clock_metrics_for_probe(&window).expect("success held");
         let fade_started = wait_until(0.7, || {
-            tabs::status_clock_metrics_for_probe(&window)
-                .is_some_and(|metrics| metrics.3 > held_success.3)
+            tabs::status_clock_metrics_for_probe(&window).is_some_and(|metrics| metrics.0)
         });
+        pump(0.04);
+        let fading_success =
+            tabs::status_clock_metrics_for_probe(&window).expect("success compositor fade");
+        let success_motion =
+            tabs::status_layer_motion_for_probe(&window, 0).expect("success presentation layer");
+        let draws_before_success_motion = tabs::tab_header_snapshot(&window).draw_calls;
+        pump(0.08);
+        let success_motion_later = tabs::status_layer_motion_for_probe(&window, 0)
+            .expect("moving success presentation layer");
+        let draws_after_success_motion = tabs::tab_header_snapshot(&window).draw_calls;
         let success_expired = wait_until(0.7, || {
             tabs::accessibility_tab_help_for_probe(&window, 0)
                 == Some("Terminal tab 1 of 2".to_owned())
@@ -943,11 +958,16 @@ mod suite {
             5,
             mt_gpu::TabActivity::Running,
         ));
-        let resumed = tabs::status_clock_metrics_for_probe(&window).expect("resumed clock");
-        assert!(wait_until(0.5, || {
-            tabs::status_clock_metrics_for_probe(&window)
-                .is_some_and(|metrics| metrics.3 > resumed.3)
-        }));
+        let resumed = tabs::status_clock_metrics_for_probe(&window).expect("resumed compositor");
+        pump(0.05);
+        let resumed_motion =
+            tabs::status_layer_motion_for_probe(&window, 0).expect("running presentation layer");
+        let draws_before_running_motion = tabs::tab_header_snapshot(&window).draw_calls;
+        let running_motion_arrived = wait_until(0.5, || {
+            tabs::status_layer_motion_for_probe(&window, 0)
+                .is_some_and(|motion| (motion - resumed_motion).abs() > 0.01)
+        });
+        let draws_after_running_motion = tabs::tab_header_snapshot(&window).draw_calls;
         assert!(tabs::sync_status_surface_visibility_for_probe(
             &window, false
         ));
@@ -957,9 +977,13 @@ mod suite {
         assert!(tabs::sync_status_surface_visibility_for_probe(
             &window, true
         ));
-        let shown = tabs::status_clock_metrics_for_probe(&window).expect("shown clock");
-        let shown_callback = wait_until(0.5, || {
-            tabs::status_clock_metrics_for_probe(&window).is_some_and(|metrics| metrics.3 > shown.3)
+        let shown = tabs::status_clock_metrics_for_probe(&window).expect("shown compositor");
+        pump(0.05);
+        let shown_motion = tabs::status_layer_motion_for_probe(&window, 0)
+            .expect("shown running presentation layer");
+        let shown_motion_arrived = wait_until(0.5, || {
+            tabs::status_layer_motion_for_probe(&window, 0)
+                .is_some_and(|motion| (motion - shown_motion).abs() > 0.01)
         });
 
         window.close();
@@ -971,21 +995,30 @@ mod suite {
         ));
 
         report.expect(
-            "real display-link callbacks drive status motion and stop across every lifecycle edge",
+            "Core Animation drives status motion without main-thread redraw and stops across every lifecycle edge",
             !before.0
                 && !before.1
+                && backing_before == (false, false)
                 && armed.0
+                && backing_armed == (true, true)
                 && armed.2 == before.2 + 1
-                && callback_arrived
-                && display_timing_valid
+                && armed.3 == 1
+                && compositor_motion_arrived
+                && draws_after_motion == draws_before_motion
                 && deduplicated.2 == armed.2
+                && deduplicated.3 == armed.3
                 && !stopped.0
                 && !stopped.1
+                && backing_stopped == (true, true)
                 && after_stop.3 == stopped.3
                 && !held_success.0
                 && held_success.1
                 && held_later.3 == held_success.3
                 && fade_started
+                && fading_success.0
+                && fading_success.3 == 1
+                && success_motion_later + 0.02 < success_motion
+                && draws_after_success_motion == draws_before_success_motion
                 && success_expired
                 && !after_success.0
                 && !after_success.1
@@ -996,22 +1029,27 @@ mod suite {
                 && !after_reduced.0
                 && !after_reduced.1
                 && resumed.0
+                && !resumed.1
+                && resumed.3 == 3
+                && running_motion_arrived
+                && draws_after_running_motion == draws_before_running_motion
                 && !hidden.0
                 && !hidden.1
-                && hidden_later.3 == hidden.3
+                && hidden_later.2 == hidden.2
                 && shown.0
                 && shown.2 == resumed.2 + 1
-                && shown_callback
+                && shown.3 == 3
+                && shown_motion_arrived
                 && !closed.0
                 && !closed.1
                 && closed_later.3 == closed.3,
             format!(
-                "before={before:?}, armed={armed:?}, callback={callback_arrived}, display_timing={display_timing:?}, dedup={deduplicated:?}, \
-                 stopped={stopped:?}->{after_stop:?}, held={held_success:?}->{held_later:?}, \
-                 fade={fade_started}, expired={success_expired}/{after_success:?}, \
+                "before={before:?}/{backing_before:?}, armed={armed:?}/{backing_armed:?}, compositor_motion={compositor_motion_arrived}, progress_draws={draws_before_motion}->{draws_after_motion}, dedup={deduplicated:?}, \
+                 stopped={stopped:?}/{backing_stopped:?}->{after_stop:?}, held={held_success:?}->{held_later:?}, \
+                 fade={fade_started}/{fading_success:?}, success_motion={success_motion:.3}->{success_motion_later:.3}, success_draws={draws_before_success_motion}->{draws_after_success_motion}, expired={success_expired}/{after_success:?}, \
                  reduced={reduced_success:?}/{reduced_expired}/{after_reduced:?}, \
-                 resumed={resumed:?}, hidden={hidden:?}->{hidden_later:?}, \
-                 shown={shown:?}/{shown_callback}, closed={closed:?}->{closed_later:?}"
+                 resumed={resumed:?}/{running_motion_arrived}, running_draws={draws_before_running_motion}->{draws_after_running_motion}, hidden={hidden:?}->{hidden_later:?}, \
+                 shown={shown:?}/{shown_motion_arrived}, closed={closed:?}->{closed_later:?}"
             ),
         );
     }
@@ -1127,7 +1165,7 @@ mod suite {
         );
         real_protocol_status_pipeline_preserves_completion_identity(mtm, &context, &mut report);
         masked_success_keeps_its_original_fade_and_expiry_deadline(mtm, &context, &mut report);
-        status_display_link_callbacks_and_wake_lifecycle(mtm, &context, &mut report);
+        status_compositor_layers_and_wake_lifecycle(mtm, &context, &mut report);
 
         let guard_after = mt_shell::view::guard_failures();
         report.expect(

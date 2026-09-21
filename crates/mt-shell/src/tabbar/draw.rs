@@ -373,6 +373,7 @@ impl TabHeaderView {
         };
         let context = graphics.CGContext();
         let now = Instant::now();
+        let reduce_motion = self.ivars().reduce_motion.get();
         graphics.saveGraphicsState();
         let overflow = [layout.left_fade(), layout.right_fade()]
             .into_iter()
@@ -441,9 +442,16 @@ impl TabHeaderView {
             }
             fill_tab_shape(&context, rect, TAB_RADIUS * zoom);
             let status = tab_activities.get(index).copied();
-            let progress = status.and_then(|status| {
-                progress_visual(status, now, self.ivars().reduce_motion.get())
-                    .map(|visual| (status, visual))
+            let compositor_animated =
+                status.is_some_and(|status| status_is_animated(status, now, reduce_motion));
+            let has_progress = status
+                .is_some_and(|status| matches!(status.activity, mt_gpu::TabActivity::Progress(_)));
+            // Core Animation owns continuous progress motion. Avoid even evaluating the
+            // fallback cosine when an unrelated AppKit event repaints the tab chrome.
+            let static_progress = (!compositor_animated).then(|| {
+                status.and_then(|status| {
+                    progress_visual(status, now, reduce_motion).map(|visual| (status, visual))
+                })
             });
             let status_track = tab_progress_rect(rect, zoom);
             let measured_width = tab_inputs.get(index).map_or(0.0, |input| input.label_width);
@@ -461,7 +469,7 @@ impl TabHeaderView {
                 title_dirty,
                 close_ink_rect(rect, zoom),
             );
-            if let Some((status, visual)) = progress
+            if let Some((status, visual)) = static_progress.flatten()
                 && dirty_content.progress
             {
                 let mt_gpu::TabActivity::Progress(report) = status.activity else {
@@ -469,7 +477,7 @@ impl TabHeaderView {
                 };
                 let colour = progress_colour(&palette, report.state);
                 draw_tab_progress(&context, rect, zoom, colour, visual, tab_opacity);
-            } else if progress.is_none() && selection_alpha > 0.0 && dirty_content.progress {
+            } else if !has_progress && selection_alpha > 0.0 && dirty_content.progress {
                 if selection_alpha >= 1.0 && tab_opacity >= 1.0 {
                     palette.accent.setFill();
                 } else {
@@ -478,7 +486,8 @@ impl TabHeaderView {
                 NSBezierPath::fillRect(status_track);
             }
             if let Some(status) = status
-                && let Some(visual) = badge_visual(status, now, self.ivars().reduce_motion.get())
+                && !compositor_animated
+                && let Some(visual) = badge_visual(status, now, reduce_motion)
                 && dirty_content.badge
             {
                 let colour = match status.activity {
@@ -549,27 +558,36 @@ impl TabHeaderView {
             let status = tab_activities.get(drag.source).copied();
             let progress_rect = tab_progress_rect(ghost, zoom);
             let badge_rect = status_badge_rect(ghost, zoom, 2.2);
-            if let Some(status) = status
-                && let Some(visual) = progress_visual(status, now, self.ivars().reduce_motion.get())
-                && let mt_gpu::TabActivity::Progress(report) = status.activity
-                && NSIntersectsRect(progress_rect, dirty)
-            {
-                draw_tab_progress(
-                    &context,
-                    ghost,
-                    zoom,
-                    progress_colour(&palette, report.state),
-                    visual,
-                    1.0,
-                );
-            } else {
+            let compositor_animated =
+                status.is_some_and(|status| status_is_animated(status, now, reduce_motion));
+            let has_progress = status
+                .is_some_and(|status| matches!(status.activity, mt_gpu::TabActivity::Progress(_)));
+            let static_progress = (!compositor_animated).then(|| {
+                status.and_then(|status| {
+                    progress_visual(status, now, reduce_motion).map(|visual| (status, visual))
+                })
+            });
+            if let Some((status, visual)) = static_progress.flatten() {
+                if let mt_gpu::TabActivity::Progress(report) = status.activity
+                    && NSIntersectsRect(progress_rect, dirty)
+                {
+                    draw_tab_progress(
+                        &context,
+                        ghost,
+                        zoom,
+                        progress_colour(&palette, report.state),
+                        visual,
+                        1.0,
+                    );
+                }
+            } else if !has_progress {
                 if NSIntersectsRect(progress_rect, dirty) {
                     palette.accent.setFill();
                     NSBezierPath::fillRect(progress_rect);
                 }
                 if let Some(status) = status
-                    && let Some(visual) =
-                        badge_visual(status, now, self.ivars().reduce_motion.get())
+                    && !compositor_animated
+                    && let Some(visual) = badge_visual(status, now, reduce_motion)
                     && NSIntersectsRect(badge_rect, dirty)
                 {
                     let colour = match status.activity {

@@ -460,6 +460,153 @@ mod suite {
         window.close();
     }
 
+    fn compositor_status_layer_tracks_the_drag_ghost(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        assert!(tabs::select_tab(&window, 1));
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            7_500,
+            1,
+            mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+                state: mt_core::ProgressState::Indeterminate,
+                progress: None,
+            }),
+        ));
+        pump(0.05);
+        let initial_metrics =
+            tabs::status_clock_metrics_for_probe(&window).expect("status compositor");
+        assert!(initial_metrics.0 && !initial_metrics.1 && initial_metrics.3 == 1);
+        let initial_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("initial tabs");
+        let initial_layer =
+            tabs::status_layer_frame_for_probe(&window, 0).expect("initial logical layer");
+        let initial_rendered = tabs::status_layer_rendered_frame_for_probe(&window, 0)
+            .expect("initial rendered layer");
+        assert_eq!(initial_rendered, initial_layer);
+        assert!(
+            initial_rendered.1 >= initial_visual.tabs[0].1 + initial_visual.tabs[0].3 / 2,
+            "the progress compositor layer must render on the tab's lower half: tab={:?}, layer={initial_rendered:?}",
+            initial_visual.tabs[0],
+        );
+
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let source = tabs::tab_drag_point_for_probe(&window, 0).expect("source");
+        let first_target = NSPoint::new(source.x + 20.0, source.y);
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDown,
+            &mouse(&window, NSEventType::LeftMouseDown, source, 75_001),
+        );
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, first_target, 75_002),
+        );
+        let first_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("first drag");
+        let first_ghost_x = first_visual.drag_ghost_x_milli.expect("first ghost");
+        let first_layer = tabs::status_layer_frame_for_probe(&window, 0).expect("first layer");
+        let first_rendered =
+            tabs::status_layer_rendered_frame_for_probe(&window, 0).expect("first rendered layer");
+        assert_eq!(first_rendered, first_layer);
+        assert_eq!(first_layer.0, first_ghost_x);
+        assert_eq!(first_layer.2, first_visual.tabs[0].2);
+
+        let second_target = NSPoint::new(source.x + 38.0, source.y);
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(
+                &window,
+                NSEventType::LeftMouseDragged,
+                second_target,
+                75_003,
+            ),
+        );
+        let second_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("second drag");
+        let second_ghost_x = second_visual.drag_ghost_x_milli.expect("second ghost");
+        let second_layer = tabs::status_layer_frame_for_probe(&window, 0).expect("second layer");
+        let second_rendered =
+            tabs::status_layer_rendered_frame_for_probe(&window, 0).expect("second rendered layer");
+        assert_eq!(second_rendered, second_layer);
+        let moved_metrics =
+            tabs::status_clock_metrics_for_probe(&window).expect("moved compositor");
+        assert_ne!(second_ghost_x, first_ghost_x);
+        assert_eq!(second_layer.0, second_ghost_x);
+        assert_eq!(second_layer.2, second_visual.tabs[0].2);
+        assert_eq!(
+            moved_metrics.2, initial_metrics.2,
+            "geometry-only drag updates must not restart compositor motion",
+        );
+
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseUp,
+            &mouse(&window, NSEventType::LeftMouseUp, second_target, 75_004),
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        println!("ok   compositor status follows drag geometry without restarting motion");
+        window.close();
+    }
+
+    fn compositor_progress_layers_stay_on_each_tabs_bottom_edge(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        let _second = append(mtm, context, &window, "second");
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+        for index in 0..2 {
+            assert!(tabs::set_tab_activity_for_probe(
+                &window,
+                index,
+                7_600 + index,
+                1,
+                mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+                    state: mt_core::ProgressState::Indeterminate,
+                    progress: None,
+                }),
+            ));
+        }
+        pump(0.05);
+
+        let metrics = tabs::status_clock_metrics_for_probe(&window).expect("status compositor");
+        assert!(metrics.0 && !metrics.1 && metrics.3 == 2);
+        let visual = tabs::visual_motion_snapshot_for_probe(&window).expect("tab geometry");
+        for (index, tab) in visual.tabs.iter().copied().enumerate() {
+            let logical =
+                tabs::status_layer_frame_for_probe(&window, index).expect("logical progress layer");
+            let rendered = tabs::status_layer_rendered_frame_for_probe(&window, index)
+                .expect("rendered progress layer");
+            assert_eq!(rendered, logical, "tab {index} compositor/view mismatch");
+            assert_eq!(rendered.0, tab.0, "tab {index} progress x");
+            assert_eq!(rendered.2, tab.2, "tab {index} progress width");
+            assert_eq!(
+                rendered.1 + rendered.3,
+                tab.1 + tab.3,
+                "tab {index} progress must touch the lower edge, not the upper edge",
+            );
+        }
+
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        println!("ok   compositor progress stays on every tab's lower edge");
+        window.close();
+    }
+
     fn reduced_motion_drag_reconciles_status_and_exact_ax_geometry(
         mtm: MainThreadMarker,
         context: &Rc<GpuContext>,
@@ -489,7 +636,7 @@ mod suite {
         assert_eq!(
             tabs::status_clock_metrics_for_probe(&window).map(|metrics| (metrics.0, metrics.1)),
             Some((false, false)),
-            "a fully clipped success needs neither a display link nor a deferred wake"
+            "a fully clipped success needs neither a compositor layer nor a deferred wake"
         );
 
         let header = tabs::tab_header_view_for_probe(&window).expect("header");
@@ -675,6 +822,8 @@ mod suite {
         synthetic_pointer_release_preserves_presented_x(mtm, &context);
         release_overlap_hit_routes_to_the_visually_top_stable_tab(mtm, &context);
         synthetic_noop_release_settles_instead_of_snapping(mtm, &context);
+        compositor_progress_layers_stay_on_each_tabs_bottom_edge(mtm, &context);
+        compositor_status_layer_tracks_the_drag_ghost(mtm, &context);
         reduced_motion_drag_reconciles_status_and_exact_ax_geometry(mtm, &context);
         ordinary_drag_motion_reconciles_status_on_animation_ticks(mtm, &context);
         println!("tab visuals: focused visual state passed");

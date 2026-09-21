@@ -1,9 +1,9 @@
 //! Protocol-driven tab status indicators.
 //!
-//! One display-synchronised link is shared by every animated badge or indeterminate
-//! progress bar in a window and exists only while motion is visible (plus one deferred
-//! cleanup tick for an expired visible success). Determinate progress, static failures and
-//! idle tabs cost no display link, no process polling and no per-frame allocation.
+//! Continuous motion is owned by Core Animation layers, so pulse/bounce/fade interpolation
+//! stays display-synchronised without a main-thread display-link callback or per-frame
+//! `drawRect:` work. Determinate progress, static failures and idle tabs create no status
+//! layers; one-shot timers only enter or retire the bounded success fade.
 
 use super::*;
 
@@ -12,6 +12,33 @@ pub(super) const SUCCESS_FADE: Duration = Duration::from_millis(400);
 const PULSE_PERIOD_SECONDS: f64 = 1.4;
 pub(super) const PROGRESS_BOUNCE_PERIOD_SECONDS: f64 = 2.4;
 const PROGRESS_SEGMENT_FRACTION: f64 = 0.25;
+const STATUS_LAYER_Z: f64 = 1_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusAnimationIdentity {
+    Running {
+        started_at: Instant,
+    },
+    Progress {
+        started_at: Instant,
+        state: mt_core::ProgressState,
+    },
+    Success {
+        deadline: Instant,
+    },
+}
+
+pub(super) struct StatusAnimationLayer {
+    id: TabId,
+    identity: StatusAnimationIdentity,
+    seen_generation: u64,
+    style_revision: u64,
+    host: Retained<CALayer>,
+    foreground: Retained<CALayer>,
+    background: Option<Retained<CALayer>>,
+    progress_travel: f64,
+    view_frame: NSRect,
+}
 
 #[inline]
 fn success_deadline(status: crate::tab_controller::TabActivityPresentation) -> Instant {
@@ -181,22 +208,102 @@ pub(super) fn status_indicator_rect(
     }
 }
 
+/// Maps one AppKit rect into the view's root backing layer.
+///
+/// AppKit applies the flipped view coordinate system at this one boundary. Descendant
+/// layers inherit that orientation; setting `geometryFlipped` again, or inverting their
+/// local y manually, mirrors lower progress bands onto the top edge.
+pub(super) fn appkit_rect_in_root_layer(
+    rect: NSRect,
+    view_bounds: NSRect,
+    root_geometry_flipped: bool,
+) -> NSRect {
+    let x = rect.origin.x - view_bounds.origin.x;
+    let appkit_y = rect.origin.y - view_bounds.origin.y;
+    let y = if root_geometry_flipped {
+        appkit_y
+    } else {
+        view_bounds.size.height - appkit_y - rect.size.height
+    };
+    NSRect::new(NSPoint::new(x, y), rect.size)
+}
+
+pub(super) fn appkit_rect_in_inherited_layer(rect: NSRect, parent_view_rect: NSRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            rect.origin.x - parent_view_rect.origin.x,
+            rect.origin.y - parent_view_rect.origin.y,
+        ),
+        rect.size,
+    )
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn layer_rect_in_appkit(
+    rect: NSRect,
+    parent_view_rect: NSRect,
+    parent_geometry_flipped: bool,
+) -> NSRect {
+    let y = if parent_geometry_flipped {
+        rect.origin.y
+    } else {
+        parent_view_rect.size.height - rect.origin.y - rect.size.height
+    };
+    NSRect::new(
+        NSPoint::new(
+            parent_view_rect.origin.x + rect.origin.x,
+            parent_view_rect.origin.y + y,
+        ),
+        rect.size,
+    )
+}
+
+fn tab_layout_rect(rect: mt_gpu::tab_layout::Rect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.x, rect.y),
+        objc2_foundation::NSSize::new(rect.width, rect.height),
+    )
+}
+
+#[inline]
+pub(super) fn status_animation_identity(
+    status: crate::tab_controller::TabActivityPresentation,
+    now: Instant,
+    reduce_motion: bool,
+) -> Option<StatusAnimationIdentity> {
+    if reduce_motion {
+        return None;
+    }
+    match status.activity {
+        mt_gpu::TabActivity::Running => Some(StatusAnimationIdentity::Running {
+            started_at: status.changed_at,
+        }),
+        mt_gpu::TabActivity::Succeeded
+            if now >= success_fade_start(status) && now < success_deadline(status) =>
+        {
+            Some(StatusAnimationIdentity::Success {
+                deadline: success_deadline(status),
+            })
+        }
+        mt_gpu::TabActivity::Progress(report) => {
+            progress_is_indeterminate(report).then_some(StatusAnimationIdentity::Progress {
+                started_at: status.changed_at,
+                state: report.state,
+            })
+        }
+        mt_gpu::TabActivity::Idle
+        | mt_gpu::TabActivity::Succeeded
+        | mt_gpu::TabActivity::Failed => None,
+    }
+}
+
 #[inline]
 pub(super) fn status_is_animated(
     status: crate::tab_controller::TabActivityPresentation,
     now: Instant,
     reduce_motion: bool,
 ) -> bool {
-    match status.activity {
-        mt_gpu::TabActivity::Running => !reduce_motion,
-        mt_gpu::TabActivity::Succeeded => {
-            !reduce_motion && now >= success_fade_start(status) && now < success_deadline(status)
-        }
-        mt_gpu::TabActivity::Progress(report) => {
-            progress_is_indeterminate(report) && !reduce_motion
-        }
-        mt_gpu::TabActivity::Idle | mt_gpu::TabActivity::Failed => false,
-    }
+    status_animation_identity(status, now, reduce_motion).is_some()
 }
 
 #[inline]
@@ -207,6 +314,324 @@ pub(super) fn status_success_expired(
     status
         .success_deadline
         .is_some_and(|deadline| now >= deadline)
+}
+
+#[derive(Clone, Copy)]
+struct ScalarMotion<'a> {
+    key: &'a str,
+    key_path: &'a str,
+    from: f32,
+    to: f32,
+    duration: f64,
+    phase: f64,
+    autoreverses: bool,
+    repeats: bool,
+    eased: bool,
+}
+
+fn add_scalar_animation(layer: &CALayer, motion: ScalarMotion<'_>) {
+    let key_path = NSString::from_str(motion.key_path);
+    let animation = CABasicAnimation::animationWithKeyPath(Some(&key_path));
+    let from = NSNumber::new_f32(motion.from);
+    let to = NSNumber::new_f32(motion.to);
+    unsafe {
+        animation.setFromValue(Some(&from));
+        animation.setToValue(Some(&to));
+    }
+    animation.setDuration(motion.duration.max(0.000_1));
+    animation.setAutoreverses(motion.autoreverses);
+    if motion.repeats {
+        animation.setRepeatCount(f32::INFINITY);
+    }
+    let timing = if motion.eased {
+        CAMediaTimingFunction::functionWithControlPoints(0.42, 0.0, 0.58, 1.0)
+    } else {
+        CAMediaTimingFunction::functionWithControlPoints(0.0, 0.0, 1.0, 1.0)
+    };
+    animation.setTimingFunction(Some(&timing));
+    let local_now = layer.convertTime_fromLayer(CACurrentMediaTime(), None);
+    animation.setBeginTime(local_now - motion.phase.max(0.0));
+    layer.addAnimation_forKey(&animation, Some(&NSString::from_str(motion.key)));
+}
+
+impl StatusAnimationLayer {
+    fn new(
+        id: TabId,
+        identity: StatusAnimationIdentity,
+        seen_generation: u64,
+        parent: &CALayer,
+    ) -> Self {
+        let host = CALayer::new();
+        let foreground = CALayer::new();
+        let background = match identity {
+            StatusAnimationIdentity::Success { .. } => None,
+            StatusAnimationIdentity::Running { .. } | StatusAnimationIdentity::Progress { .. } => {
+                Some(CALayer::new())
+            }
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        host.setDoubleSided(false);
+        foreground.setDoubleSided(false);
+        if let Some(background) = background.as_ref() {
+            background.setDoubleSided(false);
+            host.addSublayer(background);
+        }
+        host.addSublayer(&foreground);
+        parent.addSublayer(&host);
+        CATransaction::commit();
+        Self {
+            id,
+            identity,
+            seen_generation,
+            style_revision: u64::MAX,
+            host,
+            foreground,
+            background,
+            progress_travel: -1.0,
+            view_frame: NSRect::new(NSPoint::ZERO, objc2_foundation::NSSize::new(0.0, 0.0)),
+        }
+    }
+
+    fn configure_style(&mut self, palette: &Palette, revision: u64) {
+        if self.style_revision == revision {
+            return;
+        }
+        let colour = match self.identity {
+            StatusAnimationIdentity::Running { .. } => &palette.accent,
+            StatusAnimationIdentity::Success { .. } => &palette.status_ok,
+            StatusAnimationIdentity::Progress { state, .. } => progress_colour(palette, state),
+        };
+        let colour = colour.CGColor();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.foreground.setBackgroundColor(Some(&colour));
+        if let Some(background) = self.background.as_ref() {
+            background.setBackgroundColor(Some(&colour));
+        }
+        CATransaction::commit();
+        self.style_revision = revision;
+    }
+
+    fn configure_geometry(
+        &mut self,
+        view_frame: NSRect,
+        strip: mt_gpu::tab_layout::Rect,
+        opacity: f64,
+        z_position: f64,
+        zoom: f64,
+        contents_scale: f64,
+    ) -> bool {
+        let strip = tab_layout_rect(strip);
+        let local = appkit_rect_in_inherited_layer(view_frame, strip);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.host.setFrame(local);
+        self.host.setOpacity(opacity.clamp(0.0, 1.0) as f32);
+        self.host.setZPosition(z_position);
+        self.host.setContentsScale(contents_scale);
+        self.foreground.setContentsScale(contents_scale);
+        if let Some(background) = self.background.as_ref() {
+            background.setContentsScale(contents_scale);
+        }
+
+        let mut progress_geometry_changed = false;
+        match self.identity {
+            StatusAnimationIdentity::Progress { .. } => {
+                let fill_width = view_frame.size.width * PROGRESS_SEGMENT_FRACTION;
+                let fill = NSRect::new(
+                    NSPoint::ZERO,
+                    objc2_foundation::NSSize::new(fill_width, view_frame.size.height),
+                );
+                if let Some(track) = self.background.as_ref() {
+                    track.setFrame(NSRect::new(NSPoint::ZERO, view_frame.size));
+                    track.setOpacity(0.22);
+                    track.setCornerRadius(0.0);
+                }
+                self.foreground.setFrame(fill);
+                self.foreground.setOpacity(1.0);
+                self.foreground.setCornerRadius(0.0);
+                let travel = (view_frame.size.width - fill_width).max(0.0);
+                progress_geometry_changed = (self.progress_travel - travel).abs() > f64::EPSILON;
+                self.progress_travel = travel;
+            }
+            StatusAnimationIdentity::Running { .. } | StatusAnimationIdentity::Success { .. } => {
+                let diameter = TAB_STATUS_DOT_WIDTH * zoom;
+                let dot = NSRect::new(
+                    NSPoint::new(
+                        (view_frame.size.width - diameter) / 2.0,
+                        (view_frame.size.height - diameter) / 2.0,
+                    ),
+                    objc2_foundation::NSSize::new(diameter, diameter),
+                );
+                self.foreground.setFrame(dot);
+                self.foreground.setCornerRadius(diameter / 2.0);
+                if let Some(halo) = self.background.as_ref() {
+                    halo.setFrame(dot);
+                    halo.setCornerRadius(diameter / 2.0);
+                }
+            }
+        }
+        CATransaction::commit();
+        self.view_frame = view_frame;
+        progress_geometry_changed
+    }
+
+    fn install_motion(&self, now: Instant) {
+        self.foreground.removeAllAnimations();
+        if let Some(background) = self.background.as_ref() {
+            background.removeAllAnimations();
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        match self.identity {
+            StatusAnimationIdentity::Running { started_at } => {
+                self.foreground.setOpacity(0.62);
+                let halo = self.background.as_ref().expect("running halo");
+                halo.setOpacity(0.08);
+                halo.setTransform(CATransform3D::new_scale(1.45, 1.45, 1.0));
+                CATransaction::commit();
+                let phase =
+                    now.saturating_duration_since(started_at).as_secs_f64() % PULSE_PERIOD_SECONDS;
+                let half_period = PULSE_PERIOD_SECONDS / 2.0;
+                add_scalar_animation(
+                    &self.foreground,
+                    ScalarMotion {
+                        key: "mt.status.core.opacity",
+                        key_path: "opacity",
+                        from: 0.62,
+                        to: 1.0,
+                        duration: half_period,
+                        phase,
+                        autoreverses: true,
+                        repeats: true,
+                        eased: true,
+                    },
+                );
+                add_scalar_animation(
+                    halo,
+                    ScalarMotion {
+                        key: "mt.status.halo.opacity",
+                        key_path: "opacity",
+                        from: 0.08,
+                        to: 0.24,
+                        duration: half_period,
+                        phase,
+                        autoreverses: true,
+                        repeats: true,
+                        eased: true,
+                    },
+                );
+                add_scalar_animation(
+                    halo,
+                    ScalarMotion {
+                        key: "mt.status.halo.scale",
+                        key_path: "transform.scale",
+                        from: 1.45,
+                        to: 1.8,
+                        duration: half_period,
+                        phase,
+                        autoreverses: true,
+                        repeats: true,
+                        eased: true,
+                    },
+                );
+            }
+            StatusAnimationIdentity::Progress { started_at, .. } => {
+                self.foreground.setOpacity(1.0);
+                if let Some(track) = self.background.as_ref() {
+                    track.setOpacity(0.22);
+                }
+                CATransaction::commit();
+                let phase = now.saturating_duration_since(started_at).as_secs_f64()
+                    % PROGRESS_BOUNCE_PERIOD_SECONDS;
+                let half_period = PROGRESS_BOUNCE_PERIOD_SECONDS / 2.0;
+                let start = self.foreground.position().x as f32;
+                add_scalar_animation(
+                    &self.foreground,
+                    ScalarMotion {
+                        key: "mt.status.progress.position",
+                        key_path: "position.x",
+                        from: start,
+                        to: (f64::from(start) + self.progress_travel) as f32,
+                        duration: half_period,
+                        phase,
+                        autoreverses: true,
+                        repeats: true,
+                        eased: true,
+                    },
+                );
+            }
+            StatusAnimationIdentity::Success { deadline } => {
+                self.foreground.setOpacity(0.0);
+                CATransaction::commit();
+                let remaining = deadline.saturating_duration_since(now).as_secs_f64();
+                let alpha = (remaining / SUCCESS_FADE.as_secs_f64()).clamp(0.0, 1.0) as f32;
+                add_scalar_animation(
+                    &self.foreground,
+                    ScalarMotion {
+                        key: "mt.status.success.opacity",
+                        key_path: "opacity",
+                        from: alpha,
+                        to: 0.0,
+                        duration: remaining,
+                        phase: 0.0,
+                        autoreverses: false,
+                        repeats: false,
+                        eased: false,
+                    },
+                );
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn animation_count(&self) -> usize {
+        self.foreground.animationKeys().map_or(0, |keys| keys.len())
+            + self
+                .background
+                .as_ref()
+                .and_then(|layer| layer.animationKeys())
+                .map_or(0, |keys| keys.len())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn belongs_to(&self, id: TabId) -> bool {
+        self.id == id
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn view_frame(&self) -> NSRect {
+        self.view_frame
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn presentation_scalar(&self) -> f64 {
+        let presentation = unsafe { self.foreground.presentationLayer() };
+        let layer = presentation.as_deref().unwrap_or(&self.foreground);
+        match self.identity {
+            StatusAnimationIdentity::Progress { .. } => layer.position().x,
+            StatusAnimationIdentity::Running { .. } | StatusAnimationIdentity::Success { .. } => {
+                f64::from(layer.opacity())
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn rendered_view_frame(&self, root: &CALayer, view_bounds: NSRect) -> NSRect {
+        let root_rect = self
+            .host
+            .convertRect_toLayer(self.host.bounds(), Some(root));
+        layer_rect_in_appkit(root_rect, view_bounds, root.isGeometryFlipped())
+    }
+
+    fn remove(&self) {
+        self.foreground.removeAllAnimations();
+        if let Some(background) = self.background.as_ref() {
+            background.removeAllAnimations();
+        }
+        self.host.removeFromSuperlayer();
+    }
 }
 
 impl TabHeaderView {
@@ -281,31 +706,12 @@ impl TabHeaderView {
         }
     }
 
-    fn status_animation_active_on_surface(&self, now: Instant, surface_visible: bool) -> bool {
-        if !surface_visible {
-            return false;
-        }
-        let reduce_motion = self.ivars().reduce_motion.get();
-        let zoom = crate::settings_ui::zoom();
-        let layout = self.ivars().layout.borrow();
-        self.ivars()
-            .tab_activities
-            .borrow()
-            .iter()
-            .enumerate()
-            .any(|(index, status)| {
-                (status_is_animated(*status, now, reduce_motion)
-                    || status_success_expired(*status, now))
-                    && self.status_tab_visible(&layout, index, *status, zoom)
-            })
-    }
-
     fn next_status_wake_on_surface(&self, now: Instant, surface_visible: bool) -> Option<Duration> {
         if !surface_visible {
             return None;
         }
         let reduce_motion = self.ivars().reduce_motion.get();
-        let zoom = crate::settings_ui::zoom();
+        let zoom = self.ivars().metrics_zoom.get();
         let layout = self.ivars().layout.borrow();
         self.ivars()
             .tab_activities
@@ -314,60 +720,223 @@ impl TabHeaderView {
             .enumerate()
             .filter(|(index, status)| self.status_tab_visible(&layout, *index, **status, zoom))
             .filter_map(|(_, status)| {
-                let deadline = status.success_deadline?;
-                let wake = if status.activity == mt_gpu::TabActivity::Succeeded && !reduce_motion {
-                    success_fade_start(*status)
+                let deadline = if status.activity == mt_gpu::TabActivity::Succeeded {
+                    success_deadline(*status)
+                } else {
+                    status.success_deadline?
+                };
+                if deadline <= now {
+                    return Some(Duration::ZERO);
+                }
+                let fade_start = success_fade_start(*status);
+                let wake = if status.activity == mt_gpu::TabActivity::Succeeded
+                    && !reduce_motion
+                    && now < fade_start
+                {
+                    fade_start
                 } else {
                     deadline
                 };
-                (wake > now).then_some(wake.saturating_duration_since(now))
+                Some(wake.saturating_duration_since(now))
             })
             .min()
     }
 
+    fn status_layer_container(&self) -> Option<Retained<CALayer>> {
+        if let Some(container) = self.ivars().status_layer_container.borrow().as_ref() {
+            return Some(container.clone());
+        }
+        let parent = self.layer()?;
+        let container = CALayer::new();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        container.setDoubleSided(false);
+        container.setMasksToBounds(true);
+        container.setZPosition(STATUS_LAYER_Z);
+        container.setHidden(true);
+        parent.addSublayer(&container);
+        CATransaction::commit();
+        *self.ivars().status_layer_container.borrow_mut() = Some(container.clone());
+        Some(container)
+    }
+
+    fn status_container_frame(&self, strip: mt_gpu::tab_layout::Rect, root: &CALayer) -> NSRect {
+        appkit_rect_in_root_layer(
+            tab_layout_rect(strip),
+            self.bounds(),
+            root.isGeometryFlipped(),
+        )
+    }
+
+    fn status_layer_geometry(
+        &self,
+        layout: &TabLayout,
+        strip: mt_gpu::tab_layout::Rect,
+        index: usize,
+        status: crate::tab_controller::TabActivityPresentation,
+        zoom: f64,
+    ) -> Option<(NSRect, f64, f64)> {
+        let ghost = self.internal_drag_ghost_rect(layout, index);
+        let (tab, opacity, z_position) = if let Some(ghost) = ghost {
+            (ghost, 1.0, 10_000.0 + index as f64)
+        } else {
+            let tab = self.rendered_tab_rect(index)?;
+            let opacity = self
+                .ivars()
+                .structure_fades
+                .borrow()
+                .get(index)
+                .map_or(1.0, |fade| fade.value);
+            (tab, opacity, index as f64)
+        };
+        let indicator = status_indicator_rect(tab, status.activity, zoom);
+        status_rect_visible_in_strip(indicator, strip).then_some((indicator, opacity, z_position))
+    }
+
+    fn sync_status_layers(&self, now: Instant, surface_visible: bool) {
+        let generation = self.ivars().status_layer_generation.get().wrapping_add(1);
+        self.ivars().status_layer_generation.set(generation);
+        if !surface_visible {
+            let mut layers = self.ivars().status_layers.borrow_mut();
+            for layer in layers.drain(..) {
+                layer.remove();
+            }
+            if let Some(container) = self.ivars().status_layer_container.borrow().as_ref() {
+                container.setHidden(true);
+            }
+            return;
+        }
+
+        let reduce_motion = self.ivars().reduce_motion.get();
+        let zoom = self.ivars().metrics_zoom.get();
+        let needs_compositor_backing = {
+            let layout = self.ivars().layout.borrow();
+            self.ivars()
+                .tab_activities
+                .borrow()
+                .iter()
+                .copied()
+                .enumerate()
+                .any(|(index, status)| {
+                    status_animation_identity(status, now, reduce_motion).is_some()
+                        && self.status_tab_visible(&layout, index, status, zoom)
+                })
+        };
+        if needs_compositor_backing && !self.wantsLayer() {
+            // Perform the AppKit mode switch with no model/layout RefCell borrow live. It may
+            // establish the root backing layer synchronously, and drawing callbacks must be
+            // free to observe the cached model without re-entrant borrow failures.
+            self.setWantsLayer(true);
+        }
+        let layout = self.ivars().layout.borrow();
+        let strip = structure_clip_rect(layout.strip_rect(), self.ivars().plus_slide.get().value);
+        let ids = self.ivars().tab_ids.borrow();
+        let activities = self.ivars().tab_activities.borrow();
+        let palette = self.ivars().palette.borrow();
+        let style_revision = self.ivars().status_style_revision.get();
+        let contents_scale = self
+            .window()
+            .map_or(1.0, |window| window.backingScaleFactor());
+        let mut layers = self.ivars().status_layers.borrow_mut();
+        let mut container: Option<Retained<CALayer>> = None;
+
+        for (index, status) in activities.iter().copied().enumerate() {
+            let Some(identity) = status_animation_identity(status, now, reduce_motion) else {
+                continue;
+            };
+            let Some(id) = ids.get(index).copied() else {
+                continue;
+            };
+            let Some((frame, opacity, z_position)) =
+                self.status_layer_geometry(&layout, strip, index, status, zoom)
+            else {
+                continue;
+            };
+            let parent = match container.as_ref() {
+                Some(container) => container.clone(),
+                None => {
+                    let Some(created) = self.status_layer_container() else {
+                        continue;
+                    };
+                    let Some(root) = self.layer() else {
+                        continue;
+                    };
+                    CATransaction::begin();
+                    CATransaction::setDisableActions(true);
+                    created.setFrame(self.status_container_frame(strip, &root));
+                    created.setContentsScale(contents_scale);
+                    created.setHidden(false);
+                    CATransaction::commit();
+                    container = Some(created.clone());
+                    created
+                }
+            };
+
+            let mut position = layers.iter().position(|layer| layer.id == id);
+            if position.is_some_and(|position| layers[position].identity != identity) {
+                let old = layers.remove(position.expect("existing status layer"));
+                self.setNeedsDisplayInRect(old.view_frame);
+                old.remove();
+                position = None;
+            }
+            let is_new = position.is_none();
+            let position = position.unwrap_or_else(|| {
+                layers.push(StatusAnimationLayer::new(id, identity, generation, &parent));
+                #[cfg(debug_assertions)]
+                self.ivars()
+                    .status_layer_starts
+                    .set(self.ivars().status_layer_starts.get().saturating_add(1));
+                layers.len() - 1
+            });
+            let layer = &mut layers[position];
+            layer.seen_generation = generation;
+            layer.configure_style(&palette, style_revision);
+            let progress_geometry_changed =
+                layer.configure_geometry(frame, strip, opacity, z_position, zoom, contents_scale);
+            if is_new || progress_geometry_changed {
+                layer.install_motion(now);
+            }
+            if is_new {
+                // Clear the static success dot exactly when its compositor fade takes over.
+                // Ordinary status edges already invalidate this area; the fade-start timer
+                // has no model revision and therefore needs this targeted handoff repaint.
+                self.setNeedsDisplayInRect(frame);
+            }
+        }
+
+        let mut index = 0;
+        while index < layers.len() {
+            if layers[index].seen_generation == generation {
+                index += 1;
+            } else {
+                let old = layers.remove(index);
+                self.setNeedsDisplayInRect(old.view_frame);
+                old.remove();
+            }
+        }
+        let active = !layers.is_empty();
+        drop(layers);
+        if let Some(container) = self.ivars().status_layer_container.borrow().as_ref() {
+            container.setHidden(!active);
+        }
+    }
+
     pub(super) fn sync_status_animation_on_surface(&self, surface_visible: bool) {
         let now = Instant::now();
-        if self.status_animation_active_on_surface(now, surface_visible) {
-            self.cancel_status_wake_timer();
-            self.arm_status_display_link();
+        self.sync_status_layers(now, surface_visible);
+        if let Some(delay) = self.next_status_wake_on_surface(now, surface_visible) {
+            self.arm_status_wake_timer(delay);
         } else {
-            self.stop_status_display_link();
-            if let Some(delay) = self.next_status_wake_on_surface(now, surface_visible) {
-                self.arm_status_wake_timer(delay);
-            } else {
-                self.cancel_status_wake_timer();
-            }
+            self.cancel_status_wake_timer();
         }
     }
 
     pub(crate) fn sync_status_animation(&self) {
         // This method is called while `controller_changed` may still hold an immutable
         // RefCell borrow of the tab model. Never mutate that model synchronously here.
-        // An already-expired visible deadline counts as pending work above and arms one
-        // display-link tick; `advance_status_animation` performs cleanup after the borrow
-        // ends.
+        // An already-expired visible deadline schedules a one-shot run-loop turn;
+        // `advance_status_animation` performs cleanup after the borrow ends.
         self.sync_status_animation_on_surface(self.status_surface_visible());
-    }
-
-    fn arm_status_display_link(&self) {
-        if self.ivars().status_display_link.borrow().is_some() {
-            return;
-        }
-        // `NSView`'s display link follows the view across screens and delivers callbacks
-        // aligned to the cadence AppKit selects for that display. A fixed 15 Hz timer made
-        // the continuous bounce visibly step, while a fixed 60/120 Hz timer would still
-        // drift against vsync or overschedule a slower panel. The link is retained only
-        // while visible motion needs frames.
-        let link = unsafe { self.displayLinkWithTarget_selector(self, sel!(tickStatusAnimation:)) };
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        *self.ivars().status_display_link.borrow_mut() = Some(link);
-        #[cfg(debug_assertions)]
-        self.ivars().status_display_link_arms.set(
-            self.ivars()
-                .status_display_link_arms
-                .get()
-                .saturating_add(1),
-        );
     }
 
     fn arm_status_wake_timer(&self, delay: Duration) {
@@ -395,9 +964,21 @@ impl TabHeaderView {
 
     pub(super) fn advance_status_animation(&self) {
         let now = Instant::now();
-        if self.invalidate_status_badges(now)
-            && let Some(window) = self.window()
-        {
+        let expired = {
+            let zoom = self.ivars().metrics_zoom.get();
+            let layout = self.ivars().layout.borrow();
+            self.ivars()
+                .tab_activities
+                .borrow()
+                .iter()
+                .copied()
+                .enumerate()
+                .any(|(index, status)| {
+                    status_success_expired(status, now)
+                        && self.status_tab_visible(&layout, index, status, zoom)
+                })
+        };
+        if expired && let Some(window) = self.window() {
             crate::window_background::expire_succeeded_tab_activities(
                 &window,
                 now,
@@ -407,55 +988,6 @@ impl TabHeaderView {
         self.sync_status_animation();
     }
 
-    fn invalidate_status_badges(&self, now: Instant) -> bool {
-        let zoom = crate::settings_ui::zoom();
-        let reduce_motion = self.ivars().reduce_motion.get();
-        let layout = self.ivars().layout.borrow();
-        let activities = self.ivars().tab_activities.borrow();
-        let mut expired_success = false;
-        for (index, status) in activities.iter().enumerate() {
-            let animated = status_is_animated(*status, now, reduce_motion);
-            let expired = status_success_expired(*status, now);
-            if !animated && !expired {
-                continue;
-            }
-            if !self.status_tab_visible(&layout, index, *status, zoom) {
-                continue;
-            }
-            // This deadline also represents a success masked by a higher-priority split
-            // state. Expire it while that tab is visible so stopping the masking work can
-            // never reveal a completion from minutes ago.
-            expired_success |= expired;
-            let ghost = self.internal_drag_ghost_rect(&layout, index);
-            if matches!(status.activity, mt_gpu::TabActivity::Progress(_)) {
-                if animated && let Some(rect) = self.rendered_tab_rect(index) {
-                    self.setNeedsDisplayInRect(tab_progress_rect(rect, zoom));
-                    if let Some(ghost) = ghost {
-                        self.setNeedsDisplayInRect(tab_progress_rect(ghost, zoom));
-                    }
-                }
-                continue;
-            }
-            let success = status.activity == mt_gpu::TabActivity::Succeeded;
-            if !success && !animated {
-                continue;
-            }
-            if let Some(rect) = self.rendered_tab_rect(index) {
-                self.setNeedsDisplayInRect(status_badge_rect(rect, zoom, 2.2));
-                if let Some(ghost) = ghost {
-                    self.setNeedsDisplayInRect(status_badge_rect(ghost, zoom, 2.2));
-                }
-            }
-        }
-        expired_success
-    }
-
-    fn stop_status_display_link(&self) {
-        if let Some(link) = self.ivars().status_display_link.borrow_mut().take() {
-            link.invalidate();
-        }
-    }
-
     fn cancel_status_wake_timer(&self) {
         if let Some(timer) = self.ivars().status_wake_timer.borrow_mut().take() {
             timer.invalidate();
@@ -463,8 +995,15 @@ impl TabHeaderView {
     }
 
     pub(crate) fn stop_status_animation(&self) {
-        self.stop_status_display_link();
         self.cancel_status_wake_timer();
+        let mut layers = self.ivars().status_layers.borrow_mut();
+        for layer in layers.drain(..) {
+            layer.remove();
+        }
+        drop(layers);
+        if let Some(container) = self.ivars().status_layer_container.borrow_mut().take() {
+            container.removeFromSuperlayer();
+        }
     }
 }
 
