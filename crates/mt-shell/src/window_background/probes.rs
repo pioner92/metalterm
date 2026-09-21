@@ -124,6 +124,38 @@ pub fn visual_motion_snapshot_for_probe(window: &NSWindow) -> Option<VisualMotio
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
+pub fn interaction_clock_metrics_for_probe(
+    window: &NSWindow,
+) -> Option<(bool, u64, u64, f64, f64)> {
+    header_for_probe(window).map(|header| header.interaction_clock_metrics_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn advance_interaction_animations_for_probe(window: &NSWindow) -> bool {
+    header_for_probe(window).is_some_and(|header| {
+        header.advance_interaction_animations_for_probe();
+        true
+    })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn reset_reconciliation_metrics_for_probe(window: &NSWindow) -> bool {
+    header_for_probe(window).is_some_and(|header| {
+        header.reset_reconciliation_metrics_for_probe();
+        true
+    })
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn reconciliation_metrics_for_probe(window: &NSWindow) -> Option<(u64, u64, u64)> {
+    header_for_probe(window).map(|header| header.reconciliation_metrics_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
 pub fn set_reduce_motion_for_probe(window: &NSWindow, reduced: bool) -> bool {
     header_for_probe(window).is_some_and(|header| {
         header.set_reduce_motion_for_probe(reduced);
@@ -528,6 +560,12 @@ pub fn status_timer_active_for_probe(window: &NSWindow) -> bool {
 #[doc(hidden)]
 pub fn status_clock_metrics_for_probe(window: &NSWindow) -> Option<(bool, bool, u64, u64)> {
     header_for_probe(window).map(|header| header.status_clock_metrics_for_probe())
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn status_layer_ids_for_probe(window: &NSWindow) -> Vec<u64> {
+    header_for_probe(window).map_or_else(Vec::new, |header| header.status_layer_ids_for_probe())
 }
 
 #[cfg(debug_assertions)]

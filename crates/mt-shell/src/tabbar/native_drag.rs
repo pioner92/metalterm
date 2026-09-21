@@ -555,6 +555,7 @@ impl TabHeaderView {
         let delta = self.drag_edge_scroll_step(point.x, Instant::now());
         if delta != 0.0 {
             self.sync_accessibility_frames();
+            self.sync_status_animation();
         }
         let insertion = {
             let layout = self.ivars().layout.borrow();
@@ -587,8 +588,8 @@ impl TabHeaderView {
         let anchor = self.scroll_anchor();
         self.ivars().external_drop_insertion.set(Some(0));
         self.rebuild_layout_geometry(window, false, anchor);
-        self.reset_tab_structure_animation();
-        self.sync_accessibility_controls();
+        self.reset_tab_structure_animation_state();
+        self.sync_status_animation();
         self.invalidate();
     }
 
@@ -665,9 +666,9 @@ impl TabHeaderView {
         if let Some(window) = self.window() {
             let anchor = self.scroll_anchor();
             self.rebuild_layout_geometry(&window, false, anchor);
-            self.reset_tab_structure_animation();
-            self.sync_accessibility_controls();
+            self.reset_tab_structure_animation_state();
         }
+        self.sync_status_animation();
         self.invalidate();
     }
 
@@ -711,7 +712,7 @@ impl TabHeaderView {
             }
         };
         self.ivars().external_drop_marker.set(Some(next));
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
     }
 
     fn fade_external_drop_marker(&self) {
@@ -730,7 +731,7 @@ impl TabHeaderView {
             self.ivars()
                 .external_drop_marker
                 .set(Some(DropMarker { fade, ..marker }));
-            self.arm_animation_timer();
+            self.arm_interaction_display_link();
         }
     }
 

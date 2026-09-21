@@ -70,6 +70,7 @@ impl TabHeaderView {
         let scroll_anchor = self.scroll_anchor();
         self.rebuild_layout_geometry(window, true, scroll_anchor);
         self.sync_accessibility_controls();
+        self.sync_status_animation();
         self.invalidate();
     }
 
@@ -133,7 +134,6 @@ impl TabHeaderView {
             }
             if activities_changed {
                 self.sync_changed_accessibility_activities();
-                self.sync_status_animation();
             }
             if selection_changed
                 && let Some(selected) = selected
@@ -518,7 +518,7 @@ impl TabHeaderView {
             } else {
                 Slide::REST
             });
-            self.arm_animation_timer();
+            self.arm_interaction_display_link();
         } else if overview_is_visible {
             self.ivars().overview_display_rect.set(new_overview);
             if self.ivars().model_generation.get() == u64::MAX {
@@ -646,7 +646,7 @@ impl TabHeaderView {
                 Slide::REST
             });
         self.sync_accessibility_frames();
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
     }
 
     /// Settles a pointer release that did not change controller order (normally a drop back
@@ -709,12 +709,16 @@ impl TabHeaderView {
     }
 
     pub(super) fn reset_tab_structure_animation(&self) {
+        self.reset_tab_structure_animation_state();
+        self.sync_accessibility_frames();
+    }
+
+    pub(super) fn reset_tab_structure_animation_state(&self) {
         let ivars = self.ivars();
         ivars.structure_slides.borrow_mut().clear();
         ivars.structure_width_slides.borrow_mut().clear();
         ivars.structure_fades.borrow_mut().clear();
-        self.stop_animation_timer_if_idle();
-        self.sync_accessibility_frames();
+        self.stop_interaction_display_link_if_idle();
     }
 
     pub(super) fn reset_structure_animation(&self) {
@@ -735,7 +739,7 @@ impl TabHeaderView {
             target: visibility,
             started: None,
         });
-        self.stop_animation_timer_if_idle();
+        self.stop_interaction_display_link_if_idle();
         self.sync_accessibility_frames();
     }
 

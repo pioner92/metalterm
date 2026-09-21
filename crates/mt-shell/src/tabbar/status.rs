@@ -38,6 +38,22 @@ pub(super) struct StatusAnimationLayer {
     background: Option<Retained<CALayer>>,
     progress_travel: f64,
     view_frame: NSRect,
+    geometry: Option<StatusLayerGeometry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StatusLayerGeometry {
+    host_frame: [f64; 4],
+    opacity: f64,
+    z_position: f64,
+    zoom: f64,
+    contents_scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct StatusLayerContainerGeometry {
+    frame: [f64; 4],
+    contents_scale: f64,
 }
 
 #[inline]
@@ -390,6 +406,7 @@ impl StatusAnimationLayer {
             background,
             progress_travel: -1.0,
             view_frame: NSRect::new(NSPoint::ZERO, objc2_foundation::NSSize::new(0.0, 0.0)),
+            geometry: None,
         }
     }
 
@@ -421,13 +438,32 @@ impl StatusAnimationLayer {
         z_position: f64,
         zoom: f64,
         contents_scale: f64,
-    ) -> bool {
+    ) -> (bool, bool) {
         let strip = tab_layout_rect(strip);
         let local = appkit_rect_in_inherited_layer(view_frame, strip);
+        let geometry = StatusLayerGeometry {
+            host_frame: [
+                local.origin.x,
+                local.origin.y,
+                local.size.width,
+                local.size.height,
+            ],
+            opacity: opacity.clamp(0.0, 1.0),
+            z_position,
+            zoom,
+            contents_scale,
+        };
+        if self.geometry == Some(geometry) {
+            // The container may have moved in view coordinates while preserving this
+            // layer's local frame. Keep invalidation/probe coordinates current without
+            // crossing into Core Animation for unchanged layer properties.
+            self.view_frame = view_frame;
+            return (false, false);
+        }
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.host.setFrame(local);
-        self.host.setOpacity(opacity.clamp(0.0, 1.0) as f32);
+        self.host.setOpacity(geometry.opacity as f32);
         self.host.setZPosition(z_position);
         self.host.setContentsScale(contents_scale);
         self.foreground.setContentsScale(contents_scale);
@@ -474,7 +510,8 @@ impl StatusAnimationLayer {
         }
         CATransaction::commit();
         self.view_frame = view_frame;
-        progress_geometry_changed
+        self.geometry = Some(geometry);
+        (true, progress_geometry_changed)
     }
 
     fn install_motion(&self, now: Instant) {
@@ -601,6 +638,11 @@ impl StatusAnimationLayer {
     }
 
     #[cfg(debug_assertions)]
+    pub(super) fn id_raw(&self) -> u64 {
+        self.id.raw()
+    }
+
+    #[cfg(debug_assertions)]
     pub(super) fn view_frame(&self) -> NSRect {
         self.view_frame
     }
@@ -718,13 +760,15 @@ impl TabHeaderView {
             .borrow()
             .iter()
             .enumerate()
-            .filter(|(index, status)| self.status_tab_visible(&layout, *index, **status, zoom))
-            .filter_map(|(_, status)| {
+            .filter_map(|(index, status)| {
                 let deadline = if status.activity == mt_gpu::TabActivity::Succeeded {
                     success_deadline(*status)
                 } else {
                     status.success_deadline?
                 };
+                if !self.status_tab_visible(&layout, index, *status, zoom) {
+                    return None;
+                }
                 if deadline <= now {
                     return Some(Duration::ZERO);
                 }
@@ -756,6 +800,8 @@ impl TabHeaderView {
         container.setHidden(true);
         parent.addSublayer(&container);
         CATransaction::commit();
+        self.ivars().status_layer_container_geometry.set(None);
+        self.ivars().status_layer_container_visible.set(false);
         *self.ivars().status_layer_container.borrow_mut() = Some(container.clone());
         Some(container)
     }
@@ -766,6 +812,63 @@ impl TabHeaderView {
             self.bounds(),
             root.isGeometryFlipped(),
         )
+    }
+
+    fn configure_status_layer_container(
+        &self,
+        container: &CALayer,
+        root: &CALayer,
+        strip: mt_gpu::tab_layout::Rect,
+        contents_scale: f64,
+    ) {
+        let frame = self.status_container_frame(strip, root);
+        let geometry = StatusLayerContainerGeometry {
+            frame: [
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ],
+            contents_scale,
+        };
+        let geometry_changed = self
+            .ivars()
+            .status_layer_container_geometry
+            .replace(Some(geometry))
+            != Some(geometry);
+        let visibility_changed = !self.ivars().status_layer_container_visible.replace(true);
+        if !geometry_changed && !visibility_changed {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        if geometry_changed {
+            container.setFrame(frame);
+            container.setContentsScale(contents_scale);
+        }
+        if visibility_changed {
+            container.setHidden(false);
+        }
+        CATransaction::commit();
+    }
+
+    fn set_status_layer_container_visible(&self, visible: bool) {
+        if self.ivars().status_layer_container_visible.replace(visible) == visible {
+            return;
+        }
+        let Some(container) = self
+            .ivars()
+            .status_layer_container
+            .borrow()
+            .as_ref()
+            .cloned()
+        else {
+            return;
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        container.setHidden(!visible);
+        CATransaction::commit();
     }
 
     fn status_layer_geometry(
@@ -794,6 +897,10 @@ impl TabHeaderView {
     }
 
     fn sync_status_layers(&self, now: Instant, surface_visible: bool) {
+        #[cfg(debug_assertions)]
+        self.ivars()
+            .status_layer_syncs
+            .set(self.ivars().status_layer_syncs.get().saturating_add(1));
         let generation = self.ivars().status_layer_generation.get().wrapping_add(1);
         self.ivars().status_layer_generation.set(generation);
         if !surface_visible {
@@ -801,32 +908,33 @@ impl TabHeaderView {
             for layer in layers.drain(..) {
                 layer.remove();
             }
-            if let Some(container) = self.ivars().status_layer_container.borrow().as_ref() {
-                container.setHidden(true);
-            }
+            self.set_status_layer_container_visible(false);
             return;
         }
 
         let reduce_motion = self.ivars().reduce_motion.get();
         let zoom = self.ivars().metrics_zoom.get();
-        let needs_compositor_backing = {
-            let layout = self.ivars().layout.borrow();
-            self.ivars()
-                .tab_activities
-                .borrow()
-                .iter()
-                .copied()
-                .enumerate()
-                .any(|(index, status)| {
-                    status_animation_identity(status, now, reduce_motion).is_some()
-                        && self.status_tab_visible(&layout, index, status, zoom)
-                })
-        };
-        if needs_compositor_backing && !self.wantsLayer() {
-            // Perform the AppKit mode switch with no model/layout RefCell borrow live. It may
-            // establish the root backing layer synchronously, and drawing callbacks must be
-            // free to observe the cached model without re-entrant borrow failures.
-            self.setWantsLayer(true);
+        let has_status_container = self.ivars().status_layer_container.borrow().is_some();
+        if !has_status_container && !self.wantsLayer() {
+            let needs_compositor_backing = {
+                let layout = self.ivars().layout.borrow();
+                self.ivars()
+                    .tab_activities
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .any(|(index, status)| {
+                        status_animation_identity(status, now, reduce_motion).is_some()
+                            && self.status_tab_visible(&layout, index, status, zoom)
+                    })
+            };
+            if needs_compositor_backing {
+                // Perform the AppKit mode switch with no model/layout RefCell borrow live. It may
+                // establish the root backing layer synchronously, and drawing callbacks must be
+                // free to observe the cached model without re-entrant borrow failures.
+                self.setWantsLayer(true);
+            }
         }
         let layout = self.ivars().layout.borrow();
         let strip = structure_clip_rect(layout.strip_rect(), self.ivars().plus_slide.get().value);
@@ -861,38 +969,53 @@ impl TabHeaderView {
                     let Some(root) = self.layer() else {
                         continue;
                     };
-                    CATransaction::begin();
-                    CATransaction::setDisableActions(true);
-                    created.setFrame(self.status_container_frame(strip, &root));
-                    created.setContentsScale(contents_scale);
-                    created.setHidden(false);
-                    CATransaction::commit();
+                    self.configure_status_layer_container(&created, &root, strip, contents_scale);
                     container = Some(created.clone());
                     created
                 }
             };
 
-            let mut position = layers.iter().position(|layer| layer.id == id);
-            if position.is_some_and(|position| layers[position].identity != identity) {
-                let old = layers.remove(position.expect("existing status layer"));
-                self.setNeedsDisplayInRect(old.view_frame);
-                old.remove();
-                position = None;
-            }
-            let is_new = position.is_none();
-            let position = position.unwrap_or_else(|| {
-                layers.push(StatusAnimationLayer::new(id, identity, generation, &parent));
+            let (position, is_new) =
+                match layers.binary_search_by_key(&id.raw(), |layer| layer.id.raw()) {
+                    Ok(position) if layers[position].identity == identity => (position, false),
+                    Ok(position) => {
+                        let old = layers.remove(position);
+                        self.setNeedsDisplayInRect(old.view_frame);
+                        old.remove();
+                        layers.insert(
+                            position,
+                            StatusAnimationLayer::new(id, identity, generation, &parent),
+                        );
+                        (position, true)
+                    }
+                    Err(position) => {
+                        layers.insert(
+                            position,
+                            StatusAnimationLayer::new(id, identity, generation, &parent),
+                        );
+                        (position, true)
+                    }
+                };
+            if is_new {
                 #[cfg(debug_assertions)]
                 self.ivars()
                     .status_layer_starts
                     .set(self.ivars().status_layer_starts.get().saturating_add(1));
-                layers.len() - 1
-            });
+            }
             let layer = &mut layers[position];
             layer.seen_generation = generation;
             layer.configure_style(&palette, style_revision);
-            let progress_geometry_changed =
+            let (geometry_changed, progress_geometry_changed) =
                 layer.configure_geometry(frame, strip, opacity, z_position, zoom, contents_scale);
+            if geometry_changed {
+                #[cfg(debug_assertions)]
+                self.ivars().status_layer_geometry_updates.set(
+                    self.ivars()
+                        .status_layer_geometry_updates
+                        .get()
+                        .saturating_add(1),
+                );
+            }
             if is_new || progress_geometry_changed {
                 layer.install_motion(now);
             }
@@ -914,11 +1037,15 @@ impl TabHeaderView {
                 old.remove();
             }
         }
+        debug_assert!(
+            layers
+                .windows(2)
+                .all(|pair| pair[0].id.raw() < pair[1].id.raw()),
+            "status layers must remain sorted by stable tab ID",
+        );
         let active = !layers.is_empty();
         drop(layers);
-        if let Some(container) = self.ivars().status_layer_container.borrow().as_ref() {
-            container.setHidden(!active);
-        }
+        self.set_status_layer_container_visible(active);
     }
 
     pub(super) fn sync_status_animation_on_surface(&self, surface_visible: bool) {
@@ -1004,6 +1131,8 @@ impl TabHeaderView {
         if let Some(container) = self.ivars().status_layer_container.borrow_mut().take() {
             container.removeFromSuperlayer();
         }
+        self.ivars().status_layer_container_geometry.set(None);
+        self.ivars().status_layer_container_visible.set(false);
     }
 }
 

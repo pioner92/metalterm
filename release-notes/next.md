@@ -19,6 +19,7 @@
 
 ## Fixed
 
+- Kept animated tab statuses attached while compact drop targets expand or collapse, synchronised drag motion to the destination display, and removed duplicate per-frame geometry work.
 - Kept acknowledged or expired command results from reappearing after progress ended, preserved unknown progress values for accurate error and paused states, and kept drag insertion markers fully inside an overflowed tab strip.
 - Removed stale tab-overflow controls immediately when rapid mouse-closing leaves only tabs that fit, while preserving safe repeated close clicks.
 - Preserved dragged tabs' rounded tops and restored window transparency, blur, and material themes across the header and tab surfaces.

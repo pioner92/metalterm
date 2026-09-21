@@ -300,6 +300,10 @@ impl TabHeaderView {
     /// nothing and does not rebuild labels or accessibility metadata on pointer motion.
     pub(super) fn sync_accessibility_frames(&self) {
         let ivars = self.ivars();
+        #[cfg(debug_assertions)]
+        ivars
+            .accessibility_frame_syncs
+            .set(ivars.accessibility_frame_syncs.get().saturating_add(1));
         let layout = ivars.layout.borrow();
         let buttons = ivars.accessibility_buttons.borrow();
         let plus_slide = ivars.plus_slide.get().value;

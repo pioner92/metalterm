@@ -245,11 +245,30 @@ mod suite {
         window.close();
     }
 
-    fn marker_geometry_and_timer(mtm: MainThreadMarker, context: &Rc<GpuContext>) {
+    fn marker_geometry_and_display_link(mtm: MainThreadMarker, context: &Rc<GpuContext>) {
         let (window, _first) = fixture(mtm, context);
         let _second = append(mtm, context, &window, "second");
+        pump(0.3);
+        let baseline_clock =
+            tabs::interaction_clock_metrics_for_probe(&window).expect("interaction clock");
+        assert!(
+            !baseline_clock.0,
+            "settled tabs must not retain a display link"
+        );
         assert!(tabs::set_external_drop_preview_for_probe(&window, true));
         assert!(tabs::update_external_drop_marker_for_probe(&window, 1));
+        let armed_clock =
+            tabs::interaction_clock_metrics_for_probe(&window).expect("armed interaction clock");
+        assert!(armed_clock.0);
+        assert_eq!(armed_clock.1, baseline_clock.1 + 1);
+        assert!(tabs::update_external_drop_marker_for_probe(&window, 1));
+        assert_eq!(
+            tabs::interaction_clock_metrics_for_probe(&window)
+                .expect("retargeted interaction clock")
+                .1,
+            armed_clock.1,
+            "retargeting an active marker must reuse the same display link",
+        );
         let entered = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
         let (entered_rect, _) = entered.marker.expect("marker at entered slot");
         assert_eq!(
@@ -259,6 +278,9 @@ mod suite {
         );
         pump(0.08);
         let middle = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
+        let cadence = tabs::interaction_clock_metrics_for_probe(&window).expect("display cadence");
+        assert!(cadence.2 > baseline_clock.2);
+        assert!(cadence.3 > 0.0 && cadence.4 > 0.0);
         assert!(entered.marker.is_some() && middle.marker.is_some());
         let (rect, alpha) = middle.marker.expect("marker");
         assert!(rect.2 > 0 && rect.3 > 0 && alpha > 0 && alpha < 1_000);
@@ -266,7 +288,7 @@ mod suite {
         assert!(tabs::set_external_drop_preview_for_probe(&window, false));
         let leaving = tabs::visual_motion_snapshot_for_probe(&window).expect("leaving");
         assert!(
-            leaving.marker.is_some() && leaving.timer_active,
+            leaving.marker.is_some() && leaving.interaction_clock_active,
             "exit must retain a fading marker"
         );
         pump(0.08);
@@ -278,12 +300,15 @@ mod suite {
         );
         pump(0.2);
         let idle = tabs::visual_motion_snapshot_for_probe(&window).expect("idle");
-        assert!(idle.marker.is_none() && !idle.timer_active);
+        assert!(idle.marker.is_none() && !idle.interaction_clock_active);
         assert!(tabs::set_external_drop_preview_for_probe(&window, true));
         assert!(tabs::update_external_drop_marker_for_probe(&window, 1));
         assert!(tabs::set_reduce_motion_for_probe(&window, true));
         let reduced = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
-        assert!(reduced.marker.is_some_and(|(_, alpha)| alpha == 1_000) && !reduced.timer_active);
+        assert!(
+            reduced.marker.is_some_and(|(_, alpha)| alpha == 1_000)
+                && !reduced.interaction_clock_active
+        );
         let (rect, _) = reduced.marker.expect("settled marker");
         let left = reduced.tabs[0];
         let right = reduced.tabs[1];
@@ -293,9 +318,130 @@ mod suite {
         assert!(tabs::set_external_drop_preview_for_probe(&window, false));
         pump(0.25);
         let exited = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
-        assert!(exited.marker.is_none() && !exited.timer_active);
-        println!("ok   insertion marker is centered, fades both ways and respects Reduce Motion");
+        assert!(exited.marker.is_none() && !exited.interaction_clock_active);
+        println!(
+            "ok   insertion marker is display-synchronised, finite and respects Reduce Motion"
+        );
         window.close();
+    }
+
+    fn compact_external_preview_owns_status_layer_lifecycle(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let settings = mt_gpu::settings_store::shared();
+        let original_always = settings
+            .borrow()
+            .get(mt_core::Field::WindowAlwaysShowTabs)
+            .clone();
+        settings.borrow_mut().set(
+            mt_core::Field::WindowAlwaysShowTabs,
+            &mt_core::Value::Bool(false),
+        );
+
+        let (window, _first) = fixture(mtm, context);
+        assert!(
+            tabs::tab_header_snapshot(&window)
+                .tab_widths_milli
+                .is_empty(),
+            "fixture must begin in the compact single-tab presentation",
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            7_400,
+            1,
+            mt_gpu::TabActivity::Running,
+        ));
+        assert_eq!(
+            tabs::status_clock_metrics_for_probe(&window).map(|metrics| metrics.0),
+            Some(false),
+            "a hidden compact tab must not retain a compositor status layer",
+        );
+
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
+        assert!(tabs::set_external_drop_preview_for_probe(&window, true));
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((1, 1, 1)),
+            "preview reveal must reconcile controls and status geometry once",
+        );
+        assert!(tabs::status_layer_frame_for_probe(&window, 0).is_some());
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
+        assert!(tabs::set_external_drop_preview_for_probe(&window, false));
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((1, 1, 0)),
+            "preview teardown must coalesce its final geometry reconciliation",
+        );
+        assert!(tabs::status_layer_frame_for_probe(&window, 0).is_none());
+
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            7_400,
+            2,
+            mt_gpu::TabActivity::Idle,
+        ));
+        assert!(tabs::set_external_drop_preview_for_probe(&window, true));
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            7_400,
+            3,
+            mt_gpu::TabActivity::Progress(mt_core::ProgressReport {
+                state: mt_core::ProgressState::Indeterminate,
+                progress: None,
+            }),
+        ));
+        let activity_edge =
+            tabs::reconciliation_metrics_for_probe(&window).expect("reconciliation metrics");
+        assert_eq!(
+            activity_edge.1, 1,
+            "one activity revision must reconcile status layers exactly once",
+        );
+        assert!(tabs::status_layer_frame_for_probe(&window, 0).is_some());
+        assert!(tabs::set_external_drop_preview_for_probe(&window, false));
+        assert!(tabs::status_layer_frame_for_probe(&window, 0).is_none());
+
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        assert!(tabs::set_tab_activity_for_probe(
+            &window,
+            0,
+            7_400,
+            4,
+            mt_gpu::TabActivity::Running,
+        ));
+        assert!(tabs::set_external_drop_preview_for_probe(&window, true));
+        assert!(
+            tabs::status_layer_frame_for_probe(&window, 0).is_none(),
+            "Reduce Motion must keep the preview on the static drawing path",
+        );
+        assert!(tabs::set_external_drop_preview_for_probe(&window, false));
+        assert!(tabs::set_reduce_motion_for_probe(&window, false));
+        assert!(tabs::toggle_single_tab_visibility_for_probe(&window));
+        assert!(
+            tabs::status_layer_frame_for_probe(&window, 0).is_some(),
+            "Show Tab Bar must attach the already-running status immediately",
+        );
+        assert!(tabs::toggle_single_tab_visibility_for_probe(&window));
+        assert!(
+            tabs::status_layer_frame_for_probe(&window, 0).is_none(),
+            "Hide Tab Bar must retire the compositor status immediately",
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        window.close();
+        settings
+            .borrow_mut()
+            .set(mt_core::Field::WindowAlwaysShowTabs, &original_always);
+        println!("ok   compact drop preview owns status-layer reveal and teardown");
     }
 
     fn synthetic_pointer_release_preserves_presented_x(
@@ -455,8 +601,8 @@ mod suite {
         pump(0.3);
         let settled = tabs::visual_motion_snapshot_for_probe(&window).expect("settled");
         assert_eq!(settled.tabs[0].0, held.tabs[0].0);
-        assert!(!settled.timer_active);
-        println!("ok   synthetic no-op drop settles continuously and stops its timer");
+        assert!(!settled.interaction_clock_active);
+        println!("ok   synthetic no-op drop settles continuously and stops its display link");
         window.close();
     }
 
@@ -485,6 +631,15 @@ mod suite {
         let initial_metrics =
             tabs::status_clock_metrics_for_probe(&window).expect("status compositor");
         assert!(initial_metrics.0 && !initial_metrics.1 && initial_metrics.3 == 1);
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
+        assert!(tabs::sync_status_surface_visibility_for_probe(
+            &window, true,
+        ));
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((0, 1, 0)),
+            "unchanged status geometry must not enter a Core Animation transaction",
+        );
         let initial_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("initial tabs");
         let initial_layer =
             tabs::status_layer_frame_for_probe(&window, 0).expect("initial logical layer");
@@ -505,10 +660,16 @@ mod suite {
             NSEventType::LeftMouseDown,
             &mouse(&window, NSEventType::LeftMouseDown, source, 75_001),
         );
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
         send_mouse(
             &header,
             NSEventType::LeftMouseDragged,
             &mouse(&window, NSEventType::LeftMouseDragged, first_target, 75_002),
+        );
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((1, 1, 1)),
+            "one drag event must coalesce AX and status geometry reconciliation",
         );
         let first_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("first drag");
         let first_ghost_x = first_visual.drag_ghost_x_milli.expect("first ghost");
@@ -520,6 +681,7 @@ mod suite {
         assert_eq!(first_layer.2, first_visual.tabs[0].2);
 
         let second_target = NSPoint::new(source.x + 38.0, source.y);
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
         send_mouse(
             &header,
             NSEventType::LeftMouseDragged,
@@ -529,6 +691,11 @@ mod suite {
                 second_target,
                 75_003,
             ),
+        );
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((1, 1, 1)),
+            "retargeting the same ghost must update only its changed status geometry",
         );
         let second_visual = tabs::visual_motion_snapshot_for_probe(&window).expect("second drag");
         let second_ghost_x = second_visual.drag_ghost_x_milli.expect("second ghost");
@@ -568,7 +735,9 @@ mod suite {
             &window,
             Some(true),
         ));
-        for index in 0..2 {
+        // Activate in reverse tab order so the retained layer collection must perform
+        // ordered insertion rather than accidentally inheriting model iteration order.
+        for index in [1, 0] {
             assert!(tabs::set_tab_activity_for_probe(
                 &window,
                 index,
@@ -584,6 +753,11 @@ mod suite {
 
         let metrics = tabs::status_clock_metrics_for_probe(&window).expect("status compositor");
         assert!(metrics.0 && !metrics.1 && metrics.3 == 2);
+        let layer_ids = tabs::status_layer_ids_for_probe(&window);
+        assert!(
+            layer_ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "retained status layers must stay sorted for logarithmic stable-ID lookup: {layer_ids:?}",
+        );
         let visual = tabs::visual_motion_snapshot_for_probe(&window).expect("tab geometry");
         for (index, tab) in visual.tabs.iter().copied().enumerate() {
             let logical =
@@ -726,6 +900,83 @@ mod suite {
         window.close();
     }
 
+    fn edge_drag_coalesces_reconciliation_per_event_and_frame(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+    ) {
+        let (window, _first) = fixture(mtm, context);
+        for index in 1..12 {
+            let _ = append(mtm, context, &window, &format!("tab {index}"));
+        }
+        assert!(tabs::select_tab(&window, 11));
+        assert!(tabs::set_reduce_motion_for_probe(&window, false));
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window,
+            Some(true),
+        ));
+        pump(0.3);
+
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let source = tabs::tab_drag_point_for_probe(&window, 11).expect("visible source");
+        let (_, strip, _, _) = tabs::tab_presentation_geometry_for_probe(&window);
+        let edge = NSPoint::new(strip.0 as f64 / 1_000.0 + 1.0, source.y);
+        let scroll_before = tabs::tab_header_snapshot(&window).scroll_offset_milli;
+        assert!(
+            scroll_before > 0,
+            "selected trailing tab must establish overflow"
+        );
+
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDown,
+            &mouse(&window, NSEventType::LeftMouseDown, source, 76_001),
+        );
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseDragged,
+            &mouse(&window, NSEventType::LeftMouseDragged, edge, 76_002),
+        );
+        let scroll_after_event = tabs::tab_header_snapshot(&window).scroll_offset_milli;
+        assert!(
+            scroll_after_event < scroll_before,
+            "edge drag fixture must perform a real scroll step",
+        );
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((1, 1, 0)),
+            "edge scroll and pointer retargeting must share one reconciliation pass",
+        );
+
+        let clock_before =
+            tabs::interaction_clock_metrics_for_probe(&window).expect("interaction clock");
+        assert!(clock_before.0);
+        assert!(tabs::reset_reconciliation_metrics_for_probe(&window));
+        assert!(tabs::advance_interaction_animations_for_probe(&window));
+        assert_eq!(
+            tabs::reconciliation_metrics_for_probe(&window),
+            Some((1, 1, 0)),
+            "one display frame must reconcile changed drag geometry at most once",
+        );
+        let clock_after =
+            tabs::interaction_clock_metrics_for_probe(&window).expect("interaction clock");
+        assert_eq!(
+            clock_after.1, clock_before.1,
+            "an active drag frame must reuse its existing display link",
+        );
+
+        send_mouse(
+            &header,
+            NSEventType::LeftMouseUp,
+            &mouse(&window, NSEventType::LeftMouseUp, edge, 76_003),
+        );
+        assert!(tabs::set_status_surface_visibility_override_for_probe(
+            &window, None,
+        ));
+        println!("ok   edge drag coalesces AX and status work once per event and frame");
+        window.close();
+    }
+
     fn ordinary_drag_motion_reconciles_status_on_animation_ticks(
         mtm: MainThreadMarker,
         context: &Rc<GpuContext>,
@@ -818,13 +1069,15 @@ mod suite {
         let context = GpuContext::new(DRAWABLE_FORMAT).expect("Metal device");
         header_bitmap_keeps_the_background_clear(mtm, &context);
         native_drag_ghost_has_visible_lifted_top_center(mtm, &context);
-        marker_geometry_and_timer(mtm, &context);
+        marker_geometry_and_display_link(mtm, &context);
+        compact_external_preview_owns_status_layer_lifecycle(mtm, &context);
         synthetic_pointer_release_preserves_presented_x(mtm, &context);
         release_overlap_hit_routes_to_the_visually_top_stable_tab(mtm, &context);
         synthetic_noop_release_settles_instead_of_snapping(mtm, &context);
         compositor_progress_layers_stay_on_each_tabs_bottom_edge(mtm, &context);
         compositor_status_layer_tracks_the_drag_ghost(mtm, &context);
         reduced_motion_drag_reconciles_status_and_exact_ax_geometry(mtm, &context);
+        edge_drag_coalesces_reconciliation_per_event_and_frame(mtm, &context);
         ordinary_drag_motion_reconciles_status_on_animation_ticks(mtm, &context);
         println!("tab visuals: focused visual state passed");
     }

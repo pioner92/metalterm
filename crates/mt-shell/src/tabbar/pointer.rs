@@ -474,9 +474,6 @@ impl TabHeaderView {
             return;
         }
         let edge_delta = self.drag_edge_scroll_step(point.x, Instant::now());
-        if edge_delta != 0.0 {
-            self.sync_accessibility_frames();
-        }
         let next_target = {
             let layout = self.ivars().layout.borrow();
             let Some(source) = layout.tabs().get(drag.source) else {
@@ -512,7 +509,7 @@ impl TabHeaderView {
         // transitions.
         self.sync_accessibility_frames();
         self.sync_status_animation();
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
         self.invalidate();
     }
 
@@ -606,7 +603,7 @@ impl TabHeaderView {
         }
         drop(slides);
         drop(layout);
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
     }
 
     /// Captures exactly what was painted just before a pointer release. Controller sync maps
@@ -651,7 +648,7 @@ impl TabHeaderView {
         self.reset_drag_edge_scroll();
         self.sync_accessibility_frames();
         self.sync_status_animation();
-        self.stop_animation_timer_if_idle();
+        self.stop_interaction_display_link_if_idle();
     }
 
     pub(super) fn right_mouse_down_inner(&self, event: &NSEvent) {
@@ -736,7 +733,7 @@ impl TabHeaderView {
                         TAB_HOVER_FADE
                     },
                 ));
-            self.arm_animation_timer();
+            self.arm_interaction_display_link();
             self.invalidate();
         }
     }
@@ -794,7 +791,7 @@ impl TabHeaderView {
                         TAB_HOVER_FADE
                     },
                 ));
-            self.arm_animation_timer();
+            self.arm_interaction_display_link();
             self.invalidate();
         }
     }
@@ -809,6 +806,7 @@ impl TabHeaderView {
         let anchor = self.scroll_anchor();
         self.rebuild_layout_geometry(&window, false, anchor);
         self.reset_tab_structure_animation();
+        self.sync_status_animation();
         self.invalidate();
     }
 

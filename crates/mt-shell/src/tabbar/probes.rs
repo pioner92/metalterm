@@ -13,7 +13,7 @@ type PresentationGeometry = (Vec<MilliRect>, MilliRect, MilliRect, MilliRect);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisualMotionSnapshot {
     pub marker: Option<(MilliRect, i64)>,
-    pub timer_active: bool,
+    pub interaction_clock_active: bool,
     pub tab_alphas_milli: Vec<i64>,
     pub tabs: Vec<MilliRect>,
     pub drag_ghost_x_milli: Option<i64>,
@@ -30,7 +30,7 @@ impl TabHeaderView {
         });
         VisualMotionSnapshot {
             marker,
-            timer_active: self.ivars().animation_timer.borrow().is_some(),
+            interaction_clock_active: self.ivars().interaction_display_link.borrow().is_some(),
             tab_alphas_milli: self
                 .ivars()
                 .structure_fades
@@ -53,6 +53,38 @@ impl TabHeaderView {
                 )
             }),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn interaction_clock_metrics_for_probe(&self) -> (bool, u64, u64, f64, f64) {
+        (
+            self.ivars().interaction_display_link.borrow().is_some(),
+            self.ivars().interaction_display_link_arms.get(),
+            self.ivars().interaction_display_link_callbacks.get(),
+            self.ivars().interaction_display_link_duration.get(),
+            self.ivars().interaction_display_link_target_delta.get(),
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn advance_interaction_animations_for_probe(&self) {
+        self.advance_interaction_animations();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn reset_reconciliation_metrics_for_probe(&self) {
+        self.ivars().accessibility_frame_syncs.set(0);
+        self.ivars().status_layer_syncs.set(0);
+        self.ivars().status_layer_geometry_updates.set(0);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn reconciliation_metrics_for_probe(&self) -> (u64, u64, u64) {
+        (
+            self.ivars().accessibility_frame_syncs.get(),
+            self.ivars().status_layer_syncs.get(),
+            self.ivars().status_layer_geometry_updates.get(),
+        )
     }
 
     #[cfg(debug_assertions)]
@@ -138,6 +170,16 @@ impl TabHeaderView {
                 .map(StatusAnimationLayer::animation_count)
                 .sum::<usize>() as u64,
         )
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn status_layer_ids_for_probe(&self) -> Vec<u64> {
+        self.ivars()
+            .status_layers
+            .borrow()
+            .iter()
+            .map(StatusAnimationLayer::id_raw)
+            .collect()
     }
 
     #[cfg(debug_assertions)]

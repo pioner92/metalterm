@@ -29,8 +29,8 @@ use objc2_foundation::{
     NSTimer, NSUserDefaults,
 };
 use objc2_quartz_core::{
-    CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CATransaction, CATransform3D,
+    CABasicAnimation, CACurrentMediaTime, CADisplayLink, CALayer, CAMediaTiming,
+    CAMediaTimingFunction, CATransaction, CATransform3D,
 };
 
 use mt_core::Theme;
@@ -117,7 +117,8 @@ const DRAG_SLIDE: Duration = Duration::from_millis(150);
 const STRUCTURE_SLIDE: Duration = Duration::from_millis(200);
 const DROP_MARKER_FADE: Duration = Duration::from_millis(150);
 const DETACH_DISTANCE: f64 = 24.0;
-const HOVER_FRAME_INTERVAL: f64 = 1.0 / 60.0;
+/// Conservative first-step delta when no live display-link cadence is available.
+const INTERACTION_FRAME_INTERVAL_FALLBACK: f64 = 1.0 / 60.0;
 const EDGE_SCROLL_BASE_PPS: f64 = 480.0;
 const EDGE_SCROLL_MAX_PPS: f64 = 1_800.0;
 const EDGE_SCROLL_RAMP_SECONDS: f64 = 0.7;
@@ -278,9 +279,19 @@ pub struct Ivars {
     tab_hover_fades: RefCell<Vec<Fade>>,
     cross_fades: RefCell<Vec<Fade>>,
     close_target_fade: Cell<Fade>,
-    animation_timer: RefCell<Option<Retained<NSTimer>>>,
+    interaction_display_link: RefCell<Option<Retained<CADisplayLink>>>,
+    #[cfg(debug_assertions)]
+    interaction_display_link_arms: Cell<u64>,
+    #[cfg(debug_assertions)]
+    interaction_display_link_callbacks: Cell<u64>,
+    #[cfg(debug_assertions)]
+    interaction_display_link_duration: Cell<f64>,
+    #[cfg(debug_assertions)]
+    interaction_display_link_target_delta: Cell<f64>,
     status_wake_timer: RefCell<Option<Retained<NSTimer>>>,
     status_layer_container: RefCell<Option<Retained<CALayer>>>,
+    status_layer_container_geometry: Cell<Option<StatusLayerContainerGeometry>>,
+    status_layer_container_visible: Cell<bool>,
     status_layers: RefCell<Vec<StatusAnimationLayer>>,
     status_layer_generation: Cell<u64>,
     status_style_revision: Cell<u64>,
@@ -288,6 +299,12 @@ pub struct Ivars {
     status_surface_visible_override: Cell<Option<bool>>,
     #[cfg(debug_assertions)]
     status_layer_starts: Cell<u64>,
+    #[cfg(debug_assertions)]
+    status_layer_syncs: Cell<u64>,
+    #[cfg(debug_assertions)]
+    status_layer_geometry_updates: Cell<u64>,
+    #[cfg(debug_assertions)]
+    accessibility_frame_syncs: Cell<u64>,
     close_hovered: Cell<bool>,
     plus_hovered: Cell<bool>,
     new_tab_enabled: Cell<bool>,
@@ -770,9 +787,24 @@ define_class!(
             });
         }
 
-        #[unsafe(method(tickInteractionAnimation))]
-        fn tick_interaction_animation(&self) {
+        #[unsafe(method(tickInteractionAnimation:))]
+        fn tick_interaction_animation(&self, link: &CADisplayLink) {
             guard("tab header tickInteractionAnimation", || {
+                #[cfg(debug_assertions)]
+                {
+                    self.ivars().interaction_display_link_callbacks.set(
+                        self.ivars()
+                            .interaction_display_link_callbacks
+                            .get()
+                            .saturating_add(1),
+                    );
+                    self.ivars()
+                        .interaction_display_link_duration
+                        .set(link.duration());
+                    self.ivars()
+                        .interaction_display_link_target_delta
+                        .set((link.targetTimestamp() - link.timestamp()).max(0.0));
+                }
                 self.advance_interaction_animations();
             });
         }
@@ -842,9 +874,19 @@ impl TabHeaderView {
             tab_hover_fades: RefCell::new(Vec::new()),
             cross_fades: RefCell::new(Vec::new()),
             close_target_fade: Cell::new(Fade::OFF),
-            animation_timer: RefCell::new(None),
+            interaction_display_link: RefCell::new(None),
+            #[cfg(debug_assertions)]
+            interaction_display_link_arms: Cell::new(0),
+            #[cfg(debug_assertions)]
+            interaction_display_link_callbacks: Cell::new(0),
+            #[cfg(debug_assertions)]
+            interaction_display_link_duration: Cell::new(0.0),
+            #[cfg(debug_assertions)]
+            interaction_display_link_target_delta: Cell::new(0.0),
             status_wake_timer: RefCell::new(None),
             status_layer_container: RefCell::new(None),
+            status_layer_container_geometry: Cell::new(None),
+            status_layer_container_visible: Cell::new(false),
             status_layers: RefCell::new(Vec::new()),
             status_layer_generation: Cell::new(0),
             status_style_revision: Cell::new(0),
@@ -852,6 +894,12 @@ impl TabHeaderView {
             status_surface_visible_override: Cell::new(None),
             #[cfg(debug_assertions)]
             status_layer_starts: Cell::new(0),
+            #[cfg(debug_assertions)]
+            status_layer_syncs: Cell::new(0),
+            #[cfg(debug_assertions)]
+            status_layer_geometry_updates: Cell::new(0),
+            #[cfg(debug_assertions)]
+            accessibility_frame_syncs: Cell::new(0),
             close_hovered: Cell::new(false),
             plus_hovered: Cell::new(false),
             new_tab_enabled: Cell::new(true),
@@ -994,7 +1042,7 @@ impl TabHeaderView {
         self.ivars().drag_mouse_down.borrow_mut().take();
         self.reset_drag_slides();
         self.clear_hover();
-        // A background/closing window should not keep a short-lived run-loop timer merely
+        // A background/closing window should not keep a short-lived display link merely
         // to finish pixels nobody can see.
         self.finish_all_motion();
         self.invalidate();

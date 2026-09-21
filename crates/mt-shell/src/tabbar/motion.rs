@@ -1,4 +1,4 @@
-//! Finite hover, selection and edge-scroll animation, and the timer that exists only while one runs.
+//! Finite hover, selection and edge-scroll animation, and the display link that exists only while one runs.
 
 use super::*;
 
@@ -76,7 +76,7 @@ impl TabHeaderView {
                 now,
                 close_duration,
             ));
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
     }
 
     pub(super) fn begin_selection_transition(&self, from: Option<usize>, to: Option<usize>) {
@@ -112,7 +112,7 @@ impl TabHeaderView {
         ivars
             .selection_fade
             .set(Fade::OFF.aim(1.0, now, SELECTION_FADE));
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
     }
 
     pub(super) fn selection_alpha(&self, index: usize) -> f64 {
@@ -145,9 +145,9 @@ impl TabHeaderView {
         ivars.selection_fade.set(Fade::OFF);
     }
 
-    pub(super) fn arm_animation_timer(&self) {
+    pub(super) fn interaction_animation_active(&self) -> bool {
         let ivars = self.ivars();
-        let active = self.hover_animation_active()
+        self.hover_animation_active()
             || ivars.close_target_fade.get().active()
             || ivars.plus_hover_fade.get().active()
             || ivars.overview_hover_fade.get().active()
@@ -167,23 +167,40 @@ impl TabHeaderView {
                 .drag_slides
                 .borrow()
                 .iter()
-                .any(|slide| slide.active());
-        if !active || ivars.animation_timer.borrow().is_some() {
+                .any(|slide| slide.active())
+    }
+
+    pub(super) fn arm_interaction_display_link(&self) {
+        let ivars = self.ivars();
+        // The overwhelmingly common case while pointer events retarget an existing
+        // transition must not rescan every retained fade/slide vector.
+        if ivars.interaction_display_link.borrow().is_some() {
             return;
         }
-        let timer = unsafe {
-            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                HOVER_FRAME_INTERVAL,
-                self,
-                sel!(tickInteractionAnimation),
-                None,
-                true,
-            )
-        };
-        // Common modes keep the short transition smooth while AppKit is tracking a
-        // pointer gesture; the timer is still invalidated as soon as all fades finish.
-        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
-        *ivars.animation_timer.borrow_mut() = Some(timer);
+        if !self.interaction_animation_active() {
+            return;
+        }
+        // `NSView` owns the display choice, so this follows the view between screens and
+        // uses the cadence AppKit selected for the destination display. It remains finite:
+        // the link is retained only while at least one interaction transition needs frames.
+        let link =
+            unsafe { self.displayLinkWithTarget_selector(self, sel!(tickInteractionAnimation:)) };
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        *ivars.interaction_display_link.borrow_mut() = Some(link);
+        #[cfg(debug_assertions)]
+        ivars
+            .interaction_display_link_arms
+            .set(ivars.interaction_display_link_arms.get().saturating_add(1));
+    }
+
+    fn interaction_frame_interval(&self) -> f64 {
+        self.ivars()
+            .interaction_display_link
+            .borrow()
+            .as_ref()
+            .map(|link| link.duration())
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .unwrap_or(INTERACTION_FRAME_INTERVAL_FALLBACK)
     }
 
     pub(super) fn advance_interaction_animations(&self) {
@@ -230,45 +247,24 @@ impl TabHeaderView {
         // AppKit emits no mouseMoved event while a survivor tab animates under a
         // stationary close pointer. Keep the next close target live frame by frame.
         self.refresh_stationary_pointer_close_hover();
-        self.advance_drag_autoscroll();
+        let autoscroll_changed = self.advance_drag_autoscroll();
         for slide in ivars.drag_slides.borrow_mut().iter_mut() {
             *slide = slide.advance(now);
         }
-        if geometry_was_active {
+        if geometry_was_active || autoscroll_changed {
             self.sync_accessibility_frames();
             // Presented tab geometry can reveal the only animated status without a new
             // activity revision. Reconcile its independent display-synchronised layers
             // before the interaction clock is allowed to stop at the settled drag target.
             self.sync_status_animation();
         }
-        let active = self.hover_animation_active()
-            || ivars.close_target_fade.get().active()
-            || ivars.plus_hover_fade.get().active()
-            || ivars.overview_hover_fade.get().active()
-            || ivars.settings_hover_fade.get().active()
-            || ivars.selection_fade.get().active()
-            || ivars
-                .external_drop_marker
-                .get()
-                .is_some_and(DropMarker::active)
-            || ivars
-                .drag_elevation
-                .get()
-                .is_some_and(|elevation| elevation.slide.active())
-            || self.structure_animation_active()
-            || self.drag_autoscroll_active()
-            || ivars
-                .drag_slides
-                .borrow()
-                .iter()
-                .any(|slide| slide.active());
-        if !active {
+        if !self.interaction_animation_active() {
             if !ivars.selection_fade.get().active() {
                 ivars.selection_from.set(None);
                 ivars.selection_to.set(None);
             }
-            if let Some(timer) = ivars.animation_timer.borrow_mut().take() {
-                timer.invalidate();
+            if let Some(link) = ivars.interaction_display_link.borrow_mut().take() {
+                link.invalidate();
             }
         }
         self.invalidate();
@@ -312,7 +308,7 @@ impl TabHeaderView {
         ivars.plus_hover_fade.set(Fade::OFF);
         ivars.overview_hover_fade.set(Fade::OFF);
         ivars.settings_hover_fade.set(Fade::OFF);
-        self.stop_animation_timer_if_idle();
+        self.stop_interaction_display_link_if_idle();
     }
 
     pub(super) fn advance_hover_animations(&self, now: Instant) {
@@ -338,38 +334,17 @@ impl TabHeaderView {
                 .any(|fade| fade.active())
     }
 
-    pub(super) fn stop_animation_timer_if_idle(&self) {
-        let ivars = self.ivars();
-        if !self.hover_animation_active()
-            && !ivars.close_target_fade.get().active()
-            && !ivars.plus_hover_fade.get().active()
-            && !ivars.overview_hover_fade.get().active()
-            && !ivars.settings_hover_fade.get().active()
-            && !ivars.selection_fade.get().active()
-            && !ivars
-                .external_drop_marker
-                .get()
-                .is_some_and(DropMarker::active)
-            && !ivars
-                .drag_elevation
-                .get()
-                .is_some_and(|elevation| elevation.slide.active())
-            && !self.structure_animation_active()
-            && !self.drag_autoscroll_active()
-            && !ivars
-                .drag_slides
-                .borrow()
-                .iter()
-                .any(|slide| slide.active())
-            && let Some(timer) = ivars.animation_timer.borrow_mut().take()
+    pub(super) fn stop_interaction_display_link_if_idle(&self) {
+        if !self.interaction_animation_active()
+            && let Some(link) = self.ivars().interaction_display_link.borrow_mut().take()
         {
-            timer.invalidate();
+            link.invalidate();
         }
     }
 
     /// Continues native-style overflow scrolling while the pointer is held at an edge.
-    /// This is deliberately folded into the existing finite interaction timer: there is
-    /// no idle work, and releasing/cancelling the drag invalidates the timer immediately.
+    /// This is deliberately folded into the existing finite interaction display link:
+    /// there is no idle work, and releasing/cancelling the drag invalidates it immediately.
     pub(super) fn drag_autoscroll_active(&self) -> bool {
         let Some(drag) = self.ivars().drag.get().filter(|drag| drag.active) else {
             return false;
@@ -409,7 +384,7 @@ impl TabHeaderView {
         self.ivars()
             .drag_elevation
             .set(Some(DragElevation { id, slide }));
-        self.arm_animation_timer();
+        self.arm_interaction_display_link();
     }
 
     pub(super) fn release_drag_elevation(&self) {
@@ -423,7 +398,7 @@ impl TabHeaderView {
         elevation.slide = elevation.slide.aim(0.0, Instant::now());
         if elevation.slide.active() {
             self.ivars().drag_elevation.set(Some(elevation));
-            self.arm_animation_timer();
+            self.arm_interaction_display_link();
         } else {
             self.ivars().drag_elevation.set(None);
         }
@@ -431,7 +406,7 @@ impl TabHeaderView {
 
     pub(super) fn clear_drag_elevation(&self) {
         self.ivars().drag_elevation.set(None);
-        self.stop_animation_timer_if_idle();
+        self.stop_interaction_display_link_if_idle();
     }
 
     pub(super) fn drag_elevation_for(&self, id: TabId) -> f64 {
@@ -468,22 +443,19 @@ impl TabHeaderView {
             .ivars()
             .drag_edge_last_tick
             .replace(Some(now))
-            .map_or(HOVER_FRAME_INTERVAL, |last| {
-                now.saturating_duration_since(last).as_secs_f64()
-            });
-        let delta = {
+            .map_or_else(
+                || self.interaction_frame_interval(),
+                |last| now.saturating_duration_since(last).as_secs_f64(),
+            );
+        {
             let mut layout = self.ivars().layout.borrow_mut();
             apply_drag_edge_scroll(&mut layout, x, crate::settings_ui::zoom(), held, dt)
-        };
-        if delta != 0.0 {
-            self.sync_status_animation();
         }
-        delta
     }
 
-    pub(super) fn advance_drag_autoscroll(&self) {
+    pub(super) fn advance_drag_autoscroll(&self) -> bool {
         let Some(mut drag) = self.ivars().drag.get().filter(|drag| drag.active) else {
-            return;
+            return false;
         };
         let (changed, next_target) = {
             let delta = self.drag_edge_scroll_step(drag.current.x, Instant::now());
@@ -492,7 +464,7 @@ impl TabHeaderView {
                 (false, drag.target)
             } else {
                 let Some(source) = layout.tabs().get(drag.source) else {
-                    return;
+                    return false;
                 };
                 let strip = layout.strip_rect();
                 let ghost_left = (drag.current.x - drag.grab_offset_x)
@@ -512,7 +484,7 @@ impl TabHeaderView {
             }
         };
         if !changed {
-            return;
+            return false;
         }
         let target_changed = next_target != drag.target;
         if target_changed {
@@ -524,8 +496,7 @@ impl TabHeaderView {
         if target_changed {
             self.aim_drag_slides(drag.source, drag.target);
         }
-        self.sync_accessibility_frames();
-        self.sync_status_animation();
+        true
     }
 
     pub(super) fn finish_all_motion(&self) {
@@ -590,8 +561,8 @@ impl TabHeaderView {
                 settle_drop_marker(marker, ivars.external_drop_insertion.get().is_some())
             }));
         self.reset_selection_animation();
-        if let Some(timer) = ivars.animation_timer.borrow_mut().take() {
-            timer.invalidate();
+        if let Some(link) = ivars.interaction_display_link.borrow_mut().take() {
+            link.invalidate();
         }
         self.sync_accessibility_frames();
         self.sync_status_animation();
