@@ -1027,6 +1027,8 @@ fn a_program_that_execs_and_exits_at_once_is_still_a_successful_spawn() {
 
 #[path = "tests/fd_env.rs"]
 mod fd_env;
+#[path = "tests/prompt_hooks.rs"]
+mod prompt_hooks;
 #[path = "tests/shell_protocol.rs"]
 mod shell_protocol;
 #[path = "tests/terminfo.rs"]

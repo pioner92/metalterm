@@ -149,6 +149,135 @@ fn a_trailing_prompt_occupies_no_visible_feed_row() {
     );
 }
 
+/// Pure's precmd prints a blank row before `A`. That row is feed, not prompt: it stays
+/// between the output and the dock, and only the `❯` row goes beyond the clip.
+#[test]
+fn a_blank_row_printed_before_the_prompt_mark_stays_in_the_feed() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(
+        b"last output\r\n\r\n\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07\x1b]7784;buf;0;\x07",
+        0,
+    );
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+
+    let (_, feed_bottom) = renderer.layout.feed_clip_band();
+    let cell_h = renderer.layout.cell_h;
+    let blank_bottom = f64::from(renderer.rows[1].y) + cell_h;
+    assert!(
+        (blank_bottom - feed_bottom).abs() < 1.0,
+        "the blank row ended at {blank_bottom}, not on the dock at {feed_bottom}"
+    );
+    assert!(
+        (f64::from(renderer.rows[0].y) + 2.0 * cell_h - feed_bottom).abs() < 1.0,
+        "the output did not keep one blank row above the dock"
+    );
+    assert!(
+        f64::from(renderer.rows[2].y) >= feed_bottom,
+        "the hidden prompt still occupies a visible feed row"
+    );
+}
+
+/// End to end on a real zsh: `source` of an rc whose precmd prints Pure's blank row must
+/// leave that row above the dock. The hook landed after ours, `A` preceded the blank row,
+/// and the dock hid it with the prompt, pressing the output against the input.
+#[test]
+fn sourcing_an_rc_with_a_newline_precmd_keeps_the_blank_row_above_the_dock() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| std::path::Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let Some(mut probe) = super::feed::FeedProbe::new(1200.0, 700.0) else {
+        eprintln!("no Metal device or shell; skipping");
+        return;
+    };
+    let rc = std::env::temp_dir().join(format!("mt-pure-like-{}.zsh", std::process::id()));
+    std::fs::write(
+        &rc,
+        "autoload -Uz add-zsh-hook\n_mt_pure_like() { print }\nadd-zsh-hook precmd _mt_pure_like\n",
+    )
+    .unwrap();
+
+    // Runs `command`, then draws frames until its prompt is up and the lift has come to rest.
+    let mut run = |probe: &mut super::feed::FeedProbe, command: &str| {
+        let completed = |renderer: &Renderer| {
+            let session = renderer.session.as_ref().unwrap();
+            session.command_blocks().filter(|block| block.is_complete()).count()
+        };
+        let done = completed(&probe.renderer);
+        probe
+            .renderer
+            .session
+            .as_ref()
+            .unwrap()
+            .write(format!("{command}\r").as_bytes());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "no prompt after {command:?}");
+            probe.frames(1);
+            let renderer = &probe.renderer;
+            let session = renderer.session.as_ref().unwrap();
+            if completed(renderer) > done
+                && trailing_live_prompt_rows(session) > 0
+                && renderer.dock_is_input()
+                && !renderer.scroll.feed_is_animating()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        probe.frames(30);
+    };
+    run(&mut probe, "seq 1 80");
+    run(&mut probe, &format!("source {}", rc.display()));
+    run(&mut probe, "seq 1 80");
+    let _ = std::fs::remove_file(&rc);
+
+    let renderer = &probe.renderer;
+    let session = renderer.session.as_ref().unwrap();
+    let phase = session.semantic_phase();
+    assert_eq!(
+        trailing_live_prompt_rows(session),
+        1,
+        "the prompt took {:?} rows: the precmd's blank row is hidden as prompt",
+        live_prompt_screen_rows(session, phase)
+    );
+    let blank_line = session.cursor_line() - 1;
+    // zsh's PROMPT_SP pads the row with spaces, so it is blank by text, not by cells.
+    let mut text = String::new();
+    if let Some(line) = session.absolute_line(blank_line) {
+        line.write_text(0, line.len(), &mut text);
+    }
+    assert!(
+        text.trim().is_empty(),
+        "the row above the prompt is {text:?}, not the precmd's blank row"
+    );
+    let row = session
+        .viewport_row(blank_line)
+        .expect("the blank row is not in the view");
+    let (_, feed_bottom) = renderer.layout.feed_clip_band();
+    let bottom = f64::from(renderer.rows[usize::from(row)].y) + renderer.layout.cell_h;
+    assert!(
+        (bottom - feed_bottom).abs() < 1.0,
+        "the blank row ends at {bottom}, not on the dock at {feed_bottom}"
+    );
+}
+
 /// The rows the shell's own echo occupies are pinned into the row buffer, and a
 /// completion list moves them behind every trigger `poll_session` used to watch: ZLE
 /// prints its candidates, the screen scrolls, and it redraws the editor some rows

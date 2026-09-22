@@ -304,8 +304,25 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     [[ $MT_THEME == $previous ]] || _metalterm_apply_shell_colors
   }
 
+  # Status first, `A` last. A hook appended later (`source ~/.zshrc` re-adding pure's)
+  # otherwise prints under `A`, and the dock hides that row as prompt.
+  _metalterm_order_precmd() {
+    # Under a user's `ksh_arrays`, `[1]` is the second hook and `${arr:#…}` only the first.
+    setopt localoptions no_ksh_arrays
+    [[ ${precmd_functions[1]-} == _metalterm_precmd_start
+      && ${precmd_functions[-1]-} == _metalterm_precmd_prompt_end ]] && return 0
+    precmd_functions=(
+      _metalterm_precmd_start
+      ${${precmd_functions:#_metalterm_precmd_start}:#_metalterm_precmd_prompt_end}
+      _metalterm_precmd_prompt_end
+    )
+  }
+
   _metalterm_precmd_start() {
     local command_status=$?
+    # Fallback for a user-owned `precmd`: zsh has already snapshotted the hooks, so this
+    # repairs the next prompt rather than this one.
+    _metalterm_order_precmd
     if [[ -n ${METALTERM_STARTUP_EPOCH-} \
       && -z ${_metalterm_startup_precmd_traced-} ]]; then
       typeset -g _metalterm_startup_precmd_traced=1
@@ -1080,14 +1097,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
 
   # Status capture must run before user hooks; the prompt boundary and suffix must run
   # after them so `A` names the row zsh is actually about to draw the prompt on.
-  precmd_functions=(
-    _metalterm_precmd_start
-    ${precmd_functions:#_metalterm_precmd_start}
-  )
-  precmd_functions=(
-    ${precmd_functions:#_metalterm_precmd_prompt_end}
-    _metalterm_precmd_prompt_end
-  )
+  _metalterm_order_precmd
+  # zsh calls a `precmd` function before it snapshots `precmd_functions` (measured, 5.9),
+  # so only here can a hook added by the last command be reordered for this very prompt.
+  (( $+functions[precmd] )) || precmd() { _metalterm_order_precmd }
   preexec_functions=(
     _metalterm_preexec
     ${preexec_functions:#_metalterm_preexec}
