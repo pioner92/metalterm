@@ -1023,15 +1023,13 @@ pub(super) fn claims_pane_chord_for_layout(
         // item only ever fires from a click. Without this the menu would quietly become
         // the live path for a chord that has worked from `keyDown:` all along.
         || !mods.shift && matches!(shortcut, Some('=' | '-' | '0'))
-        // `⌘+` is `"="` with shift held — `charactersIgnoringModifiers` reports the base
-        // character — so the shifted form has to be claimed too or `⌘+` alone falls
-        // through to the menu.
+        // `⌘+` on a physical-key layout only; on Latin it arrives as `'+'`, unclaimed, for the View menu's `+` item.
         || mods.shift && shortcut == Some('=')
         // `⌘⇧R` resets the visible settings section, and only means anything while that
         // screen is up.
         || mods.shift && shortcut == Some('r') && overlay_has_focus
-        || mods.shift
-            && matches!(shortcut, Some('p' | 'd' | '[' | ']'))
+        || mods.shift && matches!(shortcut, Some('p' | 'd'))
+        || tab_bracket_step(key_code, chars, mods, layout_uses_ascii_letters).is_some()
         || !mods.shift && matches!(shortcut, Some('[' | ']'))
         || !mods.shift && shortcut == Some('d')
 }
@@ -1210,6 +1208,24 @@ pub(super) fn tab_step(key_code: u16, mods: Modifiers) -> Option<isize> {
         return None;
     }
     Some(if mods.shift { -1 } else { 1 })
+}
+
+/// `⌘⇧]` (1) and `⌘⇧[` (-1). One predicate for the claim and `on_key`, so a claimed chord
+/// always runs; AppKit reports it as `}`/`{`, hence the Shift fold.
+pub(super) fn tab_bracket_step(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    layout_uses_ascii_letters: bool,
+) -> Option<isize> {
+    if !mods.command || !mods.shift || mods.control || mods.option {
+        return None;
+    }
+    match keys::shortcut_key_for_layout(key_code, chars, layout_uses_ascii_letters, true) {
+        Some(']') => Some(1),
+        Some('[') => Some(-1),
+        _ => None,
+    }
 }
 
 /// Which tab `⌘1`…`⌘9` asks for.

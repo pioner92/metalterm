@@ -290,6 +290,31 @@ fn control_letters_map_to_c0() {
     assert_eq!(encode(0, "C", ctrl()).unwrap(), &[0x03]);
 }
 
+/// AppKit reports `⌘⇧]`/`⌘⇧[` as `}`/`{`; only the physical-key path used to match them.
+#[test]
+fn shortcut_key_folds_shift_back_to_the_unshifted_key() {
+    assert_eq!(
+        shortcut_key_for_layout(vk::BRACKET_RIGHT, "}", true, true),
+        Some(']')
+    );
+    assert_eq!(
+        shortcut_key_for_layout(vk::BRACKET_LEFT, "{", true, true),
+        Some('[')
+    );
+    // Dvorak: the fold is on the produced glyph, not the QWERTY position.
+    assert_eq!(shortcut_key_for_layout(vk::EQUAL, "}", true, true), Some(']'));
+    // A Cyrillic layout keeps taking the physical path, unchanged by the fold.
+    assert_eq!(
+        shortcut_key_for_layout(vk::BRACKET_RIGHT, "Ъ", false, true),
+        Some(']')
+    );
+    // Without Shift nothing is folded.
+    assert_eq!(
+        shortcut_key_for_layout(vk::BRACKET_RIGHT, "}", true, false),
+        Some('}')
+    );
+}
+
 #[test]
 fn shortcut_ascii_preserves_logical_ascii_and_falls_back_for_non_ascii() {
     assert_eq!(shortcut_ascii(vk::K, "л"), Some('k'), "Russian Cmd-K");

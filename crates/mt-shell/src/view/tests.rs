@@ -146,7 +146,7 @@ use super::{
     pane_in_direction, pane_owns_caret, pane_owns_header, pane_owns_header_controls, pane_removal,
     pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
     scroll_page_lines, selection_drag_started, selection_origin_at, settle_dividers, split_chord,
-    split_placement, tab_step, terminal_modifiers, text_input_owns_key, titlebar_contains_y,
+    split_placement, tab_bracket_step, tab_step, terminal_modifiers, text_input_owns_key, titlebar_contains_y,
     wants_mouse_moved, window_is_opaque,
 };
 use super::{BellAction, bell_action};

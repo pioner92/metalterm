@@ -216,6 +216,22 @@ pub fn shortcut_ascii_for_layout(
     }
 }
 
+/// `shortcut_ascii_for_layout` with Shift folded back to the unshifted key:
+/// `charactersIgnoringModifiers` keeps Shift, so `⌘⇧]` arrives as `}`.
+pub fn shortcut_key_for_layout(
+    key_code: u16,
+    chars: &str,
+    layout_uses_ascii_letters: bool,
+    shift: bool,
+) -> Option<char> {
+    let shortcut = shortcut_ascii_for_layout(key_code, chars, layout_uses_ascii_letters)?;
+    Some(if shift {
+        us_layout_unshift(shortcut)
+    } else {
+        shortcut
+    })
+}
+
 fn physical_ansi_ascii(key_code: u16) -> Option<char> {
     Some(match key_code {
         vk::A => 'a',

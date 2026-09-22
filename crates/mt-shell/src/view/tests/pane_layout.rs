@@ -318,6 +318,21 @@ fn command_shortcuts_survive_a_russian_input_source_without_forcing_dvorak_to_qw
         true,
         false
     ));
+    // The Latin half: a US layout reports `⌘⇧]`/`⌘⇧[` as `}`/`{`.
+    assert!(claims_pane_chord(
+        vk::BRACKET_RIGHT,
+        command_shift,
+        "}",
+        true,
+        false
+    ));
+    assert!(claims_pane_chord(
+        vk::BRACKET_LEFT,
+        command_shift,
+        "{",
+        true,
+        false
+    ));
     assert_eq!(split_chord(vk::D, "в", command), Some(SplitAxis::Vertical));
     assert_eq!(
         font_size_chord(vk::EQUAL, "§", command),
@@ -950,6 +965,40 @@ fn the_tab_digits_do_not_reach_for_the_font_reset_or_another_modifier() {
             "an extra modifier is another chord"
         );
     }
+}
+
+/// `⌘⇧]`/`⌘⇧[` as AppKit reports them on each kind of layout; `claims_pane_chord` and
+/// `on_key` both ask this, so a claimed chord cannot fall through unexecuted.
+#[test]
+fn command_shift_brackets_step_tabs_on_every_layout() {
+    let command_shift = Modifiers {
+        command: true,
+        shift: true,
+        ..Default::default()
+    };
+    assert_eq!(tab_bracket_step(vk::BRACKET_RIGHT, "}", command_shift, true), Some(1), "US");
+    assert_eq!(tab_bracket_step(vk::BRACKET_LEFT, "{", command_shift, true), Some(-1), "US");
+    assert_eq!(tab_bracket_step(vk::EQUAL, "}", command_shift, true), Some(1), "Dvorak");
+    assert_eq!(tab_bracket_step(vk::MINUS, "{", command_shift, true), Some(-1), "Dvorak");
+    assert_eq!(tab_bracket_step(vk::BRACKET_RIGHT, "Ъ", command_shift, false), Some(1), "Russian");
+    assert_eq!(tab_bracket_step(vk::BRACKET_LEFT, "Х", command_shift, false), Some(-1), "Russian");
+    let command = Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        tab_bracket_step(vk::BRACKET_RIGHT, "]", command, true),
+        None,
+        "⌘] is pane focus"
+    );
+    for extra in [
+        Modifiers { option: true, ..command_shift },
+        Modifiers { control: true, ..command_shift },
+        Modifiers { command: false, ..command_shift },
+    ] {
+        assert_eq!(tab_bracket_step(vk::BRACKET_RIGHT, "}", extra, true), None, "{extra:?}");
+    }
+    assert_eq!(tab_bracket_step(vk::P, "P", command_shift, true), None);
 }
 
 /// `⌃⇥` forward, `⌃⇧⇥` back, and no other modifier combination is either of them —

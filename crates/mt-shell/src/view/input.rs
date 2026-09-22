@@ -1015,16 +1015,9 @@ impl TerminalView {
         // its key equivalent; the claim in `performKeyEquivalent:` went with this arm, so
         // the menu item is what runs. Measured through `NSApp.sendEvent:`: one press, one
         // tab.
-        if mods.command && mods.shift && !mods.control && !mods.option && shortcut == Some(']') {
+        if let Some(step) = tab_bracket_step(key_code, &chars, mods, layout_uses_ascii_letters) {
             if let Some(window) = self.window() {
-                let _ = crate::window_background::select_tab_relative(&window, 1);
-            }
-            return;
-        }
-
-        if mods.command && mods.shift && !mods.control && !mods.option && shortcut == Some('[') {
-            if let Some(window) = self.window() {
-                let _ = crate::window_background::select_tab_relative(&window, -1);
+                let _ = crate::window_background::select_tab_relative(&window, step);
             }
             return;
         }

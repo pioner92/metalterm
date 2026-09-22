@@ -27,8 +27,8 @@ mod suite {
     use objc2::{MainThreadOnly, msg_send, sel};
     use objc2_app_kit::{
         NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-        NSApplicationActivationPolicy, NSBackingStoreType, NSMenuItem, NSWindow, NSWindowStyleMask,
-        NSWindowTabbingMode,
+        NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventModifierFlags,
+        NSEventType, NSMenuItem, NSWindow, NSWindowStyleMask, NSWindowTabbingMode,
     };
     use objc2_foundation::{
         MainThreadMarker, NSDate, NSNotFound, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString,
@@ -635,6 +635,53 @@ mod suite {
         pump(0.05);
     }
 
+    /// `⌘⇧]`/`⌘⇧[` as a US layout delivers them (`}`/`{`), through the pane's real
+    /// `performKeyEquivalent:`. Only `ascii_shortcut_layout` is live, so on a non-Latin
+    /// input source this exercises the physical-key path instead.
+    fn command_shift_bracket_events_step_tabs(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        report: &mut Report,
+    ) {
+        use mt_shell::keys::vk;
+        let window = make_window(mtm, 16.0);
+        let _first = install(mtm, context, &window);
+        let _second = append(mtm, context, &window, "second");
+        assert!(tabs::select_tab(&window, 0));
+        let press = |chars: &str, key_code: u16| -> bool {
+            let text = NSString::from_str(chars);
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::ZERO,
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                0.0,
+                window.windowNumber(),
+                None,
+                &text,
+                &text,
+                false,
+                key_code,
+            )
+            .expect("key event");
+            selected_pane(&window).performKeyEquivalent(&event)
+        };
+        let selected = |window: &NSWindow| tabs::tab_header_snapshot(window).selected;
+        let claimed_next = press("}", vk::BRACKET_RIGHT);
+        let next = selected(&window);
+        let claimed_previous = press("{", vk::BRACKET_LEFT);
+        let previous = selected(&window);
+        report.expect(
+            "Command-Shift-brackets reported as braces switch tabs",
+            claimed_next && next == Some(1) && claimed_previous && previous == Some(0),
+            format!(
+                "claimed_next={claimed_next}, next={next:?}, \
+                 claimed_previous={claimed_previous}, previous={previous:?}"
+            ),
+        );
+        window.close();
+        pump(0.05);
+    }
+
     fn status_pipeline_reorders_ax_and_expires_without_reentrant_model_borrows(
         mtm: MainThreadMarker,
         context: &Rc<GpuContext>,
@@ -1158,6 +1205,7 @@ mod suite {
         close_other_tabs_menu_command(mtm, &context, &mut report);
         tab_elements_offer_a_voiceover_close_action(mtm, &context, &mut report);
         keyboard_tab_stepping_wraps_and_reaches_the_last_tab(mtm, &context, &mut report);
+        command_shift_bracket_events_step_tabs(mtm, &context, &mut report);
         status_pipeline_reorders_ax_and_expires_without_reentrant_model_borrows(
             mtm,
             &context,
