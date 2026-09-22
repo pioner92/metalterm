@@ -812,14 +812,16 @@ impl Renderer {
             return;
         }
         // `Pending` is a real input surface backed by bounded typeahead: draw the exact
-        // empty dock before the PTY exists, so zsh readiness changes content rather than
-        // geometry or visibility. Not drawn at all when it is not the input surface — `nvim` gets the window and
-        // the cursor, and the band it would have occupied has already gone back to the
-        // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
-        // §6's chevron and caret stand there with nothing typed.
-        // A real report always wins, including in direct-model tests and in the narrow
-        // interval before `poll_session` records the lifecycle transition.
+        // empty dock before the PTY exists — chevron, §6's hint and caret, at the geometry
+        // they will keep — so the shell's first report changes *content* and nothing else,
+        // which `the_first_edit_line_report_changes_nothing_in_an_empty_dock` asserts. Not
+        // drawn at all when it is not the input surface: `nvim` gets the window and the
+        // cursor, and that band has gone back to the grid. A real report always wins, in
+        // direct-model tests and before `poll_session` records the transition. Three readers
+        // keep the flag: §6's hint (`Dock::screen_in_use`), Decay, and C2, which it exempts
+        // only where rows that owned input outlive that ownership.
         let pending = self.dock_startup.pending() && !self.dock_is_input();
+        let screen_in_use = self.startup_screen_in_use(pending);
         if !self.dock_surface_visible() {
             self.dock_geometry = None;
             self.dock_selection = None;
@@ -869,7 +871,7 @@ impl Renderer {
             &mut kit,
             rect,
             &crate::elements::dock::Dock {
-                pending,
+                screen_in_use,
                 command,
                 cursor,
                 suggestion,

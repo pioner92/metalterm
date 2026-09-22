@@ -1701,6 +1701,8 @@ pub struct Renderer {
     /// prompt. Kept separate from immediate `MT_INPUT`, whose E2E users depend on it
     /// starting a foreground process synchronously with session adoption.
     startup_prompt_input_sent: bool,
+    /// Latch for [`Renderer::startup_screen_in_use`], which owns the whole argument.
+    startup_screen_used: bool,
     /// User input accepted before the first integrated prompt. Close routing uses this
     /// only during startup: it must never auto-dismiss typeahead as if it were a transient
     /// shell helper, while an untouched short helper may receive one bounded settle.

@@ -39,15 +39,28 @@ const HINT_INDENT_CELLS: f64 = 1.5;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dock<'a> {
-    /// The shell has not reported its real editor yet. Reserve and expose the final
-    /// surface/caret geometry, but do not rasterize prompt or placeholder glyphs on the
-    /// first-frame critical path.
-    pub pending: bool,
     /// What the user has typed and not yet run. Empty at a fresh prompt.
     pub command: &'a str,
     /// The caret, as a character offset into `command`. Drawing it at the end of the
     /// text instead would put it in the wrong place the moment the user presses Left.
     pub cursor: usize,
+    /// The shell is using the screen on show for something the dock never promised, while
+    /// the dock's startup prediction is still unconfirmed. `Renderer::startup_screen_in_use`
+    /// decides it and carries that argument; this is what the answer is *for*.
+    ///
+    /// Suppresses §6's hint and nothing else, because the hint is the one thing in this band
+    /// that can be *false*: a `.zshrc` that asks a question before the shell ever reaches a
+    /// prompt — an ssh passphrase, any `read` — owns the keyboard, and the dock was inviting
+    /// a command underneath it for the whole read (measured with a `ZDOTDIR` fixture:
+    /// `Enter passphrase for id_ed25519:` on the grid, `❯ type a command · help` below it).
+    /// The chevron, the band and the caret stay put, because they are the surface: taking
+    /// the band back regrids the child, and moving the caret is the defect
+    /// `the_first_edit_line_report_changes_nothing_in_an_empty_dock` exists to prevent.
+    ///
+    /// False over a restored buffer, deliberately: that is a picture of the *last* child, so
+    /// nothing behind it is waiting on a key, and the dock really is where the next command
+    /// goes.
+    pub screen_in_use: bool,
     /// Shell-owned history suffix. Kept separate from `command`, so accepting or
     /// dismissing it never mutates what the terminal will execute.
     pub suggestion: &'a str,
@@ -204,7 +217,7 @@ fn buffer_baseline(kit: &mut Kit, rect: Rect) -> f64 {
 /// Returned rather than recomputed by the caller: the window, the type scale and the
 /// prompt's width all feed these, and a second derivation of any of them is a second
 /// answer waiting to disagree.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DockGeometry {
     /// The command text's pen.
     pub text_x: f64,
@@ -274,31 +287,29 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
         });
     }
 
-    // The band and the shared caret are the stable input surface. Text is shell-owned
-    // readiness decoration: shaping the chevron and placeholder here cost several
-    // milliseconds in a process-cold A/B, while their eventual arrival changes no
-    // coordinate. Keep the first frame allocation/rasterization-free beyond the chrome
-    // that was already being built.
-    if model.pending {
-        let m = kit.metrics();
-        let [text_x, baseline] = text_origin(kit, rect);
-        return DockGeometry {
-            text_x,
-            baseline,
-            cell: m.cell_w,
-            row_h: m.cell_h,
-            row_top: row_top(rect, &m),
-            caret_cells: 0.0,
-            hidden_cells: 0.0,
-            visible_byte_start: 0,
-            visible_byte_end: 0,
-            hidden_chars: 0,
-            // No glyph effect can consume pending geometry. The first active draw
-            // replaces this with the exact face it used for the command.
-            face_set: 0,
-        };
-    }
-
+    // **One path, whether or not the shell has reported yet.** There used to be an early
+    // return here that drew the band and nothing in it until the first edit-line report
+    // arrived, on the grounds that shaping the chevron and the hint cost "several
+    // milliseconds in a process-cold A/B". Re-measured by timing this `draw` with an empty
+    // command in a release build, against a shared `Atlas` and against a fresh one:
+    // **1.7 µs on a new tab**, which shares the atlas its window already filled, and
+    // 0.17 ms into a cold atlas — the two size classes plus 18 glyphs. The rest of that
+    // A/B's 5.3 ms was the one-time cost of the process's first font load and cascade, and
+    // the dock is not who pays it: `rebuild_overlay_layer` calls `draw_status_bar` and
+    // `draw_settings_button` before it, and both go through `text_metrics`/`text_width`
+    // unconditionally — `statusbar::draw` does it with no path to print. Nor was anything
+    // saved, only deferred — the same glyphs were rasterized when the report landed
+    // instead, some forty frames further into the tab's life at 60 Hz.
+    //
+    // What the early return did cost was the picture. A new tab showed a bare caret in an
+    // empty band for as long as zsh took to start — 677 ms measured, with the chevron, the
+    // hint and the status bar's path then snapping in inside one frame of each other. The
+    // geometry it returned was not the final one either, though the state's own doc claimed
+    // it was: `row_h: m.cell_h` against the `0.8 · cell_h` below, and a `row_top` without
+    // the centring offset, so at a 44 px cell the caret shrank 9 device pixels and dropped
+    // half of that at the moment of activation. An empty buffer draws the chevron, the hint
+    // and nothing else through the code below, so no second answer is left to keep in
+    // agreement.
     let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);
     kit.text(
         PROMPT,
@@ -448,7 +459,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // One cell along, so the caret stands in front of the hint rather than on its first
     // letter — the caret keeps the column the first typed character will take, and the
     // hint starts after it.
-    if flat.is_empty() {
+    if flat.is_empty() && !model.screen_in_use {
         let (hint, _) = window(PLACEHOLDER, 0, (budget - HINT_INDENT_CELLS).max(0.0));
         let x = text_x + HINT_INDENT_CELLS * cell;
         // §4: `mix(d 30 %, bg)`, not a text tier. `--d3` is the caret's parked colour

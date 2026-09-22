@@ -2419,7 +2419,7 @@ fn the_startup_model_cursor_is_not_drawn_before_pty_output() {
         return;
     };
     // This test isolates the terminal model's placeholder cursor. Predicted-dock startup
-    // deliberately has its own real caret from frame one and is covered below.
+    // deliberately has its own real caret from frame one; `tests/dock_startup.rs` covers it.
     renderer.dock_startup = DockStartupState::Hidden;
     renderer.resize(1200.0, 700.0, 2.0);
 
@@ -2430,52 +2430,6 @@ fn the_startup_model_cursor_is_not_drawn_before_pty_output() {
         renderer.cursor_quad().is_some(),
         "the grid cursor did not return after terminal state became real"
     );
-}
-
-#[test]
-fn the_pending_dock_is_drawn_before_a_session_and_activation_cannot_regrid_it() {
-    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-        eprintln!("no renderer; skipping");
-        return;
-    };
-    renderer.dock_startup = DockStartupState::Pending;
-    renderer.resize(1200.0, 700.0, 2.0);
-
-    assert!(renderer.session.is_none());
-    assert!(
-        renderer.layout.chrome.dock,
-        "the first layout omitted the dock"
-    );
-    let rows = renderer.layout.rows;
-    let atlas = Rc::clone(&renderer.atlas_handle.atlas);
-    {
-        let mut atlas = atlas.borrow_mut();
-        renderer.draw_input_dock(&mut atlas, 0.0);
-    }
-    assert!(
-        renderer.dock_geometry.is_some(),
-        "the pending band was reserved but its input surface was invisible"
-    );
-    assert!(
-        renderer.top.glyphs.is_empty(),
-        "pending startup rasterized dock text on the first-frame path"
-    );
-    assert!(
-        renderer.cursor_quad().is_some(),
-        "the pending input surface did not carry the shared caret"
-    );
-
-    renderer.dock_startup = DockStartupState::Active;
-    assert!(renderer.chrome_wanted().dock);
-    assert!(
-        !renderer.sync_chrome(),
-        "Pending to Active changed columns instead of only readiness"
-    );
-    assert_eq!(renderer.layout.rows, rows);
 }
 
 #[test]
@@ -3021,6 +2975,8 @@ mod probes;
 use probes::rows_drawn_from_a_stale_view;
 #[path = "tests/animation.rs"]
 mod animation;
+#[path = "tests/dock_startup.rs"]
+mod dock_startup;
 #[path = "tests/duration.rs"]
 mod duration;
 #[path = "tests/feed.rs"]

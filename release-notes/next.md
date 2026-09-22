@@ -24,6 +24,8 @@
 - Removed stale tab-overflow controls immediately when rapid mouse-closing leaves only tabs that fit, while preserving safe repeated close clicks.
 - Preserved dragged tabs' rounded tops and restored window transparency, blur, and material themes across the header and tab surfaces.
 - Stopped the header from flashing when a tab is created and made dragged tabs easier to distinguish while reordering.
+- Stopped the Input Dock from filling in late when a tab opens: the prompt chevron and the typing hint are now drawn from the tab's first frame instead of appearing together once the shell finished starting, and the caret no longer changes size and place when they do.
+- Stopped the Input Dock from inviting a command while the shell is still using the screen: a startup file that asks a question, such as an ssh key passphrase, keeps its own prompt without "type a command" appearing underneath it.
 - Added a compact window preview when dragging a tab out and prevented cancelled or stale drags from moving or reopening their source window, including when Escape cancels a drag.
 - Kept windows created or moved by dragging a tab within their destination display when they fit, kept oversized windows' title bars reachable, stopped a slight horizontal overshoot while reordering from tearing a tab out, and routed clicks on overlapping settling tabs to the visually top tab.
 - Disabled unavailable tab and contextual close actions, corrected the Show/Hide Tab Bar menu state, and stopped a disabled New Tab button from dragging or zooming the window.
