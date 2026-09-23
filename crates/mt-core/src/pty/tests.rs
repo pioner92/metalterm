@@ -1033,3 +1033,5 @@ mod prompt_hooks;
 mod shell_protocol;
 #[path = "tests/terminfo.rs"]
 mod terminfo;
+#[path = "tests/zle_hook_cycles.rs"]
+mod zle_hook_cycles;

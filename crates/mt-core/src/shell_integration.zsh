@@ -339,7 +339,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # widget does.
     if (( ${_metalterm_line_editor_ready:-0} )); then
       _metalterm_zle_signature
-      [[ $REPLY == ${_metalterm_zle_installed-} ]] || _metalterm_install_zle_hooks
+      [[ $REPLY == "${_metalterm_zle_installed-}" ]] || _metalterm_install_zle_hooks
       # Not part of the signature above, and it cannot be: the paste report hangs off a
       # zstyle, and `zstyle :bracketed-paste-magic paste-finish theirs` — the idiom every
       # example of that widget shows — replaces the list while every widget name stays put.
@@ -981,8 +981,15 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # `bracketed-paste` is deliberately not here. Whoever binds that widget, and whenever,
   # the paste report rides on a zstyle it reads at paste time — so there is nothing to
   # notice, and `_metalterm_precmd_start` re-registers the style directly instead.
+  #
+  # The hook lists count too: a plugin wrapping the dispatcher and another re-adding it
+  # before the next prompt restores every name while queueing a cyclic hook (~4 µs).
   _metalterm_zle_signature() {
-    REPLY="${widgets[zle-line-init]-}|${widgets[zle-line-finish]-}|${widgets[zle-line-pre-redraw]-}"
+    local init finish redraw
+    zstyle -s zle-line-init widgets init ' ' || init=
+    zstyle -s zle-line-finish widgets finish ' ' || finish=
+    zstyle -s zle-line-pre-redraw widgets redraw ' ' || redraw=
+    REPLY="${widgets[zle-line-init]-}|${widgets[zle-line-finish]-}|${widgets[zle-line-pre-redraw]-}|$init|$finish|$redraw"
   }
 
   # Move one of our direct fallback wrappers out of the way before handing the widget
@@ -1004,12 +1011,65 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       && (( $+functions[$previous] || $+widgets[$previous] )); then
       # A dispatcher created after the fallback preserved our wrapper, whose call to the
       # previous widget is about to disappear with it. Register that widget directly so
-      # migration neither drops user behaviour nor keeps the wrapper alive.
-      add-zle-hook-widget "$hook" "$previous"
+      # migration neither drops user behaviour nor keeps the wrapper alive. The `user:`
+      # form is how the dispatcher keeps `$WIDGET` (highlighters branch on it) unchanged.
+      if (( $+functions[$previous] )); then
+        zle -N -- "user:$previous" "$previous"
+      else
+        zle -A -- "$previous" "user:$previous"
+      fi
+      add-zle-hook-widget "$hook" "user:$previous"
     fi
     # The dispatcher may already have preserved the fallback under either spelling.
     add-zle-hook-widget -d "$hook" "$wrapper" 2>/dev/null
     add-zle-hook-widget -d "$hook" "user:$wrapper" 2>/dev/null
+  }
+
+  _metalterm_zle_noop() { return 0 }
+
+  # A plugin that wrapped a hook (fast-syntax-highlighting, legacy z-sy-h) calls what it
+  # wrapped through an alias. Re-queued inside that same dispatcher or wrapper, the alias
+  # closes a cycle. The dispatcher runs its hooks anyway, so its alias becomes a no-op;
+  # our wrapper's alias keeps only the user widget the wrapper would have called.
+  _metalterm_cut_zle_cycles() {
+    setopt localoptions no_ksh_arrays
+    local hook previous widget value list
+    local -A replacement
+    integer foreign=0
+    # Only a foreign widget bound or queued can call back in; the walk below costs ~0.4 ms.
+    for hook in line-init line-finish line-pre-redraw; do
+      value=${widgets[zle-$hook]-}
+      [[ $value == user:* && $value != user:azhw:zle-$hook \
+        && $value != user:_metalterm_zle_* ]] && foreign=1
+      zstyle -s "zle-$hook" widgets list '|' || list=
+      [[ $list == *:user:* ]] && foreign=1
+    done
+    (( foreign )) || return 0
+    for hook in line-init line-finish line-pre-redraw; do
+      case $hook in
+        line-init) previous=${_metalterm_prev_line_init-} ;;
+        line-finish) previous=${_metalterm_prev_line_finish-} ;;
+        *) previous=${_metalterm_prev_redraw-} ;;
+      esac
+      replacement[user:azhw:zle-$hook]=_metalterm_zle_noop
+      # Under a dispatcher, `_metalterm_leave_zle_fallback` registers `previous` itself.
+      replacement[user:_metalterm_zle_${hook//-/_}]=_metalterm_zle_noop
+      if [[ ${widgets[zle-$hook]-} != user:azhw:zle-$hook && -n $previous ]] \
+        && (( $+functions[$previous] )); then
+        replacement[user:_metalterm_zle_${hook//-/_}]=$previous
+      fi
+    done
+    # Keys, then one lookup each. A value scan (`(R)`, `(v)`) also walks deleted widgets
+    # and segfaults zsh 5.9 after `zle -D` with typeahead pending (measured).
+    for widget in ${(k)widgets[@]}; do
+      value=${widgets[$widget]-}
+      [[ -n ${replacement[$value]-} ]] || continue
+      case $widget in
+        zle-line-init|zle-line-finish|zle-line-pre-redraw) ;;
+        *) zle -N -- "$widget" "${replacement[$value]}" ;;
+      esac
+    done
+    return 0
   }
 
   # Idempotent, because it runs again whenever something has taken a widget away.
@@ -1027,6 +1087,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # it can register its first hook.
     setopt localoptions no_err_return
     zmodload -i zsh/parameter 2>/dev/null
+    _metalterm_cut_zle_cycles
     # Installed after .metaltermrc, so either our history hook updates its private suffix
     # or an autosuggestion plugin updates POSTDISPLAY before the report snapshots it.
     # `autoload +X` reports whether this invocation loaded the function, not whether the
