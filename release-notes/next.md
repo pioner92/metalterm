@@ -21,4 +21,5 @@
 - Fixed a "maximum nested function level reached" error on every zsh prompt, and the input
   dock going unresponsive with it, when fast-syntax-highlighting or an older
   zsh-syntax-highlighting loaded after startup or was sourced again.
-
+- Fixed the settings window footer naming ⌘, as the way to close it; it now shows Esc,
+  the key that actually closes the window.

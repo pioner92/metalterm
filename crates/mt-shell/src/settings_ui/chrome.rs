@@ -1011,8 +1011,9 @@ const RESET_LABEL: &str = "Reset all\u{2026}";
 /// byte-identical. `⌘`-chords are dispatched through `performKeyEquivalent:`, which this
 /// window implements nowhere — `TerminalView` has one (`view.rs:1089`), `RootView` does
 /// not — so `RootView::on_key`'s branch for it is never reached. A hint for a chord that
-/// does nothing is worse than no hint, and `Reset all…` is the affordance now.
-const FOOTER_NOTE: &str = "\u{2318}, close";
+/// does nothing is worse than no hint, and `Reset all…` is the affordance now. It names
+/// Escape rather than `⌘,` because Escape is the key `RootView::on_key` actually closes on.
+const FOOTER_NOTE: &str = "Esc close";
 
 /// Everything a reset has to do once the file has changed.
 ///

@@ -47,7 +47,7 @@ pub(crate) const MIN_HIT: f64 = 29.0;
 pub(crate) const RESET_H: f64 = 20.0;
 pub(crate) const RESET_PAD_X: f64 = 10.0;
 pub(crate) const RESET_RADIUS: f64 = 5.0;
-/// Between the pill and the `⌘⇧R … ⌘, close` note it sits beside.
+/// Between the pill and the `esc close` note it sits beside.
 pub(crate) const RESET_GAP: f64 = 12.0;
 pub(crate) const SIDEBAR_W: f64 = 196.0;
 pub(crate) const SIDEBAR_PAD_Y: f64 = 14.0;
