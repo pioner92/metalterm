@@ -1287,6 +1287,9 @@ impl Theme {
     }
 }
 
+#[path = "theme/tab_tiers.rs"]
+mod tab_tiers;
+
 #[cfg(test)]
 #[path = "theme/tests.rs"]
 mod tests;

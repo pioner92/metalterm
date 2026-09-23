@@ -2,6 +2,10 @@
 
 ## Changed
 
+- Tab hover and selection now look the same in every theme: inactive tabs show a faint
+  pill, hover brightens it noticeably, and the selected tab stands out clearly. The new-tab
+  and tab-list buttons now use the same hover tone.
+
 ## Fixed
 
 - Fixed the next/previous tab shortcuts (⌘⇧] and ⌘⇧[), which only switched tabs while a

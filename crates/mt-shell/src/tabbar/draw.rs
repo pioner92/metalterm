@@ -253,7 +253,7 @@ pub(super) fn fill_control_shape(_context: &CGContext, rect: mt_gpu::tab_layout:
 
 pub(super) fn control_fill(palette: &Palette, hover: f64, pressed: bool) -> Retained<NSColor> {
     if pressed {
-        Palette::mix(&palette.control_hover, &palette.fg, 0.12)
+        palette.control_pressed.clone()
     } else {
         faded_surface(&palette.control_hover, hover)
     }
@@ -425,12 +425,12 @@ impl TabHeaderView {
             let fill = if selection_alpha >= 1.0 && tab_hover_alpha <= 0.0 {
                 palette.tab_selected.clone()
             } else if selection_alpha <= 0.0 && tab_hover_alpha <= 0.0 {
-                palette.bg1.clone()
+                palette.tab_rest.clone()
             } else {
-                let base = Palette::mix(&palette.bg1, &palette.tab_hover, tab_hover_alpha);
+                let base = Palette::mix(&palette.tab_rest, &palette.tab_hover, tab_hover_alpha);
                 let selected = Palette::mix(
                     &palette.tab_selected,
-                    &palette.control_hover,
+                    &palette.tab_selected_hover,
                     tab_hover_alpha,
                 );
                 Palette::mix(&base, &selected, selection_alpha)

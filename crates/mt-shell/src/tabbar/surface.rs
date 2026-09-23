@@ -33,10 +33,14 @@ impl HeaderSurface {
 
     pub(super) fn palette(self, theme: &Theme) -> Palette {
         let mut palette = Palette::for_theme(theme);
-        palette.bg1 = surface_wash(&palette.bg_up, &palette.bg1, self.opacity);
+        palette.tab_rest = surface_wash(&palette.bg_up, &palette.tab_rest, self.opacity);
         palette.tab_hover = surface_wash(&palette.bg_up, &palette.tab_hover, self.opacity);
         palette.tab_selected = surface_wash(&palette.bg_up, &palette.tab_selected, self.opacity);
+        palette.tab_selected_hover =
+            surface_wash(&palette.bg_up, &palette.tab_selected_hover, self.opacity);
         palette.control_hover = surface_wash(&palette.bg_up, &palette.control_hover, self.opacity);
+        palette.control_pressed =
+            surface_wash(&palette.bg_up, &palette.control_pressed, self.opacity);
         palette
     }
 }
@@ -111,13 +115,21 @@ mod tests {
         };
         for theme in mt_core::theme::THEMES {
             let base = unpack(theme.bg_up());
-            let target = unpack(theme.bg1());
-            let tint = tint_over(base, target);
-            assert!(tint.iter().all(|value| (0.0..=1.0).contains(value)));
-            assert!(tint[3] < 1.0, "{} became an opaque surface", theme.key);
-            for index in 0..3 {
-                let composite = tint[index] * tint[3] + base[index] * (1.0 - tint[3]);
-                assert!((composite - target[index]).abs() < 1e-12, "{}", theme.key);
+            for packed in [
+                theme.bg1(),
+                theme.tab_rest(),
+                theme.tab_hover(),
+                theme.tab_selected(),
+                theme.tab_selected_hover(),
+            ] {
+                let target = unpack(packed);
+                let tint = tint_over(base, target);
+                assert!(tint.iter().all(|value| (0.0..=1.0).contains(value)));
+                assert!(tint[3] < 1.0, "{} became an opaque surface", theme.key);
+                for index in 0..3 {
+                    let composite = tint[index] * tint[3] + base[index] * (1.0 - tint[3]);
+                    assert!((composite - target[index]).abs() < 1e-12, "{}", theme.key);
+                }
             }
         }
     }

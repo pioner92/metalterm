@@ -15,11 +15,14 @@ use mt_core::Theme;
 pub(crate) struct Palette {
     pub bg: Retained<NSColor>,
     pub bg_up: Retained<NSColor>,
-    pub bg1: Retained<NSColor>,
     /// Tab-only interaction tiers, derived once on theme change rather than per paint.
+    pub tab_rest: Retained<NSColor>,
     pub tab_hover: Retained<NSColor>,
     pub tab_selected: Retained<NSColor>,
+    pub tab_selected_hover: Retained<NSColor>,
+    /// Header buttons share the tab ladder so `+` and `⌄` read as the same material.
     pub control_hover: Retained<NSColor>,
+    pub control_pressed: Retained<NSColor>,
     /// Steady-state header inks. Retaining them avoids allocating equivalent NSColors
     /// for every tab on each short animation frame elsewhere in the header.
     pub tab_text: Retained<NSColor>,
@@ -101,15 +104,13 @@ impl Palette {
     pub fn for_theme(theme: &Theme) -> Self {
         let bg = colour(theme.bg);
         let bg_up = colour(theme.bg_up());
-        let bg1 = colour(theme.bg1());
         let fg = colour(theme.fg);
-        let tab_selected = if theme.is_dark() {
-            Self::mix(&bg1, &fg, 0.08)
-        } else {
-            Self::mix(&bg1, &bg_up, 0.35)
-        };
-        let tab_hover = Self::mix(&bg1, &tab_selected, 0.45);
-        let control_hover = Self::mix(&bg1, &fg, 0.16);
+        let tab_selected = colour(theme.tab_selected());
+        let tab_rest = colour(theme.tab_rest());
+        let tab_hover = colour(theme.tab_hover());
+        let tab_selected_hover = colour(theme.tab_selected_hover());
+        let control_hover = tab_hover.clone();
+        let control_pressed = tab_selected.clone();
         let tab_text = fg.colorWithAlphaComponent(0.55);
         let tab_overflow_fades =
             std::array::from_fn(|step| bg_up.colorWithAlphaComponent((step + 1) as f64 / 6.0));
@@ -118,10 +119,12 @@ impl Palette {
         Self {
             bg,
             bg_up,
-            bg1,
+            tab_rest,
             tab_hover,
             tab_selected,
+            tab_selected_hover,
             control_hover,
+            control_pressed,
             tab_text,
             tab_overflow_fades,
             settings_text,

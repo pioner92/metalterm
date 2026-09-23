@@ -167,7 +167,8 @@ mod suite {
         let _second = append(mtm, context, &window, "second");
         let snapshot = tabs::visual_motion_snapshot_for_probe(&window).expect("header");
         let bitmap = header_bitmap(&window);
-        let tab = snapshot.tabs.first().expect("tab");
+        // The appended tab is the selected one.
+        let tab = snapshot.tabs.last().expect("tab");
         assert_eq!(
             alpha(&bitmap, 0, 0),
             0,
@@ -184,6 +185,19 @@ mod suite {
         assert!(
             capsule > 0 && capsule < u8::MAX,
             "tab capsule must be visibly translucent"
+        );
+        let resting = snapshot.tabs.first().expect("resting tab");
+        let resting_alpha = alpha_at_view(
+            &bitmap,
+            &tabs::tab_header_view_for_probe(&window).expect("header"),
+            NSPoint::new(
+                (resting.0 + resting.2 / 2) as f64 / 1_000.0,
+                (resting.1 + 5_000) as f64 / 1_000.0,
+            ),
+        );
+        assert!(
+            resting_alpha > 0 && resting_alpha < capsule,
+            "a resting tab must be a fainter pill than the selected one"
         );
         let settings = mt_gpu::settings_store::shared();
         let original_opacity = settings.borrow().get(mt_core::Field::WindowOpacity).clone();
