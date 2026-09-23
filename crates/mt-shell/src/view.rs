@@ -2145,8 +2145,8 @@ define_class!(
 
 #[path = "view/lifecycle.rs"]
 mod lifecycle;
-
-pub(crate) use lifecycle::flush_presentation_layer_suspension;
+#[path = "view/restore_probe.rs"]
+mod restore_probe;
 
 #[path = "view/panes.rs"]
 mod panes;

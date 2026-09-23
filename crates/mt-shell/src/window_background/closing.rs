@@ -141,6 +141,12 @@ pub(crate) fn close_tabs(window: &NSWindow, ids: &[crate::tab_model::TabId]) -> 
     if removed.is_empty() {
         return 0;
     }
+    // Removal and the neighbour's first restored frame share one commit; flushing the
+    // removal on its own left the window on its bare layer background in between.
+    let handoff = selected
+        .as_deref()
+        .filter(|_| selection_changed)
+        .map(|root| SelectionHandoff::begin(root));
     for root in &removed {
         // Make a closing selected tab unselected before releasing its drawable.
         sync_terminals(root);
@@ -151,10 +157,10 @@ pub(crate) fn close_tabs(window: &NSWindow, ids: &[crate::tab_model::TabId]) -> 
         }
         root.removeFromSuperview();
     }
-    crate::view::flush_presentation_layer_suspension();
     if let Some(selected) = selected {
         selected.setHidden(false);
         content.layout_children_forcing(selection_changed);
+        drop(handoff);
         if selection_changed {
             restore_tab_focus(window, &selected, focus.as_deref());
             content.sync_public_window_title();

@@ -1,15 +1,5 @@
 use super::*;
 
-/// Publishes the old view's suspension before another NSView exposes its live layer.
-///
-/// Merely committing the two implicit transactions in one run-loop turn lets AppKit and
-/// Core Animation observe the old and new visibility relationships together. A flush here
-/// makes the ownership edge ordered so the renderer cannot submit before the selected
-/// stable layer is composited under its view.
-pub(crate) fn flush_presentation_layer_suspension() {
-    CATransaction::flush();
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrawableResidencyAction {
     KeepResident,
@@ -325,7 +315,14 @@ impl TerminalView {
         renderer.poll_session(now);
         renderer.invalidate_presentation_surface();
         renderer.pacer.wake_once(now);
-        self.encode_deferred_resize_frame(&mut renderer, now)
+        let submitted = self.encode_deferred_resize_frame(&mut renderer, now);
+        #[cfg(debug_assertions)]
+        super::restore_probe::record(
+            iv.pane_sequence,
+            submitted,
+            iv.layer.borrow().presentsWithTransaction(),
+        );
+        submitted
     }
 
     /// Restores the ordinary one-frame-latency display path after a split transaction.

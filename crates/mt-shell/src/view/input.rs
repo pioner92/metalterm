@@ -1437,9 +1437,9 @@ impl TerminalView {
             let now = current_time();
             let mut renderer = self.ivars().renderer.borrow_mut();
             renderer.poll_session(now);
-            // Only a change wakes the pacer — an unfocused pane whose caret is parked and
-            // still has no reason to hold frames open.
-            if renderer.set_pane_focused(owns_caret, now) {
+            // Frozen while hidden: faking a hidden tab unfocused washed it 50 % and made
+            // every switch fade in; its pane count (1) would also unwash a split's pane.
+            if selected_tab && renderer.set_pane_focused(owns_caret, now) {
                 renderer.pacer.wake_once(now);
             }
             renderer.report_focus(terminal_focused, now);

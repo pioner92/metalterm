@@ -12,6 +12,8 @@
   non-Latin keyboard layout was active.
 - Fixed command output pressing against the input dock after running `source ~/.zshrc`
   with prompt themes such as Pure.
+- Fixed the whole window briefly flashing to a flat background when switching to, closing,
+  or moving a tab, and a tab you switched back to fading in from a dimmed state.
 - Fixed a "maximum nested function level reached" error on every zsh prompt, and the input
   dock going unresponsive with it, when fast-syntax-highlighting or an older
   zsh-syntax-highlighting loaded after startup or was sourced again.

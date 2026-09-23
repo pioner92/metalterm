@@ -25,7 +25,6 @@ use objc2_app_kit::{NSDragOperation, NSImage};
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
 };
-use objc2_quartz_core::CATransaction;
 
 use crate::tab_controller::{
     RestoredTabRecord, SelectionTransition, TabController, TabRecord, TabStateSnapshot,
@@ -35,6 +34,8 @@ use crate::view::{TerminalView, guard};
 
 #[path = "window_background/closing.rs"]
 mod closing;
+#[path = "window_background/handoff.rs"]
+mod handoff;
 #[path = "window_background/probes.rs"]
 mod probes;
 #[path = "window_background/tabs.rs"]
@@ -43,6 +44,7 @@ mod tabs;
 mod transfer;
 
 pub use closing::*;
+use handoff::{SelectionHandoff, TabHandoffTransaction};
 pub use probes::*;
 pub use tabs::*;
 pub(crate) use transfer::*;
@@ -90,49 +92,6 @@ struct SurfaceInputs {
     blur_radius: u32,
     opacity: f64,
     theme_bg: u32,
-}
-
-/// Panic-safe ownership of the one Core Animation transaction used to publish a new tab.
-/// A failed or unwinding handoff restores the old visible hierarchy and always returns
-/// the CAMetalLayer to ordinary command-buffer presentation.
-struct TabHandoffTransaction {
-    pane: Retained<TerminalView>,
-    incoming: Retained<NSView>,
-    previous: Option<Retained<NSView>>,
-    open: bool,
-}
-
-impl TabHandoffTransaction {
-    fn begin(pane: &TerminalView, incoming: &NSView, previous: Option<&NSView>) -> Self {
-        pane.set_tab_handoff_transactional(true);
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        Self {
-            pane: pane.retain(),
-            incoming: incoming.retain(),
-            previous: previous.map(NSView::retain),
-            open: true,
-        }
-    }
-
-    fn finish(&mut self, publish: bool) {
-        if !self.open {
-            return;
-        }
-        self.incoming.setHidden(!publish);
-        if let Some(previous) = self.previous.as_ref() {
-            previous.setHidden(publish);
-        }
-        CATransaction::commit();
-        self.open = false;
-        self.pane.set_tab_handoff_transactional(false);
-    }
-}
-
-impl Drop for TabHandoffTransaction {
-    fn drop(&mut self) {
-        self.finish(false);
-    }
 }
 
 impl BackgroundInputs {
@@ -701,12 +660,13 @@ impl WindowContentView {
 
     /// Completes one selection transaction in the only order that keeps presentation honest.
     ///
-    /// The outgoing tab publishes its suspension first, and the flush orders that edge in
-    /// Core Animation before another wrapper exposes its live layer; only then does the
-    /// incoming wrapper get real geometry, the public title, the first responder and, last,
-    /// its panes' caret/focus reports. `attach` inserts a wrapper that is not yet a subview
-    /// (a new or adopted tab) under the header; `retire_previous` removes the outgoing
-    /// wrapper altogether, which only a detach seed — an identity placeholder — may need.
+    /// The outgoing tab suspends and hides, and the incoming wrapper gets real geometry —
+    /// which restores its drawables and presents their first frames — all inside one
+    /// [`SelectionHandoff`] commit. Only then come the public title, the first responder
+    /// and, last, its panes' caret/focus reports. `attach` inserts a wrapper that is not yet
+    /// a subview (a new or adopted tab) under the header; `retire_previous` removes the
+    /// outgoing wrapper altogether, which only a detach seed — an identity placeholder —
+    /// may need.
     fn present_selection(
         &self,
         window: &NSWindow,
@@ -714,6 +674,7 @@ impl WindowContentView {
         attach: bool,
         retire_previous: bool,
     ) {
+        let handoff = SelectionHandoff::begin(&transition.selected);
         if let Some(previous) = transition.previous {
             sync_terminals(&previous);
             previous.setHidden(true);
@@ -721,7 +682,6 @@ impl WindowContentView {
                 previous.removeFromSuperview();
             }
         }
-        crate::view::flush_presentation_layer_suspension();
         transition.selected.setHidden(false);
         if attach {
             let header = self.ivars().header.borrow().clone();
@@ -732,6 +692,7 @@ impl WindowContentView {
             );
         }
         self.layout_children_forcing(true);
+        handoff.commit();
         self.sync_public_window_title();
         activate_tab(window, &transition.selected, transition.focus.as_deref());
     }
@@ -830,12 +791,17 @@ impl WindowContentView {
             tabs.detach(id)?
         };
 
-        if transition.selection_changed
-            && let Some(selected) = transition.selected.as_ref()
-        {
-            selected.setHidden(false);
-        }
+        let handoff = transition
+            .selected
+            .as_ref()
+            .filter(|_| transition.selection_changed)
+            .map(|selected| {
+                let handoff = SelectionHandoff::begin(selected);
+                selected.setHidden(false);
+                handoff
+            });
         self.layout_children_forcing(transition.selection_changed);
+        drop(handoff);
         if transition.selection_changed
             && let Some(selected) = transition.selected.as_ref()
         {

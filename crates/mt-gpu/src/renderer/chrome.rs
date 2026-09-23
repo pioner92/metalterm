@@ -1100,6 +1100,12 @@ impl Renderer {
         true
     }
 
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn unfocused_wash_alpha_for_test(&self, now: f64) -> f32 {
+        self.wash_alpha(now)
+    }
+
     /// How deep the wash is right now: [`UNFOCUSED_WASH`] on a settled unfocused pane,
     /// `0.0` on a settled focused one, and the eased point between them while the
     /// keyboard is changing hands.

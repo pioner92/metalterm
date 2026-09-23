@@ -73,6 +73,10 @@ name = "tab_visuals"
 harness = false
 
 [[test]]
+name = "tab_switch_presentation"
+harness = false
+
+[[test]]
 name = "close_confirmation"
 harness = false
 
