@@ -69,6 +69,10 @@ name = "tab_regressions"
 harness = false
 
 [[test]]
+name = "overlay_ime"
+harness = false
+
+[[test]]
 name = "tab_visuals"
 harness = false
 

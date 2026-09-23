@@ -66,6 +66,9 @@ pub enum FindAction {
 
 pub struct FindUi {
     query: String,
+    /// Bytes at the end of `query` that are an unfinished input-method composition. `u16`
+    /// (the query is capped at `QUERY_CAP`) so it fits padding and `Renderer` stays put.
+    preedit: u16,
     options: SearchOptions,
     /// Reported back by the renderer after each search, for the `n/N` counter.
     total: usize,
@@ -105,6 +108,7 @@ impl FindUi {
     pub fn new() -> Self {
         Self {
             query: String::new(),
+            preedit: 0,
             options: SearchOptions::default(),
             total: 0,
             current: None,
@@ -146,6 +150,7 @@ impl FindUi {
     /// the opening fade. Search options are preferences, so they deliberately survive.
     pub(crate) fn dismissed(&mut self) {
         self.query.clear();
+        self.preedit = 0;
         self.total = 0;
         self.current = None;
         self.complete = true;
@@ -217,6 +222,7 @@ impl FindUi {
                 Key::Backspace => {
                     let changed = !self.query.is_empty();
                     self.query.clear();
+                    self.preedit = 0;
                     return (KeyOutcome::Consumed, changed.then_some(FindAction::Requery));
                 }
                 _ => {}
@@ -226,6 +232,7 @@ impl FindUi {
         // at the prompt behind the panel.
         if mods.option && !mods.command && !mods.control && key == Key::Backspace {
             let before = self.query.len();
+            self.preedit = 0;
             self.delete_word();
             return (
                 KeyOutcome::Consumed,
@@ -241,11 +248,15 @@ impl FindUi {
             // hint says `↑ ↓`, and both work.
             Key::Enter | Key::Down => (KeyOutcome::Consumed, Some(FindAction::Step(1))),
             Key::Up => (KeyOutcome::Consumed, Some(FindAction::Step(-1))),
+            // Only edits end the composition's tail; `⌘G` mid-syllable must not, or the
+            // input method's later commit of that syllable would append a second copy.
             Key::Backspace => {
+                self.preedit = 0;
                 let changed = self.query.pop().is_some();
                 (KeyOutcome::Consumed, changed.then_some(FindAction::Requery))
             }
             Key::Char(c) if !c.is_control() => {
+                self.preedit = 0;
                 self.query.push(c);
                 (KeyOutcome::Consumed, Some(FindAction::Requery))
             }
@@ -271,14 +282,38 @@ impl FindUi {
     /// A newline ends the query: the clipboard often holds a whole line, and the rest of
     /// it is not something a one-line field can show.
     pub(super) fn paste(&mut self, text: &str) -> Option<FindAction> {
-        let text = text.split(['\n', '\r']).next().unwrap_or_default();
+        let had_preedit = self.drop_preedit();
         let before = self.query.len();
-        self.query.extend(
-            text.chars()
-                .filter(|c| !c.is_control())
-                .take(QUERY_CAP.saturating_sub(before)),
-        );
-        (self.query.len() != before).then_some(FindAction::Requery)
+        self.append(text);
+        (had_preedit || self.query.len() != before).then_some(FindAction::Requery)
+    }
+
+    /// Replaces the unfinished composition at the end of the query. It is searched live,
+    /// so `하` finds matches before the input method commits the syllable.
+    pub(super) fn set_preedit(&mut self, text: &str) -> Option<FindAction> {
+        let had_preedit = self.drop_preedit();
+        let start = self.query.len();
+        self.append(text);
+        self.preedit = u16::try_from(self.query.len() - start).unwrap_or(0);
+        (had_preedit || self.preedit != 0).then_some(FindAction::Requery)
+    }
+
+    /// `unmarkText`: the composition is accepted as it stands.
+    pub(super) fn commit_preedit(&mut self) {
+        self.preedit = 0;
+    }
+
+    fn drop_preedit(&mut self) -> bool {
+        let tail = usize::from(std::mem::take(&mut self.preedit));
+        self.query.truncate(self.query.len().saturating_sub(tail));
+        tail != 0
+    }
+
+    fn append(&mut self, text: &str) {
+        let text = text.split(['\n', '\r']).next().unwrap_or_default();
+        let room = QUERY_CAP.saturating_sub(self.query.len());
+        self.query
+            .extend(text.chars().filter(|c| !c.is_control()).take(room));
     }
 
     /// Replaces the field with a terminal selection (`⌘E`). Like a paste, the find field
@@ -292,6 +327,7 @@ impl FindUi {
             return false;
         }
         self.query = query;
+        self.preedit = 0;
         true
     }
 
@@ -752,5 +788,95 @@ mod tests {
         // And once it lands, the ellipsis goes.
         ui.report(17, Some(0), true);
         assert_eq!(ui.counter(), "1/17");
+    }
+
+    /// Hangul composes jamo by jamo. Each step replaces only the unfinished tail, and the
+    /// query is searchable at every step: `ㅎ`, `하`, `항`, then `하` commits and `이` opens.
+    #[test]
+    fn preedit_replaces_only_the_unfinished_tail() {
+        let mut ui = FindUi::new();
+        ui.paste("ab");
+        for (step, expected) in [("ㅎ", "abㅎ"), ("하", "ab하"), ("항", "ab항")] {
+            assert_eq!(ui.set_preedit(step), Some(FindAction::Requery));
+            assert_eq!(ui.query(), expected);
+        }
+        assert_eq!(ui.paste("하"), Some(FindAction::Requery), "the commit");
+        ui.set_preedit("이");
+        assert_eq!(ui.query(), "ab하이");
+        ui.commit_preedit();
+        ui.set_preedit("");
+        assert_eq!(ui.query(), "ab하이", "a committed syllable is no longer the tail");
+    }
+
+    #[test]
+    fn an_empty_preedit_removes_the_tail_and_then_does_nothing() {
+        let mut ui = FindUi::new();
+        ui.paste("a");
+        ui.set_preedit("か");
+        assert_eq!(ui.set_preedit(""), Some(FindAction::Requery));
+        assert_eq!(ui.query(), "a");
+        assert_eq!(ui.set_preedit(""), None, "no tail, no search");
+    }
+
+    /// Every other writer of the query ends the tail, so a later preedit can never
+    /// truncate text it did not write.
+    #[test]
+    fn keys_close_and_selection_search_end_the_tail() {
+        let mut ui = FindUi::new();
+        ui.set_preedit("하");
+        ui.key(Key::Char('x'), Mods::default());
+        ui.set_preedit("");
+        assert_eq!(ui.query(), "하x");
+
+        ui.set_preedit("이");
+        ui.dismissed();
+        ui.paste("q");
+        ui.set_preedit("");
+        assert_eq!(ui.query(), "q");
+
+        ui.set_preedit("이");
+        assert!(ui.replace_query("sel"));
+        ui.set_preedit("");
+        assert_eq!(ui.query(), "sel");
+    }
+
+    /// `⌘G` or `⏎` while the last Hangul syllable is still marked: the step leaves the
+    /// tail alone, so the input method's commit replaces it instead of doubling it.
+    #[test]
+    fn stepping_and_switches_keep_the_tail() {
+        let mut ui = FindUi::new();
+        ui.paste("하");
+        ui.set_preedit("이");
+        let command = Mods {
+            command: true,
+            ..Mods::default()
+        };
+        ui.key(Key::Char('g'), command);
+        ui.key(Key::Down, Mods::default());
+        let toggle = Mods {
+            command: true,
+            shift: true,
+            ..Mods::default()
+        };
+        ui.key(Key::Char('w'), toggle);
+        ui.paste("이");
+        assert_eq!(ui.query(), "하이");
+    }
+
+    /// At the cap the tail is whatever actually landed, so removing it stays on a char
+    /// boundary and never eats committed text.
+    #[test]
+    fn a_preedit_at_the_cap_removes_exactly_what_it_added() {
+        let mut ui = FindUi::new();
+        let full = "a".repeat(QUERY_CAP);
+        ui.paste(&full);
+        assert_eq!(ui.set_preedit("하"), None, "nothing fits");
+        assert_eq!(ui.query(), full);
+        let mut ui = FindUi::new();
+        let almost = "a".repeat(QUERY_CAP - 1);
+        ui.paste(&almost);
+        ui.set_preedit("하이");
+        ui.set_preedit("");
+        assert_eq!(ui.query(), almost);
     }
 }

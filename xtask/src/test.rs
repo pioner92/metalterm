@@ -46,7 +46,7 @@ const JOBS: [Job; 4] = [
     },
     Job {
         name: "appkit-panes",
-        cmd: "cargo test -p mt-shell --test pane_lifecycle --test tab_title --test tab_visuals --test close_confirmation --test window_restoration --test retirement_lifecycle --test pending_tab_lifecycle --test native_drag_end --test tab_regressions --test tab_switch_presentation",
+        cmd: "cargo test -p mt-shell --test pane_lifecycle --test tab_title --test tab_visuals --test close_confirmation --test window_restoration --test retirement_lifecycle --test pending_tab_lifecycle --test native_drag_end --test tab_regressions --test tab_switch_presentation --test overlay_ime",
     },
     Job {
         name: "workspace",

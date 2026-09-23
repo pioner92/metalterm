@@ -583,19 +583,14 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             guard("keyDown:", || {
-                // An open panel owns the keyboard, and it owns it *before* the input
-                // method does. Routing through the IME first would hand a plain letter
-                // to `insertText:`, which writes to the pty — and that would break the
-                // one thing `esc` promises: that leaving the palette is a no-op on the
-                // session, which the design requires.
-                //
-                // An unhandled chord closed the panel and belongs to the session,
-                // so `on_overlay_key` returning false falls through to the normal path.
+                // An open panel owns the keyboard; its text keys compose, and `overlay_ime`
+                // keeps that text out of the pty. An unhandled chord reaches the session.
+                self.drop_stale_composition();
                 if self.ivars().renderer.borrow().overlay_has_focus() {
                     // The overlay is a distinct text surface. A terminal repeat series
                     // must not survive a mouse-opened panel or be replayed when it closes.
                     self.clear_text_input_repeat();
-                    let handled = self.on_overlay_key(event);
+                    let handled = self.overlay_text_key(event) || self.on_overlay_key(event);
                     // A key can have closed the panel — `esc`, `⏎`, an unhandled chord.
                     self.sync_mouse_moved_events();
                     if handled {
@@ -702,6 +697,9 @@ define_class!(
             guard("setMarkedText:", || {
                 self.note_text_input_composition();
                 let text = text_of(string);
+                if self.overlay_set_marked_text(&text, selected) {
+                    return;
+                }
                 *self.ivars().marked_text.borrow_mut() = text.clone();
                 self.ivars().marked_selection.set(if text.is_empty() {
                     NSRange::new(NSNotFound as usize, 0)
@@ -719,10 +717,10 @@ define_class!(
         fn unmark_text(&self) {
             guard("unmarkText", || {
                 self.note_text_input_composition();
-                self.ivars().marked_text.borrow_mut().clear();
-                self.ivars()
-                    .marked_selection
-                    .set(NSRange::new(NSNotFound as usize, 0));
+                if self.overlay_unmark_text() {
+                    return;
+                }
+                self.clear_marked_text();
                 self.ivars()
                     .renderer
                     .borrow_mut()
@@ -737,15 +735,15 @@ define_class!(
                 // If guard catches such a failure, the enclosing repeat transaction must
                 // fail closed rather than replaying an older committed character.
                 self.note_text_input_callback();
-                self.ivars().marked_text.borrow_mut().clear();
-                self.ivars()
-                    .marked_selection
-                    .set(NSRange::new(NSNotFound as usize, 0));
+                let text = text_of(string);
+                if self.overlay_insert_text(&text) {
+                    return;
+                }
+                self.clear_marked_text();
                 self.ivars()
                     .renderer
                     .borrow_mut()
                     .set_preedit("", current_time());
-                let text = text_of(string);
                 // Record even an empty callback: AppKit did answer this event, so a
                 // previous committed character must not be replayed as a fallback.
                 if text.is_empty() {
@@ -2153,6 +2151,8 @@ mod panes;
 
 #[path = "view/input.rs"]
 mod input;
+#[path = "view/overlay_ime.rs"]
+mod overlay_ime;
 
 pub(crate) use input::{clear_restoration_cwd_cache, seed_restoration_cwd_cache};
 

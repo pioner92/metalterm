@@ -338,6 +338,22 @@ impl Renderer {
         self.perform(action, now);
     }
 
+    /// An input method's unfinished composition in the open panel's field.
+    pub fn overlay_set_preedit(&mut self, text: &str, now: f64) {
+        self.pacer.note_activity(now);
+        if let Some(action) = self.overlay.set_preedit(text) {
+            self.perform(action, now);
+        }
+    }
+
+    /// `unmarkText` with the panel's composition open: `text` becomes final.
+    pub fn overlay_commit_preedit(&mut self, text: &str, now: f64) {
+        self.pacer.note_activity(now);
+        if let Some(action) = self.overlay.commit_preedit(text, now) {
+            self.perform(action, now);
+        }
+    }
+
     /// A click in the overlay, in device pixels. Outside the panel it dismisses.
     pub fn overlay_click(&mut self, point: [f64; 2], now: f64) -> Option<ShellAction> {
         let find_was_open = self.overlay.kind() == overlay::Kind::Find && self.overlay.has_focus();
@@ -1133,5 +1149,34 @@ impl Renderer {
         // Not a drag — one geometry change, so it can afford the full pass.
         self.resize_session(win, false, true);
         self.sync_scroll_to_view();
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static INPUT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Renderer {
+    /// Keyboard and input-method bytes offered to any pty on this thread, so AppKit tests
+    /// can prove a panel keystroke sent none. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn input_bytes_for_probe() -> usize {
+        INPUT_BYTES.get()
+    }
+
+    #[inline]
+    pub(super) fn note_input_for_probe(bytes: usize) {
+        #[cfg(debug_assertions)]
+        INPUT_BYTES.set(INPUT_BYTES.get() + bytes);
+        #[cfg(not(debug_assertions))]
+        let _ = bytes;
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn preedit_for_probe(&self) -> &str {
+        &self.preedit
     }
 }

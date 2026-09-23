@@ -409,6 +409,27 @@ impl Overlay {
         action
     }
 
+    /// An input method's unfinished composition. Only Find shows it; the palette filters
+    /// on committed text, which arrives through [`Self::paste`].
+    pub fn set_preedit(&mut self, text: &str) -> Option<Action> {
+        if !self.has_focus() || self.kind != Kind::Find {
+            return None;
+        }
+        self.touch();
+        self.find.set_preedit(text).map(Action::Find)
+    }
+
+    /// `unmarkText`: the composition is accepted as final wherever it was shown.
+    pub fn commit_preedit(&mut self, text: &str, now: f64) -> Option<Action> {
+        match self.kind {
+            Kind::Find if self.has_focus() => {
+                self.find.commit_preedit();
+                None
+            }
+            _ => self.paste(text, now),
+        }
+    }
+
     /// Draws the whole layer into `list`: the scrim over the session, then the panel.
     ///
     /// Nothing here is per-frame work in the steady state — the renderer only calls it
@@ -574,5 +595,28 @@ mod tests {
         let (outcome, _) = overlay.key(Key::Char('c'), mods, 0.0);
         assert_eq!(outcome, KeyOutcome::PassThrough);
         assert!(!overlay.has_focus());
+    }
+
+    /// The palette filters on committed text only; a composition it never showed is
+    /// still accepted when the input method finalises it.
+    #[test]
+    fn the_palette_takes_committed_composition_but_never_preedit() {
+        let mut overlay = overlay();
+        overlay.toggle(Kind::Palette);
+        assert!(overlay.set_preedit("하").is_none());
+        assert_eq!(overlay.palette.query(), "");
+        overlay.commit_preedit("하", 0.0);
+        assert_eq!(overlay.palette.query(), "하");
+    }
+
+    /// A closed panel accepts no composition, so a late input-method callback cannot
+    /// resurrect a query the close just cleared.
+    #[test]
+    fn a_closed_find_panel_takes_no_preedit() {
+        let mut overlay = overlay();
+        overlay.toggle(Kind::Find);
+        overlay.close();
+        assert!(overlay.set_preedit("하").is_none());
+        assert_eq!(overlay.find.query(), "");
     }
 }

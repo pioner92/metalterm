@@ -1250,10 +1250,9 @@ impl Renderer {
         self.send_input_with_selection(bytes, now, text_deletion, false)
     }
 
-    /// Event-backed input entry point used by AppKit's key and text-input callbacks.
-    /// Keeping the hardware timestamp beside the ordinary send path lets the opt-in
-    /// latency probe cover IME/encoding time without adding timestamp fields to every
-    /// renderer or changing synthetic/test input.
+    /// Event-backed input entry point used by AppKit's key and text-input callbacks. The
+    /// hardware timestamp beside the ordinary send lets the opt-in latency probe cover
+    /// IME/encoding time without timestamp fields on every renderer or synthetic input.
     pub fn send_input_event(
         &mut self,
         bytes: &[u8],
@@ -1337,6 +1336,7 @@ impl Renderer {
         text_deletion: bool,
         preserve_dock_selection: bool,
     ) -> bool {
+        Self::note_input_for_probe(bytes.len());
         if bytes.is_empty() {
             return true;
         }

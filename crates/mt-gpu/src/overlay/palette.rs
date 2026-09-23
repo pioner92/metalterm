@@ -605,6 +605,11 @@ impl Palette {
 
     // ---- input (§6.2) -------------------------------------------------------
 
+    #[cfg(test)]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
     pub(super) fn key(&mut self, key: Key, mods: Mods, now: f64) -> (KeyOutcome, Option<Action>) {
         // Chords first: they carry `command`, which the plain-key arm below rejects.
         if mods.command && !mods.control && !mods.option {

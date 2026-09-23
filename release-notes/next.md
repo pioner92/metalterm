@@ -23,3 +23,6 @@
   zsh-syntax-highlighting loaded after startup or was sourced again.
 - Fixed the settings window footer naming ⌘, as the way to close it; it now shows Esc,
   the key that actually closes the window.
+- Fixed Find and the command palette ignoring input methods: Korean text now composes
+  into the field as syllables instead of separate letters, so searching for text like 하이
+  finds it.
