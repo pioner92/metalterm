@@ -201,10 +201,13 @@ fn the_pinned_input_comes_back_after_a_plugin_removes_the_zle_hooks() {
 
     // Exactly what a re-sourced framework does to us.
     pty.write(
-        b"zle -D zle-line-init zle-line-finish zle-line-pre-redraw 2>/dev/null; echo METALTERM_HOOKS_GONE\n",
+        b"zle -D zle-line-init zle-line-finish zle-line-pre-redraw 2>/dev/null; echo METALTERM_HOOKS_${:-GONE}\n",
     )
         .unwrap();
+    // The expanded marker, then the healed prompt's empty report: waiting on the typed
+    // literal matched its own tty echo, and the next line was typed before zle read it.
     let _ = read_until(&pty, "METALTERM_HOOKS_GONE", Duration::from_secs(10));
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
 
     // The next prompt has to have healed itself: `precmd` outlives the removal, and it
     // runs before `line-init` would have. Typing must reach the dock again.

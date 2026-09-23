@@ -560,7 +560,12 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       setopt append_history inc_append_history hist_ignore_dups hist_reduce_blanks
     fi
     if (( ${#history} <= 1 )) && [[ -r $HISTFILE ]]; then
-      fc -R "$HISTFILE" 2>/dev/null
+      # zsh reads $HISTFILE itself once startup ends, so the seed comes from a scratch list
+      # (popped at return, unsaved: `fc -p` unsets HISTFILE); the live one would list it twice.
+      local file=$HISTFILE
+      fc -ap
+      HISTSIZE=$_metalterm_history_max
+      fc -R "$file" 2>/dev/null
     fi
 
     # Seed newest-first once. `fc` is a zsh builtin; the bounded 256-line result is the

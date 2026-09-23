@@ -987,6 +987,7 @@ impl ShellExec {
         if let Some(trace) = trace {
             trace.mark("shell integration wrappers ready");
         }
+        let bare_history = zsh_integration.is_some() && bare_startup();
         let overridden = |key: &[u8]| {
             matches!(
                 key,
@@ -1008,11 +1009,8 @@ impl ShellExec {
                     | b"METALTERM_STARTUP_EPOCH"
                     | b"METALTERM_TAB_URL"
             ) || key.starts_with(b"MT_SHELL_")
-                || cfg!(test)
-                    && matches!(
-                        key,
-                        b"METALTERM_COMPLETION_DUMP" | b"METALTERM_HISTORY_FILE"
-                    )
+                || cfg!(test) && key == b"METALTERM_COMPLETION_DUMP"
+                || bare_history && key == b"METALTERM_HISTORY_FILE"
                 || bash_rcfile.is_some() && key == b"ENV"
                 || zsh_integration.is_some()
                     && matches!(
@@ -1106,8 +1104,9 @@ impl ShellExec {
             )?;
             theme_file = Some(path);
             #[cfg(test)]
-            {
-                push_env(&mut env, "METALTERM_COMPLETION_DUMP", b"/dev/null")?;
+            push_env(&mut env, "METALTERM_COMPLETION_DUMP", b"/dev/null")?;
+            if bare_history {
+                // No config, no history: one run's commands would be the next one's suggestions.
                 push_env(&mut env, "METALTERM_HISTORY_FILE", b"/dev/null")?;
             }
         }
@@ -1443,7 +1442,7 @@ fn user_startup_dir() -> (Option<PathBuf>, bool) {
     if let Some(dir) = tests::test_user_zdotdir() {
         return (Some(dir), false);
     }
-    if shell_settings() == ShellSettings::Defaults {
+    if bare_startup() {
         let empty = std::env::temp_dir().join(format!(
             "metalterm-bare-zdotdir-{}",
             // SAFETY: getuid has no preconditions and does not allocate.
@@ -1459,6 +1458,15 @@ fn user_startup_dir() -> (Option<PathBuf>, bool) {
             .map(PathBuf::from),
         had_explicit,
     )
+}
+
+/// The shell reads the empty directory of [`user_startup_dir`] rather than any config.
+fn bare_startup() -> bool {
+    #[cfg(test)]
+    if tests::test_user_zdotdir().is_some() {
+        return false;
+    }
+    shell_settings() == ShellSettings::Defaults
 }
 
 fn prepare_zsh_integration(trace: bool) -> io::Result<ZshIntegration> {
@@ -1669,11 +1677,11 @@ fn zsh_interactive_wrapper(trace: bool) -> String {
     // `TERM` names the terminfo entry this terminal's extended capabilities are declared
     // in, so it is a contract with the emulator rather than a preference; a startup file
     // that overwrites it gets it back.
-    rc.push_str("METALTERM_SAVED_TERM=$TERM\n");
-    rc.push_str("METALTERM_SAVED_COLORTERM=$COLORTERM\n");
+    rc.push_str("METALTERM_SAVED_TERM=$TERM\nMETALTERM_SAVED_COLORTERM=$COLORTERM\n");
+    // `/etc/zshrc` derived `HISTFILE` from our `ZDOTDIR`; move it to where a plain zsh keeps it.
+    rc.push_str("if [[ $HISTFILE == $METALTERM_ZDOTDIR/* ]]; then HISTFILE=${METALTERM_HISTORY_FILE:-${METALTERM_USER_ZDOTDIR:-$HOME}/${HISTFILE#$METALTERM_ZDOTDIR/}}; fi\n");
     rc.push_str(&zsh_phase_wrapper(".zshrc", trace));
-    rc.push_str("TERM=$METALTERM_SAVED_TERM\n");
-    rc.push_str("COLORTERM=$METALTERM_SAVED_COLORTERM\n");
+    rc.push_str("TERM=$METALTERM_SAVED_TERM\nCOLORTERM=$METALTERM_SAVED_COLORTERM\n");
     rc.push_str("unset METALTERM_SAVED_TERM METALTERM_SAVED_COLORTERM\n");
     if trace {
         rc.push_str(&zsh_trace_marker("integration:begin"));
@@ -1690,8 +1698,7 @@ fn zsh_interactive_wrapper(trace: bool) -> String {
     if trace {
         rc.push_str(&zsh_trace_marker(".metaltermrc:end"));
     }
-    rc.push_str("fi\n");
-    rc.push_str("if (( _metalterm_input_dock_mode )); then\n");
+    rc.push_str("fi\nif (( _metalterm_input_dock_mode )); then\n");
     if trace {
         rc.push_str(&zsh_trace_marker("shell-colors:begin"));
     }
@@ -1713,9 +1720,7 @@ fn zsh_interactive_wrapper(trace: bool) -> String {
     if trace {
         rc.push_str(&zsh_trace_marker("line-editor-setup:end"));
     }
-    rc.push_str("  PROMPT='\u{276f} '\n");
-    rc.push_str("  RPROMPT=''\n");
-    rc.push_str("fi\n");
+    rc.push_str("  PROMPT='\u{276f} '\n  RPROMPT=''\nfi\n");
     // Last, so `shell.startup_command` can override anything above it — including
     // `PROMPT`. A user who asks for a command to run at start has asked for it to win.
     // The value travels in the per-spawn environment, so sharing this content-addressed
@@ -1739,8 +1744,7 @@ fn zsh_interactive_wrapper(trace: bool) -> String {
     // keeps working against a theme that rebuilds `PROMPT` every time.
     rc.push_str("if (( _metalterm_input_dock_mode )); then\n");
     rc.push_str("  typeset -g _metalterm_prompt=$PROMPT\n");
-    rc.push_str("  typeset -g _metalterm_rprompt=$RPROMPT\n");
-    rc.push_str("fi\n");
+    rc.push_str("  typeset -g _metalterm_rprompt=$RPROMPT\nfi\n");
     if trace {
         rc.push_str(&zsh_trace_marker("wrapper:ready"));
     }
@@ -1750,12 +1754,8 @@ fn zsh_interactive_wrapper(trace: bool) -> String {
     // resolves `${ZDOTDIR:-$HOME}/…` when it is *called* would find our temporary
     // directory. It also restores their `.zlogout`, which zsh reads from `ZDOTDIR` on the
     // way out and would otherwise look for in a directory that has never had one.
-    rc.push_str("if [[ -n ${METALTERM_ZDOTDIR_WAS_UNSET-} ]]; then\n");
-    rc.push_str("  unset ZDOTDIR\n");
-    rc.push_str("else\n");
-    rc.push_str("  ZDOTDIR=${METALTERM_USER_ZDOTDIR:-$HOME}\n");
-    rc.push_str("fi\n");
-    rc.push_str("unset METALTERM_ZDOTDIR_WAS_UNSET\n");
+    rc.push_str("if [[ -n ${METALTERM_ZDOTDIR_WAS_UNSET-} ]]; then\n  unset ZDOTDIR\nelse\n");
+    rc.push_str("  ZDOTDIR=${METALTERM_USER_ZDOTDIR:-$HOME}\nfi\nunset METALTERM_ZDOTDIR_WAS_UNSET\n");
     rc
 }
 

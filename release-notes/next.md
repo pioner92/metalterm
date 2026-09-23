@@ -8,6 +8,10 @@
 
 ## Fixed
 
+- Fixed zsh command history being kept apart from other terminals: commands typed elsewhere
+  now appear in Metalterm, and commands run in Metalterm are saved to your usual history
+  file instead of being lost after an update. Up arrow also no longer steps through the
+  whole history twice.
 - Fixed the next/previous tab shortcuts (⌘⇧] and ⌘⇧[), which only switched tabs while a
   non-Latin keyboard layout was active.
 - Fixed command output pressing against the input dock after running `source ~/.zshrc`

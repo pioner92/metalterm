@@ -19,3 +19,8 @@
 # Sparkle release tools: 6M of binaries used once per release on one machine, and
 # never shipped. Unpack them here from the Sparkle tarball (see docs/signing-and-notarization.md).
 /assets/sparkle-tools/
+
+# Claude Code's per-machine state: agent worktrees (hundreds of MB of full checkouts) and
+# local permission settings. `.claude/agents/` stays versioned.
+/.claude/worktrees/
+/.claude/settings.local.json

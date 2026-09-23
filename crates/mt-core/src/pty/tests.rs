@@ -135,7 +135,7 @@ fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
     // anything of theirs that assigns `precmd_functions` wholesale, or OSC 133 and the
     // buffer reports go with it. `~/.metaltermrc` then overrides their file, and the
     // prompt is set after everything so no theme can put its own back.
-    let users_rc = rc.find("METALTERM_USER_ZDOTDIR").unwrap();
+    let users_rc = rc.find("source \"$METALTERM_PHASE_DIR/.zshrc\"").unwrap();
     let integration = rc.find("metalterm-integration.zsh").unwrap();
     let metaltermrc = rc.find("metaltermrc").unwrap();
     let line_editor = rc.find("_metalterm_setup_line_editor").unwrap();
@@ -1027,6 +1027,8 @@ fn a_program_that_execs_and_exits_at_once_is_still_a_successful_spawn() {
 
 #[path = "tests/fd_env.rs"]
 mod fd_env;
+#[path = "tests/history.rs"]
+mod history;
 #[path = "tests/prompt_hooks.rs"]
 mod prompt_hooks;
 #[path = "tests/shell_protocol.rs"]
