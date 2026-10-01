@@ -1261,6 +1261,29 @@ impl TerminalView {
         } else {
             chars.as_str()
         };
+        // Only shifted Kitty events need native layout translation. Ordinary typing
+        // and legacy Control keys pay neither an AppKit call nor a Rust allocation.
+        let unshifted_character = if terminal_mods.shift
+            && keyboard.kitty_flags & keys::kitty::REPORT_ALTERNATE_KEYS != 0
+        {
+            event
+                .charactersByApplyingModifiers(NSEventModifierFlags::empty())
+                .and_then(|text| {
+                    let mut units = [0u16; 2];
+                    let len = text.length();
+                    if !(1..=2).contains(&len) {
+                        return None;
+                    }
+                    for (index, unit) in units[..len].iter_mut().enumerate() {
+                        *unit = text.characterAtIndex(index);
+                    }
+                    let mut scalars = char::decode_utf16(units[..len].iter().copied());
+                    let scalar = scalars.next()?.ok()?;
+                    scalars.next().is_none().then_some(scalar)
+                })
+        } else {
+            None
+        };
         let Some(bytes) = keys::encode_with_keyboard_layout(
             key_code,
             encoded_chars,
@@ -1271,6 +1294,7 @@ impl TerminalView {
             keys::KeyboardContext {
                 protocol: keyboard,
                 layout_uses_ascii_letters,
+                unshifted_character,
             },
         ) else {
             return;

@@ -491,6 +491,7 @@ fn control_punctuation_maps_correctly() {
             KeyboardContext {
                 protocol: none,
                 layout_uses_ascii_letters: false,
+                unshifted_character: None,
             },
         )
         .unwrap(),
@@ -507,6 +508,7 @@ fn control_punctuation_maps_correctly() {
             KeyboardContext {
                 protocol: none,
                 layout_uses_ascii_letters: false,
+                unshifted_character: None,
             },
         )
         .unwrap(),
@@ -711,8 +713,7 @@ fn a_program_that_never_asks_for_a_keyboard_protocol_sees_the_same_bytes() {
     }
 }
 
-/// `DISAMBIGUATE` alone, which is the flag every one of the named consumers actually
-/// sets. Only the ambiguous keys move; everything else is the fallback above.
+/// `DISAMBIGUATE` alone: only the ambiguous keys move.
 #[test]
 fn kitty_disambiguation_moves_only_the_keys_that_were_ambiguous() {
     let d = kitty::DISAMBIGUATE;
@@ -751,6 +752,81 @@ fn kitty_disambiguation_moves_only_the_keys_that_were_ambiguous() {
         b"\x1b[9;2u"
     );
     assert_eq!(kitty_encode(vk::DELETE, "\u{8}", ctrl(), d), b"\x1b[127;5u");
+}
+
+#[test]
+fn kitty_alternate_keys_preserve_layout_and_report_the_physical_shortcut() {
+    let flags = kitty::DISAMBIGUATE | kitty::REPORT_ALTERNATE_KEYS;
+    for (code, text, expected) in [
+        (vk::C, "с", "\x1b[1089::99;5u"),
+        (vk::D, "в", "\x1b[1074::100;5u"),
+        (vk::A, "ф", "\x1b[1092::97;5u"),
+        (vk::Q, "й", "\x1b[1081::113;5u"),
+        (vk::BRACKET_LEFT, "х", "\x1b[1093::91;5u"),
+        // Dvorak's logical c lives on the physical I key.
+        (vk::I, "c", "\x1b[99::105;5u"),
+        (vk::BRACKET_RIGHT, "+", "\x1b[43::93;5u"),
+        (vk::DIGIT_1, "&", "\x1b[38::49;5u"),
+    ] {
+        assert_eq!(kitty_encode(code, text, ctrl(), flags), expected.as_bytes());
+    }
+    assert_eq!(kitty_encode(vk::C, "c", ctrl(), flags), b"\x1b[99;5u");
+    assert_eq!(kitty_encode(vk::C, "с", plain(), flags), "с".as_bytes());
+    assert_eq!(
+        kitty_encode(vk::C, "с", ctrl(), kitty::REPORT_ALTERNATE_KEYS),
+        b"\x03"
+    );
+    assert_eq!(kitty_encode(vk::RETURN, "\r", ctrl(), flags), b"\x1b[13;5u");
+    assert_eq!(
+        kitty_encode(vk::C, "日本", ctrl(), flags),
+        "日本".as_bytes()
+    );
+}
+
+#[test]
+fn kitty_alternates_report_shifted_keys_without_overwriting_the_layout() {
+    let flags = kitty::DISAMBIGUATE | kitty::REPORT_ALTERNATE_KEYS;
+    let ctrl_shift = modified(true, false, true, false);
+    for (code, text, unshifted, expected) in [
+        (vk::C, "С", 'с', "\x1b[1089:1057:99;6u"),
+        (vk::C, "C", 'c', "\x1b[99:67;6u"),
+        (vk::EQUAL, "+", '=', "\x1b[61:43;6u"),
+        // A non-US layout may have + unshifted and * shifted on this key.
+        (vk::BRACKET_RIGHT, "*", '+', "\x1b[43:42:93;6u"),
+        // Ghostty omits a base identity already present as the shifted glyph.
+        (vk::DIGIT_2, "2", 'é', "\x1b[233:50;6u"),
+    ] {
+        let bytes = encode_with_keyboard_layout(
+            code,
+            text,
+            ctrl_shift,
+            false,
+            false,
+            false,
+            KeyboardContext {
+                protocol: KeyboardProtocol {
+                    kitty_flags: flags,
+                    modify_other_keys: 0,
+                },
+                layout_uses_ascii_letters: true,
+                unshifted_character: Some(unshifted),
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+    }
+    assert_eq!(
+        kitty_encode(vk::C, "С", ctrl_shift, flags),
+        b"\x1b[1089:1057:99;6u"
+    );
+    assert_eq!(
+        kitty_encode(vk::C, "с", ctrl(), flags | kitty::REPORT_ASSOCIATED_TEXT),
+        b"\x1b[1089::99;5;1089u"
+    );
+    assert_eq!(
+        kitty_encode(vk::C, "С", modified(true, false, false, false), flags),
+        "С".as_bytes()
+    );
 }
 
 /// This terminal's own Option word-motion overrides give way to the true key event,
@@ -932,6 +1008,7 @@ fn legacy_control_punctuation_uses_the_layout_classification() {
             KeyboardContext {
                 protocol: none,
                 layout_uses_ascii_letters: true,
+                unshifted_character: None,
             },
         )
         .unwrap(),
@@ -949,6 +1026,7 @@ fn legacy_control_punctuation_uses_the_layout_classification() {
             KeyboardContext {
                 protocol: none,
                 layout_uses_ascii_letters: false,
+                unshifted_character: None,
             },
         )
         .unwrap(),

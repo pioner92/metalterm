@@ -8,6 +8,9 @@
 
 ## Fixed
 
+- Fixed Ctrl shortcuts on non-Latin keyboard layouts in applications using the Kitty
+  keyboard protocol, including Claude Code.
+- Fixed Ctrl+Enter opening the context menu instead of reaching terminal applications.
 - Fixed zsh command history being kept apart from other terminals: commands typed elsewhere
   now appear in Metalterm, and commands run in Metalterm are saved to your usual history
   file instead of being lost after an update. Up arrow also no longer steps through the

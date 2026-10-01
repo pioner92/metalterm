@@ -295,6 +295,8 @@ fn physical_ansi_ascii(key_code: u16) -> Option<char> {
 pub mod kitty {
     /// `Esc` and every `ctrl`/`alt` combination come back as `CSI … u`.
     pub const DISAMBIGUATE: u8 = 1;
+    /// Include shifted and physical base-layout key identities for shortcut matching.
+    pub const REPORT_ALTERNATE_KEYS: u8 = 4;
     /// Every key becomes an escape sequence, text keys included.
     pub const REPORT_ALL_AS_ESCAPE: u8 = 8;
     /// The text the key would have produced rides along after the modifiers.
@@ -322,6 +324,8 @@ pub struct KeyboardContext {
     pub protocol: KeyboardProtocol,
     /// Cached AppKit layout classification used only by legacy Control fallback.
     pub layout_uses_ascii_letters: bool,
+    /// Layout-produced key with Shift removed, when supplied by AppKit.
+    pub unshifted_character: Option<char>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -425,14 +429,14 @@ pub fn encode_with_keyboard(
         KeyboardContext {
             protocol: keyboard,
             layout_uses_ascii_letters: true,
+            unshifted_character: None,
         },
     )
 }
 
-/// [`encode_with_keyboard`] with the active layout classification supplied by AppKit.
-/// The extra bit matters only for the ambiguous ASCII punctuation positions described by
-/// [`shortcut_ascii_for_layout`]; ordinary text and negotiated keyboard protocols retain
-/// their layout-produced codepoint.
+/// [`encode_with_keyboard`] with native keyboard layout context supplied by AppKit.
+/// The classification disambiguates legacy Control punctuation; the unshifted character
+/// keeps Kitty's main key and Shift alternate faithful to the active layout.
 pub fn encode_with_keyboard_layout(
     key_code: u16,
     chars: &str,
@@ -449,7 +453,13 @@ pub fn encode_with_keyboard_layout(
         return None;
     }
 
-    if let Some(sequence) = keyboard_protocol_sequence(key_code, chars, mods, keyboard.protocol) {
+    if let Some(sequence) = keyboard_protocol_sequence(
+        key_code,
+        chars,
+        mods,
+        keyboard.protocol,
+        keyboard.unshifted_character,
+    ) {
         return Some(sequence);
     }
 
@@ -518,9 +528,16 @@ fn keyboard_protocol_sequence(
     chars: &str,
     mods: Modifiers,
     keyboard: KeyboardProtocol,
+    unshifted_character: Option<char>,
 ) -> Option<Vec<u8>> {
     if keyboard.kitty_flags != 0 {
-        kitty_sequence(key_code, chars, mods, keyboard.kitty_flags)
+        kitty_sequence(
+            key_code,
+            chars,
+            mods,
+            keyboard.kitty_flags,
+            unshifted_character,
+        )
     } else if keyboard.modify_other_keys != 0 {
         modify_other_keys_sequence(key_code, chars, mods, keyboard.modify_other_keys)
     } else {
@@ -547,7 +564,13 @@ fn kitty_control_key(key_code: u16) -> Option<u32> {
 /// unless `REPORT_ALL_AS_ESCAPE` says otherwise. So a program that turns on
 /// `DISAMBIGUATE` alone still sees `\r`, `\t`, `\x1b[A` and plain text exactly as it does
 /// today, and only the ambiguous cases move.
-fn kitty_sequence(key_code: u16, chars: &str, mods: Modifiers, flags: u8) -> Option<Vec<u8>> {
+fn kitty_sequence(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    flags: u8,
+    unshifted_character: Option<char>,
+) -> Option<Vec<u8>> {
     let report_all = flags & kitty::REPORT_ALL_AS_ESCAPE != 0;
     let disambiguate = flags & kitty::DISAMBIGUATE != 0;
     let modified = xterm_modifier(mods);
@@ -580,10 +603,8 @@ fn kitty_sequence(key_code: u16, chars: &str, mods: Modifiers, flags: u8) -> Opt
         return None;
     }
 
-    // A text key. `chars` is `charactersIgnoringModifiers`, so it is the shifted glyph;
-    // the protocol wants the *unshifted* key as the code, which is what the alternate-key
-    // flag would report the shifted one beside — and that flag is one of the two this
-    // terminal declines (`mt_core::term::kitty::SUPPORTED`).
+    // A text key. AppKit supplies the actual unshifted layout character for shifted
+    // events; callers without a native event retain the historical US-table fallback.
     let mut characters = chars.chars();
     let character = characters.next()?;
     if characters.next().is_some() {
@@ -595,7 +616,44 @@ fn kitty_sequence(key_code: u16, chars: &str, mods: Modifiers, flags: u8) -> Opt
         return None;
     }
     let text = (flags & kitty::REPORT_ASSOCIATED_TEXT != 0).then_some(character);
-    Some(csi_u(us_layout_unshift(character) as u32, modifier, text))
+    let unshifted = unshifted_character.unwrap_or_else(|| {
+        if mods.shift || flags & kitty::REPORT_ALTERNATE_KEYS == 0 || character.is_alphabetic() {
+            us_layout_unshift(character)
+        } else {
+            // Non-US layouts can put +, &, etc. directly on an unshifted key.
+            character
+        }
+    });
+    if flags & kitty::REPORT_ALTERNATE_KEYS == 0 || unshifted.is_control() {
+        return Some(csi_u(unshifted as u32, modifier, text));
+    }
+    let shifted = (mods.shift && character != unshifted).then_some(character);
+    // Ghostty omits redundant base identities, including a base already reported as
+    // the shifted character. The base comes from the physical PC/ANSI key, never from
+    // shortcut_ascii(), which deliberately prefers the active Latin layout.
+    let base =
+        physical_ansi_ascii(key_code).filter(|base| *base != unshifted && *base != character);
+    if shifted.is_none() && base.is_none() {
+        return Some(csi_u(unshifted as u32, modifier, text));
+    }
+    use std::fmt::Write;
+    let mut sequence = String::with_capacity(48);
+    write!(sequence, "\x1b[{}", unshifted as u32).unwrap();
+    if let Some(shifted) = shifted {
+        write!(sequence, ":{}", shifted as u32).unwrap();
+    }
+    if let Some(base) = base {
+        if shifted.is_none() {
+            sequence.push(':');
+        }
+        write!(sequence, ":{}", base as u32).unwrap();
+    }
+    write!(sequence, ";{modifier}").unwrap();
+    if let Some(text) = text {
+        write!(sequence, ";{}", text as u32).unwrap();
+    }
+    sequence.push('u');
+    Some(sequence.into_bytes())
 }
 
 /// `CSI unicode-key ; modifiers [; text] u` — the protocol's one general form.

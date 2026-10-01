@@ -496,18 +496,17 @@ pub mod kitty {
     /// Not `ALL`, and every omission is a capability the shell cannot reach today.
     /// Accepting a bit and dropping what it asks for would answer the query with a
     /// capability we do not have — the same reason DA1 declines sixel (`\e[?62;22c`) and
-    /// the terminfo declines `Setulc`. A program that sets 31 reads back 17 and knows
+    /// the terminfo declines `Setulc`. A program that sets 31 reads back 21 and knows
     /// exactly where it stands.
     ///
     /// - `REPORT_EVENT_TYPES` needs key-*up* events, and `mt_shell::view` implements
     ///   `keyDown:` only.
-    /// - `REPORT_ALTERNATE_KEYS` needs the base-layout key behind the one macOS reports.
     /// - `REPORT_ALL_AS_ESCAPE` is **encoded** by `keys::kitty_sequence` and still not
     ///   offered, because an unmodified text key never reaches that encoder: AppKit routes
     ///   it to the input method, and `view.rs`'s `insertText:` writes it to the pty
     ///   itself. Advertising the bit would promise `CSI 97;1u` for `a` and deliver `a`.
     ///   The encoder is ready; the route is the row (`INBOX-R7-02a.md`, `R7-02a-02`).
-    pub const SUPPORTED: u8 = DISAMBIGUATE | REPORT_ASSOCIATED_TEXT;
+    pub const SUPPORTED: u8 = DISAMBIGUATE | REPORT_ALTERNATE_KEYS | REPORT_ASSOCIATED_TEXT;
 }
 
 /// How deep the flag stack goes before the oldest entry is dropped.

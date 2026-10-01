@@ -37,6 +37,10 @@ name = "pane_lifecycle"
 harness = false
 
 [[test]]
+name = "context_menu"
+harness = false
+
+[[test]]
 name = "retirement_lifecycle"
 harness = false
 

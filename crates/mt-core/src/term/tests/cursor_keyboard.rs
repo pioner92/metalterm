@@ -587,8 +587,8 @@ fn popping_past_the_bottom_of_the_kitty_stack_leaves_no_flags() {
     );
 }
 
-/// Three bits of the five need something this terminal cannot reach — key *release*
-/// events, the base-layout key behind the one macOS reports, and a plain text key that
+/// Two bits of the five need something this terminal cannot reach — key *release*
+/// events and a plain text key that
 /// arrives at the key encoder rather than at the input method — so they are refused
 /// rather than accepted and dropped. Same honesty as DA1 declining sixel.
 #[test]
@@ -598,12 +598,12 @@ fn kitty_flags_this_terminal_cannot_honour_are_refused() {
     assert_eq!(
         t.state.keyboard_protocol().kitty_flags(),
         kitty::SUPPORTED,
-        "a program asking for all five is told which two it got"
+        "a program asking for all five is told which three it got"
     );
     assert_eq!(
         kitty::SUPPORTED,
-        17,
-        "1 | 16 — see the constant for each omission"
+        21,
+        "1 | 4 | 16 — see the constant for each omission"
     );
     feed(&mut t, "\x1b[=6;2u");
     assert_eq!(
@@ -611,6 +611,22 @@ fn kitty_flags_this_terminal_cannot_honour_are_refused() {
         kitty::SUPPORTED,
         "the unsupported bits do not sneak in through a union either"
     );
+}
+
+#[test]
+fn kitty_alternate_keys_are_negotiated_and_restored() {
+    let mut t = term(20, 5);
+    feed(&mut t, "\x1b[>5u\x1b[?u");
+    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 5);
+    assert_eq!(t.state.reply, b"\x1b[?5u");
+    feed(&mut t, "\x1b[>1u\x1b[<u");
+    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 5);
+    feed(&mut t, "\x1b[=4;3u");
+    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 1);
+    feed(&mut t, "\x1b[=4;2u");
+    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 5);
+    feed(&mut t, "\x1b[<u");
+    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 0);
 }
 
 /// The query is the protocol's advertisement, and this is the assertion that says the

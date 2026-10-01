@@ -827,11 +827,17 @@ define_class!(
         ///
         /// There is no menu ivar, cache or observer: an idle pane owns no extra Objective-C
         /// objects and no frame or model-pump path knows this feature exists. `menuForEvent:` is
-        /// also the AppKit path used by Control-click, keyboard context-menu requests and
-        /// Accessibility, so those entry points inherit the same receiving-pane targeting.
+        /// also the AppKit path used by Control-click. Like Ghostty, only secondary mouse
+        /// clicks may open it; keyboard events belong to the terminal input path.
         #[unsafe(method_id(menuForEvent:))]
-        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
+        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
             guard_with("menuForEvent:", None, || {
+                match event.r#type() {
+                    NSEventType::RightMouseDown => {}
+                    NSEventType::LeftMouseDown
+                        if event.modifierFlags().contains(NSEventModifierFlags::Control) => {}
+                    _ => return None,
+                }
                 // An alternate-screen TUI, or a child that requested mouse reporting, keeps the
                 // secondary button. AppKit may ask for a menu before delivering Control-click's
                 // mouseDown:, so this gate has to live here as well as in rightMouseDown:.
@@ -1516,6 +1522,19 @@ define_class!(
             // nothing — a far worse failure than the chord falling through to the menu.
             guard("performKeyEquivalent:", || {
             let flags = event.modifierFlags();
+            // macOS reserves Ctrl+Return for the contextual menu before keyDown:. Claim
+            // it in the focused pane, as Ghostty does, and use the full keyDown transaction
+            // so overlays, IME state, repeat handling and negotiated keyboard encoding keep
+            // their normal semantics. Hardware codes cover Return and keypad Enter on every
+            // layout without allocating a string or fabricating a replacement NSEvent.
+            if flags.contains(NSEventModifierFlags::Control)
+                && matches!(event.keyCode(), keys::vk::RETURN | keys::vk::KEYPAD_ENTER)
+                && event.r#type() == NSEventType::KeyDown
+                && self.is_key_pane()
+            {
+                self.keyDown(event);
+                return true;
+            }
             let mods = Modifiers {
                 control: flags.contains(NSEventModifierFlags::Control),
                 option: flags.contains(NSEventModifierFlags::Option),

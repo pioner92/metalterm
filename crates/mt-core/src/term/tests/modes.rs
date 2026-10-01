@@ -599,7 +599,7 @@ fn a_soft_reset_clears_insert_focus_and_synchronized_output() {
 /// individually-green mode tests. Unsupported 1015 is intentionally harmless because
 /// crossterm enables SGR 1006 after it. The Kitty assertion deliberately covers only
 /// Metalterm's supported subset: Herdr requests flags 1, 2 and 4, while Metalterm accepts
-/// flag 1 and does not claim key-release or alternate-key support it cannot emit.
+/// flags 1 and 4 and does not claim key-release support it cannot emit.
 #[test]
 fn herdr_outer_terminal_setup_enables_supported_modes_without_overclaiming_kitty_flags() {
     let mut t = term(80, 24);
@@ -623,8 +623,8 @@ fn herdr_outer_terminal_setup_enables_supported_modes_without_overclaiming_kitty
     assert!(t.state.synchronized_output());
     assert_eq!(
         t.state.keyboard_protocol().kitty_flags(),
-        1,
-        "unsupported event-type and alternate-key flags must not be falsely accepted"
+        5,
+        "alternate keys are supported, but event-type reporting is still refused"
     );
     let replies = String::from_utf8_lossy(&t.state.reply);
     assert!(
