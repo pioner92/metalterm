@@ -24,3 +24,8 @@
 # local permission settings. `.claude/agents/` stays versioned.
 /.claude/worktrees/
 /.claude/settings.local.json
+
+# /brag launch-video output (mp4, stills, composition assets) and its locally installed skill.
+/brag-output/
+/.agents/
+/skills-lock.json
