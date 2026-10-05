@@ -14,6 +14,10 @@
 //! | 20    | 0 / 50 | 16 / 50 |
 //! | 30    | 0 / 15 | 2 / 15 |
 //!
+//! 2026-10-05: `probe()` now waits for the real prompt (it used to land mid-run), so the
+//! empty column loses the harness prompt's +1 lift (15 frames): 0/25, 0/35 ×3, 0/0. The first
+//! injection is then red in 9 cells: empty-30 only streams, so it has no lift to break.
+//!
 //! Injections in `apply_scroll`'s `lines_changed`, both red in all ten cells:
 //! `|| self.scroll.feed_is_animating()` (80/40 … 103/50) and `= true` (~1,250).
 
@@ -66,7 +70,8 @@ fn probe() -> Option<FeedProbe> {
     probe.renderer.set_font_size(FONT_SIZE);
     probe.renderer.motion.feed_lift = variants::FeedLift::Smooth;
     probe.frames(60);
-    probe.reanchor();
+    // Last, as in `feed_smooth`: the real shell's prompt otherwise lands mid-measurement.
+    probe.settle_shell();
     Some(probe)
 }
 
@@ -93,12 +98,15 @@ fn a_lift_rebuilds_the_grid_per_line_it_crosses_not_per_frame() {
             return;
         };
         let reading = measure(&mut probe, lines);
-        let ok = reading.lift_frames > 0 && reading.rebuilds == 0;
+        // Output moves N + 2 rows (prompt, command line); past the limit it streams unlifted,
+        // and only the harness prompt's lift may run — absent once the real prompt is up.
+        let streams = lines as f64 + 2.0 > crate::scroll::FEED_SMOOTH_LINES;
+        let ok = (streams || reading.lift_frames > 0) && reading.rebuilds == 0;
         check(
             "empty",
             &reading,
             ok,
-            "an empty-buffer lift must run and must never rebuild the grid",
+            "an empty-buffer lift must run (or stream, past the limit) and never rebuild the grid",
         );
     }
 

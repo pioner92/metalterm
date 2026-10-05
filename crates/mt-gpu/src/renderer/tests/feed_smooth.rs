@@ -1,12 +1,15 @@
 #![cfg(test)]
 //! Lift smoothness on the drawn text: position per frame (`feed_origin`), velocity
 //! `step / dt`, and how fast that velocity changes, at 60 Hz, 120 Hz, a ProMotion wake-up
-//! ramp and jittered intervals. Deterministic (virtual clock), ~2 s.
+//! ramp and jittered intervals. Deterministic (virtual clock), ~5 s: each probe waits out
+//! the real shell's startup first (a silent `$SHELL` hits the 1.6 s ceiling per probe, ~40 s).
 //!
 //! Measured 2026-09-16, empty and full buffer × 1/4/8/20 lines, every pattern: each command
 //! is two lifts (prompt +1 row, output −(N+2) rows), whole-row travel, equal durations
 //! within one frame, normalised jerk 3.50–3.98, no backward step; the drawn row (only on the
 //! full buffer, where a tracked row exists) within 0.0004 px of the text. Four runs identical.
+//! Since 2026-10-05 the empty buffer starts under the real prompt, so its prompt lift is gone
+//! (48 lifts, not 64).
 //! Injections, all red: fixed 1/60 dt (jerk ≤19.9, durations); alternating 1.6/0.4 dt (≤54.8);
 //! every 5th advance frozen (≤73); lift covering 80% (≤58.7); rows moved 1.1× delta (drawn
 //! gap 4.15 px); overshoot (9.43 px backward).
@@ -108,7 +111,9 @@ fn probe() -> Option<FeedProbe> {
     probe.renderer.set_font_size(15.0);
     probe.renderer.motion.feed_lift = variants::FeedLift::Smooth;
     probe.frames(60);
-    probe.reanchor();
+    // Last: the real zsh's prompt (and its SIGWINCH redraw after the regrid) lands in wall
+    // time, ~40-60 ms after spawn — mid-measurement unless waited out (failed 2026-10-05).
+    probe.settle_shell();
     Some(probe)
 }
 
@@ -116,6 +121,8 @@ fn run(probe: &mut FeedProbe, pattern: &Pattern, lines: usize) -> Vec<Lift> {
     probe.frames(30);
     probe.dt_ramp = pattern.ramp.to_vec();
     probe.dt_cycle = pattern.cycle.to_vec();
+    // The jitter phase would otherwise depend on how many frames `settle_shell` took.
+    probe.cycle_at = 0;
     probe.samples = Some(Vec::new());
     // One quiet frame first: a lift arms on the command's first frame, and its first step
     // is measured from here.

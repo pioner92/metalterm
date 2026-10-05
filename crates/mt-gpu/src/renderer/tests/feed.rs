@@ -59,7 +59,7 @@ pub(super) struct FeedProbe {
     pub(super) dt_ramp: Vec<f64>,
     pub(super) dt_cycle: Vec<f64>,
     ramp_at: usize,
-    cycle_at: usize,
+    pub(super) cycle_at: usize,
     /// Per-frame record for `feed_smooth`, when `Some`.
     pub(super) samples: Option<Vec<FrameSample>>,
 }
@@ -428,7 +428,7 @@ impl FeedProbe {
     /// the shell has said everything it is going to say — which is the state §5 is
     /// about. Bounded either way: a shell that never prints costs the 1.6 s ceiling
     /// and the test then measures the empty screen it really has.
-    fn settle_shell(&mut self) {
+    pub(super) fn settle_shell(&mut self) {
         self.excluded = true;
         let mut last = None;
         let mut stable = 0;
