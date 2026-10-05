@@ -48,6 +48,18 @@ pub(super) fn run(fixture: &mut Fixture) {
             window.tabGroup().is_some(),
         ),
     );
+    // A hidden custom tab keeps its frame and its 20 Hz pump in the same key window; its
+    // ⌘-held sync used to claim the hover from the selected tab every tick (cursor flicker).
+    const HOVER_URL: &str = "https://example.dev/x";
+    insert_text(&pane_two, "printf '\\033[2J\\033[Hsee https://exa''mple.dev/x'\r");
+    pump_until(10.0, || pane_two.buffer_occurrences_for_test(HOVER_URL) > 0);
+    let hover = pane_two.custom_tab_link_hover_probe_for_test(&pane_one, (6, 0));
+    expect(
+        problems,
+        "a hidden custom tab's pump cannot take the selected tab's link hover",
+        hover == [true, true, true],
+        format!("acquired/survived/cleared={hover:?}"),
+    );
     expect(
         problems,
         "each appended tab keeps its own stable CAMetalLayer while hidden or selected",

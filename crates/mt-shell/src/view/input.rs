@@ -510,13 +510,25 @@ impl TerminalView {
     /// on the pointer-motion path.
     pub(super) fn sync_link_hover(&self, armed: bool, at: Option<NSPoint>) {
         let Some(window) = self.window() else { return };
+        self.sync_link_hover_in(&window, armed, window.isKeyWindow(), at);
+    }
+
+    /// `sync_link_hover` past the key-window query, which offscreen test windows can never pass.
+    pub(super) fn sync_link_hover_in(
+        &self,
+        window: &NSWindow,
+        armed: bool,
+        window_key: bool,
+        at: Option<NSPoint>,
+    ) {
         // Defensive at the operation boundary, not only at the callers. The Settings
         // button keeps mouse-move delivery alive for inactive windows, and a stale event
         // must clear the old underline rather than re-arm it behind another application.
         let armed = link_hover_operation_armed(
             armed,
-            window.isKeyWindow(),
+            window_key,
             self.ivars().renderer.borrow().overlay_has_focus(),
+            || !self.isHiddenOrHasHiddenAncestor(),
         );
         let target = armed
             .then(|| {
@@ -549,6 +561,7 @@ impl TerminalView {
             armed,
             window.isKeyWindow(),
             self.ivars().renderer.borrow().overlay_has_focus(),
+            || !self.isHiddenOrHasHiddenAncestor(),
         );
         let target = armed.then(|| (self.retain(), cell));
         self.commit_link_hover_target(target);
@@ -557,7 +570,7 @@ impl TerminalView {
     /// Commits an already-authorized pointer sample to the renderer and the process-wide
     /// owner registry. Both production coordinate paths meet here after their focus and
     /// overlay guard, so ownership and visual state cannot drift into separate policies.
-    fn commit_link_hover_target(&self, target: LinkHoverTarget) -> bool {
+    pub(super) fn commit_link_hover_target(&self, target: LinkHoverTarget) -> bool {
         // One pointer, one underline. The pane that lit it is not always the pane that
         // sees ⌘ released, so the registry hands back whichever one still has a light on.
         if let Some(stale) =
@@ -584,26 +597,6 @@ impl TerminalView {
             .borrow_mut()
             .set_link_hover(None, current_time());
         self.set_link_cursor(false);
-    }
-
-    /// Exercises the hidden-tab race through the post-guard production hover core.
-    ///
-    /// The custom AppKit harness uses `Prohibited` activation so its offscreen windows can
-    /// never become key. The guard itself therefore has a complete pure truth-table test;
-    /// this probe starts immediately after that guard, resolves a real renderer link,
-    /// runs the hidden tab's exact 20 Hz maintenance call, then clears through the owning
-    /// custom tab. The three results are: acquired, survived the foreign pump, cleared by owner.
-    #[doc(hidden)]
-    pub fn native_tab_link_hover_probe_for_test(
-        &self,
-        hidden: &TerminalView,
-        cell: (u16, u16),
-    ) -> [bool; 3] {
-        let acquired = self.commit_link_hover_target(Some((self.retain(), Some(cell))));
-        hidden.sync_mouse_moved_events();
-        let survived = self.ivars().link_cursor.get();
-        self.commit_link_hover_target(None);
-        [acquired, survived, !self.ivars().link_cursor.get()]
     }
 
     /// The pointing-hand cursor, set only when it changes.
@@ -664,7 +657,7 @@ impl TerminalView {
 
     /// The grid cell under a point in this view's own coordinates, or `None` when the
     /// point is outside the grid — which is also how a pointer over another pane reads.
-    fn cell_at(&self, point: NSPoint) -> Option<(u16, u16)> {
+    pub(super) fn cell_at(&self, point: NSPoint) -> Option<(u16, u16)> {
         let bounds = self.bounds();
         let scale = self
             .window()

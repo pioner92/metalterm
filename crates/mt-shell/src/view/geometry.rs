@@ -182,13 +182,16 @@ pub(super) fn link_interaction_armed(flags: NSEventModifierFlags, window_key: bo
 
 /// Revalidates a hover claim where it mutates renderer and process-wide ownership state.
 /// Event producers may be stale by the time they arrive, so both coordinate paths share
-/// this final focus/overlay gate instead of trusting their callers.
+/// this final focus/overlay gate instead of trusting their callers. `visible` is lazy so
+/// the ancestor walk runs only while ⌘ is held: a hidden custom tab keeps its frame and
+/// its 20 Hz pump, and would otherwise claim the hover from the selected tab every tick.
 pub(super) fn link_hover_operation_armed(
     event_armed: bool,
     window_key: bool,
     overlay_focused: bool,
+    visible: impl FnOnce() -> bool,
 ) -> bool {
-    event_armed && window_key && !overlay_focused
+    event_armed && window_key && !overlay_focused && visible()
 }
 
 /// Half-open on the far edges, the way `NSMouseInRect` is: two panes share a boundary, and

@@ -211,17 +211,22 @@ fn link_interaction_requires_the_terminal_window_to_be_focused() {
 
 #[test]
 fn hover_operation_revalidates_event_focus_and_overlay_invariants() {
-    assert!(link_hover_operation_armed(true, true, false));
-    for (event_armed, window_key, overlay_focused, reason) in [
-        (false, true, false, "the event did not carry Command"),
-        (true, false, false, "the native tab is hidden or inactive"),
-        (true, true, true, "the Settings overlay owns the pointer"),
+    assert!(link_hover_operation_armed(true, true, false, || true));
+    for (event_armed, window_key, overlay_focused, visible, reason) in [
+        (false, true, false, true, "the event did not carry Command"),
+        (true, false, false, true, "the window is inactive"),
+        (true, true, true, true, "the Settings overlay owns the pointer"),
+        (true, true, false, false, "the pane sits in a hidden custom tab"),
     ] {
         assert!(
-            !link_hover_operation_armed(event_armed, window_key, overlay_focused),
+            !link_hover_operation_armed(event_armed, window_key, overlay_focused, || visible),
             "{reason}"
         );
     }
+    assert!(
+        !link_hover_operation_armed(false, true, false, || unreachable!()),
+        "the ancestor walk must not run on the unarmed pump path"
+    );
 }
 
 /// The state the terminal spends its life in. Detection is not free, and neither is

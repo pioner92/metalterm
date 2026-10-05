@@ -826,6 +826,67 @@ impl TerminalView {
             .buffer_occurrences_for_test(needle)
     }
 
+    /// `self` lights `cell`, a hidden tab's pane runs its ⌘-held pump sync over its own
+    /// retained frame, then `self` clears. Results: acquired, survived, cleared by owner.
+    #[doc(hidden)]
+    pub fn custom_tab_link_hover_probe_for_test(
+        &self,
+        hidden: &TerminalView,
+        cell: (u16, u16),
+    ) -> [bool; 3] {
+        let acquired = self.commit_link_hover_target(Some((self.retain(), Some(cell))));
+        if let Some(window) = hidden.window() {
+            let at = hidden.convertPoint_toView(NSPoint::new(1.0, 1.0), None);
+            hidden.sync_link_hover_in(&window, true, true, Some(at));
+        }
+        let survived = self.ivars().link_cursor.get();
+        self.commit_link_hover_target(None);
+        [acquired, survived, !self.ivars().link_cursor.get()]
+    }
+
+    /// Lights `cell` through the post-guard commit a ⌘-held pointer sample reaches.
+    #[doc(hidden)]
+    pub fn light_link_hover_for_test(&self, cell: (u16, u16)) -> bool {
+        self.commit_link_hover_target(Some((self.retain(), Some(cell))))
+    }
+
+    /// This pane's pump/`flagsChanged:` hover sync at window point `at`, with the window
+    /// treated as key (offscreen harness windows never are).
+    #[doc(hidden)]
+    pub fn sync_link_hover_as_key_for_test(&self, armed: bool, at: NSPoint) {
+        if let Some(window) = self.window() {
+            self.sync_link_hover_in(&window, armed, true, Some(at));
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn link_cursor_for_test(&self) -> bool {
+        self.ivars().link_cursor.get()
+    }
+
+    /// The window point at the centre of `cell`, found through this pane's own `cell_at`
+    /// so a sync at that point resolves exactly that cell.
+    #[doc(hidden)]
+    pub fn window_point_for_cell_for_test(&self, cell: (u16, u16)) -> Option<NSPoint> {
+        let size = self.bounds().size;
+        let (mut sum, mut count) = ((0.0, 0.0), 0.0);
+        let mut y = 0.5;
+        while y < size.height {
+            let mut x = 0.5;
+            while x < size.width {
+                if self.cell_at(NSPoint::new(x, y)) == Some(cell) {
+                    sum = (sum.0 + x, sum.1 + y);
+                    count += 1.0;
+                }
+                x += 1.0;
+            }
+            y += 1.0;
+        }
+        (count > 0.0).then(|| {
+            self.convertPoint_toView(NSPoint::new(sum.0 / count, sum.1 / count), None)
+        })
+    }
+
     /// Moves the terminal's own history through the same renderer path as a precise
     /// trackpad drag. Window E2E uses this instead of synthesising an `NSEvent`, which
     /// keeps the test inside this process and independent of menu/view key routing.

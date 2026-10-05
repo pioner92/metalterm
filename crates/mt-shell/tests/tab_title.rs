@@ -27,6 +27,8 @@ use mt_shell::view::guard_failures;
 mod drag_and_overflow;
 #[path = "tab_title/lifecycle.rs"]
 mod lifecycle;
+#[path = "tab_title/link_hover.rs"]
+mod link_hover;
 #[path = "tab_title/ownership.rs"]
 mod ownership;
 

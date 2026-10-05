@@ -544,6 +544,10 @@ pub(super) fn run(fixture: &mut Fixture) {
             restored_focus.is_some()
         ),
     );
+    if let Some(peer) = split_peer.as_ref() {
+        link_hover::run(problems, &window, &pane_one, peer, &pane_two);
+    }
+    link_hover::removal(problems, mtm, &ctx, frame, &dir_two);
     mt_gpu::settings_store::shared()
         .borrow_mut()
         .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(1.0));
