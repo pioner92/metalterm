@@ -410,6 +410,9 @@ impl TabHeaderView {
             self.ivars()
                 .settings_width
                 .set(text_width("⚙", &settings_font, &palette.fg));
+            self.ivars()
+                .settings_ink_bounds
+                .set(settings_glyph_ink_bounds(&settings_font, &palette.fg));
             *self.ivars().settings_font.borrow_mut() = settings_font;
         }
         if metrics_dirty {

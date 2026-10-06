@@ -2,6 +2,46 @@
 
 use super::*;
 
+/// Cache the visible gear outline with the font metrics, never during painting.
+pub(super) fn settings_glyph_ink_bounds(font: &NSFont, colour: &NSColor) -> NSRect {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTLineCreateWithAttributedString(string: *const c_void) -> *const c_void;
+        fn CTLineGetImageBounds(line: *const c_void, context: *const c_void) -> NSRect;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: *const c_void);
+    }
+
+    let string = NSString::from_str("⚙");
+    let attributes = crate::settings_ui::attributes(font, colour);
+    let ink = unsafe {
+        let run = objc2_foundation::NSAttributedString::initWithString_attributes(
+            objc2_foundation::NSAttributedString::alloc(),
+            &string,
+            Some(&attributes),
+        );
+        // NSAttributedString is toll-free bridged. CoreText resolves the same
+        // fallback glyph as drawAtPoint; NSString's device metrics can select emoji.
+        let line = CTLineCreateWithAttributedString(Retained::as_ptr(&run).cast());
+        let ink = CTLineGetImageBounds(line, std::ptr::null());
+        CFRelease(line);
+        ink
+    };
+    // Device metrics are baseline-relative and y-up; drawAtPoint uses a flipped
+    // line-box origin. Include the ascent so the dot follows the visible teeth.
+    NSRect::new(
+        NSPoint::new(
+            ink.origin.x,
+            font.ascender() - ink.origin.y - ink.size.height,
+        ),
+        ink.size,
+    )
+}
+
 struct TabTitleDrawLayout {
     origin: NSPoint,
     clip: Option<NSRect>,
@@ -754,21 +794,21 @@ impl TabHeaderView {
                 )
             };
             let settings_width = self.ivars().settings_width.get();
-            draw_text_unmeasured(
-                "⚙",
-                NSPoint::new(
-                    settings.origin.x + (settings.size.width - settings_width) / 2.0,
-                    settings.origin.y + (settings.size.height - settings_font.pointSize()) / 2.0,
-                ),
-                &settings_font,
-                &settings_ink,
+            let glyph_origin = NSPoint::new(
+                settings.origin.x + (settings.size.width - settings_width) / 2.0,
+                settings.origin.y + (settings.size.height - settings_font.pointSize()) / 2.0,
             );
+            draw_text_unmeasured("⚙", glyph_origin, &settings_font, &settings_ink);
             if crate::updater::update_available() {
                 let badge_size = 6.0 * zoom;
+                let ink = self.ivars().settings_ink_bounds.get();
+                let scale = window_scale(self);
+                // Preserve the original Metal header's glyph-relative placement,
+                // including its 1.5 px gap and (-10, 2) px optical correction.
                 let badge = NSRect::new(
                     NSPoint::new(
-                        settings.origin.x + settings.size.width - badge_size * 0.8,
-                        (settings.origin.y - badge_size * 0.1).max(0.0),
+                        glyph_origin.x + ink.origin.x + ink.size.width - 8.5 / scale,
+                        (glyph_origin.y + ink.origin.y - badge_size * 0.25 + 2.0 / scale).max(0.0),
                     ),
                     objc2_foundation::NSSize::new(badge_size, badge_size),
                 );

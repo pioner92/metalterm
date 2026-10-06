@@ -259,6 +259,7 @@ pub struct Ivars {
     tab_font: RefCell<Retained<NSFont>>,
     settings_font: RefCell<Retained<NSFont>>,
     settings_width: Cell<f64>,
+    settings_ink_bounds: Cell<NSRect>,
     label_metrics_dirty: Cell<bool>,
     changed_label_indices: RefCell<Vec<usize>>,
     #[cfg(debug_assertions)]
@@ -841,6 +842,7 @@ impl TabHeaderView {
         let tab_font = fonts::medium(13.0 / UI_BASE_SCALE);
         let settings_font = fonts::body(SETTINGS_GLYPH_SIZE / UI_BASE_SCALE);
         let settings_width = text_width("⚙", &settings_font, &palette.fg);
+        let settings_ink_bounds = settings_glyph_ink_bounds(&settings_font, &palette.fg);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             theme: Cell::new(*theme),
             surface: Cell::new(surface),
@@ -854,6 +856,7 @@ impl TabHeaderView {
             tab_font: RefCell::new(tab_font),
             settings_font: RefCell::new(settings_font),
             settings_width: Cell::new(settings_width),
+            settings_ink_bounds: Cell::new(settings_ink_bounds),
             label_metrics_dirty: Cell::new(true),
             changed_label_indices: RefCell::new(Vec::new()),
             #[cfg(debug_assertions)]
