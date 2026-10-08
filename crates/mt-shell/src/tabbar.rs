@@ -514,6 +514,13 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool { true }
 
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            // AppKit must deliver the activation click to this custom chrome, including
+            // tab close targets. Keep the terminal content's focus-only policy separate.
+            true
+        }
+
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn mouse_down_can_move_window(&self) -> bool {
             // The header explicitly delegates only its empty drag region to

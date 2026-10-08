@@ -28,7 +28,7 @@ mod suite {
     use objc2_app_kit::{
         NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
         NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventModifierFlags,
-        NSEventType, NSMenuItem, NSWindow, NSWindowStyleMask, NSWindowTabbingMode,
+        NSEventType, NSMenuItem, NSView, NSWindow, NSWindowStyleMask, NSWindowTabbingMode,
     };
     use objc2_foundation::{
         MainThreadMarker, NSDate, NSNotFound, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString,
@@ -154,6 +154,229 @@ mod suite {
                 self.failures.push(format!("{name}: {detail}"));
             }
         }
+    }
+
+    fn header_mouse(window: &NSWindow, kind: NSEventType, point: NSPoint) -> Retained<NSEvent> {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 1, 1, 1.0,
+        ).expect("header mouse event")
+    }
+
+    // This offscreen suite pins the receiving view's AppKit admission contract and the
+    // resulting responder actions separately. Direct responder dispatch cannot prove
+    // WindowServer activation; that requires a physical click in a visible inactive app.
+    fn admitted_header_down(window: &NSWindow, point: NSPoint) -> Retained<NSView> {
+        let header = tabs::tab_header_view_for_probe(window).expect("header");
+        let event = header_mouse(window, NSEventType::LeftMouseDown, point);
+        let parent = unsafe { header.superview() }.expect("header parent");
+        let parent_point = parent.convertPoint_fromView(point, None);
+        let receiver: *mut NSView = unsafe { msg_send![&*header, hitTest: parent_point] };
+        assert_eq!(receiver.cast_const(), &*header as *const NSView);
+        let accepts: bool = unsafe { msg_send![&*header, acceptsFirstMouse: &*event] };
+        assert!(
+            accepts,
+            "the physical hit receiver must admit the activation click"
+        );
+        unsafe {
+            let _: () = msg_send![&*header, mouseDown: &*event];
+        }
+        header
+    }
+
+    fn admitted_header_press(window: &NSWindow, point: NSPoint) {
+        let header = admitted_header_down(window, point);
+        let up = header_mouse(window, NSEventType::LeftMouseUp, point);
+        unsafe {
+            let _: () = msg_send![&*header, mouseUp: &*up];
+        }
+    }
+
+    fn close_point(window: &NSWindow, index: usize) -> NSPoint {
+        let header = tabs::tab_header_view_for_probe(window).expect("header");
+        let (rects, _, _, _) = tabs::tab_presentation_geometry_for_probe(window);
+        let (x, y, width, height) = rects[index];
+        // The centre of the trailing close affordance at this suite's default UI zoom.
+        header.convertPoint_toView(
+            NSPoint::new(
+                (x + width - 14_000) as f64 / 1_000.0,
+                (y + height / 2) as f64 / 1_000.0,
+            ),
+            None,
+        )
+    }
+
+    fn hover_header(window: &NSWindow, point: NSPoint) {
+        let header = tabs::tab_header_view_for_probe(window).expect("header");
+        let moved = header_mouse(window, NSEventType::MouseMoved, point);
+        unsafe {
+            let _: () = msg_send![&*header, mouseMoved: &*moved];
+        }
+    }
+
+    fn inactive_header_first_mouse_is_pure_and_scoped(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        report: &mut Report,
+    ) {
+        let window = make_window(mtm, 23.0);
+        let first = install(mtm, context, &window);
+        let second = append(mtm, context, &window, "second");
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        assert!(tabs::select_tab(&window, 0));
+        window.resignKeyWindow();
+        assert!(!window.isKeyWindow());
+        let header = tabs::tab_header_view_for_probe(&window).expect("header");
+        let before = tabs::tab_header_snapshot(&window);
+        let clock = tabs::interaction_clock_metrics_for_probe(&window);
+        let body = tabs::tab_drag_point_for_probe(&window, 1).expect("body");
+        let close = close_point(&window, 1);
+        let nil_accepts: bool =
+            unsafe { msg_send![&*header, acceptsFirstMouse: Option::<&NSEvent>::None] };
+        for point in [body, close] {
+            let event = header_mouse(&window, NSEventType::LeftMouseDown, point);
+            for _ in 0..8 {
+                let accepts: bool = unsafe { msg_send![&*header, acceptsFirstMouse: &*event] };
+                assert!(accepts);
+            }
+        }
+        let content_accepts: bool =
+            unsafe { msg_send![&*first, acceptsFirstMouse: Option::<&NSEvent>::None] };
+        let after = tabs::tab_header_snapshot(&window);
+        report.expect(
+            "first-mouse admission is header-only and does not activate, select, close, draw or arm a clock",
+            nil_accepts && !content_accepts && !window.isKeyWindow()
+                && std::ptr::eq(&*selected_pane(&window), &*first)
+                && before.selected == after.selected && before.labels == after.labels
+                && before.draw_calls == after.draw_calls
+                && clock == tabs::interaction_clock_metrics_for_probe(&window)
+                && tabs::tab_drag_snapshot_for_probe(&window).is_none(),
+            format!("nil={nil_accepts}, content={content_accepts}, selected={:?}, draws={}->{}", after.selected, before.draw_calls, after.draw_calls),
+        );
+        admitted_header_press(&window, body);
+        report.expect(
+            "one admitted tab click selects that tab, restores terminal focus and releases drag state",
+            tabs::tab_header_snapshot(&window).selected == Some(1)
+                && tabs::tab_count(&window) == 2
+                && std::ptr::eq(&*selected_pane(&window), &*second)
+                && tabs::tab_drag_snapshot_for_probe(&window).is_none(),
+            format!("selected={:?}, count={}", tabs::tab_header_snapshot(&window).selected, tabs::tab_count(&window)),
+        );
+        assert!(tabs::select_tab(&window, 0));
+        window.resignKeyWindow();
+        assert!(!window.isKeyWindow());
+        let target = tabs::tab_drag_point_for_probe(&window, 0).expect("drag target");
+        let header = admitted_header_down(&window, body);
+        let selected_on_down = tabs::tab_header_snapshot(&window).selected == Some(1)
+            && std::ptr::eq(&*selected_pane(&window), &*second);
+        let dragged = header_mouse(&window, NSEventType::LeftMouseDragged, target);
+        let up = header_mouse(&window, NSEventType::LeftMouseUp, target);
+        unsafe {
+            let _: () = msg_send![&*header, mouseDragged: &*dragged];
+        }
+        let active = tabs::tab_drag_snapshot_for_probe(&window) == Some((1, 0, true));
+        unsafe {
+            let _: () = msg_send![&*header, mouseUp: &*up];
+        }
+        report.expect(
+            "the admitted first mouse-down preserves the normal drag/reorder and focus contract",
+            selected_on_down
+                && active
+                && tabs::tab_header_snapshot(&window).labels[0] == "second"
+                && tabs::tab_header_snapshot(&window).selected == Some(0)
+                && tabs::tab_count(&window) == 2
+                && std::ptr::eq(&*selected_pane(&window), &*second)
+                && tabs::tab_drag_snapshot_for_probe(&window).is_none(),
+            format!(
+                "active={active}, selected={:?}",
+                tabs::tab_header_snapshot(&window).selected
+            ),
+        );
+        window.close();
+    }
+
+    fn inactive_header_close_targets_and_confirmation(
+        mtm: MainThreadMarker,
+        context: &Rc<GpuContext>,
+        report: &mut Report,
+    ) {
+        let window = make_window(mtm, 24.0);
+        let first = install(mtm, context, &window);
+        let _second = append(mtm, context, &window, "second");
+        let third = append(mtm, context, &window, "third");
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        assert!(tabs::select_tab(&window, 0));
+        let kept = tabs::tab_deep_link_for_probe(&window, 0);
+        let surviving = tabs::tab_deep_link_for_probe(&window, 2);
+        window.resignKeyWindow();
+        let point = close_point(&window, 1);
+        hover_header(&window, point);
+        admitted_header_press(&window, point);
+        report.expect(
+            "one admitted close click removes only the hovered background tab and preserves focus",
+            tabs::tab_count(&window) == 2
+                && tabs::tab_deep_link_for_probe(&window, 0) == kept
+                && tabs::tab_deep_link_for_probe(&window, 1) == surviving
+                && std::ptr::eq(&*selected_pane(&window), &*first)
+                && tabs::tab_drag_snapshot_for_probe(&window).is_none(),
+            format!(
+                "count={}, selected={:?}",
+                tabs::tab_count(&window),
+                tabs::tab_header_snapshot(&window).selected
+            ),
+        );
+        assert!(tabs::finish_pointer_close_series_for_probe(&window));
+        window.resignKeyWindow();
+        let point = close_point(&window, 0);
+        hover_header(&window, point);
+        admitted_header_press(&window, point);
+        report.expect(
+            "closing the selected tab with one admitted click focuses the surviving terminal",
+            tabs::tab_count(&window) == 1
+                && tabs::tab_deep_link_for_probe(&window, 0) == surviving
+                && std::ptr::eq(&*selected_pane(&window), &*third)
+                && tabs::tab_drag_snapshot_for_probe(&window).is_none(),
+            format!(
+                "count={}, selected={:?}",
+                tabs::tab_count(&window),
+                tabs::tab_header_snapshot(&window).selected
+            ),
+        );
+        window.close();
+
+        // Renderers cache the close policy, so establish Always before creating the
+        // confirmation fixture rather than relying on an unrelated settings refresh.
+        let settings = mt_gpu::settings_store::shared();
+        settings.borrow_mut().set(
+            mt_core::Field::WindowConfirmClose,
+            &mt_core::Value::Text("always".into()),
+        );
+        let window = make_window(mtm, 25.0);
+        let first = install(mtm, context, &window);
+        let _second = append(mtm, context, &window, "second");
+        assert!(tabs::set_reduce_motion_for_probe(&window, true));
+        assert!(tabs::select_tab(&window, 0));
+        let kept = tabs::tab_deep_link_for_probe(&window, 0);
+        let target = tabs::tab_deep_link_for_probe(&window, 1);
+        window.resignKeyWindow();
+        let point = close_point(&window, 1);
+        hover_header(&window, point);
+        admitted_header_press(&window, point);
+        let prompted = window.attachedSheet().is_some() && tabs::tab_count(&window) == 2;
+        cancel_sheet(&window);
+        report.expect(
+            "an admitted close still asks for confirmation and Cancel preserves both tabs and focus",
+            prompted && tabs::tab_count(&window) == 2
+                && tabs::tab_deep_link_for_probe(&window, 0) == kept
+                && tabs::tab_deep_link_for_probe(&window, 1) == target
+                && std::ptr::eq(&*selected_pane(&window), &*first)
+                && window.attachedSheet().is_none(),
+            format!("prompted={prompted}, count={}", tabs::tab_count(&window)),
+        );
+        window.close();
+        settings.borrow_mut().set(
+            mt_core::Field::WindowConfirmClose,
+            &mt_core::Value::Text("running".into()),
+        );
     }
 
     fn detached_window_owns_one_tab_root(
@@ -1191,6 +1414,8 @@ mod suite {
         let guard_before = mt_shell::view::guard_failures();
         let mut report = Report::default();
 
+        inactive_header_first_mouse_is_pure_and_scoped(mtm, &context, &mut report);
+        inactive_header_close_targets_and_confirmation(mtm, &context, &mut report);
         detached_window_owns_one_tab_root(mtm, &context, &mut report);
         fallback_backdrop_stays_below_every_tab(mtm, &context, &mut report);
         refused_transfer_restores_the_source_exactly(mtm, &context, &mut report);
