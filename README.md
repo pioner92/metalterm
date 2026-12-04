@@ -1,36 +1,35 @@
 # Metalterm
 
-GPU-rendered terminal for macOS. Pure Rust, Metal, no third-party rendering, text-layout,
-or animation libraries.
+A GPU-rendered terminal for macOS, written in Rust and drawn with Metal. It uses no
+third-party rendering, text-layout or animation libraries.
 
-Design: [`docs/superpowers/specs/2026-08-08-metalterm-design.md`](docs/superpowers/specs/2026-08-08-metalterm-design.md).
-Look and motion are specified by the handoff in
-`~/Downloads/Metal Terminal App Design 2/design_handoff_metalterm/`.
+Website: [metalterm.dev](https://metalterm.dev)
 
-## Status
+## Features
 
-**S4 (partial) — a real terminal.** Runs your `$SHELL` over a pty with a `vte`-based VT
-parser, keyboard input, and live resize. `vim` runs without corruption. Scrollback (a
-10,000-line ring by default), reflow on resize, selection and clipboard, mouse
-reporting (DECSET 1000/1002/1003/1006), IME/CJK input, and single-window custom tabs
-are all in. On top of S3's shader-side motion, S2's CoreText atlas, and S1's
-display-link frame loop.
+- **A real terminal.** Runs your `$SHELL` over a pty with a `vte`-based VT parser:
+  scrollback (a 10,000-line ring by default), reflow on resize, selection and clipboard,
+  mouse reporting (DECSET 1000/1002/1003/1006) and IME/CJK input.
+- **Tabs and split panes.** `⌘D` splits the focused pane to the right and `⌘⇧D` splits it
+  downward. Both axes share one nested pane tree, so focus, resizing, equalization,
+  maximization and closing work in mixed layouts.
+- **Command palette.** `⌘⇧P` opens the palette and `⌘K` clears the screen and the
+  scrollback while keeping the prompt row. The palette is a second grid drawn by the same
+  renderer as the running session: same atlas, same pipelines, two draw calls while open
+  and none while closed.
+- **Themes.** Twenty-two built-in themes: fourteen flat palettes, Metalterm's own among
+  them, plus eight procedural material surfaces, four dark and four light. The ANSI table
+  is derived per theme and the 256-colour cube is left untinted.
+- **Hyperlinks.** OSC 8 links survive a wrap, a scroll into history and a window resize,
+  and ⌘-hover underlines exactly the run the program marked. Plain-text URLs and paths
+  are detected as well.
+- **Shell integration** for zsh, bash, fish and [Nushell](docs/nushell-integration.md).
 
-All fourteen palettes from `THEMES.md` are in — Metalterm's own included — with the ANSI
-table derived per theme and the 256-colour cube left untinted. Metalterm ships selected,
-as THEMES §2 asks. Eight more sit beside them in the same grid, one per procedural
-substrate: `MATERIALS.md`'s four dark surfaces and `MATERIALS_LIGHT.md`'s four light
-ones, which are also the only light palettes the build has. Twenty-two in all.
+## Settings
 
-`⌘⇧P` opens the command palette and `⌘K` clears the screen and the scrollback while
-keeping the prompt row. The palette is a second grid drawn by the same renderer as the
-running session — same atlas, same pipelines, two draw calls while open, none while
-closed. `⌘,` opens Settings in its own window instead: until 2026-08-12 that screen was
-a third such surface, but settings belong to the application rather than to a session,
-so it is drawn on plain AppKit (`drawRect:`/`setNeedsDisplay:`) now, not through this
-renderer. It is a view onto `~/.config/metalterm/settings.toml`, which is the source of
-truth and is re-read when an editor writes it. Plan:
-[`docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`](docs/superpowers/plans/2026-08-10-command-palette-and-settings.md).
+`⌘,` opens Settings in its own window. Settings are a view onto
+`~/.config/metalterm/settings.toml`, which is the source of truth and is re-read whenever
+an editor writes it.
 
 ### Custom themes
 
@@ -46,22 +45,6 @@ Custom themes are opt-in and lazy: Metalterm does not scan, watch, or poll this 
 With a built-in theme selected, normal startup and rendering perform no custom-theme file
 I/O or allocations. A persisted `custom:<filename>` selection opens that one known file at
 startup; a directory scan occurs only when the Custom tab is opened or reloaded.
-
-`⌘D` splits the focused pane to the right and `⌘⇧D` splits it downward. Both axes use
-the same nested pane tree, so focus, resizing, equalization, maximization, and closing
-continue to work in mixed layouts.
-
-OSC 8 hyperlinks reach the cell: the id rides the cell the way a combining mark does, so
-a link survives a wrap, a scroll into history and a window resize, and ⌘-hover underlines
-exactly the run the program marked. An explicit link outranks the plain-text URL/path
-scanner, which still finds the addresses nobody marked up.
-
-Not yet built: DCS (so XTGETTCAP, DECRQSS, and tmux control-mode passthrough are
-dropped), SGR blink and hidden, `?2026` synchronized output, the Kitty keyboard
-protocol, and most of the settings surface — no font family, background
-opacity, key rebinding, default shell, startup command, or working directory. The
-reserved titlebar and tab-strip chrome are still bare; the status bar band now draws
-live git status.
 
 ## Install
 
@@ -269,7 +252,7 @@ The release machine also needs the public Homebrew tap checked out:
 brew tap pioner92/tap
 ```
 
-**Every release**, review the notes Codex and Claude accumulated in
+**Every release**, review the notes accumulated in
 `release-notes/next.md`, rename it to `release-notes/<version>.md`, recreate the empty
 `next.md` template, and commit both. The versioned file is the single source for the GitHub
 Release body and the notes shown by Sparkle. Then run, from a committed tree — a dirty one
@@ -317,11 +300,14 @@ version. A greyed-out menu item means the build shipped with no feed configured.
 ## Layout
 
 ```
-crates/mt-core     terminal model — no Apple dependencies, tests run anywhere (S4)
-crates/mt-atlas    CoreText → R8 coverage atlas, glyph table (S2)
+crates/mt-core     terminal model — no Apple dependencies, tests run anywhere
+crates/mt-atlas    CoreText → R8 coverage atlas, glyph table
 crates/mt-gpu      Metal: device, buffers, pipelines, frame graph, counters
 crates/mt-shell    AppKit: window, view, display link, input
 crates/mt-app      entry point
+crates/mt-noise    procedural material tiles, baked at build time
+crates/mt-oracle   differential tests against other terminal engines (own workspace)
+vendor/vte         patched VT parser
 shaders/           MSL, compiled to default.metallib by mt-gpu/build.rs
 assets/icon/       Metalterm.iconset, compiled to Metalterm.icns by xtask
 xtask/             bundling, signing, run
@@ -342,3 +328,8 @@ as `METALTERM_TAB_URL`, so an agent can report its owning tab to a status applic
 without polling Metalterm or reading process-global state. A macOS client can pass the
 opaque value to `NSWorkspace.open(_:)`; shell-based integrations can use
 `open "$METALTERM_TAB_URL"`. The URL is an ephemeral locator, not an authentication token.
+
+## License
+
+Metalterm is released under the [MIT License](LICENSE). Bundled third-party components and
+their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

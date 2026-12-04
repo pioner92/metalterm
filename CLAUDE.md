@@ -1,54 +1,13 @@
-# Documentation routing
-
-This repo's Markdown is large: `audit/LEDGER.md` alone is 443 KB, `audit/BACKLOG-CLOSED.md` is
-213 KB, and `docs/superpowers/` holds several documents over 74 KB each. Opening one of them to
-learn two rows costs tens of thousands of tokens of session context.
-
-| About to do | Use instead | Read directly when |
-| --- | --- | --- |
-| Read `audit/*.md`, `audit-correctness/passes/*.md`, `docs/**/*.md` for what they *say* | **`doc-reader` subagent** — Agent tool, `subagent_type: doc-reader`. Returns verbatim extracts with `path:line` anchors, never a paraphrase of evidence | the four files a remediation session is *required* to read (below); and whenever you are **editing** a document rather than reading it |
-
-**A remediation session reads these four directly and in full — they are sized for it:**
-`audit/METHOD.md` (7.7 KB, the protocol requires it), `audit/REMEDIATION.md` (45 KB, the rules),
-its own block in `audit/SESSIONS-R.md` (101 KB whole — **only its own block**), and its own rows in
-`audit/BACKLOG.md` (92 KB). Everything else
-— `LEDGER.md`, `BACKLOG-CLOSED.md`, `SESSIONS.md`, the `docs/` plans — goes through `doc-reader`.
-
-`audit/CURATOR.md` (9 KB) is **the handoff**: what the curator role is, what is in flight, what is
-parked, and what to do next. A session taking over the curation reads it first and reads it whole;
-a remediation session never needs it.
-
-`audit/ROADMAP.md` (30 KB) is **the plan**: every step to the finish, `✅` / `🔄` / unmarked, the round schedule,
-and the three finish lines. It moved out of `REMEDIATION.md` §3 on 2026-08-18 in one piece, so
-there is exactly one list and one place statuses are written. The operator maintains it; no
-session reads it.
-
-The separate `libghostty-vt` compatibility program lives under
-`audit/libghostty-vt-parity/`. Its curator reads that folder's `README.md`, `CURATOR.md`,
-`CURATOR-HANDOFF.md`, and `CURRENT-WAVE.md`; workers read only their assigned session card and
-the documents it names. Always use the full `audit/libghostty-vt-parity/ROADMAP.md` path in
-prompts so it is not confused with the unrelated top-level `audit/ROADMAP.md`. The canonical
-curator checkout is `/Users/alex/Documents/metal-terminal-wt/integration-libghostty-parity`;
-the main checkout stays on `master`.
-
-`audit/BACKLOG-CLOSED.md` is a **verbatim archive and is never edited**. Rows move into it from
-`BACKLOG.md` when they close; they are not copied and not summarised, and their ids never change
-because open rows cite them.
-
-The ledger is authoritative only in the main checkout —
-`/Users/alex/Documents/metal-terminal/audit/LEDGER.md`. `.claude/worktrees/*/audit/LEDGER.md` is a
-divergent copy; editing it is the failure `audit/METHOD.md` warns about.
-
 # Code comments
 
-The global rule in `~/.claude/CLAUDE.md` — "one concise line on the non-obvious *why*, never
-multi-line blocks" — **does not apply to this repository.** Here a comment carries the argument
+A common agent default — "one concise line on the non-obvious *why*, never multi-line
+blocks" — **does not apply to this repository.** Here a comment carries the argument
 for a decision, at whatever length that argument takes: which alternative was measured and
 rejected, which invariant the line holds, which bug the shape of the code exists to prevent.
 `crates/mt-gpu/src/renderer.rs` and `crates/mt-shell/src/view.rs` are written that way throughout,
-and the audit process reads those comments as evidence.
+and reviews read those comments as evidence.
 
-What the global rule still forbids holds everywhere: a comment that restates what the code
+What that default still forbids holds everywhere: a comment that restates what the code
 already says. Length is earned by rationale, never by narration.
 
 # File size
@@ -57,25 +16,16 @@ Rust source files in `crates/` and `xtask/` should stay under **900 lines of non
 (warn) and must not exceed **1,800 lines of non-test code** (hard cap) — `#[cfg(test)]`
 sub-modules are excluded from the count and get their own 1,500-line budget per topic file.
 The hard cap applies immediately to new files and to files changed as part of a size split.
-Older files already above a cap are baseline debt: they are listed in the file-size plan,
-must not grow, and must be split when work materially touches their oversized area.
-This is this repo's own convention, not a Rust or clippy default: there is no `rustfmt.toml`
-or `clippy.toml` at the root, and clippy's `too_many_lines` lints functions, not files. The
-cap exists so an agent session can load and edit one file's worth of a change instead of a
-multi-thousand-line file with the change buried in it. The numbers were revised from an
-initial 600/1,200 once Stage 1 of `docs/superpowers/plans/2026-08-21-file-size-split.md`
-landed and showed what a post-split file actually looks like: with tests already extracted
-into sibling files, most legitimate implementation files still sit 700–1,800 lines, so 600
-was warning on nearly everything and 1,200 was failing files with no more test weight left
-to shed. The split has no permanent exceptions: `renderer.rs` keeps the `Renderer` fields and
-free functions while its inherent methods live in sibling modules, and `term.rs` keeps the
+Older files already above a cap are baseline debt: they must not grow, and must be split when
+work materially touches their oversized area. This is this repo's own convention, not a Rust
+or clippy default: there is no `rustfmt.toml` or `clippy.toml` at the root, and clippy's
+`too_many_lines` lints functions, not files. The cap exists so an agent session can load and
+edit one file's worth of a change instead of a multi-thousand-line file with the change
+buried in it. The split has no permanent exceptions: `renderer.rs` keeps the `Renderer` fields
+and free functions while its inherent methods live in sibling modules, and `term.rs` keeps the
 single coherent `impl Perform` while protocol types and helpers live in `term/model.rs`.
 
-See `docs/superpowers/plans/2026-08-21-file-size-split.md` for the completed split,
-evidence-anchor remap, legacy baseline, and proposed gate.
-
-Not enforced by a gate yet — the plan records the exact legacy baseline a future
-`xtask gate` step must hold without hiding regressions in new or newly split files.
+Not enforced by a gate yet.
 
 # Release notes
 

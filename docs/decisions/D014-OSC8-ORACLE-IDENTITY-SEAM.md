@@ -26,8 +26,8 @@ from the same unmutated grid view as the existing URI. The oracle compares
 `(identity token, URI)` because Ghostty semantics include both.
 
 The exact ABI, lifetime, error, lifecycle, security, refreeze and stop contract
-is authoritative in
-[`S091A`](../sessions/S091A-osc8-oracle-capability-proposal.md).
+was specified in the S091A capability proposal (internal working notes, not part of
+this repository).
 
 ## Authorized scope if accepted
 

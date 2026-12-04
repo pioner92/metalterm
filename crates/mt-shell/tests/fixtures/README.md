@@ -8,12 +8,12 @@ week. Codex, captured the same way, produced 91 bytes and an auth prompt — whi
 exactly the flake this directory exists to avoid. Live programs are for the handful of
 scenarios that genuinely need interactivity.
 
-`bin/task_manager-aarch64-apple-darwin` is one of those live programs: the exact FTXUI
-application from the resize regression report. It is intentionally checked in instead of
-rebuilt by this workspace, so the E2E covers the reported consumer and cannot drift with a
-new FTXUI checkout. Its SHA-256 is
-`fe067d54dc517cb139384b86ef22c3a59f6f4f51c6d49ff728f8eb88f1210a7c`; it is an arm64
-Mach-O linked only against macOS `libc++` and `libSystem`.
+`bin/task_manager-aarch64-apple-darwin` is one of those live programs: the FTXUI
+application from the resize regression report. It is third-party code and is **not
+redistributed** with this repository (`bin/` is gitignored). Place an arm64 build there, or
+point `MT_E2E_TASK_MANAGER` at one, to run the `task_manager` resize scenario in `e2e.rs`;
+without it that scenario is reported as a skip. The build used for the original regression
+had SHA-256 `fe067d54dc517cb139384b86ef22c3a59f6f4f51c6d49ff728f8eb88f1210a7c`.
 
 `nvim-e2e.vim` gives the live Neovim resize scenario a config-independent status line
 that prints Neovim's current `columns` and `lines` on the terminal's last row. The E2E

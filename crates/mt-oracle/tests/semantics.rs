@@ -6,16 +6,16 @@
 //! admissible evidence is observable terminal state after the same bytes, on more than one
 //! engine.
 //!
-//! Three rules this file is built to obey, each from `audit/METHOD.md`:
+//! Three rules this file is built to obey:
 //!
-//! 1. **§6 — every new reader needs a positive control.** A comparison function stuck at
+//! 1. **Every new reader needs a positive control.** A comparison function stuck at
 //!    "agree" is indistinguishable from agreement. Every reader below has a case where the
 //!    engines genuinely differ, and that case is a `#[test]`, not a comment.
-//! 2. **§6 — the oracle's silence is evidence only inside its alphabet.** Where an engine
+//! 2. **The oracle's silence is evidence only inside its alphabet.** Where an engine
 //!    cannot observe a behaviour (rio and alacritty encode no input at all), it is not
 //!    counted as a witness. That is recorded, not papered over.
-//! 3. **§10 — an item without a command and its output is unverified.** Every verdict in
-//!    `audit-correctness/passes/SEMANTIC-CORRECTNESS.md` traces to a test here.
+//! 3. **An item without a command and its output is unverified.** Every semantic verdict
+//!    traces to a test here.
 //!
 //! Nothing in this file changes production semantics: it constructs terminals, feeds bytes
 //! and reads state back. The helper block is copied from `tests/oracle.rs` rather than
@@ -3765,9 +3765,9 @@ fn l1_l3_l4_which_events_each_mode_reports() {
 // exactly 0.15.2 and the feature is off (decision **D-08**), so where a row below says "three
 // engines" it means mt-core, rio and wezterm, and where it says "one witness" it means one.
 //
-// `mod attrs;` is declared **at the end of this file on purpose**: `audit/ADDENDUM.md` cites
-// eight `semantics.rs:<line>` anchors written the day before this session, and a declaration
-// at the top would have shifted every one of them silently. Nothing above this banner moved.
+// `mod attrs;` is declared **at the end of this file on purpose**: earlier review notes cited
+// `semantics.rs:<line>` anchors, and a declaration at the top would have shifted every one of
+// them silently. Nothing above this banner moved.
 
 mod attrs;
 use attrs::{Attrs, our_attrs, rio_attrs, wez_attrs};
@@ -4757,7 +4757,7 @@ fn g13_the_four_indexed_banks_are_sixteen_distinct_inks() {
 /// 256-colour space that are built differently: the first sixteen (aliases of the indexed
 /// bank), the 6×6×6 cube, and the greyscale ramp.
 ///
-/// **The cube's *values* are known to differ** — `audit/ADDENDUM.md` §1.1 records rio using a
+/// **The cube's *values* are known to differ** — rio was measured using a
 /// linear `0/51/102/…` ramp against xterm's `0/95/135/175/215/255` on 208 of 240 indices —
 /// which is exactly why this row is read as a partition. Distinctness is the property `38;5`
 /// has to have; agreeing about what colour index 100 *is* is a palette question and belongs to

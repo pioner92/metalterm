@@ -6,8 +6,8 @@ rejected on any machine that did not build it, with `source=Unnotarized Develope
 which is the exact state to expect between the two steps, not a failure.
 
 Identity: `Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)`. Note the team is
-`ZWH5674R5H`; the older `Apple Development` certificates in the same keychain carry
-`XXXXXXXXXX` and are not valid for distribution outside the App Store.
+`ZWH5674R5H`; `Apple Development` certificates are not valid for distribution outside the
+App Store.
 
 ## One-time setup
 

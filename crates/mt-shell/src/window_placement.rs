@@ -6,11 +6,10 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSPointInRect, NSRect};
 /// The origin that keeps a whole window on one display's visible frame when it fits there.
 ///
 /// A tear-off or a single-tab move applies the raw pointer displacement to the window
-/// origin, and `setFrameOrigin:` constrains nothing: the review's own tear-off trace
-/// (`docs/audits/2026-09-15-terminal-tabs-review.md:421`) left a detached window hanging
-/// below the display until Window ▸ Center rescued it. A window larger than the display
-/// keeps its titlebar at the top-left instead, because the titlebar is the part the user
-/// needs in reach to drag it anywhere else.
+/// origin, and `setFrameOrigin:` constrains nothing: a tear-off trace from review left a
+/// detached window hanging below the display until Window ▸ Center rescued it. A window
+/// larger than the display keeps its titlebar at the top-left instead, because the titlebar
+/// is the part the user needs in reach to drag it anywhere else.
 pub(crate) fn constrained_window_origin(frame: NSRect, visible: NSRect) -> NSPoint {
     let top = visible.origin.y + visible.size.height;
     let top_left = NSPoint::new(visible.origin.x, top - frame.size.height);

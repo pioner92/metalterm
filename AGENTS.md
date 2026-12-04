@@ -7,7 +7,7 @@ waits. Launch an isolated Agent app with a unique socket:
 ```sh
 agent_dir=$(mktemp -d /private/tmp/metalterm-agent.XXXXXX)
 agent_socket="$agent_dir/bridge.sock"
-rtk cargo xtask agent-run --release --socket "$agent_socket"
+cargo xtask agent-run --release --socket "$agent_socket"
 ```
 
 Use `cargo xtask appctl --socket "$agent_socket" ...`; see `README.md` for commands. Target

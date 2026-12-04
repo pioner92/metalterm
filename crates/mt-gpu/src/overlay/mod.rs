@@ -1,7 +1,5 @@
 //! The overlay layer: `⌘⇧P` and `⌘F`.
 //!
-//! Plan: `docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`.
-//!
 //! Both surfaces are a **second grid drawn by the same renderer** — same atlas, same
 //! shape and UI-text pipelines — over a session that keeps rendering and keeps scrolling
 //! underneath. They own no window, take no focus ring, and cost two draw calls while

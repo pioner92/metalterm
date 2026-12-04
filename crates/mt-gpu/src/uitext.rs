@@ -6,8 +6,6 @@
 //! neither can land on the cell lattice. And the glyphs come from a second
 //! [`Atlas`] size class, in the same texture, because one draw binds one fragment
 //! texture.
-//!
-//! Plan: `docs/superpowers/plans/2026-08-09-output-elements.md` §P1.2.
 
 use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::char_width;

@@ -31,10 +31,10 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     // wrong size is that the squeezed frame still carries the *unreflowed* line. Pinning
     // the contents crops that texture instead of scaling it, and costs nothing per frame.
     //
-    // A/B'd with `MT_SPLIT_TEST=1` under a screen recording, measured by
-    // `docs/handoff/2026-08-13-rendering-and-scroll/tools/xscale.py`: without this line the
-    // split shows two frames at x-scale 0.496; with it, no frame drops below the floor and
-    // the pane keeps its glyph width while the stale texture is cropped at the pane edge.
+    // A/B'd with `MT_SPLIT_TEST=1` under a screen recording, measured frame by frame:
+    // without this line the split shows two frames at x-scale 0.496; with it, no frame
+    // drops below the floor and the pane keeps its glyph width while the stale texture is
+    // cropped at the pane edge.
     //
     // Only the horizontal axis is covered, because `⌘D` changes width alone. Left is
     // certain either way — the text is left-aligned, so the crop happens on the far side

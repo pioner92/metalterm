@@ -113,20 +113,20 @@ These corrections add no retained fields, allocations or worker threads. The idl
 pump adds one empty-reply check; deferred geometry reuses the existing pending bit.
 
 ```sh
-rtk cargo test -p mt-shell --test nushell_e2e
-nu_probe_path=$(rtk proxy crates/mt-oracle/tools/ghostty-toolchain.sh --print-path)
-rtk proxy env PATH="$nu_probe_path:$PATH" cargo test --manifest-path crates/mt-oracle/Cargo.toml \
+cargo test -p mt-shell --test nushell_e2e
+nu_probe_path=$(crates/mt-oracle/tools/ghostty-toolchain.sh --print-path)
+env PATH="$nu_probe_path:$PATH" cargo test --manifest-path crates/mt-oracle/Cargo.toml \
   --features ghostty --test nushell_resize_probe -- --nocapture
 ```
 
 ## Validation
 
 ```sh
-rtk cargo test -p mt-shell --lib --test nushell_e2e -- --test-threads=1 --nocapture
-rtk cargo test -p mt-core --lib --test nushell -- --test-threads=1 --nocapture
-rtk cargo test -p mt-gpu --lib -- --test-threads=1
-rtk cargo test -p mt-gpu --test seam
-rtk cargo fmt --all -- --check
+cargo test -p mt-shell --lib --test nushell_e2e -- --test-threads=1 --nocapture
+cargo test -p mt-core --lib --test nushell -- --test-threads=1 --nocapture
+cargo test -p mt-gpu --lib -- --test-threads=1
+cargo test -p mt-gpu --test seam
+cargo fmt --all -- --check
 ```
 
 Full library regressions passed: **853 core + the real Nu PTY test**, **728 GPU +
@@ -156,9 +156,9 @@ observer self-test pass; all are registered in CI.
 Remote CI was not run in this session.
 
 ```sh
-rtk proxy python3 scripts/test-frame-pacing.py
-rtk proxy python3 scripts/test-latency-gates.py
-rtk proxy zsh scripts/benchmark-terminals.sh --self-test
+python3 scripts/test-frame-pacing.py
+python3 scripts/test-latency-gates.py
+zsh scripts/benchmark-terminals.sh --self-test
 ```
 
 ## Production performance
@@ -166,12 +166,12 @@ rtk proxy zsh scripts/benchmark-terminals.sh --self-test
 A fresh universal bundle is measured with the unchanged same-host contract:
 
 ```sh
-rtk cargo xtask bundle --release
+cargo xtask bundle --release
 capture_dir=$(mktemp -d /private/tmp/metalterm-perf-candidate.XXXXXX)
-rtk proxy scripts/capture-performance-baseline.sh \
+scripts/capture-performance-baseline.sh \
   --bundle dist/Metalterm.app --output "$capture_dir" --label candidate \
   --input-binary dist/Metalterm.app/Contents/MacOS/metalterm --source-probes
-rtk proxy scripts/check-performance-contract.sh "$capture_dir/summary.tsv"
+scripts/check-performance-contract.sh "$capture_dir/summary.tsv"
 ```
 
 The current production capture is at

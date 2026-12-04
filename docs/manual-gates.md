@@ -36,9 +36,7 @@ terminal reports, insert/delete, and the VT102 features. Note the menu number an
 that failed, not "vttest mostly passed".
 
 **What a failure here means, and where it goes.** `vttest` is a capability probe, so a failure
-is a row in `audit-correctness/passes/PARITY-ROADMAP.md` §2 — which already ranks the four
-`NO` rows a `vttest` run exercises as one batch, so the item has a target rather than an open
-question (`PARITY-ROADMAP.md:6.7`). Do not open a new list.
+is a compatibility gap: file it as an issue with the menu number and the failing screen.
 
 ### 1.2 The big-log run — Gate 3
 
@@ -65,13 +63,8 @@ resized window agrees with the grid).
 
 ## 2. The compatibility sweep (W9.6)
 
-**The program list is not defined here.** It is the production-readiness plan's W9.6 list, and
-`PARITY-ROADMAP.md:1.1` has already adopted it as the vocabulary its whole ranking is measured
-in — *"whether a program a MetalTerm user actually runs is degraded today"*. A second list in a
-second file is the drift this repository has paid for three times; this section records
-**runs**, and cites the list.
-
-The list, for reference only: zsh, bash, fish, vim, nvim, tmux, ssh, fzf, ripgrep, cargo, npm,
+The question each run answers is *whether a program a Metalterm user actually runs is
+degraded today*. The programs: zsh, bash, fish, vim, nvim, tmux, ssh, fzf, ripgrep, cargo, npm,
 gh, Claude Code, Codex CLI.
 
 For each program, one pass: start it, do the thing it is for, quit it cleanly. What is being

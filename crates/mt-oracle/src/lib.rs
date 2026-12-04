@@ -4,7 +4,7 @@
 //! *witnesses*: the same bytes go through ours and theirs, and the two states are compared.
 //! Where they disagree, one of them is wrong — and which one is a question the comparison
 //! poses rather than answers. Deliberate deviations are recorded in
-//! `docs/superpowers/plans/oracle-divergences.md` with a verdict, never bent away.
+//! `docs/oracle-divergences.md` with a verdict, never bent away.
 //!
 //! # Why this is not a workspace member
 //!

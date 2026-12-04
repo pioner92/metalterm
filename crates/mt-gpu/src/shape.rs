@@ -1,6 +1,4 @@
 //! The shape pipeline: rounded rectangles and strokes.
-//!
-//! Plan: `docs/superpowers/plans/2026-08-09-output-elements.md` §P1.1.
 
 /// What the shape pass needs beyond the instances. Passed inline, so it never counts
 /// against the upload budget.

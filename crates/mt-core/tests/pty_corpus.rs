@@ -9,11 +9,10 @@
 //! hash or a golden copy of today's grid. Each is either an *external oracle* — the input
 //! file was written by `capture-corpus.sh`, so what the program had to draw is known
 //! independently — or a *differential against ourselves*, replaying the same bytes twice
-//! under different starting conditions. A corpus that cannot go red measures nothing
-//! (§4 of `docs/superpowers/plans/2026-08-14-terminal-core-hardening.md`), so every test
-//! here names, in its own doc comment, a defect that was injected into `mt-core` and
-//! *observed* to redden it. The pairings were found by diffing dumps, not by guessing:
-//! `docs/superpowers/plans/2026-08-15-e2-pty-corpus.md` has the table and the raw output.
+//! under different starting conditions. A corpus that cannot go red measures nothing, so
+//! every test here names, in its own doc comment, a defect that was injected into
+//! `mt-core` and *observed* to redden it. The pairings were found by diffing dumps, not by
+//! guessing.
 //!
 //! Dump every fixture's grid — the loop that found those pairings:
 //!

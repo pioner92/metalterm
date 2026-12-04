@@ -32,10 +32,10 @@ available locally:
 
 ```sh
 UNICODE_UCD_DIR=/path/to/uucode/ucd
-rtk python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --self-test
-rtk python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --write
-rtk python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
-rtk python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
+python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --self-test
+python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --write
+python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
+python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
 ```
 
 Validation is fail-closed: every input is checksummed and its version header is checked
@@ -47,7 +47,7 @@ test-only `grapheme_break_tests.rs` corpus.
 For the generator RAM gate on macOS:
 
 ```sh
-rtk proxy /usr/bin/time -l python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
+/usr/bin/time -l python3 tools/unicode/generate.py --source-dir "$UNICODE_UCD_DIR" --check
 ```
 
 The generated format packs one inclusive range into one `u64`: 21 bits each for start and

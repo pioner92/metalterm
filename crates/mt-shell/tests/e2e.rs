@@ -1557,8 +1557,22 @@ fn stop_resize_tui(pane: &TerminalView, report: &Path) -> Result<ResizeSnapshot,
     }
 }
 
+/// The FTXUI `task_manager` program from the resize regression report. It is not
+/// redistributed with the repository: place an arm64 build at the default path below, or
+/// point `MT_E2E_TASK_MANAGER` at one, and the scenario runs; otherwise it is a recorded skip.
 #[cfg(target_arch = "aarch64")]
-fn start_task_manager(pane: &TerminalView) -> Result<PathBuf, String> {
+fn task_manager_binary() -> Option<PathBuf> {
+    let path = std::env::var_os("MT_E2E_TASK_MANAGER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/bin/task_manager-aarch64-apple-darwin")
+        });
+    path.is_file().then_some(path)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn start_task_manager(pane: &TerminalView, binary: &Path) -> Result<PathBuf, String> {
     let scratch = std::env::temp_dir().join(format!(
         "metal-terminal-task-manager-e2e-{}",
         std::process::id()
@@ -1566,14 +1580,12 @@ fn start_task_manager(pane: &TerminalView) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch)
         .map_err(|error| format!("could not create task_manager scratch directory: {error}"))?;
-    let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/bin/task_manager-aarch64-apple-darwin");
     insert_text(
         pane,
         &format!(
             "cd {} && stty size > pre-exec-size && command {}\r",
             shell_quote(&scratch),
-            shell_quote(&binary)
+            shell_quote(binary)
         ),
     );
 
@@ -1639,7 +1651,7 @@ fn start_nvim(pane: &TerminalView) -> Result<PathBuf, String> {
         &format!(
             "cd {} && stty size > pre-exec-size && command {} -u {} -i NONE -n --noplugin\r",
             shell_quote(&scratch),
-            shell_quote(&binary),
+            shell_quote(binary),
             shell_quote(&config)
         ),
     );
@@ -2264,9 +2276,15 @@ fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Re
 /// This is the exact path `7be6630` aborted on, from all three of its callbacks.
 fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
     #[cfg(target_arch = "aarch64")]
-    report.run(
-        "task_manager launched after resize and follows later live resizes",
-        || {
+    const TASK_MANAGER_SCENARIO: &str =
+        "task_manager launched after resize and follows later live resizes";
+    #[cfg(target_arch = "aarch64")]
+    match task_manager_binary() {
+        None => report.skip(
+            TASK_MANAGER_SCENARIO,
+            "no task_manager fixture binary (see tests/fixtures/README.md)",
+        ),
+        Some(binary) => report.run(TASK_MANAGER_SCENARIO, || {
             let fixture = Fixture::new(mtm, ctx, "geometry-task-manager");
             let mut scratch = None;
             let outcome = (|| {
@@ -2279,7 +2297,7 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
                     ));
                 }
 
-                let path = start_task_manager(&fixture.pane)?;
+                let path = start_task_manager(&fixture.pane, &binary)?;
                 scratch = Some(path.clone());
                 let pre_exec_size = std::fs::read_to_string(path.join("pre-exec-size"))
                     .map_err(|error| format!("could not read task_manager pre-exec size: {error}"))?;
@@ -2365,8 +2383,8 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
             }
             fixture.close();
             outcome
-        },
-    );
+        }),
+    }
 
     report.run(
         "Neovim launched after resize and follows later live resizes",

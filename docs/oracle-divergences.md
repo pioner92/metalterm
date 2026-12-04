@@ -306,8 +306,7 @@ found here argues for returning to the engine choice.
 
 **Отменено.** Рекомендация в конце предыдущего раздела — «proceed to build the
 `TerminalModel` adapter on `rio-vt`» — **более не действует**. Решение от 2026-08-14:
-`mt-core` остаётся, внешние движки входят только как оракулы. Основание — в
-`docs/superpowers/plans/2026-08-14-terminal-core-hardening.md`, раздел 1. Измерения выше
+`mt-core` остаётся, внешние движки входят только как оракулы. Измерения выше
 остаются в силе; вывод из них — нет.
 
 ---
